@@ -112,7 +112,13 @@ export function acceptWebSocket(req, socket, head) {
     if (closed) return;
     closed = true;
     clearInterval(pingTimer);
+    if (!socket.destroyed) socket.destroy();
     closeHandler?.(reason);
+  };
+  const safeWrite = (buf, label) => {
+    if (closed || socket.destroyed || socket.writableEnded) return false;
+    try { socket.write(buf); return true; }
+    catch (err) { console.warn(`daemon-hub: ${label} failed:`, err?.message ?? err); finish(`${label}-error`); return false; }
   };
 
   const emitMessage = text => {
@@ -161,12 +167,12 @@ export function acceptWebSocket(req, socket, head) {
       }
 
       if (opcode === 0x8) {
-        const open = !socket.destroyed;
-        finish('peer-closed');
-        if (open) socket.end(encodeServerFrame(0x8, Buffer.alloc(0)));
-        socket.destroy(); return;
+        if (!socket.destroyed && !socket.writableEnded) {
+          try { socket.end(encodeServerFrame(0x8, Buffer.alloc(0))); } catch (err) { console.warn('daemon-hub: peer close ack failed:', err?.message ?? err); }
+        }
+        finish('peer-closed'); return;
       }
-      if (opcode === 0x9) { if (!socket.destroyed) socket.write(encodeServerFrame(0xA, payload)); continue; }
+      if (opcode === 0x9) { safeWrite(encodeServerFrame(0xA, payload), 'pong'); continue; }
       if (opcode === 0xA) continue;
       if (opcode === 0x0 ? !inFragment : inFragment) { finish('protocol-error'); socket.destroy(); return; }
       if (fragments.length >= MAX_FRAGMENTS) { finish('too-many-fragments'); socket.destroy(); return; }
@@ -188,26 +194,31 @@ export function acceptWebSocket(req, socket, head) {
   let lastSeen = Date.now();
   const pingTimer = setInterval(() => {
     if (closed || socket.destroyed) return;
-    if (Date.now() - lastSeen > PING_INTERVAL_MS * 3) { socket.destroy(); return; }
-    socket.write(encodeServerFrame(0x9, Buffer.from('hb')));
+    if (Date.now() - lastSeen > PING_INTERVAL_MS * 3) { finish('ping-timeout'); return; }
+    safeWrite(encodeServerFrame(0x9, Buffer.from('hb')), 'ping');
   }, PING_INTERVAL_MS);
   pingTimer.unref?.();
 
   // dsh's HTTP server sockets are half-open capable: a peer FIN (daemon killed) must tear the link down, not linger.
-  socket.once('end', () => socket.destroy());
+  socket.once('end', () => finish('peer-end'));
   socket.on('data', chunk => {
     lastSeen = Date.now();
     queue.push(chunk);
     drain();
   });
   socket.once('close', () => finish('socket-closed'));
-  socket.once('error', err => finish(err?.message ?? 'socket-error'));
+  socket.on('error', err => finish(err?.message ?? 'socket-error'));
   if (queue.length > 0) queueMicrotask(drain);
 
   return {
     sendLine(line) {
-      if (closed || socket.destroyed) throw new Error('websocket closed');
-      socket.write(encodeServerFrame(0x1, Buffer.from(line, 'utf8')));
+      if (closed || socket.destroyed || socket.writableEnded) throw new Error('websocket closed');
+      try {
+        socket.write(encodeServerFrame(0x1, Buffer.from(line, 'utf8')));
+      } catch (err) {
+        finish(err?.message ?? 'write-error');
+        throw err;
+      }
     },
     onLine(fn) {
       lineHandler = fn;

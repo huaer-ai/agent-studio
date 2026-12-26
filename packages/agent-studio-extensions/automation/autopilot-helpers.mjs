@@ -206,3 +206,27 @@ export const LIVE_RULE_STATES = Object.freeze([
   AutopilotRuleState.enabled,
   AutopilotRuleState.paused,
 ]);
+
+/** Recover orphaned queued/coding/verifying runs left behind after central restart so quotas never deadlock (P0-8). */
+export function recoverOrphanedAutopilotRuns({ store, activeTasks, nowFn = () => new Date().toISOString(), emit }) {
+  if (!store?.db) return 0;
+  const [q1, q2, q3] = ACTIVE_AUTOPILOT_RUN_STATES;
+  const rows = store.db.prepare('SELECT ap_run_id, rule_id, principal_id FROM autopilot_runs WHERE state IN (?,?,?)').all(q1, q2, q3);
+  if (rows.length === 0) return 0;
+  const ts = nowFn();
+  let recovered = 0;
+  const upd = store.db.prepare(
+    'UPDATE autopilot_runs SET state=?, error_code=COALESCE(error_code,?), summary=COALESCE(summary,?), finished_at=COALESCE(finished_at,?) WHERE ap_run_id=? AND state IN (?,?,?)',
+  );
+  for (const r of rows) {
+    if (activeTasks?.has?.(r.ap_run_id)) continue;
+    const ch = upd.run(AutopilotRunState.failed, 'central-restarted', 'Autopilot run interrupted by central restart.', ts, r.ap_run_id, q1, q2, q3).changes;
+    if (ch === 1) {
+      recovered += 1;
+      store.audit?.(r.principal_id, 'autopilot.recover_orphan', r.ap_run_id, AutopilotRunState.failed, { rule_id: r.rule_id, error_code: 'central-restarted' });
+      const fresh = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(r.ap_run_id);
+      if (fresh) emit?.({ type: 'run_failed', rule_id: r.rule_id, run: formatRunRow(fresh) });
+    }
+  }
+  return recovered;
+}

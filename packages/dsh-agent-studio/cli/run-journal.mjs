@@ -181,8 +181,10 @@ export class RunJournal {
     const existing = existingAny ?? null;
     const ts = now();
     let state = VALID_STATES.has(runView.state) ? runView.state : (existing?.state ?? RunState.running);
-    // Terminal monotonicity: never regress a terminal run back to 'running'.
-    if (existing && TERMINAL_STATES.has(existing.state) && !TERMINAL_STATES.has(state)) state = existing.state;
+    // Terminal monotonicity: never regress a terminal run back to 'running',
+    // except allow a real daemon/coordinator state update to supersede synthetic 'daemon-restarted'.
+    const syntheticRestart = existing?.state === RunState.interrupted && existing?.error_code === 'daemon-restarted';
+    if (existing && TERMINAL_STATES.has(existing.state) && !TERMINAL_STATES.has(state) && !syntheticRestart) state = existing.state;
     const parentRunId = meta.parent_run_id ?? runView.parent_run_id ?? existing?.parent_run_id ?? null;
     const parentSessionId = meta.parent_session_id ?? runView.parent_session_id ?? existing?.parent_session_id ?? null;
     const rawLabel = meta.label ?? runView.label ?? existing?.label ?? null;
@@ -199,9 +201,13 @@ export class RunJournal {
 
     const lastSeq = Math.max(Number(existing?.last_seq ?? 0), Number(runView.last_seq ?? 0));
     const exitCode = runView.exit_code !== undefined && runView.exit_code !== null ? runView.exit_code : (existing?.exit_code ?? null);
-    const errorCode = runView.error ? redactText(String(runView.error)).slice(0, 500) : (existing?.error_code ?? null);
+    const errorCode = runView.error
+      ? redactText(String(runView.error)).slice(0, 500)
+      : (syntheticRestart && (state === RunState.running || state === RunState.completed) ? null : (existing?.error_code ?? null));
     const explicitFinished = typeof runView.finished_at === 'string' && runView.finished_at ? runView.finished_at : null;
-    const finishedAt = TERMINAL_STATES.has(state) ? (existing?.finished_at ?? explicitFinished ?? ts) : existing?.finished_at ?? null;
+    const finishedAt = TERMINAL_STATES.has(state)
+      ? (syntheticRestart && state !== RunState.interrupted ? (explicitFinished ?? ts) : (existing?.finished_at ?? explicitFinished ?? ts))
+      : (syntheticRestart ? null : (existing?.finished_at ?? null));
     const createdAt = existing?.created_at ?? runView.created_at ?? ts;
     const startedAt = existing?.started_at ?? runView.created_at ?? ts;
 
@@ -237,7 +243,7 @@ export class RunJournal {
     if (seq <= 0) return false;
     const db = this.#store.db;
     return this.#runTx(() => {
-      const existing = db.prepare('SELECT run_id, state, last_seq, finished_at FROM run_history WHERE run_id=?').get(runId);
+      const existing = db.prepare('SELECT run_id, state, error_code, last_seq, finished_at FROM run_history WHERE run_id=?').get(runId);
       if (!existing) return false;
       const ts = typeof ev.timestamp === 'string' && ev.timestamp ? ev.timestamp : now();
       const kind = String(ev.kind ?? 'event').slice(0, 64);
@@ -246,13 +252,16 @@ export class RunJournal {
         runId, seq, kind, payload, ts,
       );
       const nextSeq = Math.max(Number(existing.last_seq ?? 0), seq);
-      if (kind === 'exited' && !TERMINAL_STATES.has(existing.state)) {
+      const canSupersede = !TERMINAL_STATES.has(existing.state)
+        || (existing.state === RunState.interrupted && existing.error_code === 'daemon-restarted');
+      if (kind === 'exited' && canSupersede) {
         const exitCode = typeof ev.data?.exit_code === 'number' ? ev.data.exit_code : null;
         const explicitState = TERMINAL_STATES.has(ev.data?.state) ? ev.data.state : null;
         const termState = explicitState ?? (exitCode === 0 ? RunState.completed : RunState.failed);
         const errText = ev.data?.error ? redactText(String(ev.data.error)).slice(0, 500) : null;
-        db.prepare('UPDATE run_history SET last_seq=?, state=?, exit_code=?, error_code=COALESCE(?,error_code), finished_at=COALESCE(finished_at,?), updated_at=? WHERE run_id=?').run(
-          nextSeq, termState, exitCode, errText, ts, now(), runId,
+        const nextErr = errText ?? (existing.error_code === 'daemon-restarted' ? null : existing.error_code);
+        db.prepare('UPDATE run_history SET last_seq=?, state=?, exit_code=?, error_code=?, finished_at=?, updated_at=? WHERE run_id=?').run(
+          nextSeq, termState, exitCode, nextErr, ts, now(), runId,
         );
       } else if (nextSeq > Number(existing.last_seq ?? 0)) {
         db.prepare('UPDATE run_history SET last_seq=?, updated_at=? WHERE run_id=?').run(nextSeq, now(), runId);
@@ -405,14 +414,15 @@ export class RunJournal {
   }
 
   /** Reconcile stale pre-restart running rows absent from live coordinator runs so zombie tasks never linger. */
-  reconcileStaleRunning(principal, liveRunIds, { minAgeMs = 60_000, nowMs = Date.now() } = {}) {
+  reconcileStaleRunning(principal, liveRunIds, { minAgeMs = 60_000, nowMs = Date.now(), onlineHostIds = null } = {}) {
     if (!this.hasTables() || !principal) return 0;
     const cutoff = new Date(nowMs - minAgeMs).toISOString();
     const stale = this.#store.db.prepare(
-      `SELECT run_id FROM run_history WHERE principal_id=? AND state='running' AND updated_at < ?`,
+      `SELECT run_id, host_id FROM run_history WHERE principal_id=? AND state='running' AND updated_at < ?`,
     ).all(principal, cutoff);
     if (stale.length === 0) return 0;
     const live = liveRunIds instanceof Set ? liveRunIds : new Set(liveRunIds ?? []);
+    const online = onlineHostIds instanceof Set ? onlineHostIds : null;
     const ts = now();
     let changed = 0;
     const upd = this.#store.db.prepare(
@@ -421,7 +431,9 @@ export class RunJournal {
          updated_at=? WHERE run_id=? AND principal_id=? AND state='running'`,
     );
     for (const row of stale) {
-      if (!live.has(row.run_id)) changed += upd.run(ts, ts, row.run_id, principal).changes;
+      if (live.has(row.run_id)) continue;
+      if (online && row.host_id && !online.has(row.host_id)) continue;
+      changed += upd.run(ts, ts, row.run_id, principal).changes;
     }
     return changed;
   }

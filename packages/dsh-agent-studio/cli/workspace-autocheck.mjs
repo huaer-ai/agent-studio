@@ -206,10 +206,15 @@ export function attachDirectTurnAutoCheck({ principal, workspaces, router, store
   }
   if (daemons) {
     const unsubs = [];
+    const clientUnsubs = new Map();
     const hooked = new WeakSet();
-    const hook = (_hostId, client) => {
+    const hook = (hostId, client) => {
       if (!client || typeof client.onEvent !== 'function' || hooked.has(client)) return;
       hooked.add(client);
+      if (hostId && clientUnsubs.has(hostId)) {
+        try { clientUnsubs.get(hostId)(); } catch (uErr) { console.warn('agent-studio: autocheck prev unsub failed:', uErr?.message ?? uErr); }
+        clientUnsubs.delete(hostId);
+      }
       const u = client.onEvent(ev => {
         if (isDisposed() || ev?.kind !== 'exited' || !ev.run_id) return;
         queueMicrotask(() => {
@@ -222,11 +227,27 @@ export function attachDirectTurnAutoCheck({ principal, workspaces, router, store
           if (view) maybeTrigger(view);
         });
       });
-      if (typeof u === 'function') unsubs.push(u);
+      if (typeof u === 'function') {
+        if (hostId) {
+          clientUnsubs.set(hostId, u);
+          client.onClose?.(() => {
+            if (clientUnsubs.get(hostId) === u) {
+              clientUnsubs.delete(hostId);
+              try { u(); } catch (uErr) { console.warn('agent-studio: autocheck close unsub failed:', uErr?.message ?? uErr); }
+            }
+          });
+        } else {
+          unsubs.push(u);
+        }
+      }
     };
     for (const [hid, c] of daemons.clients?.entries?.() ?? []) hook(hid, c);
     if (typeof daemons.onClient === 'function') unsubs.push(daemons.onClient(hook));
     return () => {
+      for (const fn of clientUnsubs.values()) {
+        try { fn(); } catch (uErr) { console.warn('agent-studio: autocheck unsub failed:', uErr?.message ?? uErr); }
+      }
+      clientUnsubs.clear();
       for (const fn of unsubs.splice(0)) {
         try { fn(); } catch (uErr) { console.warn('agent-studio: autocheck unsub failed:', uErr?.message ?? uErr); }
       }

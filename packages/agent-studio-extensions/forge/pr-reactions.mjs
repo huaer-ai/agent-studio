@@ -7,7 +7,8 @@ import { createForgeRequester, getForgeAdapter } from './forge-adapter.mjs';
 import { classifyForgeEvents, formatBindingView, normalizeAutoPolicy, parsePrTarget } from './forge-policy.mjs';
 import { wrapUntrustedFeedback } from './forge-sanitize.mjs';
 import {
-  assertCentralDirectHostAllowed, buildDispatchFeedback, eventSummaryFor, formatEventRow, readLocalHead, settleCompletedReactionRun,
+  applySettledReactionOutcome, assertCentralDirectHostAllowed, buildDispatchFeedback, eventSummaryFor, formatEventRow,
+  lookupCoordinatorRun, readLocalHead, reconcileReactingBindings, recordPrReactionEvent, settleCompletedReactionRun, updatePrBindingState,
 } from './pr-helpers.mjs';
 
 const F11_DEGRADE_CODES = new Set([
@@ -41,7 +42,12 @@ export class PrReactionService {
 
   onEvent(listener) { if (typeof listener !== 'function') return () => {}; this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   #emit(event) { for (const fn of this.listeners) { try { fn(event); } catch (err) { console.warn('prReactions listener error:', err?.message ?? err); } } }
-  start() { if (!this.disposed && !this.timer) { this.timer = setInterval(() => { void this.#tick(); }, this.pollTickMs); this.timer.unref?.(); } }
+  start() {
+    if (this.disposed || this.timer) return;
+    try { this.#reconcileReacting(); } catch (err) { console.warn('prReactions startup reconcile error:', err?.message ?? err); }
+    this.timer = setInterval(() => { void this.#tick(); }, this.pollTickMs);
+    this.timer.unref?.();
+  }
   stop() {
     this.disposed = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
@@ -49,20 +55,30 @@ export class PrReactionService {
     this.runUnsubs.clear();
   }
 
+  #reconcileReacting() {
+    if (this.disposed) return 0;
+    return reconcileReactingBindings({ store: this.store, coordinator: this.coordinator, runUnsubs: this.runUnsubs, watchRun: (p, b, r) => this.#watchRunCompletion(p, b, r), onComplete: (p, b, r, ev) => this.#onReactionRunComplete(p, b, r, ev), setBindingState: (b, st, patch) => this.#setBindingState(b, st, patch) });
+  }
+
   async #tick() {
     if (this.disposed) return;
-    const nowMs = this.nowFn();
-    if (nowMs - this.lastPruneAt > 6 * 3600 * 1000) {
-      this.lastPruneAt = nowMs;
-      try { this.store.prunePrEvents(); } catch (err) { console.warn('prunePrEvents error:', err?.message ?? err); }
-    }
-    const due = this.store.db.prepare(
-      `SELECT binding_id, principal_id FROM pr_bindings WHERE state IN (?,?) AND (next_poll_at IS NULL OR next_poll_at <= ?)`,
-    ).all(PrBindingState.watching, PrBindingState.readyToMerge, nowMs);
-    for (const row of due) {
-      if (this.disposed || this.inFlight.has(row.binding_id)) continue;
-      try { await this.pollAndReact(row.principal_id, row.binding_id, { nowMs }); }
-      catch (err) { console.warn(`pr poll ${row.binding_id} error:`, err?.message ?? err); }
+    try {
+      this.#reconcileReacting();
+      const nowMs = this.nowFn();
+      if (nowMs - this.lastPruneAt > 6 * 3600 * 1000) {
+        this.lastPruneAt = nowMs;
+        this.store.prunePrEvents();
+      }
+      const due = this.store.db.prepare(
+        `SELECT binding_id, principal_id FROM pr_bindings WHERE state IN (?,?) AND (next_poll_at IS NULL OR next_poll_at <= ?)`,
+      ).all(PrBindingState.watching, PrBindingState.readyToMerge, nowMs);
+      for (const row of due) {
+        if (this.disposed || this.inFlight.has(row.binding_id)) continue;
+        try { await this.pollAndReact(row.principal_id, row.binding_id, { nowMs }); }
+        catch (err) { console.warn(`pr poll ${row.binding_id} error:`, err?.message ?? err); }
+      }
+    } catch (err) {
+      if (!this.disposed) console.warn('prReactions tick error:', err?.message ?? err);
     }
   }
 
@@ -398,79 +414,70 @@ export class PrReactionService {
   }
 
   #watchRunCompletion(principal, bindingId, runId) {
-    if (!this.coordinator?.subscribe) return;
+    if (!this.coordinator?.subscribe || this.disposed) return;
     const prev = this.runUnsubs.get(runId);
     if (prev) prev();
-    const unsub = this.coordinator.subscribe(runId, ev => {
-      if (ev?.kind !== 'exited') return;
-      unsub();
+    let handled = false;
+    const finish = ev => {
+      if (handled) return;
+      handled = true;
+      const curUnsub = this.runUnsubs.get(runId);
       this.runUnsubs.delete(runId);
+      try { curUnsub?.(); } catch (err) { console.warn('prReactions unsub failed:', err?.message ?? err); }
       void this.#onReactionRunComplete(principal, bindingId, runId, ev);
+    };
+    const unsub = this.coordinator.subscribe(runId, ev => {
+      if (ev?.kind === 'exited') finish(ev);
     });
     this.runUnsubs.set(runId, unsub);
+    // Level-triggered catch-up in case the run already exited before subscribe attached (C-P1-7).
+    const existing = lookupCoordinatorRun(this.coordinator, principal, runId);
+    if (existing && existing.state !== RunState.running) {
+      finish({ kind: 'exited', state: existing.state, exit_code: existing.exit_code });
+    }
   }
 
   async #onReactionRunComplete(principal, bindingId, runId, exitEvent) {
-    let row;
-    try { row = this.#row(principal, bindingId); } catch (err) { console.warn('pr completion row gone:', err?.message ?? err); return; }
-    if (row.state !== PrBindingState.reacting || row.active_run_id !== runId) return;
-    const policy = JSON.parse(row.auto_policy_json);
-    const exitState = exitEvent?.data?.state ?? exitEvent?.state;
-    const exitCode = exitEvent?.data?.exit_code ?? exitEvent?.exit_code;
-    if (exitState !== RunState.completed && exitCode !== 0) {
-      this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-fix-run-failed', activeRunId: null });
-      return;
-    }
-    const ws = this.#loadLiveWorkspace(principal, row.environment_id);
-    if (!ws || ws.connection?.state !== ChannelState.connected || !this.git) {
-      this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-round-ready-to-push', activeRunId: null });
-      return;
-    }
-    const settled = await settleCompletedReactionRun({ ws, row, policy, targetGit: this.git.for(ws.anchor_path), profiles: this.profiles });
-    if (settled.outcome === 'protected_blocked') {
-      this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-protected-path-modified', activeRunId: null });
-      this.store.audit(principal, 'pr.protected_path_blocked', bindingId, PrBindingState.awaitingHuman, { run_id: runId, files: settled.files });
-    } else if (settled.outcome === 'pushed') {
-      this.#setBindingState(bindingId, PrBindingState.watching, { headSha: settled.head, activeRunId: null, errorCode: null, nextPollAt: this.nowFn() + 15000 });
-      this.store.audit(principal, 'pr.auto_pushed', bindingId, PrBindingState.watching, { run_id: runId, head: settled.head });
-    } else if (settled.outcome === 'push_failed') {
-      this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: settled.code, activeRunId: null });
-    } else {
-      this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-round-ready-to-push', activeRunId: null });
+    if (this.disposed) return;
+    try {
+      let row;
+      try { row = this.#row(principal, bindingId); } catch (err) { console.warn('pr completion row gone:', err?.message ?? err); return; }
+      if (row.state !== PrBindingState.reacting || row.active_run_id !== runId) return;
+      const policy = JSON.parse(row.auto_policy_json);
+      const exitState = exitEvent?.data?.state ?? exitEvent?.state;
+      const exitCode = exitEvent?.data?.exit_code ?? exitEvent?.exit_code;
+      if (exitState !== RunState.completed && exitCode !== 0) {
+        this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-fix-run-failed', activeRunId: null });
+        return;
+      }
+      const ws = this.#loadLiveWorkspace(principal, row.environment_id);
+      if (!ws || ws.connection?.state !== ChannelState.connected || !this.git) {
+        this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-round-ready-to-push', activeRunId: null });
+        return;
+      }
+      const settled = await settleCompletedReactionRun({ ws, row, policy, targetGit: this.git.for(ws.anchor_path), profiles: this.profiles });
+      if (this.disposed) return;
+      applySettledReactionOutcome({
+        settled, bindingId, principal, runId, store: this.store, nowFn: this.nowFn,
+        setBindingState: (bId, st, patch) => this.#setBindingState(bId, st, patch),
+      });
+    } catch (err) {
+      if (!this.disposed) console.warn('prReactions completion error:', err?.message ?? err);
     }
   }
 
   #loadLiveWorkspace(principal, envId) { try { return this.workspaces.get(principal, envId); } catch { return null; } }
-  #isRunActive(runId, principal) {
-    try { return (typeof this.coordinator?.get === 'function' ? this.coordinator.get(principal, runId) : this.coordinator?.getRun?.(runId))?.state === RunState.running; }
-    catch { return false; }
-  }
+  #isRunActive(runId, principal) { return lookupCoordinatorRun(this.coordinator, principal, runId)?.state === RunState.running; }
   #hasRunningEnvRun(envId, principal) {
     try {
       const list = typeof this.coordinator?.list === 'function' ? this.coordinator.list(principal, { environment_id: envId }) : (this.coordinator?.listRuns?.({ environment_id: envId }) ?? []);
       return list.some(r => r.state === RunState.running);
     } catch { return false; }
   }
-  #recordEvent(bindingId, ev, disposition, summary) {
-    const res = this.store.db.prepare(
-      `INSERT OR IGNORE INTO pr_reaction_events(event_id,binding_id,event_kind,head_sha,source_id,actor_login,trusted,disposition,run_id,summary_json,created_at)
-       VALUES(?,?,?,?,?,?,?,?,NULL,?,?)`,
-    ).run(id('prev'), bindingId, ev.event_kind, ev.head_sha ?? '', ev.source_id, ev.actor_login ?? null, ev.trusted ? 1 : 0, disposition, JSON.stringify(summary ?? {}), now());
-    return res.changes === 1;
-  }
+  #recordEvent(bindingId, ev, disposition, summary) { return recordPrReactionEvent(this.store.db, bindingId, ev, disposition, summary); }
   #setBindingState(bindingId, state, patch = {}) {
-    const colMap = {
-      headSha: 'last_head_sha', ciState: 'ci_state', reviewState: 'review_state',
-      mergeableState: 'mergeable_state', etag: 'etag', lastPolledAt: 'last_polled_at',
-      nextPollAt: 'next_poll_at', errorCode: 'error_code', activeRunId: 'active_run_id',
-    };
-    const sets = ['state=?', 'updated_at=?'], args = [state, now()];
-    for (const [k, col] of Object.entries(colMap)) {
-      if (patch[k] !== undefined) { sets.push(`${col}=?`); args.push(patch[k]); }
-    }
-    args.push(bindingId);
-    this.store.db.prepare(`UPDATE pr_bindings SET ${sets.join(', ')} WHERE binding_id=?`).run(...args);
-    const updated = this.store.db.prepare('SELECT * FROM pr_bindings WHERE binding_id=?').get(bindingId);
-    if (updated) this.#emit({ type: 'pr.updated', binding_id: bindingId, binding: formatBindingView(updated) });
+    if (this.disposed) return;
+    const binding = updatePrBindingState(this.store.db, bindingId, state, patch);
+    if (binding) this.#emit({ type: 'pr.updated', binding_id: bindingId, binding });
   }
 }

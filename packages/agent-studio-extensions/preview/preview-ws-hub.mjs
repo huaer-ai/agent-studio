@@ -189,26 +189,43 @@ export class PreviewWsHub {
   }
 
   async ensureHostChannel(hostId, daemonClient, { signal, idleTimeoutSec = 60 } = {}) {
+    if (signal?.aborted) throw new StudioError('cancelled', 'preview channel open cancelled');
     const existing = this.getSession(hostId);
     if (existing) return existing;
-    if (this.opening.has(hostId)) return this.opening.get(hostId);
 
-    const task = (async () => {
-      const waitPromise = this.#waitForSession(hostId, signal);
-      try {
-        await daemonClient.previewChannelOpen({ idle_timeout_sec: idleTimeoutSec }, { signal, timeoutMs: CHANNEL_CONNECT_TIMEOUT_MS });
-      } catch (err) {
-        waitPromise.cancel(err);
-        throw err;
-      }
-      return waitPromise.promise;
-    })().finally(() => { this.opening.delete(hostId); });
+    let task = this.opening.get(hostId);
+    if (!task) {
+      task = (async () => {
+        const waitPromise = this.#waitForSession(hostId);
+        // Prevent unhandledRejection if previewChannelOpen fails before waitPromise.promise is awaited (P0-9).
+        waitPromise.promise.catch(err => this.logger?.debug?.('preview-ws waiter cancelled: %s', err?.message ?? err));
+        try {
+          await daemonClient.previewChannelOpen({ idle_timeout_sec: idleTimeoutSec }, { timeoutMs: CHANNEL_CONNECT_TIMEOUT_MS });
+        } catch (err) {
+          waitPromise.cancel(err);
+          throw err;
+        }
+        return waitPromise.promise;
+      })().finally(() => { if (this.opening.get(hostId) === task) this.opening.delete(hostId); });
+      this.opening.set(hostId, task);
+    }
 
-    this.opening.set(hostId, task);
-    return task;
+    if (!signal) return task;
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(new StudioError('cancelled', 'preview channel open cancelled')); return; }
+      const onAbort = () => reject(new StudioError('cancelled', 'preview channel open cancelled'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      task.then(
+        sess => { signal.removeEventListener('abort', onAbort); resolve(sess); },
+        err => { signal.removeEventListener('abort', onAbort); reject(err); },
+      );
+    });
   }
 
   #waitForSession(hostId, signal) {
+    if (signal?.aborted) {
+      return { promise: Promise.reject(new StudioError('cancelled', 'preview channel open cancelled')), cancel() {} };
+    }
     const existing = this.getSession(hostId);
     if (existing) return { promise: Promise.resolve(existing), cancel() {} };
     let entry;

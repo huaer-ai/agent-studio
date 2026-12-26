@@ -1,8 +1,9 @@
 // Pure Git, event formatting, and M2 settle push helpers for PrReactionService (zero PrBindingState writes).
-import { EnvironmentKind, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { EnvironmentKind, RunState, id, now, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { PrBindingState } from '../schema.mjs';
+import { formatBindingView, isProtectedDefaultBranch } from './forge-policy.mjs';
 import { BASE_CONFIG, BASE_ENV, LIMITS } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { worktreeSettlePush, worktreeStatusOnTarget } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { isProtectedDefaultBranch } from './forge-policy.mjs';
 import { findProtectedPathChanges, sanitizeCheckSummary, sanitizeCommentBody } from './forge-sanitize.mjs';
 
 export function formatEventRow(r) {
@@ -164,4 +165,80 @@ export async function settleCompletedReactionRun({ ws, row, policy, targetGit, p
     }
   }
   return { outcome: 'ready_to_push' };
+}
+
+export function lookupCoordinatorRun(coordinator, principal, runId) {
+  if (!coordinator || !runId) return null;
+  try {
+    return typeof coordinator.get === 'function' ? coordinator.get(principal, runId) : (coordinator.getRun?.(runId) ?? null);
+  } catch {
+    return null;
+  }
+}
+
+/** Reconcile stuck `reacting` bindings across restarts or missed run exits (C-P1-7). */
+export function reconcileReactingBindings({ store, coordinator, runUnsubs, watchRun, onComplete, setBindingState }) {
+  if (!store?.db) return 0;
+  const rows = store.db.prepare('SELECT binding_id, principal_id, active_run_id FROM pr_bindings WHERE state=?').all(PrBindingState.reacting);
+  let recovered = 0;
+  for (const r of rows) {
+    if (!r.active_run_id) {
+      setBindingState(r.binding_id, PrBindingState.awaitingHuman, { errorCode: 'pr-reaction-interrupted', activeRunId: null });
+      recovered += 1;
+      continue;
+    }
+    const run = lookupCoordinatorRun(coordinator, r.principal_id, r.active_run_id);
+    if (!run) {
+      setBindingState(r.binding_id, PrBindingState.awaitingHuman, { errorCode: 'pr-reaction-interrupted', activeRunId: null });
+      recovered += 1;
+    } else if (run.state === RunState.running) {
+      if (!runUnsubs.has(r.active_run_id)) watchRun(r.principal_id, r.binding_id, r.active_run_id);
+    } else {
+      recovered += 1;
+      void onComplete(r.principal_id, r.binding_id, r.active_run_id, { kind: 'exited', state: run.state, exit_code: run.exit_code });
+    }
+  }
+  return recovered;
+}
+
+const BINDING_COL_MAP = Object.freeze({
+  headSha: 'last_head_sha', ciState: 'ci_state', reviewState: 'review_state',
+  mergeableState: 'mergeable_state', etag: 'etag', lastPolledAt: 'last_polled_at',
+  nextPollAt: 'next_poll_at', errorCode: 'error_code', activeRunId: 'active_run_id',
+});
+
+export function recordPrReactionEvent(db, bindingId, ev, disposition, summary) {
+  const res = db.prepare(
+    `INSERT OR IGNORE INTO pr_reaction_events(event_id,binding_id,event_kind,head_sha,source_id,actor_login,trusted,disposition,run_id,summary_json,created_at)
+     VALUES(?,?,?,?,?,?,?,?,NULL,?,?)`,
+  ).run(id('prev'), bindingId, ev.event_kind, ev.head_sha ?? '', ev.source_id, ev.actor_login ?? null, ev.trusted ? 1 : 0, disposition, JSON.stringify(summary ?? {}), now());
+  return res.changes === 1;
+}
+
+export function updatePrBindingState(db, bindingId, state, patch = {}) {
+  const sets = ['state=?', 'updated_at=?'], args = [state, now()];
+  for (const [k, col] of Object.entries(BINDING_COL_MAP)) {
+    if (patch[k] !== undefined) { sets.push(`${col}=?`); args.push(patch[k]); }
+  }
+  args.push(bindingId);
+  const guard = state === PrBindingState.closed ? '' : ' AND state!=?';
+  if (guard) args.push(PrBindingState.closed);
+  const upd = db.prepare(`UPDATE pr_bindings SET ${sets.join(', ')} WHERE binding_id=?${guard}`).run(...args);
+  if (upd.changes === 0) return null;
+  const updated = db.prepare('SELECT * FROM pr_bindings WHERE binding_id=?').get(bindingId);
+  return updated ? formatBindingView(updated) : null;
+}
+
+export function applySettledReactionOutcome({ settled, bindingId, principal, runId, store, nowFn, setBindingState }) {
+  if (settled.outcome === 'protected_blocked') {
+    setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-protected-path-modified', activeRunId: null });
+    store.audit(principal, 'pr.protected_path_blocked', bindingId, PrBindingState.awaitingHuman, { run_id: runId, files: settled.files });
+  } else if (settled.outcome === 'pushed') {
+    setBindingState(bindingId, PrBindingState.watching, { headSha: settled.head, activeRunId: null, errorCode: null, nextPollAt: nowFn() + 15000 });
+    store.audit(principal, 'pr.auto_pushed', bindingId, PrBindingState.watching, { run_id: runId, head: settled.head });
+  } else if (settled.outcome === 'push_failed') {
+    setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: settled.code, activeRunId: null });
+  } else {
+    setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-round-ready-to-push', activeRunId: null });
+  }
 }

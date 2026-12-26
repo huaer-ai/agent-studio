@@ -405,13 +405,17 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
     }
     case 'agent.list': {
       fields(input, ['environment_id', 'session_id', 'parent_session_id']);
-      let runs = coordinator.list(principal, {
-        ...(input.environment_id !== undefined ? { environment_id: input.environment_id } : {}),
-        ...(input.session_id !== undefined ? { session_id: input.session_id } : {}),
-      });
+      const allLiveRuns = coordinator.list(principal);
+      let runs = (input.environment_id !== undefined || input.session_id !== undefined)
+        ? coordinator.list(principal, {
+          ...(input.environment_id !== undefined ? { environment_id: input.environment_id } : {}),
+          ...(input.session_id !== undefined ? { session_id: input.session_id } : {}),
+        })
+        : allLiveRuns;
       if (runLineage?.journal?.hasTables?.()) {
-        const activeIds = new Set(runs.filter(r => r?.state === RunState.running).map(r => r.run_id));
-        try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds); }
+        const activeIds = new Set(allLiveRuns.filter(r => r?.state === RunState.running).map(r => r.run_id));
+        const onlineHostIds = daemons?.clients instanceof Map ? new Set([...daemons.clients.entries()].filter(([, c]) => c && !c.closed).map(([hid]) => hid)) : null;
+        try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds, { onlineHostIds }); }
         catch (err) { console.warn('agent.list reconcileStaleRunning skipped:', err?.message ?? err); }
       }
       if (runLineage) runs = runLineage.decorateRuns(runs);

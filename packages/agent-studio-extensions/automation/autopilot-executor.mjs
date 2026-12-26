@@ -37,33 +37,33 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
     },
   });
 
+  let unsub = null;
+  let onAbort = null;
   try {
     await new Promise((resolve, reject) => {
       if (signal?.aborted) { reject(new StudioError('cancelled', 'autopilot run cancelled')); return; }
-      const onAbort = () => reject(new StudioError('cancelled', 'autopilot run cancelled'));
+      onAbort = () => reject(new StudioError('cancelled', 'autopilot run cancelled'));
       signal?.addEventListener('abort', onAbort, { once: true });
-      const unsub = coordinator.subscribe?.(runId, ev => {
+      unsub = coordinator.subscribe?.(runId, ev => {
         watchdog.observeEvent(ev);
         if (ev?.kind === 'exited') {
-          signal?.removeEventListener('abort', onAbort);
-          unsub?.();
           resolve();
         }
       });
-      if (!unsub) { signal?.removeEventListener('abort', onAbort); resolve(); return; }
+      if (!unsub) { resolve(); return; }
       // Level-triggered catch-up in case approval_request or exited fired before subscribe attached.
       try {
         const cur = coordinator.get?.(principal, runId);
         if (cur?.pending_approval_id) watchdog.observeEvent({ kind: 'approval_request', approval_id: cur.pending_approval_id });
         if (cur && (cur.state === RunState.completed || cur.state === RunState.failed || cur.state === RunState.interrupted)) {
-          signal?.removeEventListener('abort', onAbort);
-          unsub();
           resolve();
         }
-      } catch (err) { void err; }
+      } catch (err) { console.warn('autopilot coder catch-up lookup skipped:', err?.message ?? err); }
     });
     return { runId, approvalTimedOut: timedOut };
   } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    try { unsub?.(); } catch (err) { console.warn('autopilot coder unsub failed:', err?.message ?? err); }
     watchdog.dispose();
   }
 }
@@ -71,7 +71,7 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
 /** Execute a queued AutopilotRun end-to-end (single_sandbox / verifier_only / coder_verifier). */
 export async function executeAutopilotRun({
   store, hosts, workspaces, profiles, daemons, coordinator,
-  getCentralOrigin, logger, activeTasks, pauseRule, emit,
+  getCentralOrigin, logger, activeTasks, isDisposed = () => false, pauseRule, emit,
 }, apRunId, { contextBlock = '' } = {}) {
   const row = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId);
   if (!row || row.state !== AutopilotRunState.queued) return null;
@@ -81,41 +81,51 @@ export async function executeAutopilotRun({
   const startedAt = now();
 
   const finish = (finalState, fields = {}) => {
-    const ts = now();
-    store.db.prepare(`
-      UPDATE autopilot_runs SET state=?, verdict=COALESCE(?,verdict), summary=COALESCE(?,summary),
-        error_code=?, verifier_env_id=COALESCE(?,verifier_env_id), verifier_run_id=COALESCE(?,verifier_run_id),
-        verify_round=COALESCE(?,verify_round), finished_at=? WHERE ap_run_id=?
-    `).run(
-      finalState, fields.verdict ?? null, fields.summary ?? null, fields.error_code ?? null,
-      fields.verifier_env_id ?? null, fields.verifier_run_id ?? null, fields.verify_round ?? null, ts, apRunId,
-    );
-    if (finalState === AutopilotRunState.failed) {
-      const nextFails = (rule.consecutive_failures ?? 0) + 1;
-      store.db.prepare('UPDATE autopilot_rules SET consecutive_failures=?, updated_at=? WHERE rule_id=?').run(nextFails, ts, rule.rule_id);
-      if (nextFails >= AUTOPILOT_LIMITS.circuitBreakerFailures) {
-        pauseRule(rule.principal_id, rule.rule_id, 'autopilot-circuit-open');
+    if (isDisposed()) return null;
+    try {
+      const ts = now();
+      const upd = store.db.prepare(`
+        UPDATE autopilot_runs SET state=?, verdict=COALESCE(?,verdict), summary=COALESCE(?,summary),
+          error_code=?, verifier_env_id=COALESCE(?,verifier_env_id), verifier_run_id=COALESCE(?,verifier_run_id),
+          verify_round=COALESCE(?,verify_round), finished_at=?
+        WHERE ap_run_id=? AND state IN (?,?,?)
+      `).run(
+        finalState, fields.verdict ?? null, fields.summary ?? null, fields.error_code ?? null,
+        fields.verifier_env_id ?? null, fields.verifier_run_id ?? null, fields.verify_round ?? null, ts, apRunId,
+        AutopilotRunState.queued, AutopilotRunState.coding, AutopilotRunState.verifying,
+      );
+      const latest = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId);
+      if (upd.changes === 0) return latest ? formatRunRow(latest) : null;
+      if (finalState === AutopilotRunState.failed) {
+        store.db.prepare('UPDATE autopilot_rules SET consecutive_failures = consecutive_failures + 1, updated_at=? WHERE rule_id=?').run(ts, rule.rule_id);
+        const ruleAfter = store.db.prepare('SELECT consecutive_failures FROM autopilot_rules WHERE rule_id=?').get(rule.rule_id);
+        if ((ruleAfter?.consecutive_failures ?? 0) >= AUTOPILOT_LIMITS.circuitBreakerFailures) {
+          pauseRule(rule.principal_id, rule.rule_id, 'autopilot-circuit-open');
+        }
+      } else if (finalState === AutopilotRunState.completed || finalState === AutopilotRunState.awaitingHuman) {
+        store.db.prepare('UPDATE autopilot_rules SET consecutive_failures=0, updated_at=? WHERE rule_id=?').run(ts, rule.rule_id);
       }
-    } else if (finalState === AutopilotRunState.completed || finalState === AutopilotRunState.awaitingHuman) {
-      store.db.prepare('UPDATE autopilot_rules SET consecutive_failures=0, updated_at=? WHERE rule_id=?').run(ts, rule.rule_id);
+      const view = formatRunRow(latest);
+      emit({ type: `run_${finalState}`, rule_id: rule.rule_id, run: view });
+      return view;
+    } catch (dbErr) {
+      logger?.warn?.('autopilot finish %s skipped: %s', apRunId, dbErr?.message ?? dbErr);
+      return null;
     }
-    const view = formatRunRow(store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId));
-    emit({ type: `run_${finalState}`, rule_id: rule.rule_id, run: view });
-    return view;
   };
 
   try {
     store.db.prepare('UPDATE autopilot_runs SET started_at=? WHERE ap_run_id=?').run(startedAt, apRunId);
 
     if (rule.template_kind === AutopilotTemplateKind.verifierOnly) {
-      store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=?').run(AutopilotRunState.verifying, apRunId);
+      store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=? AND state=?').run(AutopilotRunState.verifying, apRunId, AutopilotRunState.queued);
       const vRes = await runReadOnlyVerifier({
         store, hosts, workspaces, profiles, daemons, principal: rule.principal_id,
         sourceEnvId: rule.target_env_id, hostId: rule.target_host_id, workspaceRoot: rule.target_repo_root,
         image: rule.template.image, backend: rule.template.verifier_backend ?? 'codex', model: rule.template.verifier_model,
         prompt: [rule.template.verifier_prompt ?? rule.template.prompt, contextBlock].filter(Boolean).join('\n\n'),
         approvalTimeoutSec: rule.approval_timeout_sec, approvalOnTimeout: rule.approval_on_timeout,
-        retainOnFail: rule.template.retain_verifier_on_fail, apRunId, onEvent: emit,
+        retainOnFail: rule.template.retain_verifier_on_fail, apRunId, signal: ctrl.signal, onEvent: emit,
       });
       const finalState = vRes.verdict === VerifierVerdict.pass ? AutopilotRunState.completed : AutopilotRunState.awaitingHuman;
       return finish(finalState, {
@@ -126,7 +136,9 @@ export async function executeAutopilotRun({
     }
 
     let coderEnvId = rule.target_env_id;
+    let createdEphemeralEnv = false;
     if (!coderEnvId) {
+      if (ctrl.signal.aborted) throw new StudioError('cancelled', 'autopilot run cancelled');
       const ws = await workspaces.create(rule.principal_id, {
         host_id: rule.target_host_id,
         root: rule.target_repo_root,
@@ -136,12 +148,22 @@ export async function executeAutopilotRun({
         worktree: { ...(rule.template.base_ref ? { base_ref: rule.template.base_ref } : {}) },
       });
       coderEnvId = ws.workspace_id;
+      createdEphemeralEnv = true;
+      if (ctrl.signal.aborted) {
+        if (typeof workspaces.remove === 'function') {
+          await workspaces.remove(rule.principal_id, coderEnvId, { force: true }).catch(err => logger?.warn?.('autopilot aborted sandbox cleanup failed: %s', err?.message ?? err));
+        }
+        throw new StudioError('cancelled', 'autopilot run cancelled');
+      }
     }
 
     const maxVerifyRounds = rule.template_kind === AutopilotTemplateKind.coderVerifier ? Math.max(1, rule.template.max_verify_rounds ?? 1) : 0;
     let feedback = contextBlock;
     for (let round = 1; round <= Math.max(1, maxVerifyRounds); round++) {
-      store.db.prepare('UPDATE autopilot_runs SET state=?, verify_round=? WHERE ap_run_id=?').run(AutopilotRunState.coding, round, apRunId);
+      if (ctrl.signal.aborted) throw new StudioError('cancelled', 'autopilot run cancelled');
+      store.db.prepare('UPDATE autopilot_runs SET state=?, verify_round=? WHERE ap_run_id=? AND state IN (?,?,?)').run(
+        AutopilotRunState.coding, round, apRunId, AutopilotRunState.queued, AutopilotRunState.coding, AutopilotRunState.verifying,
+      );
       const coderPrompt = [rule.template.prompt, feedback].filter(Boolean).join('\n\n');
       const coderRes = await runCoderTurn({
         store, coordinator, principal: rule.principal_id, apRunId, rule, envId: coderEnvId, prompt: coderPrompt, signal: ctrl.signal, emit,
@@ -157,14 +179,15 @@ export async function executeAutopilotRun({
         return finish(AutopilotRunState.completed, { summary: 'Autopilot single_sandbox run completed.', verify_round: 0 });
       }
 
-      store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=?').run(AutopilotRunState.verifying, apRunId);
+      if (ctrl.signal.aborted) throw new StudioError('cancelled', 'autopilot run cancelled');
+      store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=? AND state=?').run(AutopilotRunState.verifying, apRunId, AutopilotRunState.coding);
       const vRes = await runReadOnlyVerifier({
         store, hosts, workspaces, profiles, daemons, principal: rule.principal_id,
         sourceEnvId: coderEnvId, image: rule.template.image,
         backend: rule.template.verifier_backend ?? 'codex', model: rule.template.verifier_model,
         prompt: rule.template.verifier_prompt, approvalTimeoutSec: rule.approval_timeout_sec,
         approvalOnTimeout: rule.approval_on_timeout, retainOnFail: rule.template.retain_verifier_on_fail,
-        apRunId, onEvent: emit,
+        apRunId, signal: ctrl.signal, onEvent: emit,
       });
       if (vRes.verdict === VerifierVerdict.pass) {
         return finish(AutopilotRunState.completed, {
@@ -181,9 +204,10 @@ export async function executeAutopilotRun({
       }
       feedback = `Read-only Verifier (round ${round}/${maxVerifyRounds}) reported FAIL:\n${vRes.summary}\nFindings:\n${(vRes.findings ?? []).join('\n')}`;
     }
+    void createdEphemeralEnv;
     return finish(AutopilotRunState.awaitingHuman, { error_code: 'verifier-failed' });
   } catch (err) {
-    if (err?.code === AutopilotRunState.cancelled) return finish(AutopilotRunState.cancelled, { error_code: AutopilotRunState.cancelled });
+    if (err?.code === AutopilotRunState.cancelled || ctrl.signal.aborted) return finish(AutopilotRunState.cancelled, { error_code: AutopilotRunState.cancelled });
     logger?.warn?.('autopilot run %s failed: %s', apRunId, err?.message ?? err);
     return finish(AutopilotRunState.failed, { summary: String(err?.message ?? err).slice(0, 1000), error_code: err?.code ?? 'autopilot-failed' });
   } finally {

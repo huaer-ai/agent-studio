@@ -180,8 +180,10 @@ export function createPreviewRuntime({ store, hosts, workspaces, daemons, daemon
   if (typeof workspaces?.onEvent === 'function') {
     unsubs.push(workspaces.onEvent(ev => {
       if (!ev?.workspace_id) return;
-      if (ev.type === 'removed' || (ev.type === 'connection' && ev.state === ChannelState.suspended)) {
-        service.revokeEnvironment(ev.workspace_id, ev.code ?? ev.type);
+      if (ev.type === 'removed') {
+        service.revokeEnvironment(ev.workspace_id, ev.code ?? ev.type, { closeBridge: true });
+      } else if (ev.type === 'connection' && ev.state === ChannelState.suspended) {
+        service.revokeEnvironment(ev.workspace_id, ev.code ?? ev.type, { closeBridge: false });
       }
     }));
   }

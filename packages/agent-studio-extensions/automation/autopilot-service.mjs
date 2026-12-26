@@ -3,7 +3,7 @@ import { EnvironmentState, HostState, StudioError, id, now, requireThat } from '
 import {
   AUTOPILOT_LIMITS, AutopilotRuleState, AutopilotRunState, AutopilotTriggerKind,
 } from './constants.mjs';
-import { ACTIVE_AUTOPILOT_RUN_STATES, formatRuleRow, formatRunRow, normalizeRuleInput } from './autopilot-helpers.mjs';
+import { ACTIVE_AUTOPILOT_RUN_STATES, formatRuleRow, formatRunRow, normalizeRuleInput, recoverOrphanedAutopilotRuns } from './autopilot-helpers.mjs';
 import { evaluateCronTick } from './cron-parser.mjs';
 import { evaluateWebhookFilter, extractAndSanitizeWebhookPayload, verifyWebhookRequest } from './webhook-guard.mjs';
 import { runReadOnlyVerifier } from './verifier-runner.mjs';
@@ -47,6 +47,11 @@ export class AutopilotService {
     for (const fn of this.#listeners) { try { fn(ev); } catch { /* ignore */ } }
   }
 
+  recoverOrphanedRuns() {
+    if (this.#disposed) return 0;
+    return recoverOrphanedAutopilotRuns({ store: this.#store, activeTasks: this.#activeTasks, nowFn: now, emit: ev => this.#emit(ev) });
+  }
+
   start() {
     if (this.#disposed || this.#cronTimer) return;
     const onErr = err => this.#logger?.warn?.('autopilot cron tick failed: %s', err?.message ?? err);
@@ -56,6 +61,8 @@ export class AutopilotService {
       catch (err) { this.#logger?.warn?.('autopilot pruneOldRuns failed: %s', err?.message ?? err); }
     };
     runPrune();
+    try { this.recoverOrphanedRuns(); }
+    catch (err) { this.#logger?.warn?.('autopilot recoverOrphanedRuns failed: %s', err?.message ?? err); }
     this.#pruneTimer = setInterval(runPrune, 6 * 3_600_000);
     this.#pruneTimer.unref?.();
     void this.tickCron(Date.now()).catch(onErr);
@@ -324,7 +331,7 @@ export class AutopilotService {
     });
     this.#emit({ type: initialState === AutopilotRunState.awaitingHuman ? 'run_awaiting_human' : 'run_queued', rule_id: rule.rule_id, run: inserted.run });
     if (initialState === AutopilotRunState.queued) {
-      void this.executeRun(inserted.run.ap_run_id, { contextBlock: extracted.framedPromptBlock });
+      this.#launchRun(inserted.run.ap_run_id, { contextBlock: extracted.framedPromptBlock });
     }
     return { status: 202, body: { ok: true, ap_run_id: inserted.run.ap_run_id, state: inserted.run.state } };
   }
@@ -355,7 +362,7 @@ export class AutopilotService {
           this.#store.audit(row.principal_id, 'autopilot.cron', row.rule_id, AutopilotRunState.queued, { actor: 'automation', ap_run_id: res.run.ap_run_id, trigger_key: tick.triggerKey });
           this.#emit({ type: 'run_queued', rule_id: row.rule_id, run: res.run });
           fired.push(res.run);
-          void this.executeRun(res.run.ap_run_id);
+          this.#launchRun(res.run.ap_run_id);
         }
       }
     }
@@ -372,7 +379,7 @@ export class AutopilotService {
       const updated = formatRunRow(this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(ap_run_id));
       this.#store.audit(principal, 'autopilot.release', ap_run_id, AutopilotRunState.queued, { rule_id: held.rule_id });
       this.#emit({ type: 'run_queued', rule_id: held.rule_id, run: updated });
-      void this.executeRun(ap_run_id, { contextBlock: held.summary ?? '' });
+      this.#launchRun(ap_run_id, { contextBlock: held.summary ?? '' });
       return updated;
     }
     const rule = formatRuleRow(this.#rawRule(principal, rule_id), this.#getCentralOrigin());
@@ -386,7 +393,7 @@ export class AutopilotService {
     requireThat(inserted.inserted, inserted.code ?? 'autopilot-quota-exceeded', inserted.reason ?? 'cannot trigger rule');
     this.#store.audit(principal, 'autopilot.trigger', rule.rule_id, AutopilotRunState.queued, { ap_run_id: inserted.run.ap_run_id });
     this.#emit({ type: 'run_queued', rule_id: rule.rule_id, run: inserted.run });
-    void this.executeRun(inserted.run.ap_run_id, { contextBlock: context });
+    this.#launchRun(inserted.run.ap_run_id, { contextBlock: context });
     return inserted.run;
   }
 
@@ -418,12 +425,17 @@ export class AutopilotService {
     });
   }
 
+  #launchRun(apRunId, opts = {}) {
+    void this.executeRun(apRunId, opts).catch(err => this.#logger?.warn?.('autopilot executeRun %s rejected: %s', apRunId, err?.message ?? err));
+  }
+
   /** Execute a queued AutopilotRun end-to-end (single_sandbox / verifier_only / coder_verifier). */
   executeRun(apRunId, opts = {}) {
     return executeAutopilotRun({
       store: this.#store, hosts: this.#hosts, workspaces: this.#workspaces,
       profiles: this.#profiles, daemons: this.#daemons, coordinator: this.#coordinator,
       getCentralOrigin: this.#getCentralOrigin, logger: this.#logger, activeTasks: this.#activeTasks,
+      isDisposed: () => this.#disposed,
       pauseRule: (p, idArg, code) => this.pauseRule(p, idArg, code),
       emit: ev => this.#emit(ev),
     }, apRunId, opts);
