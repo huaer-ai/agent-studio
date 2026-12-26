@@ -419,8 +419,11 @@ test('v1.6 Split Diff parser, Keyboard Model Picker navigation, EN/ZH parity & 5
   let popover = null;
   walkTree(tree, n => { if (n.props?.['data-testid'] === 'cockpit-model-picker') popover = n; });
   assert.ok(popover?.props?.onKeyDown, 'picker popover must handle keyboard navigation');
-  // Press Tab -> switches to Codex!
-  popover.props.onKeyDown({ key: 'Tab', shiftKey: false, preventDefault() {} });
+  // Press Tab -> must preserve native focus flow; ArrowRight -> switches to Codex!
+  let tabPrevented = false;
+  popover.props.onKeyDown({ key: 'Tab', shiftKey: false, preventDefault() { tabPrevented = true; } });
+  assert.equal(tabPrevented, false);
+  popover.props.onKeyDown({ key: 'ArrowRight', shiftKey: false, preventDefault() {} });
   tree = rerender();
   popover = null;
   walkTree(tree, n => { if (n.props?.['data-testid'] === 'cockpit-model-picker') popover = n; });
