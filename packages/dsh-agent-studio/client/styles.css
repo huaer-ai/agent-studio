@@ -11,7 +11,7 @@
 .as-h1{margin:0;font-size:20px;font-weight:600;letter-spacing:-.01em}
 .as-top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
 .as-summary{display:flex;gap:8px;flex-wrap:wrap}
-.as-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 11px;border-radius:999px;border:1px solid var(--as-border);font-size:12px;background:transparent;color:inherit;font-family:inherit}
+.as-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 11px;border-radius:999px;border:1px solid var(--as-border);font-size:12px;background:transparent;color:inherit;font-family:inherit;white-space:nowrap;flex:none}
 button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
 .as-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--as-muted)}
 .as-dot[data-tone=ok]{background:var(--as-ok)}.as-dot[data-tone=warn]{background:var(--as-warn)}.as-dot[data-tone=bad]{background:var(--as-danger)}
@@ -58,6 +58,7 @@ button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
 .as-btn:not(.as-btn-primary)[aria-pressed=true]{background:var(--as-hover);border-color:var(--as-accent);font-weight:600}
 .as-input{font:inherit;font-size:13px;padding:6px 8px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;min-width:0;width:100%}
 select.as-input{width:auto;max-width:100%}
+select.as-input option{background:var(--dsw-alias-bg-layer-2,Canvas);color:var(--dsw-alias-label-primary,CanvasText)}
 textarea.as-input{resize:vertical}
 .as-field{display:flex;flex-direction:column;gap:4px;min-width:0}.as-field>span{font-size:12px;color:var(--as-text2);overflow-wrap:anywhere}
 .as-field>span:first-child{font-size:13px;font-weight:500;color:inherit}
@@ -66,10 +67,15 @@ textarea.as-input{resize:vertical}
 @container (max-width:640px){.as-workspace-form{grid-template-columns:minmax(0,1fr)}}
 .as-wide{grid-column:1/-1}
 .as-chip{padding:1px 9px;border-radius:999px;border:1px solid var(--as-border);font-size:12px;white-space:nowrap}
+button.as-chip{background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+button.as-chip:hover{background:var(--as-hover)}
 .as-chip.as-persistence{max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .as-chip[data-tone=ok]{color:var(--as-ok);border-color:color-mix(in srgb,var(--as-ok) 45%,transparent)}
 .as-chip[data-tone=warn]{color:var(--as-warn);border-color:color-mix(in srgb,var(--as-warn) 45%,transparent)}
 .as-chip[data-tone=bad]{color:var(--as-danger);border-color:color-mix(in srgb,var(--as-danger) 45%,transparent)}
+button.as-chip[data-tone=ok]{background:color-mix(in srgb,var(--as-ok) 14%,transparent)}
+button.as-chip[data-tone=warn]{background:color-mix(in srgb,var(--as-warn) 14%,transparent)}
+button.as-chip[data-tone=bad]{background:color-mix(in srgb,var(--as-danger) 14%,transparent)}
 .as-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .as-check-row{display:flex;align-items:flex-start;gap:8px;flex-wrap:nowrap;min-width:0;cursor:pointer}
 .as-check-row>input[type=checkbox]{flex:none;margin-top:3px}
@@ -119,8 +125,7 @@ textarea.as-input{resize:vertical}
 .as-parent-group-head{display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none;font-size:13px}
 .as-parent-group-children{display:flex;flex-direction:column;gap:8px;margin-top:8px;padding-left:12px;border-left:2px solid var(--as-line,var(--as-border))}
 .as-fleet-usage{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding-top:4px;border-top:1px solid var(--as-soft)}
-.as-kanban-grid{display:grid;grid-template-columns:repeat(4,minmax(210px,1fr));gap:10px;align-items:start;overflow-x:auto;padding-bottom:4px}
-@container (max-width:860px){.as-kanban-grid{grid-template-columns:repeat(2,minmax(210px,1fr))}}
+.as-kanban-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;align-items:start;padding-bottom:4px}
 @container (max-width:520px){.as-kanban-grid{grid-template-columns:minmax(0,1fr)}}
 .as-kanban-col{border:1px solid var(--as-soft);border-radius:var(--as-radius);background:var(--as-layer);padding:10px;display:flex;flex-direction:column;gap:8px;min-width:0}
 .as-kanban-col-head{display:flex;align-items:center;gap:6px;padding-bottom:4px;border-bottom:1px solid var(--as-soft)}

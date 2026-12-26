@@ -62,11 +62,15 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
     const indent = `${Math.min(depth, 4) * 16}px`;
     return h('div', { key: node.run_id, style: { marginLeft: indent, display: 'flex', flexDirection: 'column', gap: '4px' }, 'data-testid': 'run-history-node', 'data-run-id': node.run_id },
       h('div', { className: 'as-list-row' },
-        h('span', { className: 'as-mono' }, node.backend),
+        h('span', { className: 'as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, node.backend),
         node.label ? h('span', { className: 'as-chip' }, node.label) : null,
         h(Badge, { state: node.state, label: t.state?.[node.state] ?? node.state }),
         node.diff_summary ? h('span', { className: 'as-chip as-mono' }, `+${node.diff_summary.additions ?? 0}/-${node.diff_summary.deletions ?? 0}`) : null,
-        h('span', { className: 'as-muted as-mono as-grow' }, `${node.run_id} · #${node.last_seq ?? 0}`),
+        h('span', {
+          className: 'as-muted as-mono as-grow',
+          style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+          title: `${node.run_id} · #${node.last_seq ?? 0}`,
+        }, `${node.run_id} · #${node.last_seq ?? 0}`),
         h(Button, {
           label: node.read ? (t.runsUnmarkRead ?? 'Mark unread') : (t.runsMarkRead ?? 'Mark read'),
           small: true, variant: 'ghost', onClick: () => onMarkRead(node.run_id, !node.read), testId: `history-read-${node.run_id}`,

@@ -171,8 +171,8 @@ export function createCommitHistorySection({ React, call, Button }) {
             }, ref)),
             h('span', { className: 'as-name', style: { fontWeight: 500 }, title: c.subject }, c.subject),
             c.files_changed > 0 ? h('span', { className: 'as-mono', style: { fontSize: '11px', flex: 'none' } },
-              h('span', { style: { color: '#2e9d57' } }, `+${c.insertions}`), ' ',
-              h('span', { style: { color: '#d6453d' } }, `-${c.deletions}`)) : null,
+              h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${c.insertions}`), ' ',
+              h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${c.deletions}`)) : null,
             h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, c.relative_time)),
           expanded ? h('div', { className: 'as-diff-panel', 'data-testid': 'git-commit-detail' },
             detailLoading && !detail

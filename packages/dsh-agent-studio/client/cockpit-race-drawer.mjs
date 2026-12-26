@@ -381,8 +381,8 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                         dur ? h('span', { className: 'as-chip' }, `⏱ ${dur}`) : null,
                         usage ? h('span', { className: 'as-chip' }, `🪙 ${usage}`) : null,
                         ds ? h('span', { className: 'as-chip' },
-                          h('span', { style: { color: '#2e9d57' } }, `+${adds}`), ' ',
-                          h('span', { style: { color: '#d6453d' } }, `-${dels}`), ` (${files})`) : null),
+                          h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${adds}`), ' ',
+                          h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${dels}`), ` (${files})`) : null),
                       c.spawn_error ? h('div', { className: 'as-muted', style: { color: 'var(--as-danger)', fontSize: '11.5px' } }, c.spawn_error) : null,
                       h('div', { className: 'as-actions' },
                         c.pending_approval_id ? h(Button, {
