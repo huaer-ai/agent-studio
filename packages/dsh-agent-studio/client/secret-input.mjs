@@ -17,7 +17,7 @@ export async function siFetchCredentialStatus(call, rawRefs = []) {
 
 export function createSecretRefInput({ React, call, Button }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect = () => {} } = React;
 
   return function SecretRefInput({
     t,
@@ -42,6 +42,8 @@ export function createSecretRefInput({ React, call, Button }) {
     const effectiveRef = cleanRef || String(defaultRef ?? '').trim();
     const refValid = SI_REF_RE.test(effectiveRef);
     const isSet = configured === true || savedMsg;
+
+    useEffect(() => { setSavedMsg(false); setSaveErr(null); }, [effectiveRef]);
 
     const saveInline = async () => {
       const secret = String(value ?? '').trim();
@@ -87,6 +89,7 @@ export function createSecretRefInput({ React, call, Button }) {
           placeholder: isSet ? (t.secretKeepHint ?? 'Configured · leave blank to keep') : (placeholder || t.secretPlaceholder || 'Paste secret…'),
           'data-testid': `${testIdPrefix}-value`,
           onChange: e => { setSaveErr(null); onChangeValue?.(e.target.value); },
+          onKeyDown: e => { if (inlineSave && e.key === 'Enter') { e.preventDefault(); void saveInline(); } },
         }),
         inlineSave ? h(Button, {
           label: saving ? (t.loading ?? 'Saving…') : (t.secretSaveBtn ?? 'Save key'),
@@ -95,6 +98,8 @@ export function createSecretRefInput({ React, call, Button }) {
           onClick: saveInline,
           testId: `${testIdPrefix}-save`,
         }) : null),
+      cleanRef && !refValid ? h('div', { className: 'as-muted', style: { color: 'var(--as-danger)', fontSize: '11.5px' }, role: 'alert', 'data-testid': `${testIdPrefix}-ref-invalid` },
+        t.secretRefRuleHint ?? 'Credential ref must match AGENT_STUDIO_* (A–Z, 0–9, _).') : null,
       savedMsg ? h('div', { className: 'as-muted', style: { color: 'var(--as-ok)' }, 'data-testid': `${testIdPrefix}-saved` }, `✓ ${t.secretSaved ?? 'Saved to CredentialStore'}`) : null,
       saveErr ? h('div', { className: 'as-muted', style: { color: 'var(--as-danger)' }, role: 'alert', 'data-testid': `${testIdPrefix}-error` }, saveErr) : null);
   };

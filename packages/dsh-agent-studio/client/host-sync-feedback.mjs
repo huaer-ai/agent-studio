@@ -32,7 +32,9 @@ export function createHostSyncFeedback({ React, call, Button }) {
     const tone = !Array.isArray(hosts) ? 'warn' : hosts.some(host => host.status === 'failed') ? 'bad'
       : hosts.some(host => host.status !== 'synced') ? 'warn' : hosts.length ? 'ok' : undefined;
     const feedback = h('div', { className: 'as-note', 'data-tone': tone, role: 'status', 'data-testid': 'profile-sync-report' },
-      h('strong', null, report.refresh ? copy.onRefresh : copy.centralSaved),
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-grow' }, report.refresh ? copy.onRefresh : copy.centralSaved),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setReport(null), testId: 'profile-sync-dismiss' })),
       !Array.isArray(hosts) ? h('div', null, copy.unreported) : !hosts.length ? h('div', null, copy.noHosts) : hosts.map(entry => {
         const { host_id, status, reason, phase, code, message } = entry;
         const detail = [...new Set([reason, phase, code, message].filter(Boolean))].join(' · ');

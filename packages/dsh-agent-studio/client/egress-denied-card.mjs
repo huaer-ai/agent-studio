@@ -122,7 +122,7 @@ function edSaveDismissed(hostId, list) {
 
 export function createEgressGatewayCard({ React, call, Badge, Button, Problem }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect = () => {} } = React;
 
   return function EgressGatewayCard({ t, hostId, host, profile, st, stale, hostLabel, onDone }) {
     const [busyKey, setBusyKey] = useState(null);
@@ -132,6 +132,13 @@ export function createEgressGatewayCard({ React, call, Badge, Button, Problem })
     const [showDismissed, setShowDismissed] = useState(false);
     const [notice, setNotice] = useState(null);
     const [err, setErr] = useState(null);
+
+    useEffect(() => {
+      setDismissed(edLoadDismissed(hostId));
+      setProxyPromptHost(null);
+      setNotice(null);
+      setErr(null);
+    }, [hostId]);
 
     const recent = Array.isArray(st?.recent_denied) ? st.recent_denied : [];
     const dismissedSet = new Set(dismissed);
@@ -194,7 +201,9 @@ export function createEgressGatewayCard({ React, call, Badge, Button, Problem })
         h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.egressProxied(st.proxied_count ?? 0)),
         h('span', { className: 'as-chip', 'data-tone': (st.denied_count ?? 0) > 0 ? 'warn' : undefined }, t.egressDenied(st.denied_count ?? 0)),
         st.socket_path ? h('details', { className: 'as-muted' }, h('summary', null, t.details), h('code', { className: 'as-mono' }, st.socket_path)) : null),
-      notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'egress-allow-notice' }, notice) : null,
+      notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'egress-allow-notice' },
+        h('span', { className: 'as-grow' }, notice),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setNotice(null), testId: 'egress-allow-notice-dismiss' })) : null,
       err ? h(Problem, { t, error: err, className: 'as-note', testId: 'egress-allow-error' }) : null,
       recent.length > 0 ? h('details', { open: visibleRecent.length > 0, className: 'as-section', style: { gap: '6px', marginTop: '6px' }, 'data-testid': 'egress-denied-list' },
         h('summary', { className: 'as-head', style: { cursor: 'pointer', fontSize: '12px', fontWeight: 500 } },
@@ -254,18 +263,26 @@ export function createEgressGatewayCard({ React, call, Badge, Button, Problem })
                   small: true, variant: 'ghost', testId: `egress-ignore-${item.host}`,
                   onClick: () => toggleDismissHost(item.host),
                 }))),
-            showProxyForm ? h('div', { className: 'as-list-row', 'data-testid': `egress-proxy-form-${item.host}` },
-              h('input', {
-                className: 'as-input as-mono as-grow', value: proxyDraft, placeholder: 'http://127.0.0.1:10080',
-                'data-testid': `egress-proxy-input-${item.host}`,
-                onChange: e => setProxyDraft(e.target.value),
-              }),
-              h(Button, {
-                label: t.save ?? 'Save', small: true, variant: 'primary', disabled: !validDraft || busyKey !== null,
-                testId: `egress-proxy-save-${item.host}`,
-                onClick: () => { if (validDraft) void applyRule(item.host, 'upstream_proxy', validDraft); },
-              }),
-              h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setProxyPromptHost(null) })) : null);
+            showProxyForm ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, 'data-testid': `egress-proxy-form-${item.host}` },
+              h('div', { className: 'as-list-row' },
+                h('input', {
+                  className: 'as-input as-mono as-grow', value: proxyDraft, placeholder: 'http://127.0.0.1:10080',
+                  'aria-invalid': proxyDraft.trim() && !validDraft ? 'true' : undefined,
+                  'data-testid': `egress-proxy-input-${item.host}`,
+                  onChange: e => setProxyDraft(e.target.value),
+                  onKeyDown: e => {
+                    if (e.key === 'Escape') { e.preventDefault(); setProxyPromptHost(null); }
+                    else if (e.key === 'Enter' && validDraft && busyKey === null) { e.preventDefault(); void applyRule(item.host, 'upstream_proxy', validDraft); }
+                  },
+                }),
+                h(Button, {
+                  label: t.save ?? 'Save', small: true, variant: 'primary', disabled: !validDraft || busyKey !== null,
+                  testId: `egress-proxy-save-${item.host}`,
+                  onClick: () => { if (validDraft) void applyRule(item.host, 'upstream_proxy', validDraft); },
+                }),
+                h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setProxyPromptHost(null) })),
+              proxyDraft.trim() && !validDraft ? h('div', { className: 'as-muted', style: { color: 'var(--as-danger)', fontSize: '11.5px', padding: '0 8px' }, role: 'alert', 'data-testid': `egress-proxy-invalid-${item.host}` },
+                t.egressProxyInvalidHint ?? 'Use http:// or https:// host:port (no embedded username/password).') : null) : null);
         })) : null);
   };
 }
