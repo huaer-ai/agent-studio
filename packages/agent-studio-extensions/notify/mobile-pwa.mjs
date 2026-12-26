@@ -43,37 +43,53 @@ const MOBILE_HTML = `<!doctype html>
 <title>Agent Studio · Mobile Approvals</title>
 <link rel="manifest" href="${MOBILE_PWA_PREFIX}/manifest.json" />
 <style>
-  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; padding: 16px; max-width: 640px; margin-inline: auto; }
+  :root {
+    color-scheme: dark light;
+    --bg: #0f172a; --ink: #e2e8f0; --muted: #94a3b8; --card: #1e293b; --border: #334155;
+    --pre-bg: #020617; --btn-bg: #334155; --btn-border: #475569; --btn-ink: #f8fafc;
+    --chip-bg: #0f172a; --chip-ink: #cbd5e1; --ok-ink: #86efac; --bad-ink: #fca5a5; --warn-ink: #fde047;
+    --err-bg: #450a0a66; --err-border: #ef444444; --row-sep: #33415588;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f8fafc; --ink: #0f172a; --muted: #475569; --card: #ffffff; --border: #cbd5e1;
+      --pre-bg: #f1f5f9; --btn-bg: #f1f5f9; --btn-border: #cbd5e1; --btn-ink: #0f172a;
+      --chip-bg: #f8fafc; --chip-ink: #334155; --ok-ink: #15803d; --bad-ink: #b91c1c; --warn-ink: #a16207;
+      --err-bg: #fef2f2; --err-border: #fecaca; --row-sep: #e2e8f0;
+    }
+  }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); padding: 16px; max-width: 640px; margin-inline: auto; }
   header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
   h1 { font-size: 18px; margin: 0; }
-  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: #94a3b8; margin: 16px 0 8px; }
-  .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-  .meta { font-size: 12px; color: #94a3b8; margin-bottom: 8px; }
-  pre { background: #020617; padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 8px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  .meta { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  pre { background: var(--pre-bg); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border); }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
   .hdr-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-  button, a.pill { min-height: 36px; border-radius: 10px; border: 1px solid #475569; background: #334155; color: #f8fafc; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; padding: 0 11px; box-sizing: border-box; }
+  button, a.pill { min-height: 36px; border-radius: 10px; border: 1px solid var(--btn-border); background: var(--btn-bg); color: var(--btn-ink); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; padding: 0 11px; box-sizing: border-box; }
   .row button { flex: 1 1 90px; min-height: 44px; font-size: 15px; }
-  button.allow { background: #16a34a; border-color: #22c55e; }
-  button.deny { background: #dc2626; border-color: #ef4444; }
+  button.allow { background: #16a34a; border-color: #22c55e; color: #ffffff; }
+  button.deny { background: #dc2626; border-color: #ef4444; color: #ffffff; }
   button:disabled { opacity: 0.5; }
-  .muted { color: #94a3b8; font-size: 14px; }
+  .muted { color: var(--muted); font-size: 14px; }
   .stat-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: #0f172a; border: 1px solid #334155; color: #cbd5e1; white-space: nowrap; flex: none; }
-  .chip.ok { border-color: #22c55e66; color: #86efac; }
-  .chip.bad { border-color: #ef444466; color: #fca5a5; }
-  .chip.warn { border-color: #eab30866; color: #fde047; }
-  .run-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid #33415588; font-size: 13px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: var(--chip-bg); border: 1px solid var(--border); color: var(--chip-ink); white-space: nowrap; flex: none; }
+  .chip.ok { border-color: #22c55e66; color: var(--ok-ink); }
+  .chip.bad { border-color: #ef444466; color: var(--bad-ink); }
+  .chip.warn { border-color: #eab30866; color: var(--warn-ink); }
+  .run-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--row-sep); font-size: 13px; }
   .run-item:first-child { border-top: 0; padding-top: 0; }
   .run-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .run-main { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .run-err { font-size: 11.5px; color: #fca5a5; background: #450a0a66; border: 1px solid #ef444444; border-radius: 6px; padding: 4px 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .run-err { font-size: 11.5px; color: var(--bad-ink); background: var(--err-bg); border: 1px solid var(--err-border); border-radius: 6px; padding: 4px 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
 </head>
 <body>
 <header>
   <h1 id="page-title">Studio Approvals</h1>
   <div class="hdr-acts">
+    <span id="sse-pill" class="chip" data-testid="mobile-sse-status">…</span>
     <a id="console-link" class="pill" href="/">Console</a>
     <button id="lang-btn" type="button">中文</button>
     <button id="push-btn" type="button">Enable Push</button>
@@ -96,6 +112,9 @@ const consoleLink = document.getElementById('console-link');
 const langBtn = document.getElementById('lang-btn');
 const pushBtn = document.getElementById('push-btn');
 const refreshBtn = document.getElementById('refresh-btn');
+const ssePill = document.getElementById('sse-pill');
+let sseMode = 'connecting';
+let pollTimer = null;
 
 const COPY = {
   en: {
@@ -103,10 +122,13 @@ const COPY = {
     loading: 'Loading pending approvals…', allClear: 'All clear — no pending approvals.',
     pendingCount: n => n + ' pending approval(s)', submitted: d => 'Decision submitted (' + d + ').',
     allow: 'Allow', deny: 'Deny', interrupt: 'Interrupt',
-    fetchingPreview: 'Fetching reviewed preview…', pushEnabled: 'WebPush enabled on this device.',
+    fetchingPreview: 'Fetching reviewed preview…', previewErr: m => 'Unable to load full preview: ' + m,
+    pushEnabled: 'WebPush enabled on this device.',
     pushUnsupported: 'WebPush requires HTTPS (or localhost) with Service Worker & PushManager support (on iOS, Add to Home Screen first).',
     pushDenied: 'Notification permission denied.',
     pushErr: m => 'Push error: ' + m, errPrefix: m => 'Error: ' + m, loadErr: m => 'Load error: ' + m,
+    sseLive: 'Live', sseConnecting: 'Connecting…', ssePolling: 'Reconnecting · polling',
+    streamUnavail: m => 'Live stream unavailable (polling active): ' + m,
     defaultModel: 'default', decisions: { allow: 'allow', deny: 'deny', interrupt: 'interrupt' },
     rel: (n, u) => n + u,
     fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
@@ -119,10 +141,13 @@ const COPY = {
     loading: '正在加载待审批任务…', allClear: '全部已清空 — 当前无待审批任务。',
     pendingCount: n => '有 ' + n + ' 项任务等待审批', submitted: d => '已提交裁决（' + d + '）。',
     allow: '批准执行', deny: '拒绝', interrupt: '中止任务',
-    fetchingPreview: '正在加载完整命令预览…', pushEnabled: '当前设备已启用 WebPush 推送。',
+    fetchingPreview: '正在加载完整命令预览…', previewErr: m => '无法加载完整预览：' + m,
+    pushEnabled: '当前设备已启用 WebPush 推送。',
     pushUnsupported: 'WebPush 需要 HTTPS（或 localhost）且浏览器支持 Service Worker 与 PushManager（iOS 需先添加到主屏幕）。',
     pushDenied: '通知权限已被拒绝。',
     pushErr: m => '推送开启失败：' + m, errPrefix: m => '操作失败：' + m, loadErr: m => '加载失败：' + m,
+    sseLive: '实时推送', sseConnecting: '连接中…', ssePolling: '重连中 · 轮询',
+    streamUnavail: m => '实时推送暂不可用，已切换定时刷新：' + m,
     defaultModel: '默认模型', decisions: { allow: '批准执行', deny: '拒绝', interrupt: '中止任务' },
     rel: (n, u) => n + ({ s: '秒前', m: '分钟前', h: '小时前', d: '天前' }[u] || u),
     fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
@@ -131,6 +156,14 @@ const COPY = {
     state: { running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中止' },
   },
 };
+
+function renderSsePill() {
+  if (!ssePill) return;
+  const c = tr();
+  ssePill.className = 'chip' + (sseMode === 'live' ? ' ok' : sseMode === 'polling' ? ' warn' : '');
+  ssePill.dataset.mode = sseMode;
+  ssePill.textContent = sseMode === 'live' ? ('● ' + c.sseLive) : sseMode === 'polling' ? ('↻ ' + c.ssePolling) : c.sseConnecting;
+}
 
 function detectLang() {
   try {
@@ -153,6 +186,7 @@ function applyChromeCopy() {
   langBtn.textContent = c.langToggle;
   pushBtn.textContent = c.enablePush;
   refreshBtn.textContent = c.refresh;
+  renderSsePill();
 }
 
 async function rpc(method, payload = {}) {
@@ -202,7 +236,7 @@ async function decide(runId, approvalId, command, decision, card) {
   }
 }
 
-function renderOverview(hosts, runs) {
+function renderOverview(hosts, runs, wsNames) {
   const c = tr();
   const hostList = Array.isArray(hosts) ? hosts : [];
   const onlineHosts = hostList.filter(h => h && h.state === 'ready' && !h.error_code && h.daemon_online !== false).length;
@@ -214,11 +248,12 @@ function renderOverview(hosts, runs) {
     ? recent.map(r => {
         const tone = r.state === 'failed' ? 'bad' : (r.state === 'running' ? 'warn' : 'ok');
         const mod = r.model ? String(r.model).split('/').pop() : c.defaultModel;
+        const wsLbl = wsNames.get(r.environment_id);
         const stLbl = (c.state && c.state[r.state]) || r.state || '';
         const errLine = r.state === 'failed' && r.error
           ? '<div class="run-err" title="' + esc(r.error) + '">⚠ ' + esc(String(r.error).slice(0, 140)) + '</div>'
           : '';
-        return '<div class="run-item"><div class="run-top"><div class="run-main"><strong>' + esc(r.backend || 'agent') + '</strong> <span class="muted">· ' + esc(mod) + '</span></div>'
+        return '<div class="run-item"><div class="run-top"><div class="run-main"><strong>' + esc(r.backend || 'agent') + '</strong> <span class="muted">· ' + esc(mod) + (wsLbl ? ' · ' + esc(wsLbl) : '') + '</span></div>'
           + '<span class="chip ' + tone + '">' + esc(stLbl) + '</span>'
           + '<span class="muted" style="font-size:12px;flex:none;">' + esc(relTime(r.finished_at || r.updated_at || r.started_at)) + '</span></div>' + errLine + '</div>';
       }).join('')
@@ -237,11 +272,13 @@ async function load() {
   applyChromeCopy();
   const c = tr();
   try {
-    const [data, hosts, hist] = await Promise.all([
+    const [data, hosts, workspaces, hist] = await Promise.all([
       rpc('agent.list', {}),
       rpc('host.list', {}).catch(() => []),
+      rpc('workspace.list', {}).catch(() => []),
       rpc('agent.history', { limit: 12 }).catch(() => ({ runs: [] })),
     ]);
+    const wsNames = new Map((Array.isArray(workspaces) ? workspaces : []).map(w => [w.workspace_id, w.name]));
     const liveRuns = data?.runs ?? [];
     const pending = liveRuns.filter(r => r.state === 'running' && r.pending_approval_id);
     statusEl.textContent = pending.length ? c.pendingCount(pending.length) : c.allClear;
@@ -255,8 +292,9 @@ async function load() {
         const attached = await rpc('agent.control', { op_id: makeOpId(run.pending_approval_id), run_id: run.run_id, command: 'attach', last_seq: 0 });
         const reqEv = (attached?.events ?? []).slice().reverse().find(e => e.kind === 'approval_request' && (e.approval_id ?? e.data?.approval_id) === run.pending_approval_id);
         detailText = reqEv ? JSON.stringify(reqEv.detail ?? reqEv.data ?? reqEv, null, 2) : ('Approval ID: ' + run.pending_approval_id);
-      } catch (e) { detailText = 'Unable to load full preview: ' + e.message; }
-      card.innerHTML = '<div class="meta">' + esc(run.backend) + ' · ' + esc(run.environment_id) + ' · ' + esc(run.pending_approval_id) + '</div>'
+      } catch (e) { detailText = c.previewErr(e.message); }
+      const wsLabel = wsNames.get(run.environment_id) || run.environment_id;
+      card.innerHTML = '<div class="meta">' + esc(run.backend) + ' · ' + esc(wsLabel) + ' · ' + esc(run.pending_approval_id) + '</div>'
         + '<pre>' + esc(detailText) + '</pre>'
         + '<div class="row">'
         + '<button class="allow" data-act="allow">' + esc(c.allow) + '</button>'
@@ -270,7 +308,7 @@ async function load() {
     const mergedMap = new Map();
     for (const r of (hist?.runs ?? [])) if (r?.run_id) mergedMap.set(r.run_id, r);
     for (const r of liveRuns) if (r?.run_id) mergedMap.set(r.run_id, { ...(mergedMap.get(r.run_id) || {}), ...r });
-    renderOverview(hosts, [...mergedMap.values()]);
+    renderOverview(hosts, [...mergedMap.values()], wsNames);
   } catch (err) { statusEl.textContent = c.loadErr(err.message); }
 }
 
@@ -300,11 +338,20 @@ pushBtn.onclick = async () => {
 refreshBtn.onclick = () => void load();
 applyChromeCopy();
 void load();
+function setPolling(on) {
+  if (on && !pollTimer) pollTimer = setInterval(() => void load(), 5000);
+  if (!on && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
 try {
   const es = new EventSource('/agent-studio-events');
-  es.addEventListener('change', () => void load());
+  es.onopen = () => { sseMode = 'live'; setPolling(false); renderSsePill(); };
+  es.addEventListener('change', () => { sseMode = 'live'; setPolling(false); renderSsePill(); void load(); });
+  es.onerror = () => { sseMode = 'polling'; setPolling(true); renderSsePill(); };
 } catch (err) {
-  statusEl.textContent = 'Live stream unavailable (use Refresh): ' + (err && err.message ? err.message : String(err));
+  sseMode = 'polling';
+  setPolling(true);
+  renderSsePill();
+  statusEl.textContent = tr().streamUnavail(err && err.message ? err.message : String(err));
 }
 `.trim();
 

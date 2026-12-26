@@ -214,6 +214,10 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
         is7B ? h('label', { className: 'as-row as-wide', style: { gap: '8px' } },
           h('input', { type: 'checkbox', checked: form.commands_enabled, 'data-testid': 'notify-commands-enabled', onChange: e => set('commands_enabled', e.target.checked) }),
           h('span', null, t.notifyCommandsEnabled)) : null,
+        !canSave ? h('div', { className: 'as-muted as-wide', style: { fontSize: '12px' }, role: 'status', 'data-testid': 'notify-form-missing' },
+          !form.name.trim()
+            ? (t.notifyMissingName ?? 'Enter a channel name to save.')
+            : (t.notifyMissing7B ?? 'Mode 7B requires a signing key ref and at least one allowed operator user ID.')) : null,
         h('div', { className: 'as-actions as-wide' },
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'notify-channel-save' }))));
   }
@@ -227,6 +231,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
     const [notice, setNotice] = useState(null);
     const [editing, setEditing] = useState(null);
     const [copiedId, setCopiedId] = useState(null);
+    const [confirmId, setConfirmId] = useState(null);
     const alive = useRef(true);
     const seqRef = useRef(0);
     const ctrlRef = useRef(null);
@@ -320,29 +325,39 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
       // Push subscriptions
       h(SectionHead, { title: t.notifyPushTitle, count: subs.length }),
       loaded && subs.length === 0 ? h(Empty, { text: t.notifyNoPush }) : null,
-      ...subs.map(sub => h('div', { key: sub.sub_id, className: 'as-card', 'data-testid': 'notify-push-row', 'data-sub-id': sub.sub_id },
-        h('div', { className: 'as-row' },
-          h('strong', null, sub.label || sub.sub_id),
-          h(Badge, { state: sub.state, label: sub.state }),
-          h('code', { className: 'as-mono as-muted' }, ntEndpointHost(sub.endpoint)),
-          h('span', { className: 'as-grow' }),
-          h(Button, {
-            label: t.notifySendTest, small: true, disabled: busy !== null, testId: `notify-push-test-${sub.sub_id}`,
-            onClick: () => run(`notify-push-test:${sub.sub_id}`, async () => {
-              await call('notify.push.test', { sub_id: sub.sub_id });
-              setNotice(t.notifyTestSent);
+      ...subs.map(sub => {
+        const confirming = confirmId === `push:${sub.sub_id}`;
+        return h('div', { key: sub.sub_id, className: 'as-card', 'data-testid': 'notify-push-row', 'data-sub-id': sub.sub_id },
+          h('div', { className: 'as-row' },
+            h('strong', null, sub.label || sub.sub_id),
+            h(Badge, { state: sub.state, label: t.apStates?.[sub.state] ?? t.state?.[sub.state] ?? sub.state }),
+            h('code', { className: 'as-mono as-muted' }, ntEndpointHost(sub.endpoint)),
+            h('span', { className: 'as-grow' }),
+            h(Button, {
+              label: t.notifySendTest, small: true, disabled: busy !== null, testId: `notify-push-test-${sub.sub_id}`,
+              onClick: () => run(`notify-push-test:${sub.sub_id}`, async () => {
+                await call('notify.push.test', { sub_id: sub.sub_id });
+                setNotice(t.notifyTestSent);
+              }),
             }),
-          }),
-          h(Button, {
-            label: t.notifyRevoke, small: true, variant: 'danger', disabled: busy !== null, testId: `notify-push-revoke-${sub.sub_id}`,
-            onClick: () => {
-              if (!globalThis.confirm(t.notifyConfirmRevokePush(sub.label || sub.sub_id))) return;
-              return run(`notify-push-revoke:${sub.sub_id}`, async () => {
-                await call('notify.push.unsubscribe', { sub_id: sub.sub_id });
-                await refresh();
-              });
-            },
-          })))),
+            !confirming
+              ? h(Button, {
+                  label: t.notifyRevoke, small: true, variant: 'danger', disabled: busy !== null, testId: `notify-push-revoke-${sub.sub_id}`,
+                  onClick: () => setConfirmId(`push:${sub.sub_id}`),
+                })
+              : h(React.Fragment, null,
+                  h(Button, {
+                    label: t.notifyConfirmRevokeBtn ?? 'Confirm revoke', small: true, variant: 'danger', disabled: busy !== null, testId: `notify-push-revoke-confirm-${sub.sub_id}`,
+                    onClick: () => {
+                      setConfirmId(null);
+                      return run(`notify-push-revoke:${sub.sub_id}`, async () => {
+                        await call('notify.push.unsubscribe', { sub_id: sub.sub_id });
+                        await refresh();
+                      });
+                    },
+                  }),
+                  h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setConfirmId(null), testId: `notify-push-revoke-cancel-${sub.sub_id}` }))));
+      }),
 
       // IM channels
       h(SectionHead, { title: t.notifyChannelsTitle, count: channels.length },
@@ -361,6 +376,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
       loaded && channels.length === 0 && !editing ? h(Empty, { text: t.notifyNoChannels }) : null,
       ...channels.map(ch => {
         const isPaused = ch.state === 'paused';
+        const confirming = confirmId === `ch:${ch.channel_id}`;
         const cbPath = `/agent-studio/im-callback/${ch.channel_id}`;
         return h('div', { key: ch.channel_id, className: 'as-card', 'data-testid': 'notify-channel-row', 'data-channel-id': ch.channel_id },
           h('div', { className: 'as-row' },
@@ -386,20 +402,27 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
               }),
             }),
             h(Button, { label: t.edit, small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setEditing(ch), testId: `notify-channel-edit-${ch.channel_id}` }),
-            h(Button, {
-              label: t.remove, small: true, variant: 'danger', disabled: busy !== null, testId: `notify-channel-remove-${ch.channel_id}`,
-              onClick: () => {
-                if (!globalThis.confirm(t.notifyConfirmRemoveChannel(ch.name))) return;
-                return run(`notify-channel-remove:${ch.channel_id}`, async () => {
-                  await call('notify.channel.remove', { channel_id: ch.channel_id });
-                  await refresh();
-                });
-              },
-            })),
-          ch.callback_mode === 'interactive_callback' ? h('div', { className: 'as-row', style: { marginTop: '6px' } },
-            h('span', { className: 'as-muted' }, `${t.notifyCallbackUrl}:`),
-            h('code', { className: 'as-mono' }, ntOriginUrl(cbPath)),
-            h(Button, { label: copiedId === ch.channel_id ? t.copied : t.autopilotCopyUrl, small: true, variant: 'ghost', onClick: () => copyUrl(ch.channel_id, cbPath) })) : null);
+            !confirming
+              ? h(Button, {
+                  label: t.remove, small: true, variant: 'danger', disabled: busy !== null, testId: `notify-channel-remove-${ch.channel_id}`,
+                  onClick: () => setConfirmId(`ch:${ch.channel_id}`),
+                })
+              : h(React.Fragment, null,
+                  h(Button, {
+                    label: t.notifyConfirmRemoveBtn ?? 'Confirm remove', small: true, variant: 'danger', disabled: busy !== null, testId: `notify-channel-remove-confirm-${ch.channel_id}`,
+                    onClick: () => {
+                      setConfirmId(null);
+                      return run(`notify-channel-remove:${ch.channel_id}`, async () => {
+                        await call('notify.channel.remove', { channel_id: ch.channel_id });
+                        await refresh();
+                      });
+                    },
+                  }),
+                  h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setConfirmId(null), testId: `notify-channel-remove-cancel-${ch.channel_id}` }))),
+          ch.callback_mode === 'interactive_callback' ? h('div', { className: 'as-row', style: { marginTop: '6px', gap: '8px', alignItems: 'center' } },
+            h('span', { className: 'as-muted', style: { flex: 'none' } }, `${t.notifyCallbackUrl}:`),
+            h('code', { className: 'as-mono as-grow', style: { minWidth: '180px', wordBreak: 'break-all', fontSize: '12px' } }, ntOriginUrl(cbPath)),
+            h(Button, { label: copiedId === ch.channel_id ? t.copied : t.autopilotCopyUrl, small: true, variant: 'ghost', onClick: () => copyUrl(ch.channel_id, cbPath), testId: `notify-channel-copy-cb-${ch.channel_id}` })) : null);
       }));
   };
 }
