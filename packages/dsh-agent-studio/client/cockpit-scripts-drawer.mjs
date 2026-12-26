@@ -13,7 +13,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
   const CockpitSkillsDrawer = createCockpitSkillsDrawer({ React, call, Button, Problem });
   const AutoCheckConfigPanel = createAutoCheckConfigPanel({ React, call, Button, Problem });
 
-  return function CockpitScriptsDrawer({ t, workspace, onOpenPreviewPort, onSendPrompt, onClose }) {
+  return function CockpitScriptsDrawer({ t, workspace, refreshTick = 0, onOpenPreviewPort, onSendPrompt, onClose }) {
     const [scripts, setScripts] = useState([]);
     const [runs, setRuns] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -52,6 +52,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
       void loadAll(false);
       return () => { aliveRef.current = false; };
     }, [workspace?.workspace_id]);
+    useEffect(() => { if (refreshTick) void loadAll(false); }, [refreshTick]);
 
     const hasRunning = runs.some(r => r.state === 'running');
     useEffect(() => {

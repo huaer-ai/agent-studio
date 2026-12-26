@@ -81,16 +81,20 @@ export function openSidebarWorkbench(sessionId, section = 'diff', opts = {}) {
 
 function wbCreateMiniPrimitives(React) {
   const h = React.createElement;
-  function WbButton({ label, onClick, disabled, testId, variant, small, pressed, title, submit, danger }) {
+  function WbButton({ label, onClick, disabled, testId, variant, small, pressed, title, submit, danger, ariaLabel, buttonRef }) {
     const cls = ['as-btn', variant && `as-btn-${variant}`, danger && 'as-btn-danger', small && 'as-btn-small'].filter(Boolean).join(' ');
     return h('button', {
-      type: submit ? 'submit' : 'button', className: cls, disabled, onClick, title, 'data-testid': testId,
+      ref: buttonRef, type: submit ? 'submit' : 'button', className: cls, disabled, onClick, title, 'aria-label': ariaLabel, 'data-testid': testId,
       ...(pressed === undefined ? {} : { 'aria-pressed': String(pressed) }),
     }, label);
   }
-  function WbProblem({ error, testId }) {
-    const msg = error?.message || error?.code || String(error);
-    return h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': testId }, msg);
+  function WbProblem({ t, error, testId }) {
+    const friendly = t?.errors?.[error?.code] ?? t?.explain?.[error?.code];
+    const message = error?.message || error?.code || String(error);
+    const detail = error?.code && error.code !== message ? `${error.code}: ${message}` : message;
+    return h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': testId },
+      friendly ? h('div', null, friendly) : null,
+      h('div', { className: friendly ? 'as-mono as-muted' : undefined, style: friendly ? { marginTop: '2px', fontSize: '11.5px' } : undefined }, detail));
   }
   return { WbButton, WbProblem };
 }
@@ -125,7 +129,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
 
-  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInspectRun, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
+  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, refreshTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInspectRun, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
     if (!section) return null;
     if (section === 'inbox') {
       return h(CockpitInboxDrawer, { t, eventTick, onOpenSession, onOpenWorkspace: onSpawnedSession, onOpenRuns, onInspectRun, onOpenPrTab, onCounts: onInboxCounts, onClose });
@@ -134,15 +138,15 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
       return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, fleet: rich?.fleet ?? null, eventTick, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: (refreshDiff = false) => onChanged?.(Boolean(refreshDiff)), onOpenRuns, onOpenSession, onOpenWorkspace: onSpawnedSession, onClose });
     }
     if (!ws) return null;
-    if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onSendPrompt, onOpenPrTab, onChanged: () => onChanged?.(true), onClose });
-    if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onSendPrompt, onSpawnedSession, onChanged: () => onChanged?.(false), onClose });
+    if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, refreshTick, onSendPrompt, onOpenPrTab, onChanged: () => onChanged?.(true), onClose });
+    if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, refreshTick, onSendPrompt, onSpawnedSession, onChanged: () => onChanged?.(false), onClose });
     if (section === 'terminal') return h(CockpitTerminalDrawer, { t, workspace: ws, onSendPrompt, onOpenPreviewPort, onClose });
-    if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, onSendPrompt, onOpenPreviewPort, onClose });
-    if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, onSendPrompt, onClose });
-    if (section === 'race') return h(CockpitRaceDrawer, { t, workspace: ws, sessionId, rich, onChanged, onOpenRuns, onInspectRun, onOpenWorktree: onSpawnedSession, onClose });
+    if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, refreshTick, onSendPrompt, onOpenPreviewPort, onClose });
+    if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, refreshTick, onSendPrompt, onClose });
+    if (section === 'race') return h(CockpitRaceDrawer, { t, workspace: ws, sessionId, rich, refreshTick, onChanged, onOpenRuns, onInspectRun, onOpenWorktree: onSpawnedSession, onClose });
     if (section === 'worktree') {
       return ws.worktree
-        ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: () => onChanged?.(true), onClose })
+        ? h(WorktreeSettleDrawer, { t, workspace: ws, refreshTick, onDone: () => onChanged?.(true), onClose })
         : h(WorktreeSpawnDrawer, { t, workspace: ws, sessionId, onDone: () => onChanged?.(true), openSession: onSpawnedSession, onClose });
     }
     if (section === 'verify' && ws.kind === 'sandbox') return h(VerifierDrawer, { t, workspace: ws, rich, onSendPrompt, onClose });
@@ -191,10 +195,16 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const [pendingPort, setPendingPort] = useState(null);
     const [inboxCounts, setInboxCounts] = useState(null);
     const [moreOpen, setMoreOpen] = useState(false);
+    const [moreAlign, setMoreAlign] = useState('right');
+    const [refreshTick, setRefreshTick] = useState(0);
+    const [refreshing, setRefreshing] = useState(false);
     const [rich, setRich] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
+    const rootRef = useRef(null);
+    const moreWrapRef = useRef(null);
+    const moreBtnRef = useRef(null);
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
 
     useEffect(() => {
@@ -251,6 +261,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
 
     useEffect(() => {
       aliveRef.current = true;
+      setMoreOpen(false);
       setRich(null);
       setLoading(true);
       void loadStatus(false);
@@ -260,6 +271,26 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       });
       return () => { aliveRef.current = false; offChanged(); };
     }, [sessionId]);
+
+    useEffect(() => {
+      if (!moreOpen || typeof document === 'undefined') return undefined;
+      const onPointerDown = ev => {
+        if (moreWrapRef.current && !moreWrapRef.current.contains(ev.target)) setMoreOpen(false);
+      };
+      const onKeyDown = ev => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          setMoreOpen(false);
+          moreBtnRef.current?.focus?.();
+        }
+      };
+      document.addEventListener('pointerdown', onPointerDown, true);
+      document.addEventListener('keydown', onKeyDown, true);
+      return () => {
+        document.removeEventListener('pointerdown', onPointerDown, true);
+        document.removeEventListener('keydown', onKeyDown, true);
+      };
+    }, [moreOpen]);
 
     useEffect(() => {
       if (!sessionId || !events.lastEventAt) return;
@@ -329,7 +360,26 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const effectiveSection = allTabs.some(it => it.id === section) ? section : (ws ? 'diff' : primaryTabs[0].id);
     const activeSecondary = secondaryTabs.find(it => it.id === effectiveSection) ?? null;
 
-    return h('div', { className: 'as-wb-root', 'data-testid': 'studio-sidebar-workbench', 'data-section': effectiveSection },
+    const toggleMoreMenu = () => {
+      setMoreOpen(prev => {
+        const next = !prev;
+        if (next && rootRef.current && moreBtnRef.current) {
+          const rootRect = rootRef.current.getBoundingClientRect?.();
+          const btnRect = moreBtnRef.current.getBoundingClientRect?.();
+          if (rootRect && btnRect) setMoreAlign(btnRect.right - rootRect.left < 168 ? 'left' : 'right');
+        }
+        return next;
+      });
+    };
+    const triggerRefresh = async () => {
+      if (refreshing) return;
+      setRefreshing(true);
+      setRefreshTick(n => n + 1);
+      try { await loadStatus(effectiveSection === 'diff'); }
+      finally { if (aliveRef.current) setRefreshing(false); }
+    };
+
+    return h('div', { ref: rootRef, className: 'as-wb-root', 'data-testid': 'studio-sidebar-workbench', 'data-section': effectiveSection },
       h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
       h('div', { className: 'as-wb-head' },
         h('div', { className: 'as-wb-tabs', role: 'tablist', 'aria-label': t.wbTitle ?? 'Agent Studio Workbench' },
@@ -340,29 +390,35 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
             ...(item.title ? { title: item.title } : {}),
             onClick: () => pickSection(item.id),
           }, item.label)),
-          secondaryTabs.length > 0 ? h('div', { style: { position: 'relative', display: 'inline-flex' } },
+          secondaryTabs.length > 0 ? h('div', { ref: moreWrapRef, style: { position: 'relative', display: 'inline-flex' } },
             h('button', {
-              type: 'button', className: 'as-wb-tab', 'aria-expanded': String(moreOpen),
+              ref: moreBtnRef, type: 'button', className: 'as-wb-tab', 'aria-haspopup': 'menu', 'aria-expanded': String(moreOpen),
               'data-active': String(Boolean(activeSecondary) || moreOpen), 'data-testid': 'wb-tab-more',
-              onClick: () => setMoreOpen(v => !v),
+              onClick: toggleMoreMenu,
             }, activeSecondary ? `${activeSecondary.label} ▾` : `⋯ ${t.wbTabMore ?? 'More'} ▾`),
             moreOpen ? h('div', {
-              role: 'menu', className: 'as-card', 'data-testid': 'wb-more-menu',
-              style: { position: 'absolute', top: 'calc(100% + 4px)', right: 0, zIndex: 40, minWidth: '150px', padding: '4px', gap: '2px', boxShadow: '0 8px 24px rgba(0,0,0,.22)' },
-            }, ...secondaryTabs.map(item => h('button', {
-              key: item.id, type: 'button', role: 'menuitem', className: 'as-list-row as-menu-item',
-              style: { width: '100%', padding: '5px 8px', fontSize: '12px', fontWeight: effectiveSection === item.id ? 600 : 400 },
-              'data-testid': `wb-tab-${item.id}`, onClick: () => pickSection(item.id),
-            }, item.label))) : null) : null),
-        h(WbButton, { label: '↻', small: true, variant: 'ghost', title: t.refresh ?? 'Refresh', onClick: () => void loadStatus(effectiveSection === 'diff'), testId: 'wb-refresh' })),
+              role: 'menu', className: 'as-wb-more-menu', 'data-align': moreAlign, 'data-testid': 'wb-more-menu',
+            }, ...secondaryTabs.map(item => {
+              const active = effectiveSection === item.id;
+              return h('button', {
+                key: item.id, type: 'button', role: 'menuitem', className: 'as-wb-more-item',
+                'data-active': String(active), 'aria-current': active ? 'page' : undefined,
+                'data-testid': `wb-tab-${item.id}`, onClick: () => pickSection(item.id),
+              }, h('span', { className: 'as-grow' }, item.label), active ? h('span', { 'aria-hidden': true }, '✓') : null);
+            })) : null) : null),
+        h(WbButton, {
+          label: refreshing ? '…' : '↻', small: true, variant: 'ghost', disabled: refreshing,
+          title: t.refresh ?? 'Refresh', ariaLabel: t.refresh ?? 'Refresh',
+          onClick: () => void triggerRefresh(), testId: 'wb-refresh',
+        })),
       h('div', { className: 'as-wb-body' },
-        error ? h(WbProblem, { error, testId: 'wb-error' }) : null,
+        error ? h(WbProblem, { t, error, testId: 'wb-error' }) : null,
         loading && !rich && effectiveSection !== 'inbox' ? h('div', { className: 'as-muted', style: { padding: '12px' } }, t.loading ?? 'Loading…')
           : !ws && !isOrchOnly && effectiveSection !== 'inbox' ? h('div', { className: 'as-muted', style: { padding: '12px' }, 'data-testid': 'wb-empty' },
               t.wbNoWorkspace ?? 'Open a registered Agent Studio workspace session to inspect Git, PR/CI, Preview, Runs & Worktrees here.')
           : h(WorkbenchSectionView, {
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
-              eventTick: events.lastEventAt ?? 0,
+              eventTick: (events.lastEventAt ?? 0) + refreshTick, refreshTick,
               initialPreviewPort: pendingPort, initialRunId: focusRunId,
               onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode) => sendDshPrompt(sessionId, text, mode) : undefined,
               onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
