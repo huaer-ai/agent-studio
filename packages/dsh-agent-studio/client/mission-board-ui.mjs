@@ -101,7 +101,9 @@ export function createMissionBoardCard({ React, call, Button, Problem }) {
         h('strong', { style: { fontSize: '12px' } }, `🧭 ${t?.mbTitle ?? 'Collaborative Missions'}`),
         h('span', { className: 'as-chip as-mono' }, String(list.length))),
       error ? h(Problem, { t, error, testId: 'mb-error' }) : null,
-      notice ? h('div', { className: 'as-note', 'data-tone': 'ok', style: { fontSize: '11.5px' }, 'data-testid': 'mb-notice' }, notice) : null,
+      notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { fontSize: '11.5px', display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'mb-notice' },
+        h('span', { className: 'as-grow' }, notice),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t?.close ?? 'Dismiss', ariaLabel: t?.close ?? 'Dismiss', onClick: () => setNotice(null), testId: 'mb-notice-dismiss' })) : null,
       ...list.map(m => {
         const running = m.state === 'running';
         const bb = Array.isArray(m.blackboard) ? m.blackboard : [];
@@ -128,7 +130,7 @@ export function createMissionBoardCard({ React, call, Button, Problem }) {
             running ? h(Button, {
               label: `💬 ${t?.mbSteerBtn ?? 'Steer'}`,
               small: true, variant: steerOpen ? 'primary' : 'ghost',
-              onClick: () => { setSteerOpenId(steerOpen ? null : m.mission_id); setError(null); },
+              onClick: () => { setSteerOpenId(steerOpen ? null : m.mission_id); setSteerText(''); setError(null); },
               testId: `mb-steer-toggle-${m.mission_id}`,
             }) : null,
             running ? h(Button, {
@@ -152,6 +154,8 @@ export function createMissionBoardCard({ React, call, Button, Problem }) {
             h('input', {
               type: 'text', className: 'as-input', style: { flex: '1 1 auto', fontSize: '12px', padding: '4px 7px' },
               value: steerText, onChange: e => setSteerText(e.target.value),
+              'aria-label': t?.mbSteerPlaceholder ?? 'Steer mission',
+              onKeyDown: e => { if (e.key === 'Escape') { e.preventDefault(); setSteerOpenId(null); setSteerText(''); } },
               placeholder: t?.mbSteerPlaceholder ?? 'Add mid-flight constraint or redirect next round…',
               disabled: Boolean(busy), 'data-testid': 'mb-steer-input',
             }),
@@ -276,17 +280,15 @@ export function createAutoCheckConfigPanel({ React, call, Button, Problem }) {
     }
 
     return h('form', {
-      onSubmit: save,
-      className: 'as-card',
-      style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' },
-      'data-testid': 'ac-panel',
+      onSubmit: save, className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' },
+      'data-testid': 'ac-panel', onKeyDown: e => { if (e.key === 'Escape' && onClose) { e.stopPropagation(); onClose(); } },
     },
       h('div', { className: 'as-head', style: { gap: '6px' } },
         h('strong', { style: { fontSize: '12px' } }, `⚡ ${t?.acTitle ?? 'Post-Turn Auto-Check'}`),
         inheritedFrom ? h('span', { className: 'as-chip' },
           typeof t?.acInheritedBadge === 'function' ? t.acInheritedBadge(inheritedFrom) : `↳ ${inheritedFrom}`) : null,
         h('span', { className: 'as-grow' }),
-        onClose ? h(Button, { label: t?.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'ac-close' }) : null),
+        onClose ? h(Button, { label: t?.close ?? '✕', ariaLabel: t?.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'ac-close' }) : null),
       h('div', { className: 'as-muted', style: { fontSize: '11.5px' } },
         t?.acHint ?? 'Run a fast lint/typecheck/test command after delegated coding turns and auto-heal on failure.'),
       !fixedWorkspaceId && list.length > 1 ? h('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
@@ -304,7 +306,7 @@ export function createAutoCheckConfigPanel({ React, call, Button, Problem }) {
         h('span', null, t?.acEnabledLabel ?? 'Enable post-turn verification & self-heal')),
       h('input', {
         type: 'text', className: 'as-input as-mono', style: { fontSize: '12px', padding: '4px 7px' },
-        value: command, disabled: loading || Boolean(busy),
+        value: command, disabled: loading || Boolean(busy), 'aria-label': t?.acTitle ?? 'Post-Turn Auto-Check',
         onChange: e => { setCommand(e.target.value); if (e.target.value.trim() && !enabled) setEnabled(true); },
         placeholder: t?.acCmdPlaceholder ?? 'e.g. npm test or pytest -q or go test ./...',
         'data-testid': 'ac-command-input',
@@ -347,7 +349,9 @@ export function createAutoCheckConfigPanel({ React, call, Button, Problem }) {
           onClick: () => void runNow(), testId: 'ac-run-btn',
         })),
       error ? h(Problem, { t, error, testId: 'ac-error' }) : null,
-      savedMsg ? h('div', { className: 'as-note', 'data-tone': 'ok', style: { fontSize: '11.5px' }, 'data-testid': 'ac-saved' }, savedMsg) : null,
+      savedMsg ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { fontSize: '11.5px', display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'ac-saved' },
+        h('span', { className: 'as-grow' }, savedMsg),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t?.close ?? 'Dismiss', ariaLabel: t?.close ?? 'Dismiss', onClick: () => setSavedMsg(null), testId: 'ac-saved-dismiss' })) : null,
       runResult ? h('div', {
         className: 'as-note', 'data-tone': runResult.passed ? 'ok' : 'bad',
         style: { fontSize: '11.5px' }, 'data-testid': 'ac-run-result',
@@ -427,11 +431,12 @@ export function createAutoCheckDockPill({ React, call }) {
 
 export function createAutoCheckFailureStrip({ React, Button }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect = () => {} } = React;
 
   return function AutoCheckFailureStrip({ t, result, running, onRunNow, onSendPrompt, onDismiss }) {
     const [showLogs, setShowLogs] = useState(false);
     const [sent, setSent] = useState(false);
+    useEffect(() => { setSent(false); }, [result?.ran_at, result?.command, result?.exit_code]);
     if (!result || result.passed !== false) return null;
 
     const sendFix = () => {
@@ -441,7 +446,7 @@ export function createAutoCheckFailureStrip({ React, Button }) {
     };
 
     return h('div', {
-      className: 'as-note', 'data-tone': 'bad', 'data-testid': 'ac-dock-failure',
+      className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'ac-dock-failure',
       style: { marginTop: '4px', padding: '5px 8px', fontSize: '11.5px', display: 'flex', flexDirection: 'column', gap: '4px' },
     },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
@@ -459,7 +464,7 @@ export function createAutoCheckFailureStrip({ React, Button }) {
           label: showLogs ? (t?.saIntegrateDiffHide ?? 'Hide') : (t?.acDockLogsBtn ?? 'Logs'),
           small: true, variant: 'ghost', onClick: () => setShowLogs(v => !v), testId: 'ac-dock-logs-btn',
         }) : null,
-        onDismiss ? h(Button, { label: t?.close ?? '✕', small: true, variant: 'ghost', onClick: onDismiss, testId: 'ac-dock-dismiss-btn' }) : null),
+        onDismiss ? h(Button, { label: t?.close ?? '✕', ariaLabel: t?.close ?? 'Close', small: true, variant: 'ghost', onClick: onDismiss, testId: 'ac-dock-dismiss-btn' }) : null),
       showLogs && result.output_tail ? h('pre', {
         className: 'as-mono',
         style: {
