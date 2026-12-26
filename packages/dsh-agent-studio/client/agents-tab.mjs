@@ -138,13 +138,16 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
           starting ? (t.agentLoginStarting ?? 'Starting…') : (flow?.status ?? 'pending')),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: cancel })),
       hintText ? h('div', { className: 'as-muted' }, hintText) : null,
-      flow?.auth_url ? h('div', { className: 'as-row' },
-        h('a', {
-          href: flow.auth_url, target: '_blank', rel: 'noopener noreferrer',
-          className: 'as-btn as-btn-primary as-btn-small', 'data-testid': `auth-open-url-${agent.id}`,
-        }, t.agentLoginOpenUrl ?? 'Open authorization page ↗'),
-        h(Button, { label: copiedUrl ? (t.agentLoginCopied ?? '✓ Copied') : (t.agentLoginCopyUrl ?? 'Copy link'), small: true, onClick: copyAuthUrl, testId: `auth-copy-url-${agent.id}` }),
-        h('span', { className: 'as-mono as-sub as-grow', title: flow.auth_url }, flow.auth_url)) : null,
+      (() => {
+        const safeAuthUrl = typeof flow?.auth_url === 'string' && /^https?:\/\//i.test(flow.auth_url.trim()) ? flow.auth_url.trim() : null;
+        return safeAuthUrl ? h('div', { className: 'as-row' },
+          h('a', {
+            href: safeAuthUrl, target: '_blank', rel: 'noopener noreferrer',
+            className: 'as-btn as-btn-primary as-btn-small', 'data-testid': `auth-open-url-${agent.id}`,
+          }, t.agentLoginOpenUrl ?? 'Open authorization page ↗'),
+          h(Button, { label: copiedUrl ? (t.agentLoginCopied ?? '✓ Copied') : (t.agentLoginCopyUrl ?? 'Copy link'), small: true, onClick: copyAuthUrl, testId: `auth-copy-url-${agent.id}` }),
+          h('span', { className: 'as-mono as-sub as-grow', title: safeAuthUrl }, safeAuthUrl)) : null;
+      })(),
       flow?.device_code ? h('div', { className: 'as-row' },
         h('span', { className: 'as-device-code', 'data-testid': `auth-device-code-${agent.id}` }, flow.device_code),
         h(Button, { label: copied ? (t.agentLoginCopied ?? '✓ Copied') : (t.agentLoginCopyCode ?? 'Copy code'), small: true, onClick: copyDeviceCode })) : null,

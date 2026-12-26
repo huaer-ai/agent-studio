@@ -127,6 +127,8 @@ export function createEventStreamController({
     activeRuns: [],
     resyncSeq: 0,
     lastEventAt: 0,
+    lastTopic: null,
+    topicAt: {},
     isLeader: false,
   };
 
@@ -203,13 +205,17 @@ export function createEventStreamController({
     const eventId = typeof payload.event_id === 'number' ? payload.event_id : 0;
     if (eventId > 0 && eventId <= state.cursor) return;
     reconnectAttempt = 0;
+    const ts = now();
+    const topic = typeof payload.topic === 'string' && payload.topic ? payload.topic : null;
     emitState({
       mode: 'live',
       cursor: eventId > state.cursor ? eventId : state.cursor,
       summary: payload.summary ?? state.summary,
       pendingApprovals: Array.isArray(payload.pending_approvals) ? payload.pending_approvals : state.pendingApprovals,
       activeRuns: Array.isArray(payload.active_runs) ? payload.active_runs : state.activeRuns,
-      lastEventAt: now(),
+      lastEventAt: ts,
+      lastTopic: topic,
+      topicAt: topic ? { ...(state.topicAt ?? {}), [topic]: ts } : (state.topicAt ?? {}),
     });
     try { onChange?.(payload, state); } catch { /* ignore */ }
     if (fromLeader) postMessage({ type: 'change', payload });

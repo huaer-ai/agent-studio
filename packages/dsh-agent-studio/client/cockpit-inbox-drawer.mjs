@@ -44,7 +44,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitInboxDrawer({ t, eventTick = 0, onOpenSession, onOpenWorkspace, onOpenRuns, onInspectRun, onOpenPrTab, onCounts, onClose }) {
+  return function CockpitInboxDrawer({ t, eventTick = 0, refreshTick = 0, onOpenSession, onOpenWorkspace, onOpenRuns, onInspectRun, onOpenPrTab, onCounts, onClose }) {
     const [data, setData] = useState(null);
     const [filter, setFilter] = useState('all');
     const [chimeOn, setChimeOn] = useState(ibxLoadChime);
@@ -52,12 +52,14 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     const [busyId, setBusyId] = useState('');
     const [error, setError] = useState(null);
     const alive = useRef(true);
+    const loadSeqRef = useRef(0);
 
     const loadInbox = async (silent = false) => {
+      const seq = ++loadSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const res = await call('inbox.summary', {});
-        if (!alive.current) return;
+        if (!alive.current || loadSeqRef.current !== seq) return;
         setData(res ?? null);
         setError(null);
         if (res?.counts) {
@@ -72,9 +74,9 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
           });
         }
       } catch (err) {
-        if (alive.current && !silent) setError(err);
+        if (alive.current && loadSeqRef.current === seq && !silent) setError(err);
       } finally {
-        if (alive.current && !silent) setLoading(false);
+        if (alive.current && loadSeqRef.current === seq && !silent) setLoading(false);
       }
     };
 
@@ -85,8 +87,15 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     }, []);
 
     useEffect(() => {
-      if (!eventTick) return;
+      if (!refreshTick) return;
       void loadInbox(true);
+    }, [refreshTick]);
+
+    useEffect(() => {
+      if (!eventTick) return undefined;
+      const timer = setTimeout(() => { void loadInbox(true); }, 180);
+      timer.unref?.();
+      return () => clearTimeout(timer);
     }, [eventTick]);
 
     const settleOne = async runId => {

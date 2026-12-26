@@ -262,10 +262,11 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       } else if (ev.key === 'Enter' && safeActiveIdx >= 0 && ev.target === searchRef.current) {
         ev.preventDefault();
         pickModelItem(visibleModels[safeActiveIdx], true);
-      } else if (ev.key === 'Tab' && codeAgents.length > 1) {
+      } else if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && codeAgents.length > 1 && (ev.altKey || !query)) {
+        // F-P1-9: Use ArrowLeft/ArrowRight (or Alt+Arrow) to switch agent tabs so native Tab/Shift+Tab focus flow is never trapped.
         ev.preventDefault();
         const cur = Math.max(0, codeAgents.findIndex(a => a.id === selectedAgent?.id));
-        const next = (cur + (ev.shiftKey ? -1 : 1) + codeAgents.length) % codeAgents.length;
+        const next = (cur + (ev.key === 'ArrowLeft' ? -1 : 1) + codeAgents.length) % codeAgents.length;
         setAgentFilter(codeAgents[next].id);
         setActiveIdx(0);
       } else if ((ev.altKey || ev.metaKey) && /^[1-5]$/.test(ev.key)) {

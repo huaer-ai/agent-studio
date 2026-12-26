@@ -1,6 +1,7 @@
 // Profiles tab components: Visual Configurator, 1-Click Quick Setup, templates, credential references (#60, #63), document export/import, and single-version optimistic-CAS editor (#34, #62).
 import { createHostSyncFeedback } from './hosts-tab.mjs';
 import { createQuickSetupCard } from './quick-setup-card.mjs';
+export { createQuickSetupCard };
 import { createVisualProfileBuilder } from './profile-builder.mjs';
 import { edCollectProfileDenied } from './egress-denied-card.mjs';
 

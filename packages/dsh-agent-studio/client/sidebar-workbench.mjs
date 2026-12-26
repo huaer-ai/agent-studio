@@ -132,7 +132,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, refreshTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInspectRun, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
     if (!section) return null;
     if (section === 'inbox') {
-      return h(CockpitInboxDrawer, { t, eventTick: eventTick + refreshTick, onOpenSession, onOpenWorkspace: onSpawnedSession, onOpenRuns, onInspectRun, onOpenPrTab, onCounts: onInboxCounts, onClose });
+      return h(CockpitInboxDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenWorkspace: onSpawnedSession, onOpenRuns, onInspectRun, onOpenPrTab, onCounts: onInboxCounts, onClose });
     }
     if (section === 'runs') {
       return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, fleet: rich?.fleet ?? null, eventTick: eventTick + refreshTick, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: (refreshDiff = false) => onChanged?.(Boolean(refreshDiff)), onOpenRuns, onOpenSession, onOpenWorkspace: onSpawnedSession, onClose });
@@ -202,16 +202,18 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
+    const statusSeqRef = useRef(0);
+    const inboxSeqRef = useRef(0);
     const rootRef = useRef(null);
     const moreWrapRef = useRef(null);
     const moreBtnRef = useRef(null);
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
+    const wbTopicTick = events.topicAt
+      ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.autopilot ?? 0, events.topicAt.host ?? 0)
+      : (events.lastEventAt ?? 0);
 
     useEffect(() => {
-      if (navSec && WB_SECTIONS.includes(navSec)) {
-        setSection(navSec);
-        if (sessionId) wbSectionBySession.set(sessionId, navSec);
-      }
+      if (navSec && WB_SECTIONS.includes(navSec)) { setSection(navSec); if (sessionId) wbSectionBySession.set(sessionId, navSec); }
       if (navRunId) setFocusRunId(navRunId);
     }, [navSec, navRunId, navRev, sessionId]);
 
@@ -228,42 +230,31 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     }, [sessionId]);
 
     const loadInboxBadge = async () => {
+      const seq = ++inboxSeqRef.current;
       try {
         const res = await call('inbox.summary', {}, { timeoutMs: readTimeoutMs });
-        if (!aliveRef.current || !res?.counts) return;
+        if (!aliveRef.current || inboxSeqRef.current !== seq || !res?.counts) return;
         const failedUnread = (Array.isArray(res.unread) ? res.unread : []).filter(u => u?.state === 'failed' || u?.state === 'interrupted').length;
-        setInboxCounts({
-          ...res.counts,
-          failed_unread: failedUnread,
-          urgent: (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0),
-          actionable: (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0) + failedUnread,
-        });
+        const urgent = (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
+        setInboxCounts({ ...res.counts, failed_unread: failedUnread, urgent, actionable: urgent + failedUnread });
       } catch (err) { void err; }
     };
 
     const loadStatus = async (refreshDiff = false) => {
+      const seq = ++statusSeqRef.current;
       if (!sessionId) { setRich(null); setLoading(false); void loadInboxBadge(); return; }
       try {
         const res = await call('session.cockpit.status', { session_id: sessionId, ...(refreshDiff ? { refresh_diff: true } : {}) }, { timeoutMs: readTimeoutMs });
-        if (!aliveRef.current) return;
-        setRich(res ?? null);
-        setError(null);
-        if (res?.central_orchestrator && !res?.workspace) {
-          setSection(cur => (cur === 'inbox' ? 'inbox' : 'runs'));
-        }
+        if (!aliveRef.current || statusSeqRef.current !== seq) return;
+        setRich(res ?? null); setError(null);
+        if (res?.central_orchestrator && !res?.workspace) setSection(cur => (cur === 'inbox' ? 'inbox' : 'runs'));
         void loadInboxBadge();
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-      } finally {
-        if (aliveRef.current) setLoading(false);
-      }
+      } catch (err) { if (aliveRef.current && statusSeqRef.current === seq) setError(err); }
+      finally { if (aliveRef.current && statusSeqRef.current === seq) setLoading(false); }
     };
 
     useEffect(() => {
-      aliveRef.current = true;
-      setMoreOpen(false);
-      setRich(null);
-      setLoading(true);
+      aliveRef.current = true; setMoreOpen(false); setRich(null); setLoading(true);
       void loadStatus(false);
       const offChanged = subscribeCockpitChanged(ev => {
         if (ev.source === 'workbench') return;
@@ -274,28 +265,20 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
 
     useEffect(() => {
       if (!moreOpen || typeof document === 'undefined') return undefined;
-      const onPointerDown = ev => {
-        if (moreWrapRef.current && !moreWrapRef.current.contains(ev.target)) setMoreOpen(false);
-      };
-      const onKeyDown = ev => {
-        if (ev.key === 'Escape') {
-          ev.preventDefault();
-          setMoreOpen(false);
-          moreBtnRef.current?.focus?.();
-        }
-      };
+      const onPointerDown = ev => { if (moreWrapRef.current && !moreWrapRef.current.contains(ev.target)) setMoreOpen(false); };
+      const onKeyDown = ev => { if (ev.key === 'Escape') { ev.preventDefault(); setMoreOpen(false); moreBtnRef.current?.focus?.(); } };
       document.addEventListener('pointerdown', onPointerDown, true);
       document.addEventListener('keydown', onKeyDown, true);
-      return () => {
-        document.removeEventListener('pointerdown', onPointerDown, true);
-        document.removeEventListener('keydown', onKeyDown, true);
-      };
+      return () => { document.removeEventListener('pointerdown', onPointerDown, true); document.removeEventListener('keydown', onKeyDown, true); };
     }, [moreOpen]);
 
+    // Topic-filtered + 200ms debounced SSE refresh (F-P1-7).
     useEffect(() => {
-      if (!sessionId || !events.lastEventAt) return;
-      void loadStatus(false);
-    }, [sessionId, events.lastEventAt, events.pendingApprovals?.length]);
+      if (!sessionId || !wbTopicTick) return undefined;
+      const timer = setTimeout(() => { void loadStatus(false); }, 200);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    }, [sessionId, wbTopicTick, events.pendingApprovals?.length]);
 
     const t = wbDictionary();
     const ws = rich?.workspace ?? null;

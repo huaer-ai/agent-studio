@@ -363,6 +363,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
       h(SectionHead, { title: t.notifyChannelsTitle, count: channels.length },
         h(Button, { label: t.notifyNewChannel, small: true, variant: 'primary', disabled: busy !== null, onClick: () => setEditing('new'), testId: 'notify-new-channel' })),
       editing ? h(ChannelForm, {
+        key: editing === 'new' ? 'new' : (editing?.channel_id ?? 'new'),
         t, initial: editing === 'new' ? null : editing, busy,
         onCancel: () => setEditing(null),
         onSubmit: (payload, secrets = []) => run('notify-channel-save', async () => {

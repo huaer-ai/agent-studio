@@ -14,6 +14,7 @@ const PV_VIEWPORTS = Object.freeze([
   ['mobile', '📱', '390px'],
 ]);
 
+const pvSafeHref = raw => { const s = typeof raw === 'string' ? raw.trim() : ''; return (/^https?:\/\//i.test(s) || (s.startsWith('/') && !s.startsWith('//'))) ? s : null; };
 export function createPreviewDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
@@ -225,11 +226,11 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
             h('span', { className: 'as-chip', 'data-tone': it.mode === 'isolated_domain' ? 'ok' : 'warn' }, it.mode === 'isolated_domain' ? '5A' : '5B'),
             ttlMin !== null ? h('span', { className: 'as-chip as-mono', 'data-tone': ttlMin <= 5 ? 'warn' : undefined, 'data-testid': `preview-ttl-${it.preview_id}` },
               t.previewTtlRemaining ? t.previewTtlRemaining(ttlMin) : `${ttlMin}m left`) : null,
-            h('a', {
-              href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-mono as-grow',
+            pvSafeHref(it.url) ? h('a', {
+              href: pvSafeHref(it.url), target: '_blank', rel: 'noopener noreferrer', className: 'as-mono as-grow',
               style: { color: 'var(--as-accent)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
               title: it.base_url ?? it.url, 'data-testid': 'preview-link',
-            }, it.base_url ?? it.url),
+            }, it.base_url ?? it.url) : h('span', { className: 'as-mono as-grow' }, it.base_url ?? it.url),
             h(Button, {
               label: isEmbedded ? (t.previewEmbedHide ?? 'Hide') : `👁 ${t.previewEmbedBtn ?? 'Embed'}`,
               small: true, variant: isEmbedded ? 'primary' : 'ghost',
@@ -256,7 +257,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
                 })),
               h('div', { className: 'as-actions' },
                 h(Button, { label: `↻ ${t.refresh ?? 'Reload'}`, small: true, variant: 'ghost', onClick: () => { setClientErrors([]); setReloadKey(k => k + 1); }, testId: 'preview-embed-reload' }),
-                h('a', { href: pvfBuildFrameUrl(it.url, activeRoute), target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗'))),
+                pvSafeHref(pvfBuildFrameUrl(it.url, activeRoute)) ? h('a', { href: pvSafeHref(pvfBuildFrameUrl(it.url, activeRoute)), target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗') : null)),
             h('div', { className: 'as-preview-stage' },
               h('iframe', {
                 ref: iframeRef,

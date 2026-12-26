@@ -62,6 +62,11 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
     const events = useGlobalEvents();
     const [fleet, setFleet] = useState(() => sharedSnap);
     const [, setWsTick] = useState(0);
+    // F-P1-1: Call hook unconditionally at component top level before any early return or short-circuit.
+    const hookedItems = typeof useWorkspaces === 'function' ? useWorkspaces(s => s?.items) : null;
+    const topicTick = events.topicAt
+      ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.host ?? 0, events.topicAt.mission ?? 0, events.resyncSeq ?? 0)
+      : events.lastEventAt;
 
     useEffect(() => {
       const listObs = getDshWorkspaces?.()?.list;
@@ -70,17 +75,20 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
     }, []);
 
     useEffect(() => {
-      if (events.mode === 'unauthorized') return;
+      if (events.mode === 'unauthorized') return undefined;
       const onNext = next => setFleet(next);
       snapSubs.add(onNext);
-      void fetchSharedFleet(events.lastEventAt > sharedSnap.fetchedAt);
-      return () => { snapSubs.delete(onNext); };
-    }, [events.lastEventAt, events.resyncSeq, events.mode]);
+      const force = topicTick > sharedSnap.fetchedAt;
+      if (!force && sharedSnap.fetchedAt > 0) {
+        return () => { snapSubs.delete(onNext); };
+      }
+      const timer = setTimeout(() => { void fetchSharedFleet(force); }, sharedSnap.fetchedAt === 0 ? 0 : 180);
+      timer.unref?.();
+      return () => { clearTimeout(timer); snapSubs.delete(onNext); };
+    }, [topicTick, events.resyncSeq, events.mode]);
 
     if (!sessionId || events.mode === 'unauthorized') return null;
-    const dshItems = getDshWorkspaces?.()?.list?.getSnapshot?.()?.items
-      ?? (typeof useWorkspaces === 'function' ? useWorkspaces(s => s?.items) : null)
-      ?? [];
+    const dshItems = getDshWorkspaces?.()?.list?.getSnapshot?.()?.items ?? hookedItems ?? [];
     const ownerId = dshItems.find(it => Array.isArray(it?.sessionIds) && it.sessionIds.includes(sessionId))?.workspaceId;
     if (!ownerId) return null;
     const ws = fleet.workspaces.find(w => w?.dsh_workspace_id === ownerId);

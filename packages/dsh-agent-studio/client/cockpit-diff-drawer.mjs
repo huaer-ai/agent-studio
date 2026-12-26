@@ -43,19 +43,20 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
     const diffSeqRef = useRef(0);
+    const statusSeqRef = useRef(0);
+    const cpSeqRef = useRef(0);
+    const draftWorkspaceIdRef = useRef(workspaceId);
     const commentSeqRef = useRef(0);
 
     const loadCheckpoints = async () => {
       if (!workspaceId) return;
+      const seq = ++cpSeqRef.current;
       setCpLoading(true);
       try {
         const res = await call('git.checkpoint.list', { workspace_id: workspaceId });
-        if (aliveRef.current && Array.isArray(res?.checkpoints)) setCheckpoints(res.checkpoints);
-      } catch (err) {
-        void err;
-      } finally {
-        if (aliveRef.current) setCpLoading(false);
-      }
+        if (aliveRef.current && cpSeqRef.current === seq && Array.isArray(res?.checkpoints)) setCheckpoints(res.checkpoints);
+      } catch (err) { void err; }
+      finally { if (aliveRef.current && cpSeqRef.current === seq) setCpLoading(false); }
     };
 
     const loadBranches = async () => {
@@ -64,82 +65,64 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       try {
         const res = await call('git.branches', { workspace_id: workspaceId });
         if (aliveRef.current && Array.isArray(res?.branches)) setBranches(res.branches);
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-      } finally {
-        if (aliveRef.current) setBranchesLoading(false);
-      }
+      } catch (err) { if (aliveRef.current) setError(err); }
+      finally { if (aliveRef.current) setBranchesLoading(false); }
     };
 
-    const toggleBranches = () => {
-      const next = !branchOpen;
-      setBranchOpen(next);
-      if (next) void loadBranches();
-    };
+    const toggleBranches = () => { const next = !branchOpen; setBranchOpen(next); if (next) void loadBranches(); };
 
     const suggestCommit = async () => {
       if (busy || !workspaceId) return;
-      setBusy('suggest');
-      setError(null);
+      setBusy('suggest'); setError(null);
       try {
         const res = await call('git.suggest_commit', { workspace_id: workspaceId });
         if (aliveRef.current && res?.message) setCommitMsg(res.message);
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-      } finally {
-        if (aliveRef.current) setBusy(null);
-      }
+      } catch (err) { if (aliveRef.current) setError(err); }
+      finally { if (aliveRef.current) setBusy(null); }
     };
 
     const loadStatus = async (notifyParent = false) => {
       if (!workspaceId) return null;
-      setLoading(true);
-      setError(null);
+      const seq = ++statusSeqRef.current;
+      setLoading(true); setError(null);
       try {
         const res = await call('git.status', { workspace_id: workspaceId });
-        if (aliveRef.current) setStatus(res);
+        if (!aliveRef.current || statusSeqRef.current !== seq) return null;
+        setStatus(res);
         const initCount = initialDiff?.total_files ?? initialDiff?.files?.length ?? 0;
         const staleCount = res?.repository === true && Array.isArray(res.entries) && (res.entries.length !== initCount || (res.entries.length > 0 && diffSource !== 'workspace'));
         if (notifyParent || staleCount) await onChanged?.(true);
         return res;
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-        return null;
-      } finally {
-        if (aliveRef.current) setLoading(false);
-      }
+      } catch (err) { if (aliveRef.current && statusSeqRef.current === seq) setError(err); return null; }
+      finally { if (aliveRef.current && statusSeqRef.current === seq) setLoading(false); }
     };
 
     const loadFileDiff = async (entry, scope) => {
       if (!workspaceId || !entry) return;
       const seq = ++diffSeqRef.current;
       const useStaged = scope === 'staged' || (entry.staged && !entry.unstaged && !entry.untracked);
-      setDiffLoading(true);
-      setError(null);
+      setDiffLoading(true); setError(null);
       try {
-        const res = await call('git.diff', {
-          workspace_id: workspaceId,
-          path: entry.path,
-          staged: useStaged,
-          untracked: !useStaged && entry.untracked,
-        });
+        const res = await call('git.diff', { workspace_id: workspaceId, path: entry.path, staged: useStaged, untracked: !useStaged && entry.untracked });
         if (aliveRef.current && diffSeqRef.current === seq) setFileDiff(res);
-      } catch (err) {
-        if (aliveRef.current && diffSeqRef.current === seq) setError(err);
-      } finally {
-        if (aliveRef.current && diffSeqRef.current === seq) setDiffLoading(false);
-      }
+      } catch (err) { if (aliveRef.current && diffSeqRef.current === seq) setError(err); }
+      finally { if (aliveRef.current && diffSeqRef.current === seq) setDiffLoading(false); }
     };
 
     useEffect(() => {
       aliveRef.current = true;
+      draftWorkspaceIdRef.current = workspaceId;
       setReviewComments(cdrLoadReviewDraft(workspaceId));
       void loadStatus(false); void loadCheckpoints();
       return () => { aliveRef.current = false; };
     }, [workspaceId]);
     useEffect(() => { if (refreshTick) { void loadStatus(false); void loadCheckpoints(); } }, [refreshTick]);
 
-    useEffect(() => { cdrSaveReviewDraft(workspaceId, reviewComments); }, [workspaceId, reviewComments]);
+    // F-P1-6: Only persist review comments when draftWorkspaceIdRef matches current workspaceId (never cross-contaminate drafts).
+    useEffect(() => {
+      if (draftWorkspaceIdRef.current !== workspaceId) return;
+      cdrSaveReviewDraft(workspaceId, reviewComments);
+    }, [workspaceId, reviewComments]);
 
     const files = cghMergeFileList(status, initialDiff);
     const filterQ = fileFilter.trim().toLowerCase();
@@ -164,9 +147,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
 
     const runGitAction = async (key, fn, okMsg) => {
       if (busy) return;
-      setBusy(key);
-      setError(null);
-      setFeedback(null);
+      setBusy(key); setError(null); setFeedback(null);
       try {
         const res = await fn();
         if (!aliveRef.current) return;
@@ -175,20 +156,15 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
         if (selectedPath) {
           const updated = cghMergeFileList(latestStatus ?? status, initialDiff).find(f => f.path === selectedPath);
           if (updated) {
-            const nextScope = diffScope === 'staged'
-              ? (updated.staged ? 'staged' : 'unstaged')
-              : (updated.unstaged || updated.untracked ? 'unstaged' : 'staged');
+            const nextScope = diffScope === 'staged' ? (updated.staged ? 'staged' : 'unstaged') : (updated.unstaged || updated.untracked ? 'unstaged' : 'staged');
             if (nextScope !== diffScope) setDiffScope(nextScope);
             void loadFileDiff(updated, nextScope);
           } else { setSelectedPath(null); setFileDiff(null); }
         }
         if (okMsg) setFeedback(typeof okMsg === 'function' ? okMsg(res) : okMsg);
         await onChanged?.(true);
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-      } finally {
-        if (aliveRef.current) setBusy(null);
-      }
+      } catch (err) { if (aliveRef.current) setError(err); }
+      finally { if (aliveRef.current) setBusy(null); }
     };
 
     const submitCommit = async ev => {

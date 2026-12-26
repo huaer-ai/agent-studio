@@ -46,8 +46,7 @@ const sendDshPrompt=async(sessionId,promptText,mode=`queue`)=>{
 };
 
 async function call(method,payload={},opts={}) {
-  const ms=opts.timeoutMs??0;
-  const outer=opts.signal??null;
+  const ms=opts.timeoutMs??0,outer=opts.signal??null;
   const ctrl=(ms>0||outer)&&typeof AbortController===`function`?new AbortController():null;
   let timer=null;
   const work=(async()=>{
@@ -55,8 +54,7 @@ async function call(method,payload={},opts={}) {
     const body=method===`agent.control`&&payload.op_id===undefined?{...payload,op_id:`ui-${rpcId}`}:payload;
     const reply=await fetch(`/agent-studio-rpc/${method}`,{method:`POST`,headers:{'content-type':`application/json`},...(ctrl?{signal:ctrl.signal}:{}),
       body:JSON.stringify({type:`client-request`,rpcId,method,payload:body})}).catch(err=>{
-        if(err?.name===`AbortError`) throw Object.assign(new Error(`request timed out`),{code:`timeout`});
-        throw Object.assign(new Error(`the dsh server did not answer`),{code:`network`});
+        throw Object.assign(new Error(err?.name===`AbortError`?`request timed out`:`the dsh server did not answer`),{code:err?.name===`AbortError`?`timeout`:`network`});
       });
     if(!reply.ok) throw Object.assign(new Error(`HTTP ${reply.status}`),{code:`http-${reply.status}`});
     const envelope=await reply.json();
@@ -73,10 +71,7 @@ async function call(method,payload={},opts={}) {
     if(ms>0) timer=setTimeout(()=>abortWith(`timeout`,`request timed out`),ms);
   });
   try { return await Promise.race([work,guard]); }
-  finally {
-    if(timer!==null) clearTimeout(timer);
-    if(outer&&onOuter) outer.removeEventListener(`abort`,onOuter);
-  }
+  finally { if(timer!==null) clearTimeout(timer); if(outer&&onOuter) outer.removeEventListener(`abort`,onOuter); }
 }
 const parseTags=text=>text.split(`,`).map(tag=>tag.trim().toLowerCase()).filter(Boolean);
 
@@ -124,8 +119,10 @@ function Panel({useWorkspaces}={}) {
   const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],runs:[],egress:{},checks:{},stale:{runs:false,egress:{},checks:{}},loaded:false});
   // Count only registered Studio workspaces, including sessions opened through dsh's sidebar.
   const hasSessions=useWorkspaces?.(state=>state.items.some(item=>item.sessionIds.length>0&&data.workspaces.some(ws=>ws.dsh_workspace_id===item.workspaceId)));
-  const knownSessionIdsList=useWorkspaces?.(state=>state.items.flatMap(item=>item.sessionIds??[]));
-  const knownSessionIds=Array.isArray(knownSessionIdsList)?new Set(knownSessionIdsList):null;
+  // F-P1-2: select stable state.items reference (never allocate fresh arrays inside useSyncExternalStore selector).
+  const wsItems=useWorkspaces?.(state=>state?.items);
+  const buildKnownSessionIds=()=>Array.isArray(wsItems)?new Set(wsItems.flatMap(item=>item?.sessionIds??[])):null;
+  const knownSessionIds=typeof React.useMemo===`function`?React.useMemo(buildKnownSessionIds,[wsItems]):buildKnownSessionIds();
   const [error,setError]=useState(null);
   const [loadError,setLoadError]=useState(null);
   const [busy,setBusy]=useState(null);
@@ -378,30 +375,17 @@ function apply(ctx) {
         if(closed) return;
         if(typeof mod.createEventRuntime===`function`) {
           runtime=mod.createEventRuntime({isZh,onOpenRuns:openRunsPanel,onSnapshot:emitEventSnapshot,onChange:emitEventChange});
-          activeEventRuntime=runtime;
-          for(const fn of runtimeReadyListeners) fn();
-          runtime.start();
+          activeEventRuntime=runtime;for(const fn of runtimeReadyListeners) fn();runtime.start();
         }
         if(typeof mod.installGlobalWidgets===`function`) {
           const selectDshModel=sel=>activeRemoteSession?.selectModel?.(sel);
           const forkDshSession=sid=>activeDshSessions?.fork?.({sessionId:sid,increaseTitle:true});
-          const paletteHandlers=mod.createStudioPaletteHandlers({
-            call,readTimeoutMs:READ_TIMEOUT_MS,getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
-            openStudioTab,sessionReady:mod.sessionReady,selectDshModel,
-          });
+          const paletteHandlers=mod.createStudioPaletteHandlers({call,readTimeoutMs:READ_TIMEOUT_MS,getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,openStudioTab,sessionReady:mod.sessionReady,selectDshModel});
           activePaletteHandlers=paletteHandlers;
-          disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
-            React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,openStudioTab,paletteHandlers,
-            selectDshModel,forkDshSession,sendDshPrompt,
-            getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
-          });
+          disposeWidgets=mod.installGlobalWidgets(ctx.slots,{React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,openStudioTab,paletteHandlers,selectDshModel,forkDshSession,sendDshPrompt,getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces});
         }
       }).catch(error=>console.warn(`agent-studio: could not initialize global widgets`,error));
-      return ()=>{
-        closed=true; activePaletteHandlers=null;
-        disposeWidgets?.();
-        if(runtime) { runtime.stop(); if(activeEventRuntime===runtime) activeEventRuntime=null; }
-      };
+      return ()=>{closed=true;activePaletteHandlers=null;disposeWidgets?.();if(runtime){runtime.stop();if(activeEventRuntime===runtime) activeEventRuntime=null;}};
     },`agent-studio: live events and global widgets`);
   }
   ctx.inject?.([`uiWorkspace`],scope=>{setUiWorkspace(scope.get(`uiWorkspace`));return ()=>{setUiWorkspace(null);};});
@@ -446,14 +430,13 @@ function apply(ctx) {
     return ()=>{if(activeRemote===scope.remote) activeRemote=null;};
   });
   ctx.inject?.([`layout`],scope=>{
-    const layout=scope.get(`layout`);
-    activeLayout=layout;
+    const layout=scope.get(`layout`);activeLayout=layout;
     const openProfiles=()=>{remembered.set(`profiles`);layout.selectPanel(PANEL_ID);};
-    let closed=false;
+    let closed=false,stopModelSetup=null;
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installModelSetup})=>{
-      if(!closed) installModelSetup(scope.slots,{React,call,openProfiles,timeoutMs:READ_TIMEOUT_MS});
+      if(!closed) stopModelSetup=installModelSetup(scope.slots,{React,call,openProfiles,timeoutMs:READ_TIMEOUT_MS});
     }).catch(error=>console.warn(`agent-studio: could not load model setup`,error));
-    return ()=>{closed=true;if(activeLayout===layout) activeLayout=null;};
+    return ()=>{closed=true;stopModelSetup?.();if(activeLayout===layout) activeLayout=null;};
   });
 }
 

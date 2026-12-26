@@ -1,7 +1,9 @@
 // Serves the 5 browser panel assets under /agent-studio-assets/<name> with dsh's connection admission.
 // Local helper modules (host-sync-feedback, editor-warning, runs-tab) are inlined at load time so
 // source files stay modular while the HTTP surface preserves its exact 5-asset contract.
+import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {gzipSync} from 'node:zlib';
 
 const PREFIX = '/agent-studio-assets/';
 const ASSETS = new Map([
@@ -25,14 +27,24 @@ function inlineLocal(file, seen) {
   });
 }
 
-function loadAssetBody(name) {
-  if (!name.endsWith('.mjs')) return readFileSync(new URL(`./${name}`, import.meta.url));
-  return Buffer.from(inlineLocal(name, new Set([name])), 'utf8');
+function loadAssetEntry(name) {
+  const raw = name.endsWith('.mjs')
+    ? Buffer.from(inlineLocal(name, new Set([name])), 'utf8')
+    : readFileSync(new URL(`./${name}`, import.meta.url));
+  const etag = `"${createHash('sha256').update(raw).digest('hex').slice(0, 16)}"`;
+  const gzipped = raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : null;
+  return { raw, gzipped, etag };
+}
+
+function etagMatches(ifNoneMatch, etag) {
+  if (typeof ifNoneMatch !== 'string' || !ifNoneMatch.trim()) return false;
+  if (ifNoneMatch.trim() === '*') return true;
+  return ifNoneMatch.split(',').some(tag => tag.trim().replace(/^W\//, '') === etag);
 }
 
 export function installClientAssets({webServer, admit}) {
-  const bodies = new Map();
-  for (const [name] of ASSETS) bodies.set(name, loadAssetBody(name));
+  const entries = new Map();
+  for (const [name] of ASSETS) entries.set(name, loadAssetEntry(name));
   const disposers = [];
   for (const [name, contentType] of ASSETS) {
     disposers.push(webServer.register({
@@ -47,11 +59,26 @@ export function installClientAssets({webServer, admit}) {
           return;
         }
         if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
+        const entry = entries.get(name);
         res.setHeader('content-type', contentType);
         res.setHeader('cache-control', 'no-cache');
         res.setHeader('x-content-type-options', 'nosniff');
+        res.setHeader('etag', entry.etag);
+        res.setHeader('vary', 'Accept-Encoding');
+        if (etagMatches(req.headers?.['if-none-match'], entry.etag)) {
+          res.statusCode = 304;
+          res.end();
+          return;
+        }
+        const acceptsGzip = entry.gzipped && /\bgzip\b/i.test(String(req.headers?.['accept-encoding'] ?? ''));
+        if (acceptsGzip) {
+          res.setHeader('content-encoding', 'gzip');
+          res.statusCode = 200;
+          res.end(req.method === 'HEAD' ? undefined : entry.gzipped);
+          return;
+        }
         res.statusCode = 200;
-        res.end(req.method === 'HEAD' ? undefined : bodies.get(name));
+        res.end(req.method === 'HEAD' ? undefined : entry.raw);
       },
     }));
   }
