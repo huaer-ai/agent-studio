@@ -110,9 +110,11 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
       tampered ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'worktree-tampered' }, status.tamper_reason || 'Worktree .git structure was tampered; use Discard & force remove to clean up safely without invoking git.') : null,
       !hasUpstream ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'worktree-no-upstream' }, t.errors?.['worktree-no-upstream'] ?? 'This worktree was created from a local repository without a remote upstream; configure a remote or export patches manually.') : null,
       status ? h('div', { className: 'as-chips', 'data-testid': 'worktree-summary' },
-        h('span', { className: 'as-chip', 'data-tone': dirty ? 'warn' : 'ok' }, dirty ? `dirty (${status.staged ?? 0} staged, ${status.unstaged ?? 0} modified, ${status.untracked ?? 0} untracked)` : 'clean'),
-        h('span', { className: 'as-chip', 'data-tone': (status.ahead ?? 0) > 0 ? 'ok' : undefined }, `${status.ahead ?? 0} ahead`),
-        (status.behind ?? 0) > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, `${status.behind} behind`) : null) : null,
+        h('span', { className: 'as-chip', 'data-tone': dirty ? 'warn' : 'ok' }, dirty
+          ? (t.wtStatusDirty ? t.wtStatusDirty(status.staged ?? 0, status.unstaged ?? 0, status.untracked ?? 0) : `dirty (${status.staged ?? 0} staged, ${status.unstaged ?? 0} modified, ${status.untracked ?? 0} untracked)`)
+          : (t.wtStatusClean ?? 'clean')),
+        h('span', { className: 'as-chip', 'data-tone': (status.ahead ?? 0) > 0 ? 'ok' : undefined }, t.wtAhead ? t.wtAhead(status.ahead ?? 0) : `${status.ahead ?? 0} ahead`),
+        (status.behind ?? 0) > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.wtBehind ? t.wtBehind(status.behind) : `${status.behind} behind`) : null) : null,
       commits.length > 0 ? h('div', { className: 'as-scroll', style: { maxHeight: '140px' }, 'data-testid': 'worktree-commits' },
         ...commits.map(c => h('div', { key: c.hash, className: 'as-list-row' },
           h('code', { className: 'as-mono' }, c.short),

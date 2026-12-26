@@ -80,6 +80,9 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
     const [excludedFiles, setExcludedFiles] = useState(() => new Set());
     const [fileResolutions, setFileResolutions] = useState(() => ({}));
     const [cleanupNote, setCleanupNote] = useState(null);
+    const [skippedCleanupIds, setSkippedCleanupIds] = useState([]);
+    const [confirmForceCleanup, setConfirmForceCleanup] = useState(false);
+    const [showOtherWs, setShowOtherWs] = useState(false);
 
     useEffect(() => {
       if (!list.some(w => w.workspace_id === targetId)) {
@@ -89,24 +92,9 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       }
     }, [list.map(w => w.workspace_id).join(',')]);
 
-    const toggleSource = id => {
-      setPreflight(null);
-      setApplied(null);
-      setExcludedFiles(new Set());
-      setFileResolutions({});
-      setCleanupNote(null);
-      setSourceIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
-    };
-
-    const changeTarget = next => {
-      setTargetId(next);
-      setPreflight(null);
-      setApplied(null);
-      setExcludedFiles(new Set());
-      setFileResolutions({});
-      setCleanupNote(null);
-      setSourceIds(wtiDefaultSourceIds(list, next));
-    };
+    const resetState = () => { setPreflight(null); setApplied(null); setExcludedFiles(new Set()); setFileResolutions({}); setCleanupNote(null); setSkippedCleanupIds([]); setConfirmForceCleanup(false); };
+    const toggleSource = id => { resetState(); setSourceIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])); };
+    const changeTarget = next => { setTargetId(next); resetState(); setSourceIds(wtiDefaultSourceIds(list, next)); };
 
     const buildFileSelections = () => {
       if (!preflight?.per_worktree || excludedFiles.size === 0) return undefined;
@@ -177,22 +165,45 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       if (busy || ids.length === 0) return;
       setBusy('cleanup');
       setError(null);
+      setConfirmForceCleanup(false);
       try {
         const res = await call('workspace.worktree.batch_remove', { workspace_ids: ids, dry_run: false });
         const removedCount = Array.isArray(res?.removed) ? res.removed.length : (res?.removed_count ?? 0);
-        setCleanupNote(typeof t.saIntegrateCleanupDone === 'function' ? t.saIntegrateCleanupDone(removedCount) : `Removed ${removedCount} clean merged worktree(s).`);
+        const skippedList = Array.isArray(res?.skipped) ? res.skipped : [];
+        const skippedIds = skippedList.map(s => s?.workspace_id).filter(Boolean);
+        setSkippedCleanupIds(skippedIds);
+        setCleanupNote(skippedIds.length > 0
+          ? (typeof t.saIntegrateCleanupSkipped === 'function' ? t.saIntegrateCleanupSkipped(removedCount, skippedIds.length) : `Removed ${removedCount} clean worktree(s); skipped ${skippedIds.length} dirty/unpushed.`)
+          : (typeof t.saIntegrateCleanupDone === 'function' ? t.saIntegrateCleanupDone(removedCount) : `Removed ${removedCount} clean merged worktree(s).`));
         await onDone?.();
-      } catch (err) {
-        setError(err);
-      } finally {
-        setBusy(null);
-      }
+      } catch (err) { setError(err); } finally { setBusy(null); }
+    };
+
+    const forceCleanupSkipped = async () => {
+      if (busy || skippedCleanupIds.length === 0) return;
+      setBusy('force-cleanup'); setError(null); setConfirmForceCleanup(false);
+      let okCount = 0;
+      try {
+        for (const wid of skippedCleanupIds) {
+          await call('workspace.worktree.settle', { workspace_id: wid, action: 'discard_and_remove', force_remove: true });
+          okCount += 1;
+        }
+        setSkippedCleanupIds([]);
+        setCleanupNote(typeof t.saIntegrateCleanupDone === 'function' ? t.saIntegrateCleanupDone(okCount) : `Removed ${okCount} merged worktree(s).`);
+        await onDone?.();
+      } catch (err) { setError(err); } finally { setBusy(null); }
     };
 
     const candidates = list
       .filter(w => w.workspace_id !== targetId)
       .sort((a, b) => Number(Boolean(b.branch)) - Number(Boolean(a.branch)));
-    const hasDerived = candidates.some(w => Boolean(w.branch));
+    const derivedCandidates = candidates.filter(w => Boolean(w.branch));
+    const otherCandidates = candidates.filter(w => !w.branch);
+    const hasDerived = derivedCandidates.length > 0;
+    const shownCandidates = (hasDerived && !showOtherWs)
+      ? derivedCandidates.concat(otherCandidates.filter(w => sourceIds.includes(w.workspace_id)))
+      : candidates;
+    const hiddenOtherCount = candidates.length - shownCandidates.length;
     if (list.length < 2) {
       return h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'wti-panel' },
         h('div', { className: 'as-muted' }, t.saIntegrateNeedTwo ?? 'Connect at least 2 workspaces (target + 1 derived worktree) to integrate patches.'));
@@ -214,7 +225,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
         !hasDerived ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': 'wti-no-derived-hint' },
           t.saIntegrateNoDerived ?? 'No derived worktrees yet. Spawn a worktree (🌿) or launch Quick Orchestrate (🚀) first, or manually check another workspace below.') : null,
         h('div', { className: 'as-chips' },
-          ...candidates.map(w => {
+          ...shownCandidates.map(w => {
             const checked = sourceIds.includes(w.workspace_id);
             const prefix = w.branch ? '🌿 ' : (w.kind === 'sandbox' ? '🔒 ' : '📁 ');
             return h('label', {
@@ -223,7 +234,11 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
             },
               h('input', { type: 'checkbox', checked, onChange: () => toggleSource(w.workspace_id) }),
               `${prefix}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`);
-          }))),
+          }),
+          hasDerived && otherCandidates.length > 0 ? h(Button, {
+            label: showOtherWs ? (t.saIntegrateHideOtherWsBtn ?? 'Hide other workspaces') : (t.saIntegrateOtherWsBtn ? t.saIntegrateOtherWsBtn(hiddenOtherCount) : `Other workspaces (+${hiddenOtherCount})`),
+            small: true, variant: 'ghost', onClick: () => setShowOtherWs(v => !v), testId: 'wti-toggle-other-ws',
+          }) : null)),
       h('div', { className: 'as-actions' },
         h(Button, {
           label: busy === 'preflight' ? '…' : `🔍 ${t.saIntegratePreflight ?? 'Preflight check'}`,
@@ -272,7 +287,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
                     h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', flexWrap: 'wrap' } },
                       h('strong', { className: 'as-mono' }, w.name),
                       w.branch ? h('span', { className: 'as-chip as-mono' }, `⎇ ${w.branch}`) : null,
-                      h('span', { className: 'as-muted as-mono' }, `${w.files?.length ?? 0}f ${w.check_ok ? '✓' : '✗'}`),
+                      h('span', { className: 'as-muted as-mono' }, `${t.cpFilesCount ? t.cpFilesCount(w.files?.length ?? 0) : `${w.files?.length ?? 0}f`} ${w.check_ok ? '✓' : '✗'}`),
                       w.check_error ? h('span', { style: { color: 'var(--as-danger, #e5484d)' } }, w.check_error) : null),
                     diffs.length === 0
                       ? h('div', { className: 'as-muted', style: { fontSize: '11px', marginTop: '2px' } }, t.saIntegrateNoChanges ?? 'No pending changes')
@@ -293,10 +308,13 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
                                 }),
                                 h('span', { className: 'as-mono as-name', title: fd.path }, fd.path),
                                 fd.status === 'untracked' ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { flex: 'none' } }, t.saIntegrateNewTag ?? 'new') : null,
-                                resSpec ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { flex: 'none' }, 'data-testid': `wti-resolved-${w.workspace_id}` },
+                                resSpec ? h('span', {
+                                  className: 'as-chip', 'data-tone': (resSpec.action === 'keep_target' || resSpec.workspace_id === w.workspace_id) ? 'ok' : undefined,
+                                  style: { flex: 'none' }, 'data-testid': `wti-resolved-${w.workspace_id}`,
+                                },
                                   resSpec.action === 'keep_target'
                                     ? `✓ ${t.saIntegrateResolvedTarget ?? 'Keeping target'}`
-                                    : (resSpec.workspace_id === w.workspace_id ? `✓ ${t.saIntegrateResolvedSource ?? 'Using source'}` : `· ${t.saIntegrateResolvedSource ?? 'Resolved'}`)) : null,
+                                    : (resSpec.workspace_id === w.workspace_id ? `✓ ${t.saIntegrateResolvedSource ?? 'Using source'}` : `· ${t.saIntegrateSkippedOther ?? 'Skipped (other source)'}`)) : null,
                                 !resSpec && ov ? h('span', {
                                   className: 'as-chip', 'data-tone': ov.auto_mergeable ? 'ok' : 'bad', style: { flex: 'none' },
                                 }, ov.auto_mergeable ? (t.saIntegrateAuto3WayTag ?? 'auto-3way') : (t.saIntegrateOverlapTag ?? 'overlap')) : null,
@@ -337,7 +355,15 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
             small: true, variant: 'ghost', disabled: Boolean(busy),
             onClick: cleanupMerged, testId: 'wti-cleanup-merged-btn',
           }) : null),
-        cleanupNote ? h('div', { className: 'as-muted', style: { fontSize: '11.5px', marginTop: '3px' }, 'data-testid': 'wti-cleanup-done' }, cleanupNote) : null) : null);
+        cleanupNote ? h('div', { className: 'as-row', style: { fontSize: '11.5px', marginTop: '4px', gap: '6px', flexWrap: 'wrap' }, 'data-testid': 'wti-cleanup-done' },
+          h('span', { className: 'as-muted as-grow' }, cleanupNote),
+          skippedCleanupIds.length > 0 && !confirmForceCleanup ? h(Button, {
+            label: t.saIntegrateForceCleanupBtn ? t.saIntegrateForceCleanupBtn(skippedCleanupIds.length) : `Force discard ${skippedCleanupIds.length} merged`,
+            small: true, danger: true, disabled: Boolean(busy), onClick: () => setConfirmForceCleanup(true), testId: 'wti-cleanup-force-btn',
+          }) : null,
+          skippedCleanupIds.length > 0 && confirmForceCleanup ? h(React.Fragment, null,
+            h(Button, { label: t.saIntegrateForceCleanupConfirm ? t.saIntegrateForceCleanupConfirm(skippedCleanupIds.length) : `Confirm (${skippedCleanupIds.length})?`, small: true, danger: true, disabled: Boolean(busy), onClick: forceCleanupSkipped, testId: 'wti-cleanup-force-confirm' }),
+            h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmForceCleanup(false) })) : null) : null) : null);
   };
 }
 
@@ -425,10 +451,10 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
             small: true, variant: 'ghost', disabled: markingRead,
             onClick: markAllUnread, testId: 'sa-mark-read-btn',
           }) : null) : null),
-      Array.isArray(resume?.missions) && resume.missions.length > 0
-        ? h(MissionBoardCard, { t, missions: resume.missions, onRefresh }) : null,
       activeTool === 'launcher' ? h(SuperAgentLauncherPanel, { t, workspaces: wsList, onSendPrompt, onClose: () => setActiveTool(null) }) : null,
       activeTool === 'integrate' ? h(WorktreeIntegratePanel, { t, workspaces: wsList, onSendPrompt, onDone: onRefresh, onClose: () => setActiveTool(null) }) : null,
-      activeTool === 'autocheck' ? h(AutoCheckConfigPanel, { t, workspaces: wsList, onClose: () => setActiveTool(null) }) : null);
+      activeTool === 'autocheck' ? h(AutoCheckConfigPanel, { t, workspaces: wsList, onClose: () => setActiveTool(null) }) : null,
+      Array.isArray(resume?.missions) && resume.missions.length > 0
+        ? h(MissionBoardCard, { t, missions: resume.missions, onRefresh }) : null);
   };
 }
