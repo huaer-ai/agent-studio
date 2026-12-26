@@ -80,25 +80,33 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitQueueDrawer({ t, sessionId, onSendPrompt }) {
+  return function CockpitQueueDrawer({ t, sessionId, eventTick = 0, onCountChange, onSendPrompt }) {
     const [items, setItems] = useState([]);
     const [autoDrain, setAutoDrain] = useState(() => cquGetAutoDrain(sessionId));
     const [loading, setLoading] = useState(true);
     const [draft, setDraft] = useState('');
     const [editingId, setEditingId] = useState(null);
     const [editText, setEditText] = useState('');
+    const [confirmClear, setConfirmClear] = useState(false);
     const [busy, setBusy] = useState(null);
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
 
+    const applyItems = next => {
+      const list = Array.isArray(next) ? next : [];
+      setItems(list);
+      onCountChange?.(list.length);
+      if (list.length <= 1) setConfirmClear(false);
+    };
+
     const loadQueue = async () => {
-      if (!sessionId) { setItems([]); setLoading(false); return; }
+      if (!sessionId) { applyItems([]); setLoading(false); return; }
       setLoading(true);
       setError(null);
       try {
         const res = await call('queue.list', { session_id: sessionId });
-        if (aliveRef.current) setItems(Array.isArray(res?.items) ? res.items : []);
+        if (aliveRef.current) applyItems(res?.items);
       } catch (err) {
         if (aliveRef.current) setError(err);
       } finally {
@@ -109,12 +117,13 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       aliveRef.current = true;
       setEditingId(null);
+      setConfirmClear(false);
       setFeedback(null);
       setAutoDrain(cquGetAutoDrain(sessionId));
       void loadQueue();
       const onChanged = ev => {
         if (!aliveRef.current || ev?.detail?.sessionId !== sessionId) return;
-        if (Array.isArray(ev.detail.items)) setItems(ev.detail.items);
+        if (Array.isArray(ev.detail.items)) applyItems(ev.detail.items);
       };
       globalThis.addEventListener?.(CQU_QUEUE_EVENT, onChanged);
       return () => {
@@ -122,6 +131,7 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
         globalThis.removeEventListener?.(CQU_QUEUE_EVENT, onChanged);
       };
     }, [sessionId]);
+    useEffect(() => { if (eventTick) void loadQueue(); }, [eventTick]);
 
     const mutate = async (key, payload) => {
       if (busy || !sessionId) return null;
@@ -131,7 +141,7 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
       try {
         const res = await call('queue.mutate', { session_id: sessionId, ...payload });
         if (!aliveRef.current) return null;
-        if (Array.isArray(res?.items)) setItems(res.items);
+        if (Array.isArray(res?.items)) applyItems(res.items);
         return res;
       } catch (err) {
         if (aliveRef.current) setError(err);
@@ -165,7 +175,7 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
         const out = await cdrDeliverPrompt(deliver, item.text, t);
         if (!aliveRef.current) return;
         const next = await call('queue.mutate', { session_id: sessionId, action: 'remove', item_id: item.id });
-        if (aliveRef.current && Array.isArray(next?.items)) setItems(next.items);
+        if (aliveRef.current && Array.isArray(next?.items)) applyItems(next.items);
         setFeedback(mode === 'steer'
           ? (t.queueSteeredDone ?? 'Promoted to live steer immediately.')
           : (out?.message ?? t.queueSentDone ?? 'Queued prompt delivered to session.'));
@@ -200,10 +210,17 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
           label: `+ ${t.queueAddBtn ?? 'Queue'}`, small: true, variant: 'primary', submit: true,
           disabled: Boolean(busy) || !draft.trim() || !sessionId, testId: 'queue-add-btn',
         }),
-        items.length > 1 ? h(Button, {
-          label: t.diffReviewClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: Boolean(busy),
-          onClick: () => void mutate('clear', { action: 'clear' }), testId: 'queue-clear-btn',
-        }) : null),
+        items.length > 1 ? (confirmClear
+          ? h(React.Fragment, null,
+              h(Button, {
+                label: t.queueClearConfirm ?? 'Clear all?', small: true, danger: true, disabled: Boolean(busy),
+                onClick: () => { setConfirmClear(false); void mutate('clear', { action: 'clear' }); }, testId: 'queue-clear-confirm',
+              }),
+              h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmClear(false), testId: 'queue-clear-cancel' }))
+          : h(Button, {
+              label: t.diffReviewClearBtn ?? 'Clear', small: true, variant: 'ghost', danger: true, disabled: Boolean(busy),
+              onClick: () => setConfirmClear(true), testId: 'queue-clear-btn',
+            })) : null),
 
       loading && items.length === 0
         ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
@@ -217,7 +234,12 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
                     ? h('form', { style: { display: 'flex', flexDirection: 'column', gap: '5px' }, onSubmit: submitEdit },
                         h('textarea', {
                           className: 'as-input', rows: 2, style: { padding: '4px 8px', fontSize: '12px' },
-                          value: editText, onChange: e => setEditText(e.target.value), 'data-testid': `queue-edit-input-${item.id}`,
+                          value: editText, onChange: e => setEditText(e.target.value),
+                          onKeyDown: e => {
+                            if (e.key === 'Escape') { e.preventDefault(); setEditingId(null); }
+                            else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void submitEdit(); }
+                          },
+                          'data-testid': `queue-edit-input-${item.id}`,
                         }),
                         h('div', { className: 'as-actions' },
                           h(Button, { label: t.save ?? 'Save', small: true, variant: 'primary', submit: true, disabled: !editText.trim() || Boolean(busy), testId: `queue-edit-save-${item.id}` }),
@@ -241,16 +263,19 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
                           }),
                           idx > 0 ? h(Button, {
                             label: '↑', small: true, variant: 'ghost', disabled: Boolean(busy),
+                            title: t.queueMoveUp ?? 'Move up', ariaLabel: t.queueMoveUp ?? 'Move up',
                             onClick: () => void mutate(`up:${item.id}`, { action: 'move', item_id: item.id, direction: 'up' }),
                             testId: `queue-up-${item.id}`,
                           }) : null,
                           idx < items.length - 1 ? h(Button, {
                             label: '↓', small: true, variant: 'ghost', disabled: Boolean(busy),
+                            title: t.queueMoveDown ?? 'Move down', ariaLabel: t.queueMoveDown ?? 'Move down',
                             onClick: () => void mutate(`dn:${item.id}`, { action: 'move', item_id: item.id, direction: 'down' }),
                             testId: `queue-down-${item.id}`,
                           }) : null,
                           h(Button, {
                             label: '×', small: true, variant: 'ghost', danger: true, disabled: Boolean(busy),
+                            title: t.queueRemove ?? 'Remove', ariaLabel: t.queueRemove ?? 'Remove',
                             onClick: () => void mutate(`rm:${item.id}`, { action: 'remove', item_id: item.id }),
                             testId: `queue-rm-${item.id}`,
                           }))));

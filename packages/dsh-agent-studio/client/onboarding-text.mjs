@@ -199,6 +199,11 @@ export const ONBOARDING = {
     runHistoryFilterPh: 'Filter history by run, label, or backend…',
     runHistoryFilterAll: 'All', runHistoryFilterFailed: 'Failed', runHistoryFilterUnread: 'Unread',
     analyticsUnpricedLegend: '— indicates provider or subscription did not report USD billing.',
+    verifierRunningHint: 'Running isolated --network none :ro verifier container…',
+    verifierCommandsRun: 'Commands run', verifierApprovalTimedOut: 'Approval timed out',
+    raceCleanupConfirm: 'Confirm cleanup?', raceNeedPromptHint: 'Enter a task prompt to launch',
+    raceNeedCandidatesHint: 'Select at least 2 candidates',
+    queueClearConfirm: 'Clear all?', queueMoveUp: 'Move up', queueMoveDown: 'Move down', queueRemove: 'Remove',
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -399,5 +404,10 @@ export const ONBOARDING = {
     runHistoryFilterPh: '按运行 ID、标签或后端筛选历史…',
     runHistoryFilterAll: '全部', runHistoryFilterFailed: '仅失败', runHistoryFilterUnread: '仅未阅',
     analyticsUnpricedLegend: '— 表示该提供商或订阅未上报美元计费明细。',
+    verifierRunningHint: '正在独立的 --network none :ro 只读容器中执行验证…',
+    verifierCommandsRun: '已执行命令', verifierApprovalTimedOut: '审批超时',
+    raceCleanupConfirm: '确认清理？', raceNeedPromptHint: '请先输入任务目标',
+    raceNeedCandidatesHint: '请至少选择 2 个参赛候选',
+    queueClearConfirm: '确认清空？', queueMoveUp: '上移', queueMoveDown: '下移', queueRemove: '移除',
   },
 };

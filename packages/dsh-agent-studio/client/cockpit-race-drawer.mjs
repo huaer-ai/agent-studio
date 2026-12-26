@@ -13,8 +13,8 @@ const PRACE_FALLBACK_BACKENDS = Object.freeze([
   { id: 'agy', name: 'Antigravity', icon: '▲' },
 ]);
 
-function praceBuildCandidatePool(rich) {
-  const isSandbox = rich?.kind === 'sandbox';
+function praceBuildCandidatePool(rich, workspace = null) {
+  const isSandbox = (rich?.kind ?? workspace?.kind) === 'sandbox';
   const agents = Array.isArray(rich?.code_agents) ? rich.code_agents.filter(a => a && a.id && a.id !== 'dsh') : [];
   const pool = [];
   const seen = new Set();
@@ -62,13 +62,17 @@ function praceBuildCandidatePool(rich) {
   return pool;
 }
 
-function praceFormatDuration(startedAt, finishedAt) {
+function praceFormatDuration(startedAt, finishedAt, state, isZh = false) {
   if (!startedAt) return '';
   const start = Date.parse(startedAt);
   if (!Number.isFinite(start)) return '';
+  const active = !state || state === 'running' || state === 'queued';
+  if (!finishedAt && !active) return '';
   const end = finishedAt ? Date.parse(finishedAt) : Date.now();
   const sec = Math.max(0, Math.round(((Number.isFinite(end) ? end : Date.now()) - start) / 1000));
-  return sec >= 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec}s`;
+  const m = Math.floor(sec / 60), s = sec % 60;
+  if (isZh) return m > 0 ? `${m}分${s}秒` : `${sec}秒`;
+  return m > 0 ? `${m}m ${s}s` : `${sec}s`;
 }
 
 function praceFormatUsage(u) {
@@ -103,7 +107,8 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
   const { useState, useEffect, useRef } = React;
 
   return function CockpitRaceDrawer({ t, workspace, sessionId, rich, refreshTick = 0, onChanged, onOpenRuns, onInspectRun, onOpenWorktree, onClose }) {
-    const pool = praceBuildCandidatePool(rich);
+    const isZhUi = /[\u4e00-\u9fff]/.test(String(t?.raceTitle ?? ''));
+    const pool = praceBuildCandidatePool(rich, workspace);
     const poolSig = pool.map(c => `${c.key}:${c.disabledReason}`).join('|');
     const defaultKeys = () => {
       const ready = pool.filter(c => c.ready && !c.disabledReason);
@@ -132,6 +137,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
     const [notice, setNotice] = useState(null);
     const [cleanupLosers, setCleanupLosers] = useState(true);
     const [confirmAdoptKey, setConfirmAdoptKey] = useState('');
+    const [confirmCleanupId, setConfirmCleanupId] = useState('');
     const [diffByKey, setDiffByKey] = useState({});
     const [openDiffKey, setOpenDiffKey] = useState('');
     const [compareRaceId, setCompareRaceId] = useState('');
@@ -156,7 +162,11 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       alive.current = true;
       setConfirmAdoptKey('');
+      setConfirmCleanupId('');
       setOpenDiffKey('');
+      setCompareRaceId('');
+      setNotice(null);
+      setError(null);
       void loadRaces(false);
       return () => { alive.current = false; };
     }, [workspace?.workspace_id]);
@@ -267,6 +277,8 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
 
     const cleanupRace = async raceId => {
       if (busy) return;
+      if (confirmCleanupId !== raceId) { setConfirmCleanupId(raceId); return; }
+      setConfirmCleanupId('');
       setBusy(true); setError(null);
       try {
         await call('race.cleanup', { workspace_id: workspace.workspace_id, race_id: raceId });
@@ -290,7 +302,9 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
         h('textarea', {
           className: 'as-input', rows: 2, value: prompt,
           placeholder: t.racePromptPlaceholder ?? 'Describe a task to run simultaneously across 2–4 isolated agent worktrees…',
-          onChange: e => setPrompt(e.target.value), 'data-testid': 'race-prompt',
+          onChange: e => setPrompt(e.target.value),
+          onKeyDown: e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void launchRace(); } },
+          'data-testid': 'race-prompt',
         }),
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
           h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${t.raceCandidatesLabel ?? 'Candidates (pick 2–4)'} · ${validSelectedCount}/${PRACE_MAX_CANDS}`),
@@ -326,6 +340,8 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
           h(Button, {
             label: busy ? (t.loading ?? 'Launching…') : `🏁 ${t.raceLaunchBtn ?? 'Launch Race'}`,
             small: true, variant: 'primary', submit: true,
+            title: !prompt.trim() ? (t.raceNeedPromptHint ?? 'Enter a task prompt to launch')
+              : validSelectedCount < 2 ? (t.raceNeedCandidatesHint ?? 'Select at least 2 candidates') : undefined,
             disabled: busy || !prompt.trim() || validSelectedCount < 2,
             testId: 'race-launch-submit',
           }))),
@@ -346,10 +362,17 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                     small: true, variant: compareRaceId === race.race_id ? 'primary' : 'ghost',
                     onClick: () => void toggleCompare(race), testId: `race-compare-${race.race_id}`,
                   }) : null,
-                  race.candidates?.some(c => c.workspace_id && !c.removed) ? h(Button, {
-                    label: t.raceCleanupBtn ?? 'Cleanup', small: true, variant: 'ghost', disabled: busy,
-                    onClick: () => void cleanupRace(race.race_id), testId: `race-cleanup-${race.race_id}`,
-                  }) : null),
+                  race.candidates?.some(c => c.workspace_id && !c.removed) ? (confirmCleanupId === race.race_id
+                    ? h(React.Fragment, null,
+                        h(Button, {
+                          label: t.raceCleanupConfirm ?? 'Confirm cleanup?', small: true, danger: true, disabled: busy,
+                          onClick: () => void cleanupRace(race.race_id), testId: `race-cleanup-confirm-${race.race_id}`,
+                        }),
+                        h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmCleanupId(''), testId: `race-cleanup-cancel-${race.race_id}` }))
+                    : h(Button, {
+                        label: t.raceCleanupBtn ?? 'Cleanup', small: true, variant: 'ghost', danger: true, disabled: busy,
+                        onClick: () => void cleanupRace(race.race_id), testId: `race-cleanup-${race.race_id}`,
+                      })) : null),
                 compareRaceId === race.race_id ? h('div', {
                   style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' },
                   'data-testid': `race-compare-grid-${race.race_id}`,
@@ -372,7 +395,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                     const dels = ds ? (ds.deletions ?? 0) : 0;
                     const files = ds ? (ds.total_files ?? ds.changed_files ?? ds.files?.length ?? 0) : 0;
                     const usage = praceFormatUsage(c.usage_summary);
-                    const dur = praceFormatDuration(c.started_at, c.finished_at);
+                    const dur = praceFormatDuration(c.started_at, c.finished_at, c.state, isZhUi);
                     return h('div', { key: c.id, className: 'as-race-card', 'data-winner': isWinner ? 'true' : undefined, 'data-testid': `race-cand-${c.id}` },
                       h('div', { className: 'as-head' },
                         h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: c.label }, `${isWinner ? '🏆 ' : ''}${c.label}`),
@@ -399,11 +422,13 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                           label: t.raceOpenWorktree ?? 'Open', small: true, variant: 'ghost',
                           onClick: () => onOpenWorktree({ dsh_workspace_id: c.dsh_workspace_id }), testId: `race-open-${c.id}`,
                         }) : null,
-                        c.workspace_id && !c.removed && !isWinner ? h(Button, {
-                          label: confirmAdoptKey === key ? (t.raceAdoptConfirm ?? 'Confirm Adopt?') : `🏆 ${t.raceAdoptBtn ?? 'Adopt'}`,
-                          small: true, variant: confirmAdoptKey === key ? 'primary' : undefined, disabled: busy,
-                          onClick: () => void adoptWinner(race.race_id, c), testId: `race-adopt-${c.id}`,
-                        }) : null),
+                        c.workspace_id && !c.removed && !isWinner ? h(React.Fragment, null,
+                          h(Button, {
+                            label: confirmAdoptKey === key ? (t.raceAdoptConfirm ?? 'Confirm Adopt?') : `🏆 ${t.raceAdoptBtn ?? 'Adopt'}`,
+                            small: true, variant: confirmAdoptKey === key ? 'primary' : undefined, disabled: busy,
+                            onClick: () => void adoptWinner(race.race_id, c), testId: `race-adopt-${c.id}`,
+                          }),
+                          confirmAdoptKey === key ? h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmAdoptKey(''), testId: `race-adopt-cancel-${c.id}` }) : null) : null),
                       openDiffKey === key ? h('div', { className: 'as-race-diff as-mono', 'data-testid': `race-diff-body-${c.id}` },
                         diffState?.loading ? (t.loading ?? 'Loading…')
                           : diffState?.error ? diffState.error
