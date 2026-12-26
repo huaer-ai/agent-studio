@@ -264,17 +264,19 @@ export function scheduleReconnect({
   workspace_id, isDisposed, removingIds, state, attempts, retry, timers, pending, connectFn,
 }) {
   if (isDisposed() || removingIds.has(workspace_id) || PERMANENT_RETRY_STOP.has(state.get(workspace_id)?.code)) return;
+  const prevTimer = pending.get(workspace_id);
+  if (prevTimer !== undefined) { timers.clear(prevTimer); pending.delete(workspace_id); }
   const attempt = (attempts.get(workspace_id) ?? 0) + 1;
   attempts.set(workspace_id, attempt);
   const delay = Math.min(retry.maxMs, retry.minMs * 2 ** (attempt - 1));
   const timer = timers.set(() => {
-    pending.delete(timer);
+    if (pending.get(workspace_id) === timer) pending.delete(workspace_id);
     const cur = state.get(workspace_id);
     if (isDisposed() || removingIds.has(workspace_id) || cur?.state !== ChannelState.suspended || PERMANENT_RETRY_STOP.has(cur.code)) return;
     connectFn(workspace_id).catch(() => scheduleReconnect({ workspace_id, isDisposed, removingIds, state, attempts, retry, timers, pending, connectFn }));
   }, delay);
   timer.unref?.();
-  pending.add(timer);
+  pending.set(workspace_id, timer);
 }
 
 /** Propagate a host identity generation bump to all non-removed workspaces on that host. */
@@ -289,7 +291,7 @@ export function propagateHostGeneration({ db, host_id, generation, nowFn, suspen
 /** Drain pending timers, reconcile tasks, and in-flight connects during provider shutdown. */
 export async function disposeProviderWork({ unsubscribe, pending, timers, reconcileChain, reconcilePending, connecting }) {
   unsubscribe();
-  for (const timer of pending) timers.clear(timer);
+  for (const timer of pending.values()) timers.clear(timer);
   pending.clear();
   await Promise.allSettled([reconcileChain, ...reconcilePending, ...[...connecting.values()].map(e => e?.promise ?? e)]);
   if (connecting.size > 0 || reconcilePending.size > 0) {

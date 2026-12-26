@@ -290,7 +290,7 @@ export class PreviewService {
   }
 
   /** Immediately revoke every preview for an environment on suspend or remove (I3, I4, I14 Fail-Closed). */
-  revokeEnvironment(envId, reason = 'environment-suspended') {
+  revokeEnvironment(envId, reason = 'environment-suspended', { closeBridge = true } = {}) {
     let closed = 0;
     let hostId = null;
     for (const s of [...this.sessions.values()]) {
@@ -300,10 +300,10 @@ export class PreviewService {
         closed += 1;
       }
     }
-    if (closed > 0 && hostId) {
+    if (closeBridge && closed > 0 && hostId) {
       const client = this.daemons?.getClient?.(hostId);
       if (client && typeof client.previewCloseEnv === 'function') {
-        void client.previewCloseEnv(envId).catch(err => { void err; });
+        void client.previewCloseEnv(envId).catch(err => console.warn('previewCloseEnv skipped:', err?.message ?? err));
       }
     }
     return closed;

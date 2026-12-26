@@ -28,7 +28,7 @@ export { WORKSPACE_NAME, folderName };
 export class WorkspaceProvider {
   constructor({ store, hosts, router, registry, anchorsRoot, dshHome = process.env.DSH_HOME, privateRoots = [], retry = { minMs: 1000, maxMs: 30000 }, watch, profiles, daemons, inUse, getCoordinator, onSuspend = () => {}, timers = { set: setTimeout, clear: clearTimeout } }) {
     Object.assign(this, { store, hosts, router, registry, anchorsRoot, dshHome, privateRoots, retry, watch, profiles, daemons, inUse, getCoordinator, onSuspend, timers });
-    this.state = new Map(); this.connecting = new Map(); this.attempts = new Map(); this.pending = new Set();
+    this.state = new Map(); this.connecting = new Map(); this.attempts = new Map(); this.pending = new Map();
     this.creatingIds = new Set(); this.reconcilingIds = new Set(); this.removingIds = new Set();
     this.reconcileChain = Promise.resolve(); this.reconcilePending = new Set(); this.disposed = false;
     this.listeners = new Set(); this.unsubscribe = hosts.onEvent(event => this.onHostEvent(event));
@@ -37,6 +37,10 @@ export class WorkspaceProvider {
   onEvent(listener) { if (typeof listener !== 'function') return () => {}; this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   #emit(event) { notifyListeners(this.listeners, event); }
 
+  #clearPending(workspace_id) {
+    const timer = this.pending.get(workspace_id);
+    if (timer !== undefined) { this.timers.clear(timer); this.pending.delete(workspace_id); }
+  }
   #notifySuspend(anchor, code) { try { this.onSuspend?.(anchor, code); } catch (err) { console.warn('onSuspend error:', err?.message ?? err); } }
   #suspend(workspace_id, anchor, code) { this.router.suspendWorkspace(anchor, code); this.#notifySuspend(anchor, code); this.setConnection(workspace_id, ChannelState.suspended, code); }
 
@@ -185,6 +189,7 @@ export class WorkspaceProvider {
     requireThat(!this.removingIds.has(workspace_id), 'workspace-removing', 'workspace removal is in progress');
     const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(workspace_id);
     requireThat(row && row.state !== EnvironmentState.removed && row.error_code !== REMOVE_PENDING_CODE, 'workspace-not-found');
+    this.#clearPending(workspace_id);
     this.setConnection(workspace_id, ChannelState.connecting);
     this.router.suspendWorkspace(row.anchor_path, 'environment-connecting');
     let environment;
@@ -215,6 +220,7 @@ export class WorkspaceProvider {
         if (hostNow && latestHost && latestHost.identity !== hostNow.identity) throw new StudioError(HOST_IDENTITY_CHANGED, 'host identity changed while connecting');
         clearPendingIdentityWorkspace(this.store.db, row.host_id, workspace_id, latestHost?.identity);
       }
+      this.#clearPending(workspace_id);
       this.setConnection(workspace_id, ChannelState.connected);
       this.attempts.delete(workspace_id);
       environment.lost.then(error => this.onLost(workspace_id, environment, error)).catch(err => { void err; });
@@ -226,7 +232,8 @@ export class WorkspaceProvider {
       const cur = this.store.db.prepare('SELECT state,error_code FROM workspaces WHERE workspace_id=?').get(workspace_id);
       if (!replaced) {
         if (!cur || cur.state === EnvironmentState.removed) {
-          this.router.suspendWorkspace(row.anchor_path, 'workspace-removed'); this.#notifySuspend(row.anchor_path, 'workspace-removed'); this.state.delete(workspace_id);
+          this.#clearPending(row.workspace_id);
+    this.router.suspendWorkspace(row.anchor_path, 'workspace-removed'); this.#notifySuspend(row.anchor_path, 'workspace-removed'); this.state.delete(workspace_id);
         } else {
           this.#suspend(workspace_id, row.anchor_path, cur.error_code === REMOVE_PENDING_CODE ? REMOVE_PENDING_CODE : (error.code ?? 'environment-unavailable'));
         }
@@ -243,7 +250,8 @@ export class WorkspaceProvider {
     if (current !== undefined && current !== environment) return;
     const code = error.code ?? 'channel-disconnected';
     this.router.suspendWorkspace(row.anchor_path, code); this.#notifySuspend(row.anchor_path, code); this.setConnection(workspace_id, ChannelState.suspended, code);
-    if (!PERMANENT_RETRY_STOP.has(code)) this.schedule(workspace_id);
+    if (PERMANENT_RETRY_STOP.has(code)) this.#clearPending(workspace_id);
+    else this.schedule(workspace_id);
   }
 
   schedule(workspace_id) { scheduleReconnect({ workspace_id, isDisposed: () => this.disposed, removingIds: this.removingIds, state: this.state, attempts: this.attempts, retry: this.retry, timers: this.timers, pending: this.pending, connectFn: id => this.connect(id) }); }
@@ -294,6 +302,15 @@ export class WorkspaceProvider {
       if (this.disposed) return { workspaces: 0, tombstones: 0, reconciled: 0, settled: Promise.resolve([]) };
       const { tombstones, stuckHosts, removePending, pendingSandboxes } = selectReconcileWork(this.store.db, { filterHostId, creatingIds: this.creatingIds, removingIds: this.removingIds });
       for (const dead of tombstones) { this.router.suspendWorkspace(dead.anchor_path, 'workspace-removed'); this.#notifySuspend(dead.anchor_path, 'workspace-removed'); }
+      // Fail-closed (C-P1-5): synchronously suspend every unconnected non-removed workspace BEFORE any async daemon/registry IO.
+      const preRows = this.store.db.prepare('SELECT workspace_id,host_id,anchor_path,state,error_code FROM workspaces WHERE tombstone=0 AND state!=?').all(EnvironmentState.removed);
+      for (const item of preRows) {
+        if (filterHostId && item.host_id !== filterHostId) continue;
+        if (this.creatingIds.has(item.workspace_id) || this.removingIds.has(item.workspace_id)) continue;
+        if (this.state.get(item.workspace_id)?.state === ChannelState.connected) continue;
+        const code = item.state === EnvironmentState.ready ? (item.error_code === 'container-destroyed-externally' ? 'container-destroyed-externally' : 'environment-connecting') : (item.error_code || 'workspace-unavailable');
+        this.router.suspendWorkspace(item.anchor_path, code); this.#notifySuspend(item.anchor_path, code);
+      }
       let reconciled = 0;
       for (const row of stuckHosts) {
         if (this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=? AND state=? AND tombstone=0').run(EnvironmentState.failed, 'host-create-interrupted', now(), row.workspace_id, EnvironmentState.creating).changes === 1) {
@@ -387,6 +404,7 @@ export class WorkspaceProvider {
     this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,error_code=NULL,updated_at=? WHERE workspace_id=?').run(EnvironmentState.removed, at, row.workspace_id);
     try { this.store.db.prepare('UPDATE pr_bindings SET state=?,error_code=?,active_run_id=NULL,updated_at=? WHERE environment_id=? AND state!=?').run(PrBindingState.closed, 'workspace-removed', at, row.workspace_id, PrBindingState.closed); } catch (err) { console.warn('pr_bindings cascade close skipped:', err?.message ?? err); }
     clearPendingIdentityWorkspace(this.store.db, row.host_id, row.workspace_id);
+    this.#clearPending(row.workspace_id);
     this.router.suspendWorkspace(row.anchor_path, 'workspace-removed'); this.#notifySuspend(row.anchor_path, 'workspace-removed');
     await this.close(row.workspace_id);
     this.state.delete(row.workspace_id); this.attempts.delete(row.workspace_id);

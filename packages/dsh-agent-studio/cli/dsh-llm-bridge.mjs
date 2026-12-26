@@ -455,7 +455,7 @@ export class DshLlmBridgeAdapter {
           await new Promise(resolve => { wake = resolve; });
         }
       } finally {
-        clearGapTimer();
+        finished = true; clearGapTimer();
         unsub();
         options.signal?.removeEventListener('abort', onAbort);
       }

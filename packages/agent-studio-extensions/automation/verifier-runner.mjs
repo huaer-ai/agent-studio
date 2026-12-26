@@ -172,8 +172,9 @@ export async function runReadOnlyVerifier({
   sourceEnvId, hostId, workspaceRoot, image, backend = 'codex', model,
   prompt, timeoutMs = 10 * 60_000, approvalTimeoutSec = AUTOPILOT_LIMITS.defaultApprovalTimeoutSec,
   approvalOnTimeout = ApprovalOnTimeout.deny, retainOnFail = false,
-  apRunId = id('vrun'), onEvent,
+  apRunId = id('vrun'), signal, onEvent,
 }) {
+  if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
   const approvalPolicy = normalizeApprovalPolicy({ timeoutSec: approvalTimeoutSec, onTimeout: approvalOnTimeout });
   requireThat(backend !== 'dsh', 'invalid-backend', 'backend "dsh" cannot run inside a :ro verifier container; use "codex", "claude-code", "opencode", or "agy"');
 
@@ -257,9 +258,11 @@ export async function runReadOnlyVerifier({
   });
 
   let retained = false;
+  let hardTimer = null;
+  let unsubClose = null;
+  let onAbort = null;
   try {
     let resolveDone;
-    let hardTimer = null;
     const seenSeqs = new Set();
     let done = false;
     const handleEvent = ev => {
@@ -283,7 +286,7 @@ export async function runReadOnlyVerifier({
         if (chunk) chunks.push(chunk);
       } else if (ev.kind === 'exited') {
         done = true;
-        if (hardTimer) clearTimeout(hardTimer);
+        if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
         exitCode = ev.data?.exit_code ?? ev.exit_code ?? 0;
         resolveDone?.();
       }
@@ -292,12 +295,32 @@ export async function runReadOnlyVerifier({
     const donePromise = new Promise((resolve, reject) => {
       resolveDone = resolve;
       hardTimer = setTimeout(() => {
+        done = true;
         void daemon.cancelAgent(runId, true).catch(err => console.warn('verifier cancel failed:', err?.message ?? err));
         reject(new StudioError('verifier-timeout', `verifier run ${runId} exceeded ${timeoutMs}ms`));
       }, timeoutMs);
       hardTimer.unref?.();
       unsub = daemon.onEvent?.(handleEvent);
+      unsubClose = daemon.onClose?.(reason => {
+        if (done) return;
+        done = true;
+        if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+        reject(new StudioError('daemon-disconnected', `host daemon disconnected during verifier run (${reason ?? 'closed'})`));
+      });
+      if (signal) {
+        onAbort = () => {
+          if (done) return;
+          done = true;
+          if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+          void daemon.cancelAgent(runId, true).catch(err => console.warn('verifier abort cancel failed:', err?.message ?? err));
+          reject(new StudioError('cancelled', 'verifier run cancelled'));
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
+    // Prevent unhandledRejection if startAgent or attachAndReplay throws while donePromise rejects concurrently (P0-9).
+    donePromise.catch(err => { if (!done) console.warn('verifier donePromise early reject:', err?.message ?? err); });
 
     const verifierEnv = backend === 'opencode'
       ? { OPENCODE_PERMISSION: JSON.stringify({ external_directory: 'allow', bash: 'allow', read: 'allow', edit: 'deny' }) }
@@ -320,10 +343,10 @@ export async function runReadOnlyVerifier({
       prompt: buildVerifierPrompt({ userPrompt: prompt, sourceLabel }),
     });
     if (typeof daemon.attachAndReplay === 'function') {
-      const att = await daemon.attachAndReplay(runId, 0);
+      const att = await daemon.attachAndReplay(runId, 0, signal ? { signal } : undefined);
       for (const ev of att?.events ?? []) handleEvent(ev);
     } else if (typeof daemon.attachAgent === 'function') {
-      const att = await daemon.attachAgent(runId, 0);
+      const att = await daemon.attachAgent(runId, 0, signal ? { signal } : undefined);
       for (const ev of att?.events ?? []) handleEvent(ev);
     }
 
@@ -362,8 +385,11 @@ export async function runReadOnlyVerifier({
       ...verdict,
     };
   } finally {
+    if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     watchdog.dispose();
-    try { unsub?.(); } catch { /* ignore */ }
+    try { unsub?.(); } catch (err) { console.warn('verifier unsub failed:', err?.message ?? err); }
+    try { unsubClose?.(); } catch (err) { console.warn('verifier close unsub failed:', err?.message ?? err); }
     if (!retained && created?.container_id) {
       await daemon.removeSandbox(created.container_id, true).catch(err => console.warn('verifier sandbox cleanup failed:', err?.message ?? err));
     }

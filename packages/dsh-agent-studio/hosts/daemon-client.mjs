@@ -357,7 +357,16 @@ export class DaemonClient {
 
   #finishReattach(run_id, sub) {
     const committed = prepareReattachCommit(sub);
-    if (!committed) return;
+    if (!committed) {
+      if (!sub.initialized && sub.holdback.has(1)) {
+        const first = sub.holdback.get(1);
+        sub.holdback.delete(1);
+        sub.initialized = true;
+        this.#emitAgentEvent(first, sub);
+        this.#drainHoldback(sub);
+      }
+      return;
+    }
     if (sub.cursor > this.lastSeqOf(run_id)) this.lastSeqByRun.set(run_id, sub.cursor);
     for (const hook of committed.onAttachedHooks) hook(committed.ordered);
     for (const ev of committed.ordered) this.#emitAgentEvent(ev, sub);
