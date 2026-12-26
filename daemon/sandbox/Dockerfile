@@ -1,5 +1,6 @@
 # Multi-arch (linux/amd64 + linux/arm64) hardened sandbox base image for Agent Studio (Q11=B, N3, I10, #75).
 # Base images are pinned to official Docker Hub multi-arch OCI index digests; update via Dependabot.
+# Builder toolchain satisfies daemon/go.mod (go 1.24+) while tracking Dependabot-pinned Go releases.
 # Runs under Docker --network none with ZERO sshd and ZERO embedded credentials;
 # PID 1 launches `agent-studio-daemon uds-bridge` mapping 127.0.0.1:18080 -> /run/agent-studio/egress.sock.
 

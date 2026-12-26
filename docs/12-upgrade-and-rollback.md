@@ -45,16 +45,16 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 4. **启动与核对**。用新安装输出的 `Launch command` 启动，另开终端按输出设置 CLI。核对 `agent-studio host list`、`agent-studio workspace list` 和 `agent-studio files list <工作区 ID>`；等连接回到 `connected`，确认档案绑定不变。在**原会话**打开已知的非空文件，再在**新会话**用 `pwd` 核对项目位置。若不符，停止写入并检查启动路径，不要靠删除、重建工作区来修复。
 5. **仅 SSH 回退主机**：用 `agent-studio host refresh <主机 ID>` 校验并安装同版 helper；使用自定义 Node 或安装根时沿用 `--node`、`--install-root`。执行 `agent-studio workspace reconnect <工作区 ID>` 后复查原文件。新旧 helper 分目录保留。反向连接的 Go Daemon 不需要 SSH helper。
 
-新版本如需迁移旧数据库，会在启动时逐步执行事务。**当前完整版（含 M4–M7）对应 Studio Schema v18**（从旧版 Schema 14–17 升级时自动向前执行增量事务迁移）；相同或相邻 schema 均不可混用 Web Profile、依赖和会话数据。
+新版本如需迁移旧数据库，会在启动时逐步执行事务。**当前完整版（含 M4–M8 与 D6-B 持久化 Run 日志）对应 Studio Schema v19**（从旧版 Schema 14–18 升级时自动向前执行增量事务迁移）；相同或相邻 schema 均不可混用 Web Profile、依赖和会话数据。
 
-### 从 v0.5 单包插件升级到 v0.6 三子系统布局（含 `agent-studio-extensions`）
+### 从 v0.5 单包插件升级到 v0.6+ 三子系统布局（含 `agent-studio-extensions`）
 
-自 v0.6 起，Phase B/C 扩展模块拆分为同级目录 `packages/agent-studio-extensions/`。重新执行 `bash scripts/deploy/install-and-test.sh --install-only`（或 `node packages/dsh-agent-studio/cli/install-profile.mjs`）时，安装器会在受管 Profile（如 `~/.dsh/profiles/agent-studio/`）内自动完成：
+自 v0.6 起，Phase B/C 扩展模块拆分为同级目录 `packages/agent-studio-extensions/`。重新执行 `bash scripts/deploy/install-and-test.sh --install-only`（或 `node packages/dsh-agent-studio/cli/install-profile.mjs`）时，安装器会在受管 Profile（如 `~/.dsh/profiles/agent-studio/`）内先写入同目录临时 staging 再原子切换，自动完成：
 1. 同步更新 `studio/`（核心控制面插件）与同级 `agent-studio-extensions/`（M4–M7 扩展包）；
 2. 生成非符号链接转发入口 `dsh-agent-studio/ext-sdk.mjs`，保持部署态与源码检出态 ESM 相对导入完全一致；
 3. `--check` 预检会先核验 `agent-studio-extensions/` 与 `dsh-agent-studio/` 无符号链接重定向或目录归属异常，再做任何写入。
 
-回滚到 v0.5 时，只需按第 4 节停服并恢复旧版备份与旧检出目录，重新运行旧版安装脚本即可（旧版不读 `agent-studio-extensions/`，也不会打开 Schema 18 数据库）。
+回滚到 v0.5 时，只需按第 4 节停服并恢复旧版备份与旧检出目录，重新运行旧版安装脚本即可（旧版不读 `agent-studio-extensions/`，也不会打开 Schema 18/19 数据库）。
 
 ## 4. 回滚
 
@@ -88,5 +88,5 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 - **两种演练回答不同问题**：模拟旧 schema 的自动化用例验证数据库迁移；双 SDK 实测验证版本切换与恢复，并未跨越 Studio 的 schema 版本。
 - **运行中的任务与会话**：这里只验证停机前已保存的会话。执行端断线补播不等于升级时能无损迁移运行中的 CLI、审批或未保存的草稿。
 - 备份不含凭据值与 dsh 主目录，要自己另备；恢复也不会恢复它们。
-- 没有自动定时备份，也没有备份的保留与清理策略；备份目录要自己管理，并按密码目录保护（里面有主机别名、工作区路径与审计）。
+- 可选通过 `state.backup.schedule` 开启定时在线备份与留存上限；备份目录仍需按密码目录权限保护（里面有主机别名、工作区路径与审计），并配合定期异地归档。
 - 状态只能恢复到原路径（`state-moved`）；搬迁整套环境请连同 dsh 主目录一起搬并保持路径不变。
