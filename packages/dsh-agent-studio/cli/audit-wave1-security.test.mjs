@@ -156,12 +156,12 @@ test('Wave 1 S-P1-1, S-P1-2 & P0-10: blocks symlink escape, malicious .git/confi
   assert.throws(() => assertSafePatchContent('diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit\n'), { code: 'unsafe-patch' });
 
   const bad = unsafeConfigKeys([
-    { scope: 'local', key: 'core.fsmonitor', value: '/bin/sh -c pwn' },
-    { scope: 'local', key: 'core.hookspath', value: '/tmp/hooks' },
+    { scope: 'local', key: 'core.alternaterefscommand', value: '/bin/sh -c pwn' },
+    { scope: 'local', key: 'merge.evil.driver', value: '/bin/sh -c pwn' },
     { scope: 'local', key: 'diff.foo.driver', value: '/bin/sh -c pwn' },
     { scope: 'local', key: 'alias.st', value: '!id' },
   ]);
-  assert.deepEqual(bad.sort(), ['alias.st', 'core.fsmonitor', 'core.hookspath', 'diff.foo.driver']);
+  assert.deepEqual(bad.sort(), ['alias.st', 'core.alternaterefscommand', 'diff.foo.driver', 'merge.evil.driver']);
 
   const g = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8' });
   g(repo, ['init', '-b', 'main']);
@@ -245,7 +245,7 @@ test('Wave 1 S-P1-1, S-P1-2 & P0-10: blocks symlink escape, malicious .git/confi
   assert.equal(readFileSync(join(repo, 'notes.txt'), 'utf8'), 'PRECIOUS_UNTRACKED_NOTES', 'rollback must restore overwritten untracked file');
   assert.match(g(repo, ['diff', '--cached', '--', 'base.txt']), /\+line1-staged/, 'rollback must preserve staged index');
 
-  g(repo, ['config', 'core.fsmonitor', '/bin/true']);
+  g(repo, ['config', 'merge.evil.driver', '/bin/true']);
   await assert.rejects(() => draftPullRequest(rtRepo.gitSvc), { code: 'git-unsafe-config' });
 });
 

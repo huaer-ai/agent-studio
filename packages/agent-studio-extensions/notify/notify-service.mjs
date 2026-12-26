@@ -426,10 +426,6 @@ export class NotifyService {
       }
       return this.#handleImCommand({ channel, actorUserId: verified.actorUserId, messageText: verified.messageText, messageId: verified.messageId, chatId: verified.chatId, isBotMessage: verified.isBotMessage, signingSecret, nowMs });
     }
-    if (verified.replayNonce && !this.#claimReplay('feishu_nonce', channel.channel_id, verified.replayNonce, NOTIFY_LIMITS.callbackSkewSec * 2 * 1000, nowMs)) {
-      this.#store.audit(channel.principal_id, 'im.callback.denied', channel.channel_id, 'denied', { reason: 'replay-nonce-reused' });
-      return { status: 401, body: { ok: false, error: 'unauthorized', reason: 'replay-nonce-reused' } };
-    }
     return this.#consumeNonceAndApprove({ channel, actorUserId: verified.actorUserId, actionNonce: verified.actionNonce });
   }
 
