@@ -29,8 +29,8 @@ button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
   .as-shell-grid{display:flex;flex-direction:column;align-items:stretch;gap:12px}
   .as-shell-main{width:100%;max-width:100%}
   .as-nav-group-label{display:none}
-  .as-tabs{flex-direction:row;flex-wrap:wrap;max-width:100%;padding:4px;gap:4px}
-  .as-tab{width:auto;flex:0 1 auto;padding:5px 9px;font-size:12.5px}
+  .as-tabs{flex-direction:row;flex-wrap:wrap;max-width:100%;padding:4px;gap:3px}
+  .as-tab{width:auto;flex:0 1 auto;gap:5px;padding:4px 7px;font-size:12px}
 }
 .as-section{display:flex;flex-direction:column;gap:12px;min-width:0}
 .as-section-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -46,7 +46,7 @@ button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
 /* Keep right-aligned menus inside the card when header actions wrap. */
 .as-head>.as-actions:has(>.as-menu){margin-inline-start:auto;justify-content:flex-end}
 .as-mono{font-family:var(--as-mono);font-size:12px;overflow-wrap:anywhere}
-.as-btn{font:inherit;font-size:13px;padding:5px 12px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;cursor:pointer;line-height:1.35;white-space:nowrap}
+.as-btn{font:inherit;font-size:13px;padding:5px 12px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;cursor:pointer;line-height:1.35;white-space:nowrap;text-decoration:none}
 .as-btn:hover:not(:disabled){background:var(--as-hover)}
 .as-btn:focus-visible,.as-menu-item:focus-visible,.as-input:focus-visible{outline:2px solid var(--as-accent);outline-offset:1px}
 .as-btn:disabled{opacity:.5;cursor:default}

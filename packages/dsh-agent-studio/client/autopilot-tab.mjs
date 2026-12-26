@@ -149,7 +149,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         h('span', { className: 'as-grow' }),
         h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: onCancel, testId: 'autopilot-form-cancel' })),
       h('div', { className: 'as-form' },
-        h(Field, { label: t.autopilotRuleName },
+        h(Field, { label: t.autopilotRuleName, wide: true },
           h(TextInput, { value: form.name, onChange: v => set('name', v), placeholder: 'nightly-audit', testId: 'autopilot-name' })),
         h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotTriggerKind },
@@ -192,7 +192,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
             testIdPrefix: 'autopilot-webhook-inline-secret',
           }))) : null,
-        h(Field, { label: t.autopilotTargetWorkspace },
+        h(Field, { label: t.autopilotTargetWorkspace, wide: true },
           h('select', { className: 'as-input', value: form.target_env_id, 'data-testid': 'autopilot-target-env', onChange: e => set('target_env_id', e.target.value) },
             h('option', { value: '' }, t.autopilotTargetNone),
             ...readyWorkspaces.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name} (${w.remote_root})`)))),
@@ -222,7 +222,11 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             h(TextInput, { value: form.daily_run_cap, onChange: v => set('daily_run_cap', v), testId: 'autopilot-daily-cap' })),
           h(Field, { label: t.autopilotMaxConc },
             h(TextInput, { value: form.max_concurrent_runs, onChange: v => set('max_concurrent_runs', v), testId: 'autopilot-max-conc' }))),
-        h('div', { className: 'as-actions' },
+        !canSave ? h('div', { className: 'as-muted as-wide', style: { fontSize: '12px' }, role: 'status', 'data-testid': 'autopilot-form-missing' },
+          !form.name.trim() ? (t.apMissingName ?? 'Enter a rule name to save.')
+            : form.trigger_kind === 'cron' && !form.schedule_expr.trim() ? (t.apMissingSchedule ?? 'Enter a 5-field cron schedule.')
+            : (t.apMissingWebhookSecret ?? 'Webhook rules require a signing secret ref.')) : null,
+        h('div', { className: 'as-actions as-wide' },
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'autopilot-save' }))));
   }
 
@@ -234,6 +238,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const [notice, setNotice] = useState(null);
     const [editing, setEditing] = useState(null); // null | 'new' | rule object
     const [copiedId, setCopiedId] = useState(null);
+    const [confirmRemoveId, setConfirmRemoveId] = useState(null);
     const [logOpenId, setLogOpenId] = useState(null);
     const [logById, setLogById] = useState({});
     const alive = useRef(true);
@@ -342,6 +347,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
       loaded && rules.length === 0 && !editing ? h(Empty, { text: t.autopilotNoRules }) : null,
       ...rules.map(rule => {
         const isPaused = rule.state === 'paused';
+        const confirming = confirmRemoveId === rule.rule_id;
         const webhookPath = `/agent-studio/webhooks/${rule.rule_id}`;
         return h('div', { key: rule.rule_id, className: 'as-card', 'data-testid': 'autopilot-rule-row', 'data-rule-id': rule.rule_id },
           h('div', { className: 'as-row' },
@@ -370,21 +376,19 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
               }),
             }),
             h(Button, { label: t.edit, small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setEditing(rule), testId: `autopilot-edit-${rule.rule_id}` }),
-            h(Button, {
-              label: t.remove, small: true, variant: 'danger', disabled: busy !== null,
-              testId: `autopilot-remove-${rule.rule_id}`,
-              onClick: () => {
-                if (!globalThis.confirm(t.autopilotConfirmRemove(rule.name))) return;
-                return run(`autopilot-remove:${rule.rule_id}`, async () => {
-                  await call('autopilot.remove', { rule_id: rule.rule_id });
-                  await refresh();
-                });
-              },
-            })),
-          rule.trigger_kind === 'webhook' ? h('div', { className: 'as-row', style: { marginTop: '6px' } },
-            h('span', { className: 'as-muted' }, `${t.autopilotWebhookUrl}:`),
-            h('code', { className: 'as-mono' }, apOriginUrl(webhookPath)),
-            h(Button, { label: copiedId === rule.rule_id ? t.copied : t.autopilotCopyUrl, small: true, variant: 'ghost', onClick: () => copyUrl(rule.rule_id, webhookPath) })) : null,
+            !confirming
+              ? h(Button, { label: t.remove, small: true, variant: 'danger', disabled: busy !== null, testId: `autopilot-remove-${rule.rule_id}`, onClick: () => setConfirmRemoveId(rule.rule_id) })
+              : h(React.Fragment, null,
+                  h(Button, {
+                    label: t.notifyConfirmRemoveBtn ?? 'Confirm remove', small: true, variant: 'danger', disabled: busy !== null,
+                    testId: `autopilot-remove-confirm-${rule.rule_id}`,
+                    onClick: () => { setConfirmRemoveId(null); return run(`autopilot-remove:${rule.rule_id}`, async () => { await call('autopilot.remove', { rule_id: rule.rule_id }); await refresh(); }); },
+                  }),
+                  h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setConfirmRemoveId(null), testId: `autopilot-remove-cancel-${rule.rule_id}` }))),
+          rule.trigger_kind === 'webhook' ? h('div', { className: 'as-row', style: { marginTop: '6px', gap: '8px', alignItems: 'center' } },
+            h('span', { className: 'as-muted', style: { flex: 'none' } }, `${t.autopilotWebhookUrl}:`),
+            h('code', { className: 'as-mono as-grow', style: { minWidth: '180px', wordBreak: 'break-all', fontSize: '12px' } }, apOriginUrl(webhookPath)),
+            h(Button, { label: copiedId === rule.rule_id ? t.copied : t.autopilotCopyUrl, small: true, variant: 'ghost', onClick: () => copyUrl(rule.rule_id, webhookPath), testId: `autopilot-copy-wh-${rule.rule_id}` })) : null,
           rule.consecutive_failures > 0 ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { marginTop: '6px' } },
             t.autopilotCircuitHint(rule.consecutive_failures)) : null);
       }),
@@ -398,7 +402,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             h('code', { className: 'as-mono' }, item.ap_run_id),
             h(Badge, { state: item.state, label: t.apStates?.[item.state] ?? item.state }),
             item.verdict ? h('span', { className: 'as-chip', 'data-tone': item.verdict === 'pass' ? 'ok' : item.verdict === 'fail' ? 'bad' : 'warn' }, t.verifierVerdicts?.[item.verdict] ?? item.verdict) : null,
-            h('span', { className: 'as-muted' }, `${item.trigger_kind} · ${item.trigger_key}`),
+            h('span', { className: 'as-muted' }, `${t.apTriggers?.[item.trigger_kind] ?? item.trigger_kind} · ${item.trigger_key}`),
             h('span', { className: 'as-grow' }),
             held ? h(Button, {
               label: t.autopilotRelease, small: true, variant: 'primary', disabled: busy !== null,
