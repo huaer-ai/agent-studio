@@ -48,6 +48,7 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
 
     useEffect(() => {
       aliveRef.current = true;
+      setReplyDrafts({});
       void loadThreads(includeResolved);
       return () => { aliveRef.current = false; };
     }, [binding?.binding_id, includeResolved]);
@@ -129,8 +130,8 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
           label: `✨ ${t.prThreadsSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'primary',
           onClick: () => void sendAllUnresolved(), testId: 'pr-threads-send-agent',
         }) : null,
-        h(Button, { label: loading ? '…' : '↻', small: true, variant: 'ghost', disabled: loading, onClick: () => void loadThreads(includeResolved), testId: 'pr-threads-refresh' }),
-        h(Button, { label: '×', small: true, variant: 'ghost', onClick: onClose, testId: 'pr-threads-close' })),
+        h(Button, { label: loading ? '…' : '↻', small: true, variant: 'ghost', disabled: loading, title: t.refresh ?? 'Refresh', ariaLabel: t.refresh ?? 'Refresh', onClick: () => void loadThreads(includeResolved), testId: 'pr-threads-refresh' }),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Close', ariaLabel: t.close ?? 'Close', onClick: onClose, testId: 'pr-threads-close' })),
 
       error ? h(Problem, { t, error, testId: 'pr-threads-error' }) : null,
 
@@ -150,7 +151,7 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
                   h('div', { className: 'as-head', style: { gap: '6px' } },
                     h('code', { className: 'as-mono as-grow', style: { fontSize: '11.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
                       `${th.path || 'PR'}${th.line ? `:L${th.line}` : ''}`),
-                    th.is_outdated ? h('span', { className: 'as-chip', style: { fontSize: '10px' } }, 'outdated') : null,
+                    th.is_outdated ? h('span', { className: 'as-chip', style: { fontSize: '10px' }, 'data-testid': `pr-thread-outdated-${th.id}` }, t.prThreadOutdated ?? 'Outdated') : null,
                     h('span', { className: 'as-chip', 'data-tone': th.is_resolved ? 'ok' : 'warn', style: { fontSize: '10px' } },
                       th.is_resolved ? (t.prThreadStateResolved ?? 'Resolved') : (t.prThreadStateOpen ?? 'Open')),
                     onSendPrompt && !th.is_resolved ? h(Button, {
