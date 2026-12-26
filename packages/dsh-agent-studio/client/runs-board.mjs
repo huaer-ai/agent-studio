@@ -6,7 +6,7 @@ const BOARD_VIEW_KEY = 'agent-studio-runs-view';
 export function loadRunsViewMode() {
   try {
     const saved = globalThis.sessionStorage?.getItem(BOARD_VIEW_KEY);
-    return saved === 'board' ? 'board' : 'list';
+    return (saved === 'board' || saved === 'analytics') ? saved : 'list';
   } catch {
     return 'list';
   }
@@ -14,7 +14,7 @@ export function loadRunsViewMode() {
 
 export function saveRunsViewMode(mode) {
   try {
-    globalThis.sessionStorage?.setItem(BOARD_VIEW_KEY, mode === 'board' ? 'board' : 'list');
+    globalThis.sessionStorage?.setItem(BOARD_VIEW_KEY, (mode === 'board' || mode === 'analytics') ? mode : 'list');
   } catch { /* ignore */ }
 }
 

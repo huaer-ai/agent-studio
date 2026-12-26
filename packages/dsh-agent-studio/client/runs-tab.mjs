@@ -235,7 +235,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
           return tl.length > 0 ? h('div', { className: 'as-ri-timeline', 'data-testid': 'run-log-structured' }, ...riRenderTimelineItems(h, { timeline: tl, run: entry, t })) : null;
         })(),
         h('details', { open: true, className: 'as-muted', style: { fontSize: '11px' } },
-          h('summary', { style: { cursor: 'pointer' } }, `Raw events (${logState.events.length})`),
+          h('summary', { style: { cursor: 'pointer' } }, t.runRawEvents ? t.runRawEvents(logState.events.length) : `Raw events (${logState.events.length})`),
           h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '120px', fontSize: '11px', margin: '4px 0 0', whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
             logState.events.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—'))) : null);
   }
@@ -258,7 +258,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const tabAliveRef = useRef(true);
     useEffect(() => { tabAliveRef.current = true; return () => { tabAliveRef.current = false; }; }, []);
     useEffect(() => {
-      if (intent?.view === 'board' || intent?.view === 'list') {
+      if (intent?.view === 'board' || intent?.view === 'list' || intent?.view === 'analytics') {
         setViewMode(intent.view); saveRunsViewMode(intent.view); consumeIntent?.();
       }
     }, [intent, consumeIntent]);
@@ -361,7 +361,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const viewToggle = h('div', { className: 'as-actions as-seg', role: 'group', 'aria-label': 'Runs view' },
       h(Button, { label: t.runsViewList ?? 'List', small: true, pressed: viewMode === 'list', onClick: () => switchView('list'), testId: 'runs-view-list' }),
       h(Button, { label: t.runsViewBoard ?? 'Kanban board', small: true, pressed: viewMode === 'board', onClick: () => switchView('board'), testId: 'runs-view-board' }),
-      h(Button, { label: `📊 ${t.runsViewAnalytics ?? 'Analytics'}`, small: true, pressed: viewMode === 'analytics', onClick: () => setViewMode('analytics'), testId: 'runs-view-analytics' }));
+      h(Button, { label: `📊 ${t.runsViewAnalytics ?? 'Analytics'}`, small: true, pressed: viewMode === 'analytics', onClick: () => switchView('analytics'), testId: 'runs-view-analytics' }));
 
     const profileModels = [...new Set((data.profiles ?? []).flatMap(p =>
       Object.values(p?.content?.model_config?.providers ?? {}).flatMap(s =>
@@ -379,10 +379,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
           h(Button, { label: `${t.runsFilterAll ?? 'All'} (${scopedRuns.length})`, small: true, pressed: bucketFilter === 'all', onClick: () => setBucketFilter('all'), testId: 'runs-bucket-all' }),
           ...RUN_BUCKETS.map(name => h(Button, { key: name, label: `${bucketTitles[name]} (${grouped[name].length})`, small: true, pressed: bucketFilter === name, onClick: () => setBucketFilter(name), testId: `runs-bucket-${name}` }))) : null,
         h('div', { className: 'as-actions' },
-          hosts.length > 0 ? h('select', { className: 'as-input', value: hostFilter, 'aria-label': t.runsFilterHost ?? 'All hosts', 'data-testid': 'runs-filter-host', onChange: e => setHostFilter(e.target.value) },
+          hosts.length > 0 ? h('select', { className: 'as-input', value: hostFilter, 'aria-label': t.runsFilterHost ?? 'All hosts', 'data-testid': 'runs-filter-host', onChange: e => { const nh = e.target.value; setHostFilter(nh); if (nh && workspaceFilter && workspaceById.get(workspaceFilter)?.host_id !== nh) setWorkspaceFilter(''); } },
             h('option', { value: '' }, t.runsFilterHost ?? 'All hosts'), ...hosts.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
           workspaces.length > 0 ? h('select', { className: 'as-input', value: workspaceFilter, 'aria-label': t.runsFilterWorkspace ?? 'All workspaces', 'data-testid': 'runs-filter-workspace', onChange: e => setWorkspaceFilter(e.target.value) },
-            h('option', { value: '' }, t.runsFilterWorkspace ?? 'All workspaces'), ...workspaces.map(ws => h('option', { key: ws.workspace_id, value: ws.workspace_id }, ws.name))) : null,
+            h('option', { value: '' }, t.runsFilterWorkspace ?? 'All workspaces'), ...(hostFilter ? workspaces.filter(ws => ws.host_id === hostFilter) : workspaces).map(ws => h('option', { key: ws.workspace_id, value: ws.workspace_id }, ws.name))) : null,
           backends.length > 1 ? h('select', { className: 'as-input', value: backendFilter, 'aria-label': t.runsFilterBackend ?? 'All backends', 'data-testid': 'runs-filter-backend', onChange: e => setBackendFilter(e.target.value) },
             h('option', { value: '' }, t.runsFilterBackend ?? 'All backends'), ...backends.map(b => h('option', { key: b, value: b }, b))) : null,
           h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: sessionQuery, onChange: setSessionQuery, placeholder: t.runsFilterSessionPlaceholder ?? 'Filter by session or run…', ariaLabel: t.runsFilterSessionPlaceholder ?? 'Filter by session or run', testId: 'runs-filter-session' })),

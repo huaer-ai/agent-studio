@@ -65,7 +65,8 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
         h('span', { className: 'as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, node.backend),
         node.label ? h('span', { className: 'as-chip' }, node.label) : null,
         h(Badge, { state: node.state, label: t.state?.[node.state] ?? node.state }),
-        node.diff_summary ? h('span', { className: 'as-chip as-mono' }, `+${node.diff_summary.additions ?? 0}/-${node.diff_summary.deletions ?? 0}`) : null,
+        node.diff_summary && ((node.diff_summary.additions ?? 0) > 0 || (node.diff_summary.deletions ?? 0) > 0)
+          ? h('span', { className: 'as-chip as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, `+${node.diff_summary.additions ?? 0}/-${node.diff_summary.deletions ?? 0}`) : null,
         h('span', {
           className: 'as-muted as-mono as-grow',
           style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
@@ -88,7 +89,7 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
             : h('div', { className: 'as-muted' }, t.cockpitInspectorEmpty ?? 'No events recorded yet.');
         })(),
         h('details', { className: 'as-muted', style: { fontSize: '11px' } },
-          h('summary', { style: { cursor: 'pointer' } }, `Raw events (${(replayData.events ?? []).length})`),
+          h('summary', { style: { cursor: 'pointer' } }, t.runRawEvents ? t.runRawEvents((replayData.events ?? []).length) : `Raw events (${(replayData.events ?? []).length})`),
           h('pre', {
             className: 'as-mono as-scroll',
             style: { maxHeight: '140px', fontSize: '11px', margin: '4px 0 0', whiteSpace: 'pre-wrap' },
@@ -104,6 +105,8 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
     const [tree, setTree] = useState(null);
     const [replayingId, setReplayingId] = useState(null);
     const [replayData, setReplayData] = useState(null);
+    const [query, setQuery] = useState('');
+    const [stateFilter, setStateFilter] = useState('all');
     const alive = useRef(true);
     const replaySeqRef = useRef(0);
     useEffect(() => {
@@ -158,6 +161,19 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
     };
 
     const roots = Array.isArray(tree?.roots) ? tree.roots : [];
+    const q = query.trim().toLowerCase();
+    const matchNode = n => {
+      if (stateFilter === 'failed' && n.state !== 'failed' && n.state !== 'interrupted') return false;
+      if (stateFilter === 'unread' && n.read === true) return false;
+      if (!q) return true;
+      return `${n.run_id ?? ''} ${n.label ?? ''} ${n.backend ?? ''} ${n.model ?? ''} ${n.state ?? ''}`.toLowerCase().includes(q);
+    };
+    const filterTree = nodes => nodes.reduce((acc, n) => {
+      const ch = Array.isArray(n.children) ? filterTree(n.children) : [];
+      if (matchNode(n) || ch.length > 0) acc.push({ ...n, children: ch });
+      return acc;
+    }, []);
+    const visibleRoots = (q || stateFilter !== 'all') ? filterTree(roots) : roots;
     return h('div', { className: 'as-card', 'data-testid': 'run-history-panel' },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title as-grow' }, t.runHistoryTitle ?? 'Persisted run history (cross-restart)'),
@@ -165,9 +181,25 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
         open ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: loading, onClick: loadTree, testId: 'run-history-refresh' }) : null,
         h(Button, { label: open ? (t.close ?? 'Close') : (t.runHistoryShow ?? 'Show history'), small: true, onClick: toggleOpen, testId: 'run-history-toggle' })),
       open ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' } },
+        roots.length > 0 ? h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'wrap' } },
+          h('input', {
+            className: 'as-input as-grow', style: { minWidth: '160px', padding: '4px 8px', fontSize: '12px' },
+            type: 'search', value: query, placeholder: t.runHistoryFilterPh ?? 'Filter history by run, label, or backend…',
+            onChange: e => setQuery(e.target.value), 'data-testid': 'run-history-filter',
+          }),
+          h('div', { className: 'as-seg' },
+            ...([
+              ['all', t.runHistoryFilterAll ?? 'All'],
+              ['failed', t.runHistoryFilterFailed ?? 'Failed'],
+              ['unread', t.runHistoryFilterUnread ?? 'Unread'],
+            ]).map(([id, label]) => h(Button, {
+              key: id, label, small: true, pressed: stateFilter === id,
+              onClick: () => setStateFilter(id), testId: `run-history-state-${id}`,
+            })))) : null,
         loading && !tree ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…') : null,
         error ? h(Problem, { t, error, testId: 'run-history-error' }) : null,
         tree && roots.length === 0 ? h('div', { className: 'as-muted' }, t.runHistoryEmpty ?? 'No persisted runs recorded yet.') : null,
-        ...roots.map(node => rcRenderNode({ node, depth: 0, t, replayingId, replayData, onReplay, onMarkRead }))) : null);
+        roots.length > 0 && visibleRoots.length === 0 ? h('div', { className: 'as-muted', 'data-testid': 'run-history-no-matches' }, t.noMatches ?? 'No matches.') : null,
+        ...visibleRoots.map(node => rcRenderNode({ node, depth: 0, t, replayingId, replayData, onReplay, onMarkRead }))) : null);
   };
 }

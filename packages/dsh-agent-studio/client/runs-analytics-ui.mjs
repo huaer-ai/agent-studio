@@ -168,18 +168,19 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
           h('strong', { style: { fontSize: '12.5px' } }, t.analyticsByProject ?? 'By Project / Workspace'),
           byWs.length === 0 ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs recorded yet.')
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' } },
-                ...byWs.map(w => h('div', { key: w.workspace_id, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px' } },
-                  h('span', { className: 'as-name', title: w.workspace_id }, w.name),
-                  h('span', { className: 'as-muted as-mono' }, `${fmtRunsShort(w.runs)} · ${ranFmtTok(w.tokens)}`),
-                  h('strong', { className: `as-mono${w.cost_usd > 0 ? '' : ' as-muted'}`, title: w.cost_usd === 0 && w.tokens > 0 ? unpricedHint : undefined }, ranFmtCostCell(w.cost_usd, w.tokens)))))),
+                ...byWs.map(w => h('div', { key: w.workspace_id, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px', flexWrap: 'nowrap', gap: '8px' } },
+                  h('span', { className: 'as-name', style: { minWidth: 0, flex: '1 1 80px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: w.workspace_id }, w.name),
+                  h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, `${fmtRunsShort(w.runs)} · ${ranFmtTok(w.tokens)}`),
+                  h('strong', { className: `as-mono${w.cost_usd > 0 ? '' : ' as-muted'}`, style: { whiteSpace: 'nowrap', flex: 'none', textAlign: 'right', minWidth: '48px' }, title: w.cost_usd === 0 && w.tokens > 0 ? unpricedHint : undefined }, ranFmtCostCell(w.cost_usd, w.tokens)))))),
         h('div', { className: 'as-card', 'data-testid': 'analytics-by-model' },
           h('strong', { style: { fontSize: '12.5px' } }, t.analyticsByModel ?? 'By Backend / Model'),
           byModel.length === 0 ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs recorded yet.')
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' } },
-                ...byModel.map(m => h('div', { key: `${m.backend}:${m.model}`, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px' } },
-                  h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px' } }, m.backend),
-                  h('span', { className: 'as-name as-mono', title: Array.isArray(m.routes) && m.routes.length > 0 ? m.routes.join(', ') : m.model }, m.model.split('/').pop()),
-                  h('span', { className: 'as-muted as-mono' }, `${fmtRunsShort(m.runs)} · ${ranFmtTok(m.tokens)}`),
-                  h('strong', { className: `as-mono${m.cost_usd > 0 ? '' : ' as-muted'}`, title: m.cost_usd === 0 && m.tokens > 0 ? unpricedHint : undefined }, ranFmtCostCell(m.cost_usd, m.tokens))))))));
+                ...byModel.map(m => h('div', { key: `${m.backend}:${m.model}`, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px', flexWrap: 'nowrap', gap: '8px' } },
+                  h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px', whiteSpace: 'nowrap', flex: 'none' } }, m.backend),
+                  h('span', { className: 'as-name as-mono', style: { minWidth: 0, flex: '1 1 70px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: Array.isArray(m.routes) && m.routes.length > 0 ? m.routes.join(', ') : m.model }, m.model.split('/').pop()),
+                  h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, `${fmtRunsShort(m.runs)} · ${ranFmtTok(m.tokens)}`),
+                  h('strong', { className: `as-mono${m.cost_usd > 0 ? '' : ' as-muted'}`, style: { whiteSpace: 'nowrap', flex: 'none', textAlign: 'right', minWidth: '48px' }, title: m.cost_usd === 0 && m.tokens > 0 ? unpricedHint : undefined }, ranFmtCostCell(m.cost_usd, m.tokens))))))),
+      sum.unpriced_tokens > 0 ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': 'analytics-unpriced-legend' }, t.analyticsUnpricedLegend ?? '— indicates provider or subscription did not report USD billing.') : null);
   };
 }
