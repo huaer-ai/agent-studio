@@ -67,6 +67,38 @@ export function formatResult(argv, value, format) {
       return table(['NAME', 'KIND', 'MODE', 'STATE', 'CHANNEL ID'], value.map(c => [
         c.name, c.kind, c.callback_mode, status(c.state, c.error_code), c.channel_id,
       ]));
+    case 'sandbox list':
+      return table(['CONTAINER', 'STATE', 'GEN', 'ENVIRONMENT ID'], (value.containers ?? value).map(c => [
+        c.container_id, c.status ?? (c.running ? 'running' : 'stopped'), c.generation, c.env_id,
+      ]));
+    case 'harness presets':
+      return table(['ID', 'PROTOCOL', 'EXEC', 'DESCRIPTION'], (value.presets ?? value).map(p => [
+        p.id, p.protocol, p.executable, p.description,
+      ]));
+    case 'harness list':
+      return table(['ID', 'PROTOCOL', 'EXEC', 'PRESENT', 'DESCRIPTION'], (value.harnesses ?? value).map(h => [
+        h.id, h.protocol, h.executable, h.present === undefined ? '-' : (h.present ? 'yes' : 'no'), h.description,
+      ]));
+    case 'agent history': {
+      const fmtCost = u => {
+        if (!u) return '-';
+        if (typeof u.cost_usd === 'number' && u.cost_usd > 0) return `$${u.cost_usd.toFixed(3)}`;
+        if (typeof u.estimated_cost_usd === 'number' && u.estimated_cost_usd > 0) return `~$${u.estimated_cost_usd.toFixed(3)}`;
+        return '-';
+      };
+      return table(['BACKEND', 'MODEL', 'STATE', 'TOKENS', 'COST', 'RUN ID'], (value.runs ?? value).map(r => [
+        r.backend, r.model, r.state, r.usage_summary?.total_tokens ?? '-', fmtCost(r.usage_summary), r.run_id,
+      ]));
+    }
+    case 'super-agent status': {
+      const est = Number(value.fleet_estimated_cost_usd ?? 0) || 0;
+      const rep = Number(value.fleet_cost_usd ?? 0) || 0;
+      const cost = `$${rep.toFixed(2)}${est >= 0.005 ? ` (+~$${est.toFixed(2)})` : ''} / $${value.hard_cost_usd ?? '-'}`;
+      return table(['PRESET', 'ACTIVE/MAX', 'APPROVALS', 'COST / HARD', 'TOKENS'], [[
+        value.preset_id, `${value.active_runs ?? 0}/${value.max_concurrent_runs ?? '-'}`,
+        value.pending_approvals ?? 0, cost, value.fleet_tokens ?? 0,
+      ]]);
+    }
     default: return json();
   }
 }
