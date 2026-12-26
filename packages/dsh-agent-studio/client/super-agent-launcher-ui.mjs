@@ -163,13 +163,18 @@ export function createRunRetryBar({ React, call, Button, Problem }) {
   const { useState } = React;
 
   return function RunRetryBar({ t, run, onDone, onClose }) {
-    const [backend, setBackend] = useState(run?.backend || 'codex');
+    const origBackend = String(run?.backend || '').trim();
+    const selectableBackends = (origBackend && origBackend !== 'dsh' && !SAL_BACKENDS.includes(origBackend))
+      ? [origBackend, ...SAL_BACKENDS]
+      : SAL_BACKENDS;
+    const defaultBackend = (origBackend && origBackend !== 'dsh' && selectableBackends.includes(origBackend)) ? origBackend : 'opencode';
+    const [backend, setBackend] = useState(defaultBackend);
     const [note, setNote] = useState('');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState(null);
     const [sent, setSent] = useState(null);
     if (!run?.run_id) return null;
-    const switched = backend !== run.backend;
+    const switched = backend !== origBackend;
 
     const submit = async e => {
       e?.preventDefault?.();
@@ -202,7 +207,7 @@ export function createRunRetryBar({ React, call, Button, Problem }) {
         h('select', {
           className: 'as-input', style: { padding: '2px 6px', fontSize: '11.5px', flex: 'none' },
           value: backend, onChange: e => setBackend(e.target.value), 'data-testid': `run-retry-backend-${run.run_id}`,
-        }, ...SAL_BACKENDS.map(b => h('option', { key: b, value: b }, b === run.backend ? `${b} (原)` : b))),
+        }, ...selectableBackends.map(b => h('option', { key: b, value: b }, b === origBackend ? `${b} (${t.saRetryOrigTag ?? 'orig'})` : b))),
         h('input', {
           type: 'text', className: 'as-input', style: { flex: '1 1 140px', fontSize: '11.5px', padding: '3px 7px' },
           value: note, onChange: e => setNote(e.target.value),

@@ -8,11 +8,12 @@ function crOpId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function crFormatDuration(startedAt, finishedAt) {
+function crFormatDuration(startedAt, finishedAt, fallbackEnd = null, isLive = false) {
   const start = startedAt ? Date.parse(startedAt) : 0;
   if (!start || !Number.isFinite(start)) return '';
-  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
-  const sec = Math.max(0, Math.floor((end - start) / 1000));
+  const rawEnd = finishedAt ? Date.parse(finishedAt) : (isLive ? Date.now() : (fallbackEnd ? Date.parse(fallbackEnd) : NaN));
+  if (!Number.isFinite(rawEnd)) return '';
+  const sec = Math.max(0, Math.floor((rawEnd - start) / 1000));
   return sec >= 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec}s`;
 }
 
@@ -140,7 +141,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
       setSteerText('');
     };
 
-    const elapsed = liveRun ? crFormatDuration(liveRun.started_at, null) : '';
+    const elapsed = liveRun ? crFormatDuration(liveRun.started_at, null, null, true) : '';
     const lastEvTs = liveRun ? Date.parse(liveRun.last_event_at || liveRun.started_at || '') : 0;
     const idleSec = liveRun && Number.isFinite(lastEvTs) && lastEvTs > 0 ? Math.max(0, Math.floor((Date.now() - lastEvTs) / 1000)) : 0;
     const stalled = Boolean(liveRun && idleSec >= 45);
@@ -312,7 +313,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       let alive = true;
       if (fleet) void loadFleetResume(() => alive);
-      else call('mission.list', { include_finished: true, limit: 6 }).then(res => { if (alive && Array.isArray(res?.missions)) setMissions(res.missions); }).catch(err => console.warn('agent-studio: mission.list skipped:', err?.message ?? err));
+      else call('mission.list', { include_finished: false, limit: 4 }).then(res => { if (alive && Array.isArray(res?.missions)) setMissions(res.missions); }).catch(err => console.warn('agent-studio: mission.list skipped:', err?.message ?? err));
       return () => { alive = false; };
     }, [Boolean(fleet), runScope, eventTick]);
 
@@ -346,7 +347,8 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
 
     const renderNode = (node, depth = 0) => {
       const tone = node.pending_approval_id ? 'bad' : node.state === 'running' ? 'ok' : node.state === 'failed' ? 'bad' : undefined;
-      const dur = crFormatDuration(node.started_at, node.finished_at);
+      const isLiveNode = node.state === 'running' || node.state === 'starting';
+      const dur = crFormatDuration(node.started_at, node.finished_at, node.last_event_at || node.updated_at, isLiveNode);
       const usage = crFormatUsage(node.usage_summary);
       const showInspect = inspectedRunId === node.run_id;
       const hasLabel = typeof node.label === 'string' && node.label.trim().length > 0;
@@ -431,7 +433,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
               t, fleet: fleetResume?.fleet ?? fleet, resume: fleetResume, runScope,
               onScopeChange: next => { setRunScope(next); if (next === 'fleet') void loadFleetResume(); },
               onOpenWorkspace, onSendPrompt, onRefresh: () => { void onActionDone?.(); void loadFleetResume(); },
-            }) : (missions.length > 0 ? h(MissionBoardCard, { t, missions, onRefresh: () => void call('mission.list', { include_finished: true, limit: 6 }).then(r => { if (Array.isArray(r?.missions)) setMissions(r.missions); }).catch(e => console.warn(e)) }) : null),
+            }) : (missions.length > 0 ? h(MissionBoardCard, { t, missions, onRefresh: () => void call('mission.list', { include_finished: false, limit: 4 }).then(r => { if (Array.isArray(r?.missions)) setMissions(r.missions); }).catch(e => console.warn(e)) }) : null),
             error ? h(Problem, { t, error }) : null,
             tree.length === 0
               ? h('div', { className: 'as-muted' }, fleet ? (t.cockpitSuperAgentReadyHint ?? 'Super Agent is ready on the central control plane.') : (t.noRuns ?? 'No runs in this session yet.'))

@@ -306,7 +306,7 @@ export const AUTOMATION_TEXT = {
     agentsProxyDirectWarn: orig => `直连 ≠ ${orig}`,
     agentsStableDeviceHint: '刷新全程复用固定 installation_id（防设备指纹漂移）· 仅在活跃 2 小时窗口内后台续期',
     cockpitGitBtn: 'Git',
-    cockpitRunsBtn: '运行',
+    cockpitRunsBtn: '任务',
     cockpitRunsTitle: '当前会话与子代理运行树',
     cockpitStageAllBtn: '全部暂存',
     cockpitStageBtn: '暂存',

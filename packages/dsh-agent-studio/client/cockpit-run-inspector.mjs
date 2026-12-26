@@ -145,8 +145,8 @@ export function riRenderTimelineItems(h, { timeline, run, t = {}, busy = null, B
       return h('div', { key: `t-${idx}`, className: 'as-ri-prose' }, item.text);
     }
     if (item.type === 'tool') {
-      const icon = item.failed ? '✕' : (item.status === 'done' ? '✓' : '⋯');
-      const tone = item.failed ? 'bad' : (item.status === 'done' ? 'ok' : 'warn');
+      const isDone = !item.failed && ['done', 'completed', 'succeeded', 'ok', 'success'].includes(String(item.status ?? '').toLowerCase());
+      const icon = item.failed ? '✕' : (isDone ? '✓' : '⋯'), tone = item.failed ? 'bad' : (isDone ? 'ok' : 'warn');
       return h('details', { key: `tool-${item.id}-${idx}`, className: 'as-ri-tool', 'data-tone': tone, 'data-testid': `ri-tool-${item.id}` },
         h('summary', { className: 'as-ri-tool-head as-mono' },
           h('span', { className: 'as-ri-tool-badge', 'data-tone': tone }, icon),
@@ -446,7 +446,7 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
                   h('div', { className: 'as-row as-mono', style: { fontSize: '11.5px', marginBottom: '4px' } },
                     h('span', { style: { color: 'var(--as-ok)' } }, `+${diffData.additions ?? diffData.insertions ?? 0}`),
                     h('span', { style: { color: 'var(--as-danger)' } }, `-${diffData.deletions ?? 0}`),
-                    h('span', { className: 'as-muted' }, `${diffFiles.length} file(s)`)),
+                    h('span', { className: 'as-muted' }, t.riDiffFilesCount ? t.riDiffFilesCount(diffFiles.length) : `${diffFiles.length} file(s)`)),
                   ...diffFiles.map(f => {
                     const isExp = expandedFile === f.path;
                     return h('div', { key: f.path, className: 'as-diff-file' },
