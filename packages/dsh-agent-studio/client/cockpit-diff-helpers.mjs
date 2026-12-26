@@ -254,11 +254,14 @@ export function createBranchPanel({ React, call, Button }) {
 
   return function BranchPanel({ t, workspaceId, branches, loading, busy, setBusy, onSwitched, onError, onFeedback }) {
     const [newName, setNewName] = useState('');
+    const [filter, setFilter] = useState('');
     const all = Array.isArray(branches) ? branches : [];
     const localList = all.filter(b => !b.remote);
     const localNames = new Set(localList.map(b => b.name));
     const remoteList = all.filter(b => b.remote && !localNames.has(String(b.name).replace(/^[^/]+\//, '')));
     const list = [...localList, ...remoteList];
+    const fq = filter.trim().toLowerCase();
+    const visible = fq ? list.filter(b => String(b.name ?? '').toLowerCase().includes(fq) || String(b.commit ?? '').toLowerCase().includes(fq)) : list;
 
     const switchTo = async (branch, create = false, track = false) => {
       const clean = String(branch ?? '').trim();
@@ -290,10 +293,16 @@ export function createBranchPanel({ React, call, Button }) {
           label: `+ ${t.cockpitCreateBranchBtn ?? 'Create'}`, small: true, variant: 'primary', submit: true,
           disabled: Boolean(busy) || !newName.trim(), testId: 'cockpit-create-branch-btn',
         })),
+      list.length >= 5 ? h('input', {
+        className: 'as-input', style: { padding: '3px 8px', fontSize: '12px', marginBottom: '5px', width: '100%' },
+        type: 'search', value: filter, placeholder: t.branchFilterPlaceholder ?? 'Filter branches…',
+        onChange: e => setFilter(e.target.value), 'data-testid': 'cockpit-branch-filter',
+      }) : null,
       loading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
         : list.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitNoBranches ?? 'No local branches.')
+        : visible.length === 0 ? h('div', { className: 'as-muted', 'data-testid': 'cockpit-branch-no-matches' }, t.noMatches ?? 'No matching branches.')
         : h('div', { className: 'as-scroll', style: { maxHeight: '160px' } },
-            ...list.map(b => h('div', { key: `${b.remote ? 'r:' : ''}${b.name}`, className: 'as-list-row as-mono', style: { minHeight: '28px', fontSize: '12px' }, 'data-testid': `cockpit-branch-${b.name}` },
+            ...visible.map(b => h('div', { key: `${b.remote ? 'r:' : ''}${b.name}`, className: 'as-list-row as-mono', style: { minHeight: '28px', fontSize: '12px' }, 'data-testid': `cockpit-branch-${b.name}` },
               h('span', { style: { flex: 'none', color: b.current ? 'var(--as-ok)' : 'var(--as-muted)' } }, b.current ? '✓' : (b.remote ? '☁' : '⎇')),
               h('span', { className: 'as-name', style: b.current ? { fontWeight: 600 } : undefined }, b.name),
               b.remote ? h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px' } }, t.branchRemoteTag ?? 'remote') : null,

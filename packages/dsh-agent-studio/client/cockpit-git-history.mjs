@@ -31,6 +31,15 @@ function cghClassifyDiffLine(raw) {
   return 'ctx';
 }
 
+export function cghFormatRelTime(raw, t = {}) {
+  const s = String(raw ?? '').trim();
+  const m = /^(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago$/i.exec(s);
+  if (!m) return s;
+  const n = Number(m[1]), u = m[2].toLowerCase();
+  const fn = u === 'second' ? t.relTimeSec : u === 'minute' ? t.relTimeMin : u === 'hour' ? t.relTimeHour : u === 'day' ? t.relTimeDay : u === 'week' ? t.relTimeWeek : u === 'month' ? t.relTimeMonth : t.relTimeYear;
+  return typeof fn === 'function' ? fn(n) : s;
+}
+
 /** Render inline hunk action buttons (`+ Stage`, `− Unstage`, `↩ Revert` with 2-click confirm) on a `@@` hunk row. */
 export function cghRenderHunkControls(h, Button, {
   t, path, hunkIndex, isStaged, isUntracked, busy, confirmRevertKey,
@@ -86,6 +95,7 @@ export function createCommitHistorySection({ React, call, Button }) {
     const [detail, setDetail] = useState(null);
     const [detailLoading, setDetailLoading] = useState(false);
     const [filePathFilter, setFilePathFilter] = useState('');
+    const [commitFilter, setCommitFilter] = useState('');
     const aliveRef = useRef(true);
 
     const loadLog = async () => {
@@ -153,8 +163,18 @@ export function createCommitHistorySection({ React, call, Button }) {
     }
 
     const diffLines = detail?.diff ? detail.diff.replace(/\n$/, '').split('\n').slice(0, 320) : [];
+    const cq = commitFilter.trim().toLowerCase();
+    const visibleCommits = cq
+      ? commits.filter(c => String(c.short_hash ?? '').toLowerCase().includes(cq) || String(c.subject ?? '').toLowerCase().includes(cq) || String(c.author ?? '').toLowerCase().includes(cq))
+      : commits;
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '4px' }, 'data-testid': 'git-history-list' },
-      ...commits.map(c => {
+      commits.length >= 6 ? h('input', {
+        className: 'as-input', style: { padding: '4px 8px', fontSize: '12px' },
+        type: 'search', value: commitFilter, placeholder: t.gitHistoryFilterPlaceholder ?? 'Filter commits by hash, message, or author…',
+        onChange: e => setCommitFilter(e.target.value), 'data-testid': 'git-history-filter',
+      }) : null,
+      visibleCommits.length === 0 ? h('div', { className: 'as-muted', style: { padding: '6px 2px' }, 'data-testid': 'git-history-no-matches' }, t.noMatches ?? 'No matching commits.') : null,
+      ...visibleCommits.map(c => {
         const expanded = selectedHash === c.hash;
         return h('div', { key: c.hash, className: 'as-diff-file', 'data-expanded': String(expanded) },
           h('div', {
@@ -173,7 +193,7 @@ export function createCommitHistorySection({ React, call, Button }) {
             c.files_changed > 0 ? h('span', { className: 'as-mono', style: { fontSize: '11px', flex: 'none' } },
               h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${c.insertions}`), ' ',
               h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${c.deletions}`)) : null,
-            h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, c.relative_time)),
+            h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, cghFormatRelTime(c.relative_time, t))),
           expanded ? h('div', { className: 'as-diff-panel', 'data-testid': 'git-commit-detail' },
             detailLoading && !detail
               ? h('div', { className: 'as-muted', style: { padding: '6px' } }, t.loading ?? 'Loading…')

@@ -167,6 +167,9 @@ export const ONBOARDING = {
     saRetryOrigTag: 'orig', riDiffFilesCount: n => `${n} file(s)`, cpFilesCount: n => `${n}f`,
     cpUntrackedTag: 'untracked', branchRemoteTag: 'remote',
     relTimeSec: n => `${n}s`, relTimeMin: n => `${n}m`, relTimeHour: n => `${n}h`, relTimeDay: n => `${n}d`,
+    relTimeWeek: n => `${n}w`, relTimeMonth: n => `${n}mo`, relTimeYear: n => `${n}y`,
+    cockpitAmendLabel: 'Amend', cockpitAmendCommitBtn: 'Amend commit', cockpitUntrackedBadge: 'new',
+    branchFilterPlaceholder: 'Filter branches…', gitHistoryFilterPlaceholder: 'Filter commits by hash, message, or author…',
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -335,5 +338,8 @@ export const ONBOARDING = {
     saRetryOrigTag: '原', riDiffFilesCount: n => `${n} 个文件`, cpFilesCount: n => `${n} 文件`,
     cpUntrackedTag: '未跟踪', branchRemoteTag: '远程',
     relTimeSec: n => `${n}秒前`, relTimeMin: n => `${n}分钟前`, relTimeHour: n => `${n}小时前`, relTimeDay: n => `${n}天前`,
+    relTimeWeek: n => `${n}周前`, relTimeMonth: n => `${n}个月前`, relTimeYear: n => `${n}年前`,
+    cockpitAmendLabel: '追加修正', cockpitAmendCommitBtn: '修正上次提交', cockpitUntrackedBadge: '新文件',
+    branchFilterPlaceholder: '过滤分支名…', gitHistoryFilterPlaceholder: '按哈希、说明或作者过滤提交…',
   },
 };

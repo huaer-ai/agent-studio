@@ -202,7 +202,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
         const res = await call('git.commit', { workspace_id: workspaceId, message: msg, ...(commitAmend ? { amend: true } : {}) });
         if (aliveRef.current) { setCommitMsg(''); setCommitAmend(false); }
         return res;
-      }, res => (t.cockpitCommitDone ? t.cockpitCommitDone(res?.commit?.hash ?? '') : `Committed ${res?.commit?.hash ?? ''}.`));
+      }, res => { const sha = String(res?.commit?.hash ?? '').slice(0, 7); return t.cockpitCommitDone ? t.cockpitCommitDone(sha) : `Committed ${sha}.`; });
     };
 
     const rawLines = typeof fileDiff?.text === 'string' && fileDiff.text.length > 0 ? fileDiff.text.replace(/\n$/, '').split('\n') : [];
@@ -283,7 +283,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
         onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-diff-close' }) : null),
 
       error ? h(Problem, { t, error, testId: 'cockpit-diff-error' }) : null,
-      feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-diff-feedback' }, feedback) : null,
+      feedback ? h('div', { className: 'as-note as-row', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-diff-feedback' }, h('span', { className: 'as-grow' }, feedback), h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => setFeedback(null), testId: 'cockpit-diff-feedback-dismiss' })) : null,
       tab === 'changes' ? h(DiffReviewBar, {
         t, comments: reviewComments, sending: sendingReview,
         onSend: () => void sendReviewToAgent(),
@@ -342,6 +342,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                       ? h('span', { className: 'as-chip as-mono', style: { fontSize: '10px', padding: '0 5px', flex: 'none' } }, `💬 ${reviewComments.filter(c => c.path === f.path).length}`)
                       : null,
                     f.binary ? h('span', { className: 'as-muted' }, 'bin')
+                      : (f.untracked && !f.additions && !f.deletions) ? h('span', { className: 'as-muted', style: { flex: 'none', fontSize: '11px' } }, t.cockpitUntrackedBadge ?? 'new')
                       : (f.additions !== null || f.deletions !== null) ? h('span', { style: { flex: 'none' } },
                           h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${f.additions ?? 0}`), ' ',
                           h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${f.deletions ?? 0}`)) : null,
@@ -437,16 +438,16 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
           }),
           h('label', { className: 'as-row', style: { gap: '3px', fontSize: '11px', cursor: 'pointer', flex: 'none' } },
             h('input', { type: 'checkbox', checked: commitAmend, disabled: Boolean(busy), onChange: e => setCommitAmend(e.target.checked), 'data-testid': 'cockpit-commit-amend' }),
-            h('span', null, 'Amend')),
+            h('span', null, t.cockpitAmendLabel ?? 'Amend')),
           h(Button, {
             label: busy === 'suggest' ? (t.loading ?? '…') : `✨ ${t.cockpitSuggestCommitBtn ?? 'Suggest'}`,
             small: true, variant: 'ghost', disabled: Boolean(busy),
             onClick: suggestCommit, testId: 'cockpit-suggest-commit',
           }),
           h(Button, {
-            label: busy === 'commit' ? (t.loading ?? '…') : (stagedFiles.length > 0
+            label: busy === 'commit' ? (t.loading ?? '…') : (commitAmend ? (t.cockpitAmendCommitBtn ?? 'Amend commit') : (stagedFiles.length > 0
               ? (t.cockpitCommitStagedBtn ? t.cockpitCommitStagedBtn(stagedFiles.length) : `Commit (${stagedFiles.length})`)
-              : (t.cockpitStageCommitBtn ?? 'Stage & Commit')),
+              : (t.cockpitStageCommitBtn ?? 'Stage & Commit'))),
             small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !commitMsg.trim(),
             testId: 'cockpit-commit-btn',
           })) : h('span', { className: 'as-grow' }),
