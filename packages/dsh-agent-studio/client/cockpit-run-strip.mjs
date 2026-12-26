@@ -295,10 +295,20 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
     const [runScope, setRunScope] = useState('session');
     const [fleetResume, setFleetResume] = useState(null);
     const [missions, setMissions] = useState([]);
+    const [queueCount, setQueueCount] = useState(0);
 
     useEffect(() => {
       if (initialRunId) { setSubTab('runs'); setInspectedRunId(initialRunId); }
     }, [initialRunId]);
+
+    useEffect(() => {
+      if (!currentSessionId) { setQueueCount(0); return undefined; }
+      let alive = true;
+      call('queue.list', { session_id: currentSessionId })
+        .then(res => { if (alive && Array.isArray(res?.items)) setQueueCount(res.items.length); })
+        .catch(err => { if (err?.code !== 'unknown-method') console.warn('agent-studio: queue.list badge skipped:', err?.message ?? err); });
+      return () => { alive = false; };
+    }, [currentSessionId, eventTick]);
 
     const loadFleetResume = async (isAlive = () => true) => {
       if (!fleet) return;
@@ -417,7 +427,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       h('div', { className: 'as-head' },
         h('div', { className: 'as-seg', role: 'tablist' },
           h(Button, { label: `⚡ ${t.wbTabRuns ?? 'Runs'} (${runs.length})`, small: true, pressed: subTab === 'runs', onClick: () => setSubTab('runs'), testId: 'runs-subtab-runs' }),
-          h(Button, { label: `📋 ${t.queueSubTab ?? 'Queue'}`, small: true, pressed: subTab === 'queue', onClick: () => setSubTab('queue'), testId: 'runs-subtab-queue' })),
+          h(Button, { label: `📋 ${t.queueSubTab ?? 'Queue'}${queueCount > 0 ? ` (${queueCount})` : ''}`, small: true, pressed: subTab === 'queue', onClick: () => setSubTab('queue'), testId: 'runs-subtab-queue' })),
         h('span', { className: 'as-grow' }),
         subTab === 'runs' && (totalTokens > 0 || totalCost > 0 || totalEstCost > 0)
           ? h('span', {
@@ -427,7 +437,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
         subTab === 'runs' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', onClick: () => { void onActionDone?.(); if (fleet) void loadFleetResume(); }, testId: 'cockpit-runs-refresh' }) : null,
         onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-runs-close' }) : null),
       subTab === 'queue'
-        ? h(CockpitQueueDrawer, { t, sessionId: currentSessionId, onSendPrompt })
+        ? h(CockpitQueueDrawer, { t, sessionId: currentSessionId, eventTick, onCountChange: setQueueCount, onSendPrompt })
         : h(React.Fragment, null,
             fleet ? h(SuperAgentFleetCard, {
               t, fleet: fleetResume?.fleet ?? fleet, resume: fleetResume, runScope,

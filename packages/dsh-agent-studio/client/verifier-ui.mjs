@@ -12,8 +12,8 @@ function vuiPickDefaultModel(agent) {
   return String(preferred?.dsh_model || preferred?.id || '');
 }
 
-function vuiResolveBackends(rich) {
-  const isSandbox = rich?.kind === 'sandbox';
+function vuiResolveBackends(rich, workspace = null) {
+  const isSandbox = (rich?.kind ?? workspace?.kind) === 'sandbox';
   const list = Array.isArray(rich?.code_agents) ? rich.code_agents.filter(a => a && a.id && a.id !== 'dsh') : [];
   if (list.length === 0) {
     return VUI_FALLBACK_BACKENDS.map(id => ({ id, label: id, missing: false, subBlocked: false, ready: true, models: [] }));
@@ -47,7 +47,7 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
     const defaultPrompt = isZhUi
       ? '请审查近期改动，必要时在 /tmp 中运行测试，并汇报任何正确性或安全隐患。'
       : 'Review recent changes, run tests in /tmp if needed, and report any correctness or security issues.';
-    const backends = vuiResolveBackends(rich);
+    const backends = vuiResolveBackends(rich, workspace);
     const defaultAgent = backends.find(b => !b.disabled && b.ready)
       ?? backends.find(b => !b.disabled)
       ?? backends[0];
@@ -63,6 +63,9 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       alive.current = true;
+      setResult(null);
+      setError(null);
+      setSendFeedback(null);
       return () => { alive.current = false; };
     }, [workspace.workspace_id]);
 
@@ -152,8 +155,12 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
         })),
       h('textarea', {
         className: 'as-input', rows: 2, value: prompt,
-        onChange: e => setPrompt(e.target.value), 'data-testid': 'verifier-prompt',
+        onChange: e => setPrompt(e.target.value),
+        onKeyDown: e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void startVerify(); } },
+        'data-testid': 'verifier-prompt',
       }),
+      running ? h('div', { className: 'as-muted', role: 'status', 'aria-live': 'polite', style: { fontSize: '11.5px' }, 'data-testid': 'verifier-running-hint' },
+        `⏳ ${t.verifierRunningHint ?? 'Running isolated --network none :ro verifier container…'}`) : null,
       result ? h('div', { className: 'as-note', 'data-tone': tone, 'data-testid': 'verifier-result' },
         h('div', { className: 'as-head' },
           h('strong', null, (() => {
@@ -161,10 +168,17 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
             const vLabel = t.verifierVerdicts?.[vKey] ?? vKey.toUpperCase();
             return t.verifierVerdictLabel ? t.verifierVerdictLabel(vLabel) : `Verdict: ${vLabel}`;
           })()),
-          h('span', { className: 'as-chip as-mono' }, result.workspace_read_only ? '/workspace:ro' : 'unknown')),
+          result.approval_timed_out ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'verifier-approval-timeout' }, `⏱ ${t.verifierApprovalTimedOut ?? 'Approval timed out'}`) : null,
+          h('span', { className: 'as-chip as-mono', 'data-testid': 'verifier-ro-badge' }, result.workspace_read_only ? '/workspace:ro' : (t.state?.unknown ?? 'Unknown'))),
         h('div', { style: { marginTop: '4px' } }, result.summary),
         Array.isArray(result.findings) && result.findings.length > 0
           ? h('ul', { style: { margin: '6px 0 0 18px', padding: 0 } }, ...result.findings.map((f, i) => h('li', { key: i }, f)))
+          : null,
+        Array.isArray(result.commands_run) && result.commands_run.length > 0
+          ? h('div', { style: { marginTop: '6px' }, 'data-testid': 'verifier-commands-run' },
+              h('div', { className: 'as-muted', style: { fontSize: '11px', marginBottom: '3px' } }, `${t.verifierCommandsRun ?? 'Commands run'} (${result.commands_run.length})`),
+              h('div', { className: 'as-chips as-mono', style: { fontSize: '11px' } },
+                ...result.commands_run.map((cmd, i) => h('span', { key: i, className: 'as-chip' }, `$ ${cmd}`))))
           : null,
         h('div', { className: 'as-actions', style: { marginTop: '8px' } },
           h(Button, {
