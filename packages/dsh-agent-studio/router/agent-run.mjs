@@ -37,7 +37,7 @@ export class AgentRun {
     this.state = RunState.running;
     this.last_seq = 0; this.model_seq = 0; this.approval_seq = 0; this.native_session_seq = 0;
     this.contiguous_seq = 0; this.seen_seqs = new Set();
-    this.startUncertain = false; this.replayPending = false; this.pending_approval_id = null;
+    this.startUncertain = false; this.replayPending = false; this.exitEventDelivered = false; this.pending_approval_id = null;
     this.exit_code = null; this.error = null;
     this.created_at = new Date().toISOString(); this.updated_at = this.created_at;
   }
@@ -70,7 +70,7 @@ export class AgentRun {
     const data = ev?.data ?? {}, evSeq = typeof ev?.seq === 'number' ? ev.seq : 0;
     if (ev?.kind === 'started' || ev?.kind === 'model_switched') applyEventModelFields(this, ev.kind, data, evSeq);
     else if (ev?.kind === 'exited') {
-      this.replayPending = false; this.pending_approval_id = null;
+      this.replayPending = false; this.exitEventDelivered = true; this.pending_approval_id = null;
       this.exit_code = typeof data.exit_code === 'number' ? data.exit_code : null;
       if (typeof data.error === 'string' && data.error) this.error = data.error;
       if (evSeq > this.approval_seq) this.approval_seq = evSeq;
@@ -125,7 +125,7 @@ export class AgentRunCoordinator {
     if (run.state === RunState.running) run.error = null;
     const terminal = resolveEffectiveAttachState(attached, TERMINAL_RUN_STATES);
     mergeAttachMetadata(run, attached, TERMINAL_RUN_STATES.has(run.state) || terminal !== null);
-    if (terminal && !TERMINAL_RUN_STATES.has(run.state)) { run.transition(terminal); if (this.runs.get(run.id) === run) notifySyntheticExit(this.listeners.get(run.id), this.globalListeners, run); }
+    if (terminal && !TERMINAL_RUN_STATES.has(run.state)) run.transition(terminal); if (TERMINAL_RUN_STATES.has(run.state) && !run.exitEventDelivered && this.runs.get(run.id) === run) { run.exitEventDelivered = true; notifySyntheticExit(this.listeners.get(run.id), this.globalListeners, run); }
   }
   #snapshotView(run, attached) { return buildAttachSnapshotView(AgentRun, run, attached, (r, a) => this.#applyAttachMeta(r, a)); }
   #buildRunFromBinding(binding, environment_id) {
@@ -157,7 +157,7 @@ export class AgentRunCoordinator {
   }
   #markRunNotFound(run) {
     run.startUncertain = false; run.replayPending = false;
-    if (!TERMINAL_RUN_STATES.has(run.state)) { run.error = run.error || 'run-not-found'; run.transition(RunState.failed); notifySyntheticExit(this.listeners.get(run.id), this.globalListeners, run); }
+    if (!TERMINAL_RUN_STATES.has(run.state)) { run.error = run.error || 'run-not-found'; run.transition(RunState.failed); } if (!run.exitEventDelivered) { run.exitEventDelivered = true; notifySyntheticExit(this.listeners.get(run.id), this.globalListeners, run); }
   }
   #isStartPending(run) {
     if (TERMINAL_RUN_STATES.has(run.state) || run.startUncertain) return false;
@@ -191,7 +191,7 @@ export class AgentRunCoordinator {
       loadBinding: id => loadVerifiedRunBinding(this.store, id, environment_id),
       buildRun: b => this.#buildRunFromBinding(b, environment_id),
       publishRun: (p, r) => this.#publishRun(p, r),
-      onExistingSummary: (existing, summary) => { if (applyExistingDiscoverySummary(existing, summary, TERMINAL_RUN_STATES)) notifySyntheticExit(this.listeners.get(existing.id), this.globalListeners, existing); },
+      onExistingSummary: (existing, summary) => applyExistingDiscoverySummary(existing, summary, TERMINAL_RUN_STATES),
     });
     const onAttached = (runId, att, ord) => ensurePublished(runId)?.resetContiguousBaseline(att, ord?.length ? ord : att?.events);
     const onFlushed = (runId, att) => { const r = ensurePublished(runId); if (r) this.#applyAttachMeta(r, att); };
