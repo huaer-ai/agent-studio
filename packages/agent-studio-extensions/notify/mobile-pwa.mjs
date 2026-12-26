@@ -96,7 +96,7 @@ const MOBILE_HTML = `<!doctype html>
     <button id="refresh-btn" type="button">Refresh</button>
   </div>
 </header>
-<div id="status" class="muted" style="margin-bottom:12px;">Loading pending approvals…</div>
+<div id="status" class="muted" role="status" aria-live="polite" style="margin-bottom:12px;">Loading pending approvals…</div>
 <main id="list"></main>
 <section id="overview"></section>
 <script type="module" src="${MOBILE_PWA_PREFIX}/app.mjs"></script>
@@ -127,14 +127,15 @@ const COPY = {
     pushUnsupported: 'WebPush requires HTTPS (or localhost) with Service Worker & PushManager support (on iOS, Add to Home Screen first).',
     pushDenied: 'Notification permission denied.',
     pushErr: m => 'Push error: ' + m, errPrefix: m => 'Error: ' + m, loadErr: m => 'Load error: ' + m,
-    sseLive: 'Live', sseConnecting: 'Connecting…', ssePolling: 'Reconnecting · polling',
+    sseLive: 'Live', sseConnecting: 'Connecting…', ssePolling: 'Reconnecting · polling', sseExpired: 'Session expired',
+    authExpired: 'Session expired — reload or open Console to sign in again.',
     streamUnavail: m => 'Live stream unavailable (polling active): ' + m,
     defaultModel: 'default', decisions: { allow: 'allow', deny: 'deny', interrupt: 'interrupt' },
     rel: (n, u) => n + u,
     fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
     runningRuns: n => n + ' running', failedRuns: n => n + ' failed',
     noRecentRuns: 'No recent agent runs.', desktopTip: 'Open Desktop Console above to start tasks or edit profiles.',
-    state: { running: 'running', completed: 'done', failed: 'failed', interrupted: 'stopped' },
+    state: { running: 'running', starting: 'starting', queued: 'queued', completed: 'done', failed: 'failed', interrupted: 'stopped' },
   },
   zh: {
     title: '随身审批 · Studio', console: '桌面端', langToggle: 'EN', enablePush: '开启推送', refresh: '刷新',
@@ -146,23 +147,24 @@ const COPY = {
     pushUnsupported: 'WebPush 需要 HTTPS（或 localhost）且浏览器支持 Service Worker 与 PushManager（iOS 需先添加到主屏幕）。',
     pushDenied: '通知权限已被拒绝。',
     pushErr: m => '推送开启失败：' + m, errPrefix: m => '操作失败：' + m, loadErr: m => '加载失败：' + m,
-    sseLive: '实时推送', sseConnecting: '连接中…', ssePolling: '重连中 · 轮询',
+    sseLive: '实时推送', sseConnecting: '连接中…', ssePolling: '重连中 · 轮询', sseExpired: '会话已过期',
+    authExpired: '登录会话已过期 — 请刷新页面或点击上方「桌面端」重新认证。',
     streamUnavail: m => '实时推送暂不可用，已切换定时刷新：' + m,
     defaultModel: '默认模型', decisions: { allow: '批准执行', deny: '拒绝', interrupt: '中止任务' },
     rel: (n, u) => n + ({ s: '秒前', m: '分钟前', h: '小时前', d: '天前' }[u] || u),
     fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
     runningRuns: n => '运行中 ' + n, failedRuns: n => '失败 ' + n,
     noRecentRuns: '暂无近期运行记录。', desktopTip: '如需新建会话或调整档案，可随时点击上方「桌面端」进入完整控制台。',
-    state: { running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中止' },
+    state: { running: '运行中', starting: '启动中', queued: '排队中', completed: '已完成', failed: '失败', interrupted: '已中止' },
   },
 };
 
 function renderSsePill() {
   if (!ssePill) return;
   const c = tr();
-  ssePill.className = 'chip' + (sseMode === 'live' ? ' ok' : sseMode === 'polling' ? ' warn' : '');
+  ssePill.className = 'chip' + (sseMode === 'live' ? ' ok' : sseMode === 'unauthorized' ? ' bad' : sseMode === 'polling' ? ' warn' : '');
   ssePill.dataset.mode = sseMode;
-  ssePill.textContent = sseMode === 'live' ? ('● ' + c.sseLive) : sseMode === 'polling' ? ('↻ ' + c.ssePolling) : c.sseConnecting;
+  ssePill.textContent = sseMode === 'live' ? ('● ' + c.sseLive) : sseMode === 'unauthorized' ? ('✕ ' + c.sseExpired) : sseMode === 'polling' ? ('↻ ' + c.ssePolling) : c.sseConnecting;
 }
 
 function detectLang() {
@@ -196,7 +198,10 @@ async function rpc(method, payload = {}) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ type: 'client-request', rpcId, method, payload }),
   });
-  const json = await res.json();
+  if (res.status === 401 || res.status === 403) { markUnauthorized(); throw new Error(tr().authExpired); }
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = null; }
   if (!json?.result?.ok) throw new Error(json?.result?.error?.message || ('RPC failed: ' + res.status));
   return json.result.value;
 }
@@ -342,15 +347,32 @@ function setPolling(on) {
   if (on && !pollTimer) pollTimer = setInterval(() => void load(), 5000);
   if (!on && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 }
+let es = null;
+function markUnauthorized() {
+  if (sseMode === 'unauthorized') return;
+  sseMode = 'unauthorized'; setPolling(false);
+  if (es) { try { es.close(); } catch (err) { console.warn('[agent-studio-pwa] close skipped', err); } es = null; }
+  listEl.innerHTML = ''; statusEl.setAttribute('role', 'alert'); statusEl.textContent = tr().authExpired; renderSsePill();
+}
 try {
-  const es = new EventSource('/agent-studio-events');
-  es.onopen = () => { sseMode = 'live'; setPolling(false); renderSsePill(); };
-  es.addEventListener('change', () => { sseMode = 'live'; setPolling(false); renderSsePill(); void load(); });
-  es.onerror = () => { sseMode = 'polling'; setPolling(true); renderSsePill(); };
+  es = new EventSource('/agent-studio-events');
+  const onLive = () => { if (sseMode === 'unauthorized') return; sseMode = 'live'; setPolling(false); renderSsePill(); };
+  es.onopen = onLive; es.addEventListener('snapshot', onLive);
+  es.addEventListener('change', () => { onLive(); void load(); });
+  es.onerror = () => {
+    if (sseMode === 'unauthorized') return;
+    void fetch('/agent-studio-events', { method: 'HEAD', credentials: 'same-origin' })
+      .then(probe => {
+        if (probe.status === 401 || probe.status === 403) { markUnauthorized(); return; }
+        if (sseMode !== 'unauthorized') { sseMode = 'polling'; setPolling(true); renderSsePill(); }
+      })
+      .catch(err => {
+        console.warn('[agent-studio-pwa] auth probe skipped', err);
+        if (sseMode !== 'unauthorized') { sseMode = 'polling'; setPolling(true); renderSsePill(); }
+      });
+  };
 } catch (err) {
-  sseMode = 'polling';
-  setPolling(true);
-  renderSsePill();
+  sseMode = 'polling'; setPolling(true); renderSsePill();
   statusEl.textContent = tr().streamUnavail(err && err.message ? err.message : String(err));
 }
 `.trim();
