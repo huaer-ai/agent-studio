@@ -1,107 +1,6 @@
 // Mobile-first Authenticated Approval PWA (/agent-studio-mobile/*) & Mode 7B IM Callback HTTP router (M7, I5, I17).
 import { IM_CALLBACK_PREFIX, MOBILE_PWA_PREFIX, NOTIFY_LIMITS } from './constants.mjs';
-
-const MANIFEST_JSON = JSON.stringify({
-  name: 'Agent Studio Approvals',
-  short_name: 'Studio',
-  start_url: `${MOBILE_PWA_PREFIX}/`,
-  scope: `${MOBILE_PWA_PREFIX}/`,
-  display: 'standalone',
-  background_color: '#0f172a',
-  theme_color: '#0f172a',
-}, null, 2);
-
-const SERVICE_WORKER_JS = `
-self.addEventListener('install', () => self.skipWaiting());
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
-self.addEventListener('push', event => {
-  let data = {};
-  try { data = event.data ? event.data.json() : {}; } catch (err) { console.warn('[agent-studio-sw] invalid push payload', err); }
-  const title = data.workspace_name ? ('Approval · ' + data.workspace_name) : 'Agent Studio Approval';
-  const body = (data.tool_name ? data.tool_name + ' on ' : '') + (data.host_name || 'host');
-  const tag = data.approval_id || data.run_id || 'agent-studio-approval';
-  event.waitUntil(self.registration.showNotification(title, { body, tag, data: { path: data.path || '${MOBILE_PWA_PREFIX}/' } }));
-});
-self.addEventListener('notificationclick', event => {
-  event.notification.close();
-  const target = (event.notification.data && event.notification.data.path) || '${MOBILE_PWA_PREFIX}/';
-  event.waitUntil((async () => {
-    const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    for (const c of list) {
-      if (c.url.includes('${MOBILE_PWA_PREFIX}')) { await c.focus(); c.navigate?.(target); return; }
-    }
-    await self.clients.openWindow(target);
-  })());
-});
-`.trim();
-
-const MOBILE_HTML = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-<title>Agent Studio · Mobile Approvals</title>
-<link rel="manifest" href="${MOBILE_PWA_PREFIX}/manifest.json" />
-<style>
-  :root {
-    color-scheme: dark light;
-    --bg: #0f172a; --ink: #e2e8f0; --muted: #94a3b8; --card: #1e293b; --border: #334155;
-    --pre-bg: #020617; --btn-bg: #334155; --btn-border: #475569; --btn-ink: #f8fafc;
-    --chip-bg: #0f172a; --chip-ink: #cbd5e1; --ok-ink: #86efac; --bad-ink: #fca5a5; --warn-ink: #fde047;
-    --err-bg: #450a0a66; --err-border: #ef444444; --row-sep: #33415588;
-  }
-  @media (prefers-color-scheme: light) {
-    :root {
-      --bg: #f8fafc; --ink: #0f172a; --muted: #475569; --card: #ffffff; --border: #cbd5e1;
-      --pre-bg: #f1f5f9; --btn-bg: #f1f5f9; --btn-border: #cbd5e1; --btn-ink: #0f172a;
-      --chip-bg: #f8fafc; --chip-ink: #334155; --ok-ink: #15803d; --bad-ink: #b91c1c; --warn-ink: #a16207;
-      --err-bg: #fef2f2; --err-border: #fecaca; --row-sep: #e2e8f0;
-    }
-  }
-  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); padding: 16px; max-width: 640px; margin-inline: auto; }
-  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-  h1 { font-size: 18px; margin: 0; }
-  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 8px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-  .meta { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
-  pre { background: var(--pre-bg); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border); }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
-  .hdr-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-  button, a.pill { min-height: 36px; border-radius: 10px; border: 1px solid var(--btn-border); background: var(--btn-bg); color: var(--btn-ink); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; padding: 0 11px; box-sizing: border-box; }
-  .row button { flex: 1 1 90px; min-height: 44px; font-size: 15px; }
-  button.allow { background: #16a34a; border-color: #22c55e; color: #ffffff; }
-  button.deny { background: #dc2626; border-color: #ef4444; color: #ffffff; }
-  button:disabled { opacity: 0.5; }
-  .muted { color: var(--muted); font-size: 14px; }
-  .stat-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: var(--chip-bg); border: 1px solid var(--border); color: var(--chip-ink); white-space: nowrap; flex: none; }
-  .chip.ok { border-color: #22c55e66; color: var(--ok-ink); }
-  .chip.bad { border-color: #ef444466; color: var(--bad-ink); }
-  .chip.warn { border-color: #eab30866; color: var(--warn-ink); }
-  .run-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--row-sep); font-size: 13px; }
-  .run-item:first-child { border-top: 0; padding-top: 0; }
-  .run-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .run-main { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .run-err { font-size: 11.5px; color: var(--bad-ink); background: var(--err-bg); border: 1px solid var(--err-border); border-radius: 6px; padding: 4px 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-</style>
-</head>
-<body>
-<header>
-  <h1 id="page-title">Studio Approvals</h1>
-  <div class="hdr-acts">
-    <span id="sse-pill" class="chip" data-testid="mobile-sse-status">…</span>
-    <a id="console-link" class="pill" href="/">Console</a>
-    <button id="lang-btn" type="button">中文</button>
-    <button id="push-btn" type="button">Enable Push</button>
-    <button id="refresh-btn" type="button">Refresh</button>
-  </div>
-</header>
-<div id="status" class="muted" role="status" aria-live="polite" style="margin-bottom:12px;">Loading pending approvals…</div>
-<main id="list"></main>
-<section id="overview"></section>
-<script type="module" src="${MOBILE_PWA_PREFIX}/app.mjs"></script>
-</body>
-</html>`;
+import { MANIFEST_JSON, MOBILE_HTML, SERVICE_WORKER_JS } from './mobile-pwa-assets.mjs';
 
 const MOBILE_APP_JS = `
 const statusEl = document.getElementById('status');
@@ -115,6 +14,9 @@ const refreshBtn = document.getElementById('refresh-btn');
 const ssePill = document.getElementById('sse-pill');
 let sseMode = 'connecting';
 let pollTimer = null;
+let loadSeq = 0;
+let loadRunning = false;
+let loadQueued = false;
 
 const COPY = {
   en: {
@@ -274,6 +176,10 @@ function renderOverview(hosts, runs, wsNames) {
 }
 
 async function load() {
+  if (sseMode === 'unauthorized') return;
+  if (loadRunning) { loadQueued = true; return; }
+  loadRunning = true;
+  const seq = ++loadSeq;
   applyChromeCopy();
   const c = tr();
   try {
@@ -283,24 +189,20 @@ async function load() {
       rpc('workspace.list', {}).catch(() => []),
       rpc('agent.history', { limit: 12 }).catch(() => ({ runs: [] })),
     ]);
+    if (seq !== loadSeq || sseMode === 'unauthorized') return;
     const wsNames = new Map((Array.isArray(workspaces) ? workspaces : []).map(w => [w.workspace_id, w.name]));
     const liveRuns = data?.runs ?? [];
     const pending = liveRuns.filter(r => r.state === 'running' && r.pending_approval_id);
     statusEl.textContent = pending.length ? c.pendingCount(pending.length) : c.allClear;
     listEl.innerHTML = '';
+    const cards = [];
     for (const run of pending) {
       const card = document.createElement('section');
       card.className = 'card';
       card.dataset.testid = 'mobile-approval-card';
-      let detailText = c.fetchingPreview;
-      try {
-        const attached = await rpc('agent.control', { op_id: makeOpId(run.pending_approval_id), run_id: run.run_id, command: 'attach', last_seq: 0 });
-        const reqEv = (attached?.events ?? []).slice().reverse().find(e => e.kind === 'approval_request' && (e.approval_id ?? e.data?.approval_id) === run.pending_approval_id);
-        detailText = reqEv ? JSON.stringify(reqEv.detail ?? reqEv.data ?? reqEv, null, 2) : ('Approval ID: ' + run.pending_approval_id);
-      } catch (e) { detailText = c.previewErr(e.message); }
       const wsLabel = wsNames.get(run.environment_id) || run.environment_id;
       card.innerHTML = '<div class="meta">' + esc(run.backend) + ' · ' + esc(wsLabel) + ' · ' + esc(run.pending_approval_id) + '</div>'
-        + '<pre>' + esc(detailText) + '</pre>'
+        + '<pre>' + esc(c.fetchingPreview) + '</pre>'
         + '<div class="row">'
         + '<button class="allow" data-act="allow">' + esc(c.allow) + '</button>'
         + '<button class="deny" data-act="deny">' + esc(c.deny) + '</button>'
@@ -309,12 +211,38 @@ async function load() {
       card.querySelector('[data-act=deny]').onclick = () => decide(run.run_id, run.pending_approval_id, 'approve', 'deny', card);
       card.querySelector('[data-act=interrupt]').onclick = () => decide(run.run_id, run.pending_approval_id, 'interrupt', null, card);
       listEl.appendChild(card);
+      cards.push({ run, pre: card.querySelector('pre') });
     }
     const mergedMap = new Map();
     for (const r of (hist?.runs ?? [])) if (r?.run_id) mergedMap.set(r.run_id, r);
     for (const r of liveRuns) if (r?.run_id) mergedMap.set(r.run_id, { ...(mergedMap.get(r.run_id) || {}), ...r });
     renderOverview(hosts, [...mergedMap.values()], wsNames);
-  } catch (err) { statusEl.textContent = c.loadErr(err.message); }
+    // Hydrate approval details in parallel after cards & overview are already rendered.
+    await Promise.all(cards.map(async ({ run, pre }) => {
+      try {
+        const attached = await rpc('agent.control', { op_id: makeOpId(run.pending_approval_id), run_id: run.run_id, command: 'attach', last_seq: 0 });
+        if (seq !== loadSeq || sseMode === 'unauthorized') return;
+        const reqEv = (attached?.events ?? []).slice().reverse().find(e => e.kind === 'approval_request' && (e.approval_id ?? e.data?.approval_id) === run.pending_approval_id);
+        pre.textContent = reqEv ? JSON.stringify(reqEv.detail ?? reqEv.data ?? reqEv, null, 2) : ('Approval ID: ' + run.pending_approval_id);
+      } catch (e) {
+        if (seq !== loadSeq || sseMode === 'unauthorized') return;
+        pre.textContent = c.previewErr(e.message);
+      }
+    }));
+  } catch (err) {
+    if (seq !== loadSeq || sseMode === 'unauthorized') return;
+    if (err && (err.status === 401 || err.status === 403 || /HTTP 40[13]/.test(String(err.message || '')))) {
+      markUnauthorized();
+      return;
+    }
+    statusEl.textContent = c.loadErr(err.message);
+  } finally {
+    loadRunning = false;
+    if (loadQueued && sseMode !== 'unauthorized') {
+      loadQueued = false;
+      void load();
+    }
+  }
 }
 
 langBtn.onclick = () => {
@@ -350,9 +278,10 @@ function setPolling(on) {
 let es = null;
 function markUnauthorized() {
   if (sseMode === 'unauthorized') return;
-  sseMode = 'unauthorized'; setPolling(false);
+  sseMode = 'unauthorized'; loadSeq += 1; loadQueued = false; setPolling(false);
   if (es) { try { es.close(); } catch (err) { console.warn('[agent-studio-pwa] close skipped', err); } es = null; }
-  listEl.innerHTML = ''; statusEl.setAttribute('role', 'alert'); statusEl.textContent = tr().authExpired; renderSsePill();
+  listEl.innerHTML = ''; overviewEl.innerHTML = '';
+  statusEl.setAttribute('role', 'alert'); statusEl.textContent = tr().authExpired; renderSsePill();
 }
 try {
   es = new EventSource('/agent-studio-events');

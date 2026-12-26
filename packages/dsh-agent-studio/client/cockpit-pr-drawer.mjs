@@ -38,6 +38,11 @@ function cprToneForCi(ci) {
   return undefined;
 }
 
+function cprSafeHref(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return /^https?:\/\//i.test(s) ? s : null;
+}
+
 export function createCockpitPrDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
@@ -231,8 +236,8 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
             small: true, pressed: subTab === 'issues', onClick: () => setSubTab('issues'), testId: 'cockpit-pr-subtab-issues',
           })),
         h('span', { className: 'as-grow' }),
-        subTab === 'pr' && binding && prUrl ? h('a', {
-          href: prUrl, target: '_blank', rel: 'noopener noreferrer', className: 'as-chip as-mono', 'data-testid': 'cockpit-pr-link',
+        subTab === 'pr' && binding && cprSafeHref(prUrl) ? h('a', {
+          href: cprSafeHref(prUrl), target: '_blank', rel: 'noopener noreferrer', className: 'as-chip as-mono', 'data-testid': 'cockpit-pr-link',
         }, `PR #${binding.pr_number} ↗`) : null,
         subTab === 'pr' ? h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading || Boolean(busy), onClick: loadPr, testId: 'cockpit-pr-refresh' }) : null,
         h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-pr-close' })),
@@ -264,8 +269,8 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 label: busy === 'draft' ? (t.loading ?? '…') : `✨ ${t.cockpitPrDraftBtn ?? 'Draft & Create PR'}`,
                 small: true, disabled: Boolean(busy), onClick: () => void loadDraft(), testId: 'cockpit-pr-draft',
               }),
-              (fallbackUrl || compareUrl) ? h('a', {
-                href: fallbackUrl || compareUrl, target: '_blank', rel: 'noopener noreferrer',
+              cprSafeHref(fallbackUrl || compareUrl) ? h('a', {
+                href: cprSafeHref(fallbackUrl || compareUrl), target: '_blank', rel: 'noopener noreferrer',
                 className: 'as-btn as-btn-small as-btn-ghost', 'data-testid': 'cockpit-pr-fallback-link',
               }, `${t.cockpitPrCreateLink ?? 'Open in Browser'} ↗`) : null),
             createOpen ? h('form', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, onSubmit: submitCreatePr, 'data-testid': 'cockpit-pr-create-form' },

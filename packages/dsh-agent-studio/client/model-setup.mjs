@@ -55,9 +55,12 @@ export async function modelSetupHint(call, workspaceId, provider, opts) {
 // never inject a fake model or interrupt the native dsh workflow.
 export function installModelSetup(slots, deps) {
   const ModelSetup = createModelSetup(deps);
+  const disposers = [];
   for (const name of ['conversation.input.dock', 'conversation.input.model.options']) {
-    slots.inject(name, () => slots.register({ name, id: 'agent-studio-setup', order: 100 }, ModelSetup));
+    const off = slots.inject(name, () => slots.register({ name, id: 'agent-studio-setup', order: 100 }, ModelSetup));
+    if (typeof off === 'function') disposers.push(off);
   }
+  return () => { for (const fn of disposers.splice(0)) fn(); };
 }
 
 function createModelSetup({ React, call, openProfiles, timeoutMs }) {

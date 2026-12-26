@@ -83,30 +83,23 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
     const openNewShell = async () => {
       if (!workspace?.workspace_id) return null;
-      setBusy('open');
-      setError(null);
+      setBusy('open'); setError(null);
       try {
         const { cols, rows } = ctmMeasureGrid(screenRef.current || rootRef.current);
         const created = await call('terminal.open', { workspace_id: workspace.workspace_id, cols, rows });
         if (!aliveRef.current) return null;
         taResize(getBufEntry(created.term_id).buf, created.cols ?? cols, created.rows ?? rows);
         setTerms(prev => [...prev.filter(x => x.term_id !== created.term_id), created]);
-        setActiveId(created.term_id);
-        setAutoFollow(true);
+        setActiveId(created.term_id); setAutoFollow(true);
         setTimeout(() => { screenRef.current?.focus?.(); scrollToBottom(true); }, 40);
         return created;
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-        return null;
-      } finally {
-        if (aliveRef.current) setBusy(null);
-      }
+      } catch (err) { if (aliveRef.current) setError(err); return null; }
+      finally { if (aliveRef.current) setBusy(null); }
     };
 
     const closeShell = async termId => {
       if (!termId || busy) return;
-      setBusy(`close:${termId}`);
-      setError(null);
+      setBusy(`close:${termId}`); setError(null);
       try {
         await call('terminal.close', { term_id: termId });
         if (!aliveRef.current) return;
@@ -116,30 +109,21 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
           if (activeIdRef.current === termId) setActiveId(next[0]?.term_id ?? null);
           return next;
         });
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-      } finally {
-        if (aliveRef.current) setBusy(null);
-      }
+      } catch (err) { if (aliveRef.current) setError(err); }
+      finally { if (aliveRef.current) setBusy(null); }
     };
 
     const sendSigint = async () => {
       const tid = activeIdRef.current;
       if (!tid) return;
       setError(null);
-      try {
-        await call('terminal.signal', { term_id: tid, signal: 'SIGINT' });
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-      }
+      try { await call('terminal.signal', { term_id: tid, signal: 'SIGINT' }); }
+      catch (err) { if (aliveRef.current) setError(err); }
     };
 
     // Load existing shells for workspace on mount/workspace change; auto-open Shell 1 when none running.
     useEffect(() => {
-      aliveRef.current = true;
-      setLoading(true);
-      setError(null);
-      setActiveId(null);
+      aliveRef.current = true; setLoading(true); setError(null); setActiveId(null);
       let cancelled = false;
       (async () => {
         if (!workspace?.workspace_id) { setLoading(false); return; }
@@ -149,18 +133,11 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
           const list = Array.isArray(res?.terminals) ? res.terminals : [];
           setTerms(list);
           const running = list.find(x => x.state === 'running');
-          if (running) {
-            setActiveId(running.term_id);
-          } else if (list.length > 0) {
-            setActiveId(list[0].term_id);
-          } else {
-            await openNewShell();
-          }
-        } catch (err) {
-          if (!cancelled && aliveRef.current) setError(err);
-        } finally {
-          if (!cancelled && aliveRef.current) setLoading(false);
-        }
+          if (running) setActiveId(running.term_id);
+          else if (list.length > 0) setActiveId(list[0].term_id);
+          else await openNewShell();
+        } catch (err) { if (!cancelled && aliveRef.current) setError(err); }
+        finally { if (!cancelled && aliveRef.current) setLoading(false); }
       })();
       return () => { cancelled = true; aliveRef.current = false; };
     }, [workspace?.workspace_id]);
@@ -203,7 +180,14 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
             const res = await call('terminal.read', { term_id: activeId, after_seq: entry.lastSeq });
             if (stopped || !aliveRef.current) return;
             applyChunks(res?.chunks, res?.terminal);
-          } catch (err) { void err; }
+          } catch (err) {
+            const code = String(err?.code ?? '');
+            if (['http-401', 'http-403', 'unauthorized', 'forbidden', 'not-found'].includes(code)) {
+              stopped = true;
+              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              if (aliveRef.current) setError(err);
+            }
+          }
         };
         void pollOnce();
         pollTimer = setInterval(pollOnce, 600);
@@ -213,35 +197,11 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         const url = `/agent-studio-terminal/stream?term_id=${encodeURIComponent(activeId)}&after_seq=${entry.lastSeq}`;
         try {
           es = new globalThis.EventSource(url);
-          es.addEventListener('init', ev => {
-            if (stopped) return;
-            try {
-              const payload = JSON.parse(ev.data);
-              applyChunks(payload.chunks, payload.terminal);
-            } catch (err) { void err; }
-          });
-          es.addEventListener('chunk', ev => {
-            if (stopped) return;
-            try {
-              const payload = JSON.parse(ev.data);
-              applyChunks([{ seq: payload.seq, data: payload.data }], payload.detected_port ? { term_id: activeId, detected_port: payload.detected_port } : null);
-            } catch (err) { void err; }
-          });
-          es.addEventListener('exit', ev => {
-            if (stopped) return;
-            try {
-              const meta = JSON.parse(ev.data);
-              setTerms(prev => prev.map(x => (x.term_id === meta.term_id ? { ...x, ...meta } : x)));
-              bump();
-            } catch (err) { void err; }
-          });
-          es.onerror = () => {
-            if (stopped) return;
-            if (es?.readyState === 2) { startPollingFallback(); }
-          };
-        } catch {
-          startPollingFallback();
-        }
+          es.addEventListener('init', ev => { if (stopped) return; try { const p = JSON.parse(ev.data); applyChunks(p.chunks, p.terminal); } catch (err) { void err; } });
+          es.addEventListener('chunk', ev => { if (stopped) return; try { const p = JSON.parse(ev.data); applyChunks([{ seq: p.seq, data: p.data }], p.detected_port ? { term_id: activeId, detected_port: p.detected_port } : null); } catch (err) { void err; } });
+          es.addEventListener('exit', ev => { if (stopped) return; try { const meta = JSON.parse(ev.data); setTerms(prev => prev.map(x => (x.term_id === meta.term_id ? { ...x, ...meta } : x))); bump(); } catch (err) { void err; } });
+          es.onerror = () => { if (!stopped && es?.readyState === 2) startPollingFallback(); };
+        } catch { startPollingFallback(); }
       } else {
         startPollingFallback();
       }
@@ -291,22 +251,21 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
     const handleKeyDown = ev => {
       if (!activeId || !isRunning || composingRef.current || ev.isComposing || ev.keyCode === 229) return;
+      // F-P1-9: Always provide keyboard focus escape hatch (Shift+Escape or Ctrl+]) out of the terminal screen.
+      if ((ev.shiftKey && ev.key === 'Escape') || (ev.ctrlKey && ev.key === ']')) {
+        ev.preventDefault();
+        screenRef.current?.blur?.();
+        return;
+      }
       // Preserve native copy when text is selected on Ctrl+C / Cmd+C.
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
         const sel = globalThis.getSelection?.()?.toString?.() ?? '';
         if (sel) return;
-        if (ev.ctrlKey) {
-          ev.preventDefault();
-          void sendSigint();
-          return;
-        }
+        if (ev.ctrlKey) { ev.preventDefault(); void sendSigint(); return; }
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') return; // let onPaste handle it
       const seq = taEncodeKeyEvent(ev, activeEntry?.buf ?? null);
-      if (seq !== null) {
-        ev.preventDefault();
-        enqueueWrite(activeId, seq);
-      }
+      if (seq !== null) { ev.preventDefault(); enqueueWrite(activeId, seq); }
     };
 
     const handleCompositionEnd = ev => {
@@ -455,7 +414,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
               h('div', { className: 'as-row as-mono', style: { justifyContent: 'space-between', fontSize: '11px', color: 'var(--as-muted)' } },
                 h('span', null, `${workspace?.kind === 'sandbox' ? `🔒 ${t.terminalSandboxLabel ?? 'sandbox'} · /workspace` : `🖥 ${t.terminalHostLabel ?? 'host'} · ${workspace?.remote_root || '/'}`}${activeEntry?.buf?.title ? ` · ${activeEntry.buf.title}` : ''}`),
                 h('span', { 'data-testid': 'terminal-status-label' }, isRunning
-                  ? (focused ? (t.terminalFocusedHint ?? 'PTY active · type directly') : (t.terminalClickHint ?? 'Click terminal to type'))
+                  ? (focused ? `${t.terminalFocusedHint ?? 'PTY active · type directly'} (Shift+Esc)` : (t.terminalClickHint ?? 'Click terminal to type'))
                   : `${t.terminalExited ?? 'Exited'}${activeTerm.exit_code !== null && activeTerm.exit_code !== undefined ? ` (${activeTerm.exit_code})` : ''}`)),
               h('div', {
                 ref: screenRef, tabIndex: 0, role: 'textbox', 'aria-label': t.wbTabShell ?? 'Shell', className: 'as-term-screen',

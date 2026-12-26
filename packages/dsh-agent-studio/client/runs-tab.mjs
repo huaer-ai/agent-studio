@@ -28,21 +28,12 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession,
     acknowledged, onToggleRead, inputState, setInputState, logState, setLogState, tabAliveRef,
   }) {
-    const [tailing, setTailing] = useState(false);
-    const [diffOpen, setDiffOpen] = useState(false);
-    const [logError, setLogError] = useState(null);
-    const [actionBusy, setActionBusy] = useState(null);
-    const [actionError, setActionError] = useState(null);
-    const [model, setModel] = useState(entry.model ?? '');
-    const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
-    const [switchResult, setSwitchResult] = useState(null);
-    const sendingInput = useRef(false);
-    const actBusyRef = useRef(false);
-    const lastAutoKey = useRef('');
-    const openGenRef = useRef(0);
-    const fetchSeqRef = useRef(0);
-    const fetchCtrlRef = useRef(null);
-    const aliveRef = useRef(true);
+    const [tailing, setTailing] = useState(false); const [diffOpen, setDiffOpen] = useState(false);
+    const [logError, setLogError] = useState(null); const [actionBusy, setActionBusy] = useState(null);
+    const [actionError, setActionError] = useState(null); const [model, setModel] = useState(entry.model ?? '');
+    const [effort, setEffort] = useState(entry.reasoning_effort ?? ''); const [switchResult, setSwitchResult] = useState(null);
+    const sendingInput = useRef(false); const actBusyRef = useRef(false); const lastAutoKey = useRef('');
+    const openGenRef = useRef(0); const fetchSeqRef = useRef(0); const fetchCtrlRef = useRef(null); const aliveRef = useRef(true);
     useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; fetchCtrlRef.current?.abort(); }; }, []);
 
     const { draft, unconfirmed } = inputState;
@@ -295,18 +286,23 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     };
     const toggleRead = runId => {
       const entry = runs.find(r => r.run_id === runId);
-      const nextRead = !(entry ? isAcknowledged(entry) : readSet.has(runId));
+      const prevRead = entry ? isAcknowledged(entry) : readSet.has(runId);
+      const nextRead = !prevRead;
       setReadOverrides(prev => ({ ...prev, [runId]: nextRead }));
       setReadIds(prev => {
         const next = nextRead ? (prev.includes(runId) ? prev : [...prev, runId]) : prev.filter(id => id !== runId);
-        saveReadRunIds(next);
-        return next;
+        saveReadRunIds(next); return next;
       });
       void call('agent.mark_read', { run_id: runId, read: nextRead })
         .then(() => { if (tabAliveRef.current) return load?.(); })
-        .catch(() => {
+        .catch(err => {
           if (!tabAliveRef.current) return;
           setReadOverrides(prev => { const next = { ...prev }; delete next[runId]; return next; });
+          if (!['run-not-found', 'unknown-method', 'journal-unavailable'].includes(err?.code)) setReadIds(prev => {
+            const reverted = prevRead ? (prev.includes(runId) ? prev : [...prev, runId]) : prev.filter(id => id !== runId);
+            saveReadRunIds(reverted); return reverted;
+          });
+          console.warn('agent-studio: mark_read failed:', err?.message ?? err);
         });
     };
     const updateInputState = (runId, updater) => setInputStateByRun(prev => {

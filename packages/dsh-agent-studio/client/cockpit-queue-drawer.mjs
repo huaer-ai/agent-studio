@@ -24,7 +24,7 @@ function cquNotifyQueueChanged(sessionId, items) {
   }
 }
 
-/** Auto-dispatch the next queued prompt when an active turn transitions back to idle. */
+/** Auto-dispatch the next queued prompt atomically when an active turn transitions back to idle (O-P1-7). */
 export function usePromptQueueAutoDrain({ React, call, sessionId, isBusy, sendDshPrompt }) {
   const { useEffect, useRef } = React;
   const wasBusyRef = useRef(false);
@@ -51,19 +51,20 @@ export function usePromptQueueAutoDrain({ React, call, sessionId, isBusy, sendDs
       if (cancelled || busyNowRef.current || drainingRef.current || !cquGetAutoDrain(sessionId)) return;
       drainingRef.current = true;
       try {
-        const listed = await call('queue.list', { session_id: sessionId });
-        if (cancelled || busyNowRef.current || !cquGetAutoDrain(sessionId)) return;
-        const items = Array.isArray(listed?.items) ? listed.items : [];
-        const head = items[0];
-        if (!head || !head.id || !head.text || head.id === lastDrainedIdRef.current) return;
-        lastDrainedIdRef.current = head.id;
-        const delivered = await sendDshPrompt(sessionId, head.text, 'queue');
+        // Atomic server-side pop_next prevents multi-tab double-dispatch and remove-failure replay.
+        const popRes = await call('queue.mutate', { session_id: sessionId, action: 'pop_next' });
+        const popped = popRes?.popped;
+        if (Array.isArray(popRes?.items)) cquNotifyQueueChanged(sessionId, popRes.items);
+        if (!popped || !popped.id || !popped.text || popped.id === lastDrainedIdRef.current) return;
+        lastDrainedIdRef.current = popped.id;
+        const mode = popped.mode === 'steer' ? 'steer' : 'queue';
+        const delivered = await sendDshPrompt(sessionId, popped.text, mode);
         if (delivered?.ok === false) {
           lastDrainedIdRef.current = '';
-          return;
+          await call('queue.mutate', { session_id: sessionId, action: 'add', text: popped.text, mode }).then(r => {
+            if (Array.isArray(r?.items)) cquNotifyQueueChanged(sessionId, r.items);
+          }).catch(reAddErr => console.warn('agent-studio: prompt queue requeue failed:', reAddErr?.message ?? reAddErr));
         }
-        const next = await call('queue.mutate', { session_id: sessionId, action: 'remove', item_id: head.id });
-        if (Array.isArray(next?.items)) cquNotifyQueueChanged(sessionId, next.items);
       } catch (err) {
         lastDrainedIdRef.current = '';
         console.warn('agent-studio: prompt queue auto-drain skipped:', err?.message ?? err);
@@ -92,6 +93,7 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
+    const loadSeqRef = useRef(0);
 
     const applyItems = next => {
       const list = Array.isArray(next) ? next : [];
@@ -101,16 +103,17 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
     };
 
     const loadQueue = async () => {
+      const seq = ++loadSeqRef.current;
       if (!sessionId) { applyItems([]); setLoading(false); return; }
       setLoading(true);
       setError(null);
       try {
         const res = await call('queue.list', { session_id: sessionId });
-        if (aliveRef.current) applyItems(res?.items);
+        if (aliveRef.current && loadSeqRef.current === seq) applyItems(res?.items);
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (aliveRef.current && loadSeqRef.current === seq) setError(err);
       } finally {
-        if (aliveRef.current) setLoading(false);
+        if (aliveRef.current && loadSeqRef.current === seq) setLoading(false);
       }
     };
 

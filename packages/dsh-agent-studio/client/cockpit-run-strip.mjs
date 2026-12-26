@@ -4,10 +4,8 @@ import { createCockpitRunInspector } from './cockpit-run-inspector.mjs';
 import { createCockpitQueueDrawer } from './cockpit-queue-drawer.mjs';
 import { createMissionBoardCard, createRunRetryBar, createSuperAgentFleetCard } from './worktree-integrate-ui.mjs';
 
-function crOpId(prefix) {
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
+function crSafeHref(raw) { const s = typeof raw === 'string' ? raw.trim() : ''; return /^https?:\/\//i.test(s) ? s : null; }
+function crOpId(prefix) { return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`; }
 function crFormatDuration(startedAt, finishedAt, fallbackEnd = null, isLive = false) {
   const start = startedAt ? Date.parse(startedAt) : 0;
   if (!start || !Number.isFinite(start)) return '';
@@ -16,36 +14,24 @@ function crFormatDuration(startedAt, finishedAt, fallbackEnd = null, isLive = fa
   const sec = Math.max(0, Math.floor((rawEnd - start) / 1000));
   return sec >= 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec}s`;
 }
-
 function crFormatUsage(u) {
   if (!u || typeof u !== 'object') return '';
   const tok = (u.input_tokens ?? 0) + (u.output_tokens ?? 0) || (u.total_tokens ?? 0);
   const rep = typeof u.cost_usd === 'number' && u.cost_usd > 0 ? u.cost_usd : 0;
   const est = rep === 0 && typeof u.estimated_cost_usd === 'number' && u.estimated_cost_usd > 0 ? u.estimated_cost_usd : 0;
   const eff = rep + (rep > 0 && typeof u.estimated_cost_usd === 'number' && u.estimated_cost_usd > 0 ? u.estimated_cost_usd : 0);
-  const cost = rep > 0 && u.estimated_cost_usd > 0
-    ? `~$${eff.toFixed(eff < 0.01 ? 4 : 3)}`
-    : rep > 0
-      ? `$${rep.toFixed(rep < 0.01 ? 4 : 3)}`
-      : est > 0
-        ? `~$${est.toFixed(est < 0.01 ? 4 : 3)}`
-        : '';
+  const cost = rep > 0 && u.estimated_cost_usd > 0 ? `~$${eff.toFixed(eff < 0.01 ? 4 : 3)}` : rep > 0 ? `$${rep.toFixed(rep < 0.01 ? 4 : 3)}` : est > 0 ? `~$${est.toFixed(est < 0.01 ? 4 : 3)}` : '';
   const tokStr = tok >= 1000 ? `${(tok / 1000).toFixed(1)}k tok` : (tok > 0 ? `${tok} tok` : '');
   return [tokStr, cost].filter(Boolean).join(' · ');
 }
-
 function crApprovalLabel(run, fallback) {
   const ap = run?.pending_approval;
   if (!ap || typeof ap !== 'object') return fallback || '';
-  const tool = ap.tool_name || ap.tool || ap.kind || '';
-  const summary = ap.summary || ap.command || ap.reason || '';
-  return [tool, summary].filter(Boolean).join(': ').slice(0, 140) || fallback || '';
+  return [ap.tool_name || ap.tool || ap.kind || '', ap.summary || ap.command || ap.reason || ''].filter(Boolean).join(': ').slice(0, 140) || fallback || '';
 }
-
 function crCanInlineAllow(run) {
   const ap = run?.pending_approval;
-  if (!ap || typeof ap !== 'object' || ap.truncated === true) return false;
-  if (ap.has_details === false) return false;
+  if (!ap || typeof ap !== 'object' || ap.truncated === true || ap.has_details === false) return false;
   return Boolean(ap.tool_name || ap.tool || ap.summary || ap.command);
 }
 
@@ -257,8 +243,8 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
         h('span', { className: 'as-name as-mono', style: { fontSize: '11.5px' }, title: failedRun.error || '' },
           (failedRun.error || `Exited (${failedRun.exit_code ?? 'failed'})`).slice(0, 140)),
         h('div', { className: 'as-actions', style: { flex: 'none' } },
-          failedRun.error_url ? h('a', {
-            href: failedRun.error_url, target: '_blank', rel: 'noopener noreferrer',
+          crSafeHref(failedRun.error_url) ? h('a', {
+            href: crSafeHref(failedRun.error_url), target: '_blank', rel: 'noopener noreferrer',
             className: 'as-btn as-btn-small as-btn-primary', 'data-testid': 'cockpit-recovery-link',
           }, `🔗 ${t.cockpitRecoveryVerify ?? 'Verify / Open'} ↗`) : null,
           failedRun.error_kind === 'auth' && onOpenAgents ? h(Button, {

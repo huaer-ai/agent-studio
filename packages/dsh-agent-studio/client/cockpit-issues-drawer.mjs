@@ -242,7 +242,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
                         style: { textAlign: 'left', color: 'inherit', fontWeight: 550, padding: '0 2px', whiteSpace: 'normal' },
                         onClick: () => setExpandedNum(expanded ? null : it.number),
                       }, it.title),
-                      it.url ? h('a', { href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-muted', style: { fontSize: '11px' } }, '↗') : null),
+                      (/^https?:\/\//i.test(String(it.url ?? '').trim())) ? h('a', { href: String(it.url).trim(), target: '_blank', rel: 'noopener noreferrer', className: 'as-muted', style: { fontSize: '11px' } }, '↗') : null),
                     h('div', { className: 'as-chips', style: { marginTop: '3px' } },
                       ...(it.labels ?? []).slice(0, 4).map(l => h('span', { key: l, className: 'as-chip', style: { fontSize: '10px', padding: '0 6px' } }, l)),
                       it.author ? h('span', { className: 'as-muted', style: { fontSize: '11px' } }, `@${it.author}`) : null,
