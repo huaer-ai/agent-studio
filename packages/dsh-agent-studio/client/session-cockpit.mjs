@@ -45,6 +45,8 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
     const [modal, setModal] = useState(() => scModalState);
     const [fleet, setFleet] = useState({ hosts: [], profiles: [] });
     const closeTimerRef = React.useRef ? React.useRef(null) : { current: null };
+    const dialogRef = React.useRef ? React.useRef(null) : { current: null };
+    const prevFocusRef = React.useRef ? React.useRef(null) : { current: null };
 
     useEffect(() => {
       const listener = next => setModal(next);
@@ -53,14 +55,21 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
     }, []);
 
     useEffect(() => {
-      if (!modal?.open) { clearTimeout(closeTimerRef.current); return; }
+      if (!modal?.open) {
+        clearTimeout(closeTimerRef.current);
+        const prev = prevFocusRef.current; prevFocusRef.current = null;
+        if (prev && typeof prev.focus === 'function') setTimeout(() => { try { prev.focus(); } catch (err) { void err; } }, 0);
+        return;
+      }
+      prevFocusRef.current = globalThis.document?.activeElement ?? null;
       let active = true;
-      Promise.all([
-        call('host.list', {}, { timeoutMs: readTimeoutMs }),
-        call('profile.list', {}, { timeoutMs: readTimeoutMs }),
-      ]).then(([hosts, profiles]) => {
-        if (active) setFleet({ hosts: Array.isArray(hosts) ? hosts : [], profiles: Array.isArray(profiles) ? profiles : [] });
-      }).catch(err => { void err; });
+      setTimeout(() => {
+        const first = dialogRef.current?.querySelector?.('input,select,textarea,button,[tabindex]:not([tabindex="-1"])');
+        try { first?.focus?.(); } catch (err) { void err; }
+      }, 0);
+      Promise.all([call('host.list', {}, { timeoutMs: readTimeoutMs }), call('profile.list', {}, { timeoutMs: readTimeoutMs })])
+        .then(([hosts, profiles]) => { if (active) setFleet({ hosts: Array.isArray(hosts) ? hosts : [], profiles: Array.isArray(profiles) ? profiles : [] }); })
+        .catch(err => { void err; });
       const onKey = ev => { if (ev.key === 'Escape') closeQuickModelSetup(); };
       globalThis.addEventListener?.('keydown', onKey);
       return () => { active = false; clearTimeout(closeTimerRef.current); globalThis.removeEventListener?.('keydown', onKey); };
@@ -68,12 +77,21 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
 
     if (!modal?.open) return null;
     const t = scDictionary();
+    const onDialogKeyDown = ev => {
+      if (ev.key !== 'Tab' || !dialogRef.current) return;
+      const items = [...(dialogRef.current.querySelectorAll?.('input,select,textarea,button,[tabindex]:not([tabindex="-1"])') ?? [])].filter(el => !el.disabled && el.offsetParent !== null);
+      if (items.length === 0) return;
+      const active = globalThis.document?.activeElement;
+      if (ev.shiftKey && (active === items[0] || !dialogRef.current.contains(active))) { ev.preventDefault(); items[items.length - 1].focus(); }
+      else if (!ev.shiftKey && active === items[items.length - 1]) { ev.preventDefault(); items[0].focus(); }
+    };
     return h('div', {
       className: 'as-palette-backdrop', 'data-testid': 'studio-quick-setup-modal',
       onClick: ev => { if (ev.target === ev.currentTarget) closeQuickModelSetup(); },
     },
       h('div', {
-        className: 'as-palette-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup',
+        ref: dialogRef, className: 'as-palette-dialog', role: 'dialog', 'aria-modal': 'true', onKeyDown: onDialogKeyDown,
+        'aria-label': isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup',
         style: { maxWidth: '680px', maxHeight: '86vh', padding: '14px', overflowY: 'auto' },
       },
         h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
@@ -142,6 +160,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         if (stopped || pending || document.hidden) return;
         clearTimeout(timer); pending = true;
         try {
+          const seq = ++cockpitSeqRef.current;
           const cockpitReq = call('session.cockpit.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs })
             .catch(err => { if (!ctrl.signal.aborted) console.warn('session-cockpit: cockpit status skipped:', err?.message ?? err); return null; });
           const target = await call('session.environment.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs });
@@ -149,14 +168,14 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           if (!target) {
             setSnapshot({ sessionId, target: null });
             const orch = await cockpitReq;
-            if (!ctrl.signal.aborted && orch?.central_orchestrator) setCockpit({ sessionId, data: orch });
+            if (!ctrl.signal.aborted && cockpitSeqRef.current === seq && orch?.central_orchestrator) setCockpit({ sessionId, data: orch });
             else stopped = true;
             return;
           }
           stopped = Boolean(target.removed);
           setSnapshot({ sessionId, target });
           if (!target.removed && target.connected) {
-            void cockpitReq.then(rich => { if (!ctrl.signal.aborted && rich?.workspace) setCockpit({ sessionId, data: rich }); });
+            void cockpitReq.then(rich => { if (!ctrl.signal.aborted && cockpitSeqRef.current === seq && rich?.workspace) setCockpit({ sessionId, data: rich }); });
           }
         } catch (error) {
           if (ctrl.signal.aborted) return;
@@ -298,22 +317,14 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     };
 
     const forkSessionWithPolicy = async offer => {
-      const uiWs = getUiWorkspace?.();
-      const targetWsId = ws?.dsh_workspace_id;
+      const uiWs = getUiWorkspace?.(), targetWsId = ws?.dsh_workspace_id;
       if (!targetWsId) return;
-      let nextSid = null;
-      let forkedNative = false;
+      let nextSid = null, forkedNative = false;
       if (sessionId && typeof forkDshSession === 'function') {
         try {
           const forked = await forkDshSession(sessionId);
-          if (typeof forked === 'string' && forked) {
-            nextSid = forked;
-            forkedNative = true;
-            if (typeof uiWs?.openSession === 'function') await uiWs.openSession(forked);
-          }
-        } catch (err) {
-          console.warn('agent-studio: native session fork fell back to fresh session', err);
-        }
+          if (typeof forked === 'string' && forked) { nextSid = forked; forkedNative = true; if (typeof uiWs?.openSession === 'function') await uiWs.openSession(forked); }
+        } catch (err) { console.warn('agent-studio: native session fork fell back to fresh session', err); }
       }
       if (!nextSid) {
         if (typeof uiWs?.openWorkspace === 'function') await uiWs.openWorkspace(targetWsId, sid => { nextSid = sid; });
@@ -338,8 +349,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
 
     return h('div', {
       role: 'status', className: 'as-cockpit-dock', 'data-testid': 'session-environment', style: {
-        position: 'relative',
-        boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))',
+        position: 'relative', boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))',
         maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: 'calc(12.5px + var(--dsh-content-font-delta-secondary,0px))',
         lineHeight: 1.45, padding: '4px 12px', borderRadius: 'var(--dsw-radius-md,8px)',
         background: ok ? undefined : `color-mix(in srgb, ${accent} 12%, transparent)`, overflowWrap: 'anywhere',
@@ -350,25 +360,14 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         h('span', { 'aria-hidden': true, title: `${status} · ${location}`, style: { width: 7, height: 7, borderRadius: '50%', background: accent, flex: 'none' } }),
         h('strong', { className: 'as-cockpit-status-text', 'data-ok': String(ok), style: { flex: 'none', fontWeight: 550 } }, status),
         target.removed ? null : h('bdi', { title: location, className: 'as-cockpit-loc' }, location),
-        ws?.worktree?.branch ? h('button', {
-          type: 'button', className: 'as-cockpit-link as-mono', title: sbTip(t.wbTabGit ?? 'Git'),
-          onClick: () => openSection('diff'),
-        }, `⎇ ${ws.worktree.branch}`) : null,
-        diff && (diffAdds > 0 || diffDels > 0) ? h('button', {
-          type: 'button', className: 'as-cockpit-link as-mono', 'data-testid': 'cockpit-diff-stat',
-          title: sbTip(t.wbTabGit ?? 'Git'), onClick: () => openSection('diff'),
-        },
-          h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${diffAdds}`), ' ',
-          h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${diffDels}`)) : null,
+        ws?.worktree?.branch ? h('button', { type: 'button', className: 'as-cockpit-link as-mono', title: sbTip(t.wbTabGit ?? 'Git'), onClick: () => openSection('diff') }, `⎇ ${ws.worktree.branch}`) : null,
+        diff && (diffAdds > 0 || diffDels > 0) ? h('button', { type: 'button', className: 'as-cockpit-link as-mono', 'data-testid': 'cockpit-diff-stat', title: sbTip(t.wbTabGit ?? 'Git'), onClick: () => openSection('diff') },
+          h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${diffAdds}`), ' ', h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${diffDels}`)) : null,
         h('span', { style: { flex: '1 1 auto' } }),
         ok && ws ? h('div', { className: 'as-cockpit-right' },
           h('nav', { className: 'as-cockpit-links', 'aria-label': t.wbTitle ?? 'Agent Studio Workbench' },
-            h('button', {
-              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'diff'),
-              title: sbTip(t.wbTabGit ?? 'Git'), onClick: () => openSection('diff'), 'data-testid': 'cockpit-diff-toggle',
-            }, diff && diffCount > 0 ? `${t.cockpitGitBtn ?? 'Git'}(${diffCount})` : (t.cockpitGitBtn ?? 'Git')),
-            h('button', {
-              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'pr'),
+            h('button', { type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'diff'), title: sbTip(t.wbTabGit ?? 'Git'), onClick: () => openSection('diff'), 'data-testid': 'cockpit-diff-toggle' }, diff && diffCount > 0 ? `${t.cockpitGitBtn ?? 'Git'}(${diffCount})` : (t.cockpitGitBtn ?? 'Git')),
+            h('button', { type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'pr'),
               'data-warn': (rich?.pr_binding?.ci_state === 'failed' || rich?.pr_binding?.ci_state === 'failing') ? 'true' : undefined,
               title: sbTip(t.wbTabPr ?? 'PR'), onClick: () => openSection('pr'), 'data-testid': 'cockpit-pr-toggle',
             }, rich?.pr_binding ? `#${rich.pr_binding.pr_number}${(rich.pr_binding.ci_state === 'failed' || rich.pr_binding.ci_state === 'failing') ? '!' : ((rich.pr_binding.ci_state === 'passed' || rich.pr_binding.ci_state === 'passing') ? '✓' : '')}` : (t.cockpitPrBtn ?? 'PR')),
@@ -393,7 +392,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               type: 'button', className: 'as-cockpit-link as-cockpit-secondary', 'data-active': String(drawer === 'verify'),
               title: sbTip(t.wbTabVerify ?? 'Verify :ro'), onClick: () => openSection('verify'), 'data-testid': 'cockpit-verify-toggle',
             }, ':ro') : null,
-            h(AutoCheckDockPill, { t, workspaceId: ws.workspace_id, eventTick: events.lastEventAt ?? 0, onState: setAcState }),
+            h(AutoCheckDockPill, { t, workspaceId: ws.workspace_id, eventTick: `${events.topicAt?.run ?? 0}:${events.topicAt?.workspace ?? 0}:${events.resyncSeq ?? 0}`, onState: setAcState }),
             h(CockpitContextMeter, {
               t, sessionId,
               meter: rich?.context_meter ? {

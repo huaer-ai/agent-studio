@@ -76,7 +76,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       } catch (err) {
         if (alive.current && loadSeqRef.current === seq && !silent) setError(err);
       } finally {
-        if (alive.current && loadSeqRef.current === seq && !silent) setLoading(false);
+        if (alive.current && loadSeqRef.current === seq) setLoading(false);
       }
     };
 
@@ -158,7 +158,8 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         onOpenPrTab?.();
         return;
       }
-      if (item.url) globalThis.window?.open?.(item.url, '_blank', 'noopener,noreferrer');
+      const safeUrl = typeof item.url === 'string' && /^https?:\/\//i.test(item.url.trim()) ? item.url.trim() : null;
+      if (safeUrl) globalThis.window?.open?.(safeUrl, '_blank', 'noopener,noreferrer');
     };
 
     const counts = data?.counts ?? { approvals: 0, running: 0, prs: 0, autopilot: 0, unread: 0, total_attention: 0 };

@@ -93,8 +93,9 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
       const prompt = cprtFormatThreadsPrompt([th], binding, { includeResolved: true });
       if (!prompt) return;
       try {
-        await onSendPrompt(prompt, 'queue');
-        onFeedback?.(t.prThreadSentOne ?? `Sent review thread (${th.path || th.id}) to Agent.`);
+        const res = await onSendPrompt(prompt, 'queue');
+        if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to send review thread');
+        if (aliveRef.current) onFeedback?.(t.prThreadSentOne ?? `Sent review thread (${th.path || th.id}) to Agent.`);
       } catch (err) {
         if (aliveRef.current) setError(err);
       }
@@ -105,8 +106,9 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
       const prompt = cprtFormatThreadsPrompt(data.threads, binding);
       if (!prompt) return;
       try {
-        await onSendPrompt(prompt, 'queue');
-        onFeedback?.(t.prThreadsSentAgent ?? 'Sent unresolved review threads to Agent.');
+        const res = await onSendPrompt(prompt, 'queue');
+        if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to send review threads');
+        if (aliveRef.current) onFeedback?.(t.prThreadsSentAgent ?? 'Sent unresolved review threads to Agent.');
       } catch (err) {
         if (aliveRef.current) setError(err);
       }

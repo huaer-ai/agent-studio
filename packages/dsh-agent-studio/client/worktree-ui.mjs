@@ -14,11 +14,13 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
     const [prInput, setPrInput] = useState('');
     const alive = useRef(true);
     const ctrlRef = useRef(null);
+    const prSeqRef = useRef(0);
 
     const loadPrBinding = async () => {
+      const seq = ++prSeqRef.current;
       try {
         const list = await call('pr.list', { environment_id: workspace.workspace_id });
-        if (alive.current) setPrBinding(Array.isArray(list) ? (list[0] ?? null) : null);
+        if (alive.current && prSeqRef.current === seq) setPrBinding(Array.isArray(list) ? (list[0] ?? null) : null);
       } catch (err) { void err; }
     };
 
@@ -41,8 +43,9 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       alive.current = true;
+      setStatus(null); setPrBinding(null); setError(null); setMessage(null);
       void loadStatus();
-      return () => { alive.current = false; ctrlRef.current?.abort(); };
+      return () => { alive.current = false; prSeqRef.current += 1; ctrlRef.current?.abort(); };
     }, [workspace.workspace_id]);
     useEffect(() => { if (refreshTick) void loadStatus(); }, [refreshTick]);
 
@@ -184,18 +187,20 @@ export function createWorktreePruneBar({ React, call, Button, Problem }) {
     const [result, setResult] = useState(null);
     const [error, setError] = useState(null);
     const alive = useRef(true);
-    useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-    useEffect(() => { setPreview(null); setResult(null); setError(null); }, [hostId]);
+    const previewSeqRef = useRef(0);
+    useEffect(() => { alive.current = true; return () => { alive.current = false; previewSeqRef.current += 1; }; }, []);
+    useEffect(() => { previewSeqRef.current += 1; setPreview(null); setResult(null); setError(null); }, [hostId]);
 
     const runPreview = async () => {
+      const seq = ++previewSeqRef.current;
       setBusy(true); setError(null); setResult(null);
       try {
         const res = await call('workspace.worktree.batch_remove', { ...(hostId ? { host_id: hostId } : {}), dry_run: true });
-        if (alive.current) setPreview(res);
+        if (alive.current && previewSeqRef.current === seq) setPreview(res);
       } catch (err) {
-        if (alive.current) setError(err);
+        if (alive.current && previewSeqRef.current === seq) setError(err);
       } finally {
-        if (alive.current) setBusy(false);
+        if (alive.current && previewSeqRef.current === seq) setBusy(false);
       }
     };
 
@@ -284,13 +289,14 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
     const submit = async ev => {
       ev?.preventDefault?.();
       if (busy) return;
+      const targetWsId = workspace.workspace_id;
       setBusy(true); setError(null); setHandoffMeta(null);
       try {
         const cleanBranch = branch.trim();
         const cleanBase = baseRef.trim();
         if (handoff) {
           const res = await call('worktree.handoff', {
-            workspace_id: workspace.workspace_id,
+            workspace_id: targetWsId,
             ...(cleanBranch ? { branch: cleanBranch } : {}),
             ...(cleanBase ? { base_ref: cleanBase } : {}),
             transfer_changes: true,
@@ -298,6 +304,7 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
             ...(sessionId ? { session_id: sessionId } : {}),
             ...(note.trim() ? { note: note.trim() } : {}),
           });
+          if (!alive.current) return;
           setCreated(res?.workspace ?? null);
           setHandoffMeta(res ?? null);
         } else {
@@ -317,13 +324,13 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
               ...(cleanBase ? { base_ref: cleanBase } : {}),
             },
           });
+          if (!alive.current) return;
           setCreated(ws);
         }
-        setBusy(false);
+        if (alive.current) setBusy(false);
         void Promise.resolve(onDone?.()).catch(err => console.warn('agent-studio: worktree refresh warning', err));
       } catch (err) {
-        setError(err);
-        setBusy(false);
+        if (alive.current) { setError(err); setBusy(false); }
       }
     };
 

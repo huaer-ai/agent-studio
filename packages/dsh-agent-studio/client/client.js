@@ -354,7 +354,7 @@ function Panel({useWorkspaces}={}) {
             :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,onQuickSetup:mods.openQuickModelSetup,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
             :tab===`agents`?h(mods.AgentsTab,{...common,onOpenQuickSetup:mods.openQuickModelSetup})
             :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
-            :tab===`autopilot`?h(mods.AutopilotTab,{...common,eventTick:eventsState.lastEventAt})
+            :tab===`autopilot`?h(mods.AutopilotTab,{...common,eventTick:`${eventsState.topicAt?.autopilot??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
             :tab===`notify`?h(mods.NotifyTab,{...common})
             :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))))));
 }

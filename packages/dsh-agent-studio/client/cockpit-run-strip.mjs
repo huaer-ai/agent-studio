@@ -82,25 +82,26 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
     }, [liveRun?.run_id]);
 
     const sendControl = async (key, payload, okMsg) => {
-      if (busy) return;
-      setBusy(key);
-      setFeedback(null);
+      if (busy) return false;
+      setBusy(key); setFeedback(null);
       try {
         await call('agent.control', { op_id: crOpId(key), ...payload });
         if (okMsg) setFeedback({ tone: 'ok', text: okMsg });
         await onActionDone?.();
+        return true;
       } catch (err) {
         setFeedback({ tone: 'bad', text: err?.message || err?.code || String(err) });
+        return false;
       } finally {
         setBusy(null);
       }
     };
 
     // Keyboard Y/N quick approval when a single reviewable approval is waiting and no input/terminal/modal is focused.
+    const inlineAllowKey = pendingRuns.length === 1 && crCanInlineAllow(pendingRuns[0]);
     useEffect(() => {
-      if (pendingRuns.length !== 1 || busy) return undefined;
+      if (!inlineAllowKey || busy) return undefined;
       const pr = pendingRuns[0];
-      if (!crCanInlineAllow(pr)) return undefined;
       const onKey = ev => {
         if (ev.defaultPrevented || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
         const target = ev.target;
@@ -120,7 +121,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
       };
       globalThis.addEventListener?.('keydown', onKey);
       return () => { globalThis.removeEventListener?.('keydown', onKey); };
-    }, [pendingRuns.length, pendingRuns[0]?.run_id, pendingRuns[0]?.pending_approval_id, busy]);
+    }, [inlineAllowKey, pendingRuns[0]?.run_id, pendingRuns[0]?.pending_approval_id, busy]);
 
     if (!liveRun && pendingRuns.length === 0 && !failedRun) return null;
 
@@ -128,8 +129,8 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
       ev?.preventDefault?.();
       const val = steerText.trim();
       if (!val || !liveRun || busy) return;
-      await sendControl('steer', { run_id: liveRun.run_id, command: 'input', text: val }, t.cockpitSteerSent ?? 'Sent to running agent.');
-      setSteerText('');
+      const ok = await sendControl('steer', { run_id: liveRun.run_id, command: 'input', text: val }, t.cockpitSteerSent ?? 'Sent to running agent.');
+      if (ok) setSteerText('');
     };
 
     const elapsed = liveRun ? crFormatDuration(liveRun.started_at, null, null, true) : '';
@@ -396,7 +397,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
                 label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy),
                 onClick: () => runAction(`deny-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'deny' }),
               })) : null,
-            onOpenSession && node.session_id && !String(node.session_id).startsWith('subagent-') && node.session_id !== currentSessionId ? h(Button, { label: t.runsOpenSession ?? 'Open', small: true, variant: 'ghost', onClick: () => onOpenSession(node.session_id) }) : null,
+            onOpenSession && node.session_id && !/^(?:subagent|pr-fix|autopilot|race|verifier)-/.test(String(node.session_id)) && node.session_id !== currentSessionId ? h(Button, { label: t.runsOpenSession ?? 'Open', small: true, variant: 'ghost', onClick: () => onOpenSession(node.session_id) }) : null,
             node.state === 'running' ? h(Button, { label: t.cockpitStopRun ?? 'Stop', small: true, danger: true, disabled: Boolean(busy), onClick: () => runAction(`stop-${node.run_id}`, { run_id: node.run_id, command: 'interrupt' }) }) : null,
             node.state === 'failed' || node.state === 'interrupted' ? h(Button, { label: `↻ ${t.saRetryBtn ?? 'Retry'}`, small: true, variant: retryRunId === node.run_id ? 'primary' : 'ghost', onClick: () => setRetryRunId(prev => (prev === node.run_id ? null : node.run_id)), testId: `cockpit-run-retry-${node.run_id}` }) : null,
             h(Button, { label: showInspect ? (t.runHideLogs ?? 'Hide') : (t.cockpitInspectBtn ?? 'Inspect'), small: true, variant: 'ghost', onClick: () => toggleInspect(node), testId: `cockpit-run-logs-${node.run_id}` }))),
@@ -416,7 +417,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'cockpit-runs-drawer' },
       h('div', { className: 'as-head' },
-        h('div', { className: 'as-seg', role: 'tablist' },
+        h('div', { className: 'as-seg', role: 'group', 'aria-label': t.wbTabRuns ?? 'Runs views' },
           h(Button, { label: `⚡ ${t.wbTabRuns ?? 'Runs'} (${runs.length})`, small: true, pressed: subTab === 'runs', onClick: () => setSubTab('runs'), testId: 'runs-subtab-runs' }),
           h(Button, { label: `📋 ${t.queueSubTab ?? 'Queue'}${queueCount > 0 ? ` (${queueCount})` : ''}`, small: true, pressed: subTab === 'queue', onClick: () => setSubTab('queue'), testId: 'runs-subtab-queue' })),
         h('span', { className: 'as-grow' }),

@@ -279,20 +279,38 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
       }
     };
 
+    const waitForActiveSw = async reg => {
+      if (reg?.active?.state === 'activated') return reg;
+      const sw = reg?.installing || reg?.waiting || reg?.active;
+      if (!sw || typeof sw.addEventListener !== 'function') return reg;
+      await new Promise((resolve, reject) => {
+        const onState = () => {
+          if (sw.state === 'activated') { sw.removeEventListener?.('statechange', onState); resolve(); }
+          else if (sw.state === 'redundant') { sw.removeEventListener?.('statechange', onState); reject(new Error('Service worker failed to activate')); }
+        };
+        sw.addEventListener('statechange', onState);
+        onState();
+      });
+      return reg;
+    };
+
     const subscribeThisBrowser = () => run('notify-webpush-subscribe', async () => {
       const nav = globalThis.navigator;
       if (!nav?.serviceWorker || !globalThis.PushManager || !globalThis.Notification || !vapidKey) {
         throw Object.assign(new Error(t.notifyPushUnsupported), { code: 'webpush-unsupported' });
       }
-      const reg = await nav.serviceWorker.register('/agent-studio-mobile/sw.js', { scope: '/agent-studio-mobile/' });
+      const reg = await waitForActiveSw(await nav.serviceWorker.register('/agent-studio-mobile/sw.js', { scope: '/agent-studio-mobile/' }));
       const perm = await globalThis.Notification.requestPermission();
       if (perm !== 'granted') throw Object.assign(new Error('Notification permission denied'), { code: 'permission-denied' });
       const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: ntBase64UrlToBytes(vapidKey) });
-      const json = sub.toJSON();
+      const json = sub?.toJSON?.() ?? {};
+      if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) {
+        throw Object.assign(new Error('Browser returned incomplete PushSubscription keys'), { code: 'webpush-incomplete' });
+      }
       await call('notify.push.subscribe', {
         endpoint: json.endpoint,
-        p256dh: json.keys?.p256dh,
-        auth_secret: json.keys?.auth,
+        p256dh: json.keys.p256dh,
+        auth_secret: json.keys.auth,
         label: nav.platform || 'Browser',
       });
       setNotice(t.notifyPushSubscribed);

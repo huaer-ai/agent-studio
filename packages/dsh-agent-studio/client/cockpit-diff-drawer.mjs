@@ -36,7 +36,12 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [confirmHunkRevert, setConfirmHunkRevert] = useState(null);
     const [commitMsg, setCommitMsg] = useState('');
     const [commitAmend, setCommitAmend] = useState(false);
-    const [reviewComments, setReviewComments] = useState(() => cdrLoadReviewDraft(workspaceId));
+    const [reviewState, setReviewState] = useState(() => ({ wsId: workspaceId, comments: cdrLoadReviewDraft(workspaceId) }));
+    const reviewComments = reviewState.wsId === workspaceId ? reviewState.comments : [];
+    const setReviewComments = next => setReviewState(prev => {
+      const cur = prev.wsId === workspaceId ? prev.comments : [];
+      return { wsId: workspaceId, comments: typeof next === 'function' ? next(cur) : next };
+    });
     const [commentTarget, setCommentTarget] = useState(null);
     const [sendingReview, setSendingReview] = useState(false);
     const [feedback, setFeedback] = useState(null);
@@ -45,7 +50,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const diffSeqRef = useRef(0);
     const statusSeqRef = useRef(0);
     const cpSeqRef = useRef(0);
-    const draftWorkspaceIdRef = useRef(workspaceId);
+    const branchSeqRef = useRef(0);
     const commentSeqRef = useRef(0);
 
     const loadCheckpoints = async () => {
@@ -61,12 +66,13 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
 
     const loadBranches = async () => {
       if (!workspaceId) return;
+      const seq = ++branchSeqRef.current;
       setBranchesLoading(true);
       try {
         const res = await call('git.branches', { workspace_id: workspaceId });
-        if (aliveRef.current && Array.isArray(res?.branches)) setBranches(res.branches);
-      } catch (err) { if (aliveRef.current) setError(err); }
-      finally { if (aliveRef.current) setBranchesLoading(false); }
+        if (aliveRef.current && branchSeqRef.current === seq && Array.isArray(res?.branches)) setBranches(res.branches);
+      } catch (err) { if (aliveRef.current && branchSeqRef.current === seq) setError(err); }
+      finally { if (aliveRef.current && branchSeqRef.current === seq) setBranchesLoading(false); }
     };
 
     const toggleBranches = () => { const next = !branchOpen; setBranchOpen(next); if (next) void loadBranches(); };
@@ -111,18 +117,19 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       aliveRef.current = true;
-      draftWorkspaceIdRef.current = workspaceId;
-      setReviewComments(cdrLoadReviewDraft(workspaceId));
+      diffSeqRef.current += 1; branchSeqRef.current += 1;
+      setStatus(null); setSelectedPath(null); setFileDiff(null); setCheckpoints([]); setBranches([]);
+      setBranchOpen(false); setCommitMsg(''); setCommitAmend(false); setConfirmDiscard(null); setConfirmHunkRevert(null);
+      setCommentTarget(null); setFeedback(null); setError(null);
+      setReviewState({ wsId: workspaceId, comments: cdrLoadReviewDraft(workspaceId) });
       void loadStatus(false); void loadCheckpoints();
       return () => { aliveRef.current = false; };
     }, [workspaceId]);
     useEffect(() => { if (refreshTick) { void loadStatus(false); void loadCheckpoints(); } }, [refreshTick]);
-
-    // F-P1-6: Only persist review comments when draftWorkspaceIdRef matches current workspaceId (never cross-contaminate drafts).
     useEffect(() => {
-      if (draftWorkspaceIdRef.current !== workspaceId) return;
-      cdrSaveReviewDraft(workspaceId, reviewComments);
-    }, [workspaceId, reviewComments]);
+      if (reviewState.wsId !== workspaceId) return;
+      cdrSaveReviewDraft(workspaceId, reviewState.comments);
+    }, [workspaceId, reviewState]);
 
     const files = cghMergeFileList(status, initialDiff);
     const filterQ = fileFilter.trim().toLowerCase();
@@ -133,15 +140,9 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const isRepo = status ? status.repository !== false : true;
 
     const toggleFile = entry => {
-      if (selectedPath === entry.path) {
-        setSelectedPath(null);
-        setFileDiff(null);
-        return;
-      }
+      if (selectedPath === entry.path) { setSelectedPath(null); setFileDiff(null); return; }
       const nextScope = entry.unstaged || entry.untracked ? 'unstaged' : 'staged';
-      setSelectedPath(entry.path);
-      setDiffScope(nextScope);
-      setFileDiff(null);
+      setSelectedPath(entry.path); setDiffScope(nextScope); setFileDiff(null);
       void loadFileDiff(entry, nextScope);
     };
 
@@ -219,7 +220,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note as-diff-drawer', style: { marginTop: '6px' }, 'data-testid': 'cockpit-diff-drawer' },
       h('div', { className: 'as-head' },
-        h('div', { className: 'as-seg', role: 'tablist' },
+        h('div', { className: 'as-seg', role: 'group', 'aria-label': t.cockpitChangesTab ?? 'Diff views' },
           h(Button, {
             label: `${t.cockpitChangesTab ?? 'Changes'} (${files.length})`, small: true, pressed: tab === 'changes',
             onClick: () => setTab('changes'), testId: 'cockpit-diff-tab-changes',

@@ -221,174 +221,136 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
     const [error, setError] = useState(null);
     const lastSeqRef = useRef(0);
     const timelineRef = useRef(null);
+    const aliveRef = useRef(true);
+    const patchSeqRef = useRef(0);
+    const loadedRunIdRef = useRef(null);
     const isLive = run?.state === 'running' || run?.state === 'starting';
 
     useEffect(() => {
-      let alive = true;
-      let timer = null;
-      lastSeqRef.current = 0;
-      setEvents([]);
-      setDiffData(null);
-      setError(null);
-      setNotice(null);
-      setLoading(true);
+      aliveRef.current = true;
+      return () => { aliveRef.current = false; };
+    }, []);
 
+    useEffect(() => {
+      let alive = true, timer = null, inFlight = false;
+      const isNewRun = loadedRunIdRef.current !== run.run_id;
+      if (isNewRun) {
+        loadedRunIdRef.current = run.run_id;
+        lastSeqRef.current = 0;
+        setEvents([]); setDiffData(null); setExpandedFile(null); setFilePatch(null);
+        setError(null); setNotice(null); setLoading(true);
+      }
       const fetchEvents = async initial => {
+        if (inFlight) return;
+        inFlight = true;
         try {
           let res;
           if (isLive || !initial) {
             res = await call('agent.control', { op_id: riOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: lastSeqRef.current });
           } else {
-            try {
-              res = await call('agent.replay', { run_id: run.run_id, limit: 150 });
-            } catch (replayErr) {
-              void replayErr;
-              res = await call('agent.control', { op_id: riOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: 0 });
-            }
+            try { res = await call('agent.replay', { run_id: run.run_id, limit: 150 }); }
+            catch (replayErr) { void replayErr; res = await call('agent.control', { op_id: riOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: 0 }); }
           }
           if (!alive) return;
           const evs = Array.isArray(res?.events) ? res.events : [];
           if (evs.length > 0) {
-            const maxSeq = evs.reduce((m, e) => (typeof e?.seq === 'number' && e.seq > m ? e.seq : m), lastSeqRef.current);
-            lastSeqRef.current = maxSeq;
+            lastSeqRef.current = evs.reduce((m, e) => (typeof e?.seq === 'number' && e.seq > m ? e.seq : m), lastSeqRef.current);
             setEvents(prev => riMergeEvents(prev, evs));
           }
-        } catch (err) {
-          if (alive && initial) setError(err);
-        } finally {
-          if (alive && initial) setLoading(false);
-        }
+        } catch (err) { if (alive && initial) setError(err); }
+        finally { inFlight = false; if (alive && initial) setLoading(false); }
       };
-
-      void fetchEvents(true);
-      if (isLive) {
-        timer = setInterval(() => { void fetchEvents(false); }, RI_POLL_MS);
-        timer.unref?.();
-      }
-      return () => {
-        alive = false;
-        if (timer !== null) clearInterval(timer);
-      };
+      void fetchEvents(isNewRun);
+      if (isLive) { timer = setInterval(() => { void fetchEvents(false); }, RI_POLL_MS); timer.unref?.(); }
+      return () => { alive = false; if (timer !== null) clearInterval(timer); };
     }, [run.run_id, isLive]);
 
     const loadDiff = async (refresh = false) => {
-      setDiffLoading(true);
-      setError(null);
+      setDiffLoading(true); setError(null);
       try {
         const res = await call('agent.diff', { run_id: run.run_id, ...(refresh ? { refresh: true } : {}) });
-        setDiffData(res?.diff_summary ?? null);
-      } catch (err) {
-        setError(err);
-      } finally {
-        setDiffLoading(false);
-      }
+        if (aliveRef.current) setDiffData(res?.diff_summary ?? null);
+      } catch (err) { if (aliveRef.current) setError(err); }
+      finally { if (aliveRef.current) setDiffLoading(false); }
     };
 
-    useEffect(() => {
-      if (tab === 'diff' && !diffData && !diffLoading) void loadDiff(false);
-    }, [tab, run.run_id]);
-
+    useEffect(() => { if (tab === 'diff' && !diffData && !diffLoading) void loadDiff(false); }, [tab, run.run_id]);
     useEffect(() => {
       if (tab !== 'timeline' || !follow || !timelineRef.current) return;
-      const el = timelineRef.current;
-      el.scrollTop = el.scrollHeight;
+      timelineRef.current.scrollTop = timelineRef.current.scrollHeight;
     }, [events.length, tab, follow]);
 
     const toggleFilePatch = async path => {
-      if (expandedFile === path) {
-        setExpandedFile(null);
-        setFilePatch(null);
-        return;
-      }
-      setExpandedFile(path);
-      setFilePatch(null);
+      if (expandedFile === path) { patchSeqRef.current += 1; setExpandedFile(null); setFilePatch(null); setPatchLoading(false); return; }
+      const seq = ++patchSeqRef.current;
+      setExpandedFile(path); setFilePatch(null);
       const envId = workspaceId || run?.environment_id;
       if (!envId) return;
       setPatchLoading(true);
       try {
         let res = await call('git.diff', { workspace_id: envId, path, staged: false });
         let patchText = res?.text ?? res?.diff ?? '';
-        if (!patchText) {
+        if (!patchText && aliveRef.current && patchSeqRef.current === seq) {
           res = await call('git.diff', { workspace_id: envId, path, staged: true });
           patchText = res?.text ?? res?.diff ?? '';
         }
-        if (!patchText) {
+        if (!patchText && aliveRef.current && patchSeqRef.current === seq) {
           res = await call('git.diff', { workspace_id: envId, path, staged: false, untracked: true });
           patchText = res?.text ?? res?.diff ?? '';
         }
-        setFilePatch(patchText);
-      } catch (err) {
-        setError(err);
-      } finally {
-        setPatchLoading(false);
-      }
+        if (aliveRef.current && patchSeqRef.current === seq) setFilePatch(patchText);
+      } catch (err) { if (aliveRef.current && patchSeqRef.current === seq) setError(err); }
+      finally { if (aliveRef.current && patchSeqRef.current === seq) setPatchLoading(false); }
     };
 
     const sendRunToAgent = async () => {
       if (!onSendPrompt || busy) return;
-      setBusy('send-agent');
-      setError(null);
+      setBusy('send-agent'); setError(null);
       try {
-        const prompt = riFormatRunSummaryPrompt(run, timeline, diffData);
-        await onSendPrompt(prompt, 'queue');
-        setNotice(t.riSentToAgent ?? 'Sent run summary to Agent.');
-      } catch (err) {
-        setError(err);
-      } finally {
-        setBusy(null);
-      }
+        const res = await onSendPrompt(riFormatRunSummaryPrompt(run, timeline, diffData), 'queue');
+        if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to send summary to Agent');
+        if (aliveRef.current) setNotice(t.riSentToAgent ?? 'Sent run summary to Agent.');
+      } catch (err) { if (aliveRef.current) setError(err); }
+      finally { if (aliveRef.current) setBusy(null); }
     };
 
     const sendControl = async (key, payload, okMsg) => {
-      if (busy) return;
-      setBusy(key);
-      setError(null);
-      setNotice(null);
+      if (busy) return false;
+      setBusy(key); setError(null); setNotice(null);
       try {
         await call('agent.control', { op_id: riOpId(key), run_id: run.run_id, ...payload });
-        if (okMsg) setNotice(okMsg);
+        if (aliveRef.current && okMsg) setNotice(okMsg);
         await onActionDone?.();
-      } catch (err) {
-        setError(err);
-      } finally {
-        setBusy(null);
-      }
+        return true;
+      } catch (err) { if (aliveRef.current) setError(err); return false; }
+      finally { if (aliveRef.current) setBusy(null); }
     };
 
     const submitSteer = async ev => {
       ev?.preventDefault?.();
       const val = steerText.trim();
       if (!val || busy) return;
-      await sendControl('steer', { command: 'input', text: val }, t.cockpitSteerSent ?? 'Input delivered.');
-      setSteerText('');
+      const ok = await sendControl('steer', { command: 'input', text: val }, t.cockpitSteerSent ?? 'Input delivered.');
+      if (ok && aliveRef.current) setSteerText('');
     };
 
     const timeline = riBuildTimeline(events);
     const toolCount = timeline.filter(i => i.type === 'tool').length;
     const errCount = timeline.filter(i => i.type === 'error' || (i.type === 'tool' && i.failed)).length;
-    const shownTimeline = filter === 'tools'
-      ? timeline.filter(i => i.type === 'tool' || i.type === 'approval')
-      : filter === 'errors'
-        ? timeline.filter(i => i.type === 'error' || (i.type === 'tool' && i.failed))
-        : timeline;
+    const shownTimeline = filter === 'tools' ? timeline.filter(i => i.type === 'tool' || i.type === 'approval')
+      : filter === 'errors' ? timeline.filter(i => i.type === 'error' || (i.type === 'tool' && i.failed)) : timeline;
     const diffFiles = Array.isArray(diffData?.files) ? diffData.files : [];
     const patchLines = filePatch ? filePatch.replace(/\n$/, '').split('\n').slice(0, 220) : [];
 
     return h('div', { className: 'as-ri-box', 'data-testid': 'cockpit-run-inspector' },
       h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '4px', gap: '4px' } },
-        h('div', { className: 'as-seg', role: 'tablist' },
+        h('div', { className: 'as-seg', role: 'group', 'aria-label': t.cockpitInspectorTimeline ?? 'Inspector views' },
           h(Button, { label: `${t.cockpitInspectorTimeline ?? 'Timeline'} (${timeline.length})`, small: true, pressed: tab === 'timeline', onClick: () => setTab('timeline'), testId: 'ri-tab-timeline' }),
           h(Button, { label: `${t.cockpitInspectorDiff ?? 'Changes'}${diffData ? ` (${diffFiles.length})` : ''}`, small: true, pressed: tab === 'diff', onClick: () => setTab('diff'), testId: 'ri-tab-diff' })),
         h('div', { className: 'as-row', style: { gap: '4px' } },
           isLive ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10.5px' } }, `● ${t.cockpitInspectorLive ?? 'Streaming'}`) : null,
-          tab === 'timeline' && isLive ? h(Button, {
-            label: `↓ ${t.riFollowBtn ?? 'Follow'}`, small: true, variant: 'ghost', pressed: follow,
-            onClick: () => setFollow(v => !v), testId: 'ri-follow-toggle',
-          }) : null,
-          run?.checkpoint_id && (workspaceId || run?.environment_id) && !undoConfirm ? h(Button, {
-            label: `⟲ ${t.riUndoTurnBtn ?? 'Undo turn'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
-            onClick: () => setUndoConfirm(true), testId: 'ri-undo-turn-btn',
-          }) : null,
+          tab === 'timeline' && isLive ? h(Button, { label: `↓ ${t.riFollowBtn ?? 'Follow'}`, small: true, variant: 'ghost', pressed: follow, onClick: () => setFollow(v => !v), testId: 'ri-follow-toggle' }) : null,
+          run?.checkpoint_id && (workspaceId || run?.environment_id) && !undoConfirm ? h(Button, { label: `⟲ ${t.riUndoTurnBtn ?? 'Undo turn'}`, small: true, variant: 'ghost', disabled: Boolean(busy), onClick: () => setUndoConfirm(true), testId: 'ri-undo-turn-btn' }) : null,
           undoConfirm && run?.checkpoint_id ? h(React.Fragment, null,
             h(Button, {
               label: t.cockpitCheckpointRestoreConfirm ?? 'Confirm undo?', small: true, variant: 'primary', disabled: Boolean(busy), testId: 'ri-undo-turn-confirm',
@@ -402,22 +364,14 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
               },
             }),
             h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setUndoConfirm(false) })) : null,
-          onSendPrompt && timeline.length > 0 ? h(Button, {
-            label: `✨ ${t.riSendAgentBtn ?? 'To Agent'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
-            onClick: () => void sendRunToAgent(), testId: 'ri-send-agent',
-          }) : null,
+          onSendPrompt && timeline.length > 0 ? h(Button, { label: `✨ ${t.riSendAgentBtn ?? 'To Agent'}`, small: true, variant: 'ghost', disabled: Boolean(busy), onClick: () => void sendRunToAgent(), testId: 'ri-send-agent' }) : null,
           tab === 'diff' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: diffLoading, onClick: () => loadDiff(true) }) : null)),
 
       tab === 'timeline' && timeline.length > 0 ? h('div', { className: 'as-chips', style: { marginBottom: '4px' } },
-        ...([
-          ['all', `${t.riFilterAll ?? 'All'} (${timeline.length})`],
-          ['tools', `⚙ ${t.riFilterTools ?? 'Tools'} (${toolCount})`],
-          ['errors', `✕ ${t.riFilterErrors ?? 'Errors'} (${errCount})`],
-        ]).map(([id, label]) => h('button', {
+        ...([['all', `${t.riFilterAll ?? 'All'} (${timeline.length})`], ['tools', `⚙ ${t.riFilterTools ?? 'Tools'} (${toolCount})`], ['errors', `✕ ${t.riFilterErrors ?? 'Errors'} (${errCount})`]]).map(([id, label]) => h('button', {
           key: id, type: 'button', className: 'as-chip',
           'data-tone': filter === id ? 'ok' : (id === 'errors' && errCount > 0 ? 'bad' : undefined),
-          style: { cursor: 'pointer', fontSize: '10.5px' },
-          onClick: () => setFilter(id), 'data-testid': `ri-filter-${id}`,
+          style: { cursor: 'pointer', fontSize: '10.5px' }, onClick: () => setFilter(id), 'data-testid': `ri-filter-${id}`,
         }, label))) : null,
 
       error ? h(Problem, { t, error }) : null,

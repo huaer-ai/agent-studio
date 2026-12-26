@@ -1,6 +1,6 @@
 // Mobile-first Authenticated Approval PWA (/agent-studio-mobile/*) & Mode 7B IM Callback HTTP router (M7, I5, I17).
 import { IM_CALLBACK_PREFIX, MOBILE_PWA_PREFIX, NOTIFY_LIMITS } from './constants.mjs';
-import { MANIFEST_JSON, MOBILE_HTML, SERVICE_WORKER_JS } from './mobile-pwa-assets.mjs';
+import { ICON_SVG, MANIFEST_JSON, MOBILE_COPY_JS, MOBILE_HTML, SERVICE_WORKER_JS } from './mobile-pwa-assets.mjs';
 
 const MOBILE_APP_JS = `
 const statusEl = document.getElementById('status');
@@ -17,49 +17,13 @@ let pollTimer = null;
 let loadSeq = 0;
 let loadRunning = false;
 let loadQueued = false;
-
-const COPY = {
-  en: {
-    title: 'Studio Approvals', console: 'Console', langToggle: '中文', enablePush: 'Enable Push', refresh: 'Refresh',
-    loading: 'Loading pending approvals…', allClear: 'All clear — no pending approvals.',
-    pendingCount: n => n + ' pending approval(s)', submitted: d => 'Decision submitted (' + d + ').',
-    allow: 'Allow', deny: 'Deny', interrupt: 'Interrupt',
-    fetchingPreview: 'Fetching reviewed preview…', previewErr: m => 'Unable to load full preview: ' + m,
-    pushEnabled: 'WebPush enabled on this device.',
-    pushUnsupported: 'WebPush requires HTTPS (or localhost) with Service Worker & PushManager support (on iOS, Add to Home Screen first).',
-    pushDenied: 'Notification permission denied.',
-    pushErr: m => 'Push error: ' + m, errPrefix: m => 'Error: ' + m, loadErr: m => 'Load error: ' + m,
-    sseLive: 'Live', sseConnecting: 'Connecting…', ssePolling: 'Reconnecting · polling', sseExpired: 'Session expired',
-    authExpired: 'Session expired — reload or open Console to sign in again.',
-    streamUnavail: m => 'Live stream unavailable (polling active): ' + m,
-    defaultModel: 'default', decisions: { allow: 'allow', deny: 'deny', interrupt: 'interrupt' },
-    rel: (n, u) => n + u,
-    fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
-    runningRuns: n => n + ' running', failedRuns: n => n + ' failed',
-    noRecentRuns: 'No recent agent runs.', desktopTip: 'Open Desktop Console above to start tasks or edit profiles.',
-    state: { running: 'running', starting: 'starting', queued: 'queued', completed: 'done', failed: 'failed', interrupted: 'stopped' },
-  },
-  zh: {
-    title: '随身审批 · Studio', console: '桌面端', langToggle: 'EN', enablePush: '开启推送', refresh: '刷新',
-    loading: '正在加载待审批任务…', allClear: '全部已清空 — 当前无待审批任务。',
-    pendingCount: n => '有 ' + n + ' 项任务等待审批', submitted: d => '已提交裁决（' + d + '）。',
-    allow: '批准执行', deny: '拒绝', interrupt: '中止任务',
-    fetchingPreview: '正在加载完整命令预览…', previewErr: m => '无法加载完整预览：' + m,
-    pushEnabled: '当前设备已启用 WebPush 推送。',
-    pushUnsupported: 'WebPush 需要 HTTPS（或 localhost）且浏览器支持 Service Worker 与 PushManager（iOS 需先添加到主屏幕）。',
-    pushDenied: '通知权限已被拒绝。',
-    pushErr: m => '推送开启失败：' + m, errPrefix: m => '操作失败：' + m, loadErr: m => '加载失败：' + m,
-    sseLive: '实时推送', sseConnecting: '连接中…', ssePolling: '重连中 · 轮询', sseExpired: '会话已过期',
-    authExpired: '登录会话已过期 — 请刷新页面或点击上方「桌面端」重新认证。',
-    streamUnavail: m => '实时推送暂不可用，已切换定时刷新：' + m,
-    defaultModel: '默认模型', decisions: { allow: '批准执行', deny: '拒绝', interrupt: '中止任务' },
-    rel: (n, u) => n + ({ s: '秒前', m: '分钟前', h: '小时前', d: '天前' }[u] || u),
-    fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
-    runningRuns: n => '运行中 ' + n, failedRuns: n => '失败 ' + n,
-    noRecentRuns: '暂无近期运行记录。', desktopTip: '如需新建会话或调整档案，可随时点击上方「桌面端」进入完整控制台。',
-    state: { running: '运行中', starting: '启动中', queued: '排队中', completed: '已完成', failed: '失败', interrupted: '已中止' },
-  },
-};
+let changeDebounce = null;
+let probeGen = 0;
+let lastActionMsg = '';
+let lastActionUntil = 0;
+let actionBannerTimer = null;
+const inFlightApprovals = new Map();
+const stableOpIds = new Map();
 
 function renderSsePill() {
   if (!ssePill) return;
@@ -108,9 +72,20 @@ async function rpc(method, payload = {}) {
   return json.result.value;
 }
 
-function makeOpId(approvalId) {
-  const rnd = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('');
-  return 'mobile:' + approvalId + ':' + rnd;
+function getStableOpId(runId, approvalId, command, decision) {
+  const k = runId + ':' + approvalId + ':' + command + ':' + (decision || '');
+  let id = stableOpIds.get(k);
+  if (!id) {
+    const rnd = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('');
+    id = 'mobile:' + approvalId + ':' + rnd;
+    stableOpIds.set(k, id);
+  }
+  return id;
+}
+
+function setCardDisabled(card, disabled) {
+  if (!card) return;
+  card.querySelectorAll('button').forEach(b => { b.disabled = disabled; });
 }
 
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
@@ -127,19 +102,29 @@ function relTime(iso) {
 }
 
 async function decide(runId, approvalId, command, decision, card) {
-  card.querySelectorAll('button').forEach(b => { b.disabled = true; });
+  if (inFlightApprovals.has(approvalId)) return;
+  const opId = getStableOpId(runId, approvalId, command, decision);
+  inFlightApprovals.set(approvalId, opId);
+  setCardDisabled(card, true);
   const c = tr();
   try {
     const payload = command === 'interrupt'
-      ? { op_id: makeOpId(approvalId), run_id: runId, command: 'interrupt' }
-      : { op_id: makeOpId(approvalId), run_id: runId, command: 'approve', approval_id: approvalId, decision };
+      ? { op_id: opId, run_id: runId, command: 'interrupt' }
+      : { op_id: opId, run_id: runId, command: 'approve', approval_id: approvalId, decision };
     await rpc('agent.control', payload);
     const key = decision || command;
-    statusEl.textContent = c.submitted((c.decisions && c.decisions[key]) || key);
+    lastActionMsg = c.submitted((c.decisions && c.decisions[key]) || key);
+    lastActionUntil = Date.now() + 4000;
+    if (actionBannerTimer) clearTimeout(actionBannerTimer);
+    actionBannerTimer = setTimeout(() => { actionBannerTimer = null; lastActionMsg = ''; lastActionUntil = 0; if (sseMode !== 'unauthorized') void load(); }, 4100);
+    statusEl.textContent = lastActionMsg;
+    inFlightApprovals.delete(approvalId);
+    for (const k of [...stableOpIds.keys()]) if (k.includes(':' + approvalId + ':')) stableOpIds.delete(k);
     await load();
   } catch (err) {
+    inFlightApprovals.delete(approvalId);
     statusEl.textContent = c.errPrefix(err.message);
-    card.querySelectorAll('button').forEach(b => { b.disabled = false; });
+    setCardDisabled(card, false);
   }
 }
 
@@ -175,6 +160,27 @@ function renderOverview(hosts, runs, wsNames) {
     + '<div class="muted" style="font-size:12px;margin-top:10px;">' + esc(c.desktopTip) + '</div></div>';
 }
 
+function scheduleLoad(delayMs = 200) {
+  if (sseMode === 'unauthorized') return;
+  if (changeDebounce) clearTimeout(changeDebounce);
+  changeDebounce = setTimeout(() => { changeDebounce = null; void load(); }, delayMs);
+}
+
+async function waitForActiveSw(reg) {
+  if (reg?.active?.state === 'activated') return reg;
+  const sw = reg?.installing || reg?.waiting || reg?.active;
+  if (!sw || typeof sw.addEventListener !== 'function') return reg;
+  await new Promise((resolve, reject) => {
+    const done = () => {
+      if (sw.state === 'activated') { sw.removeEventListener?.('statechange', done); resolve(); }
+      else if (sw.state === 'redundant') { sw.removeEventListener?.('statechange', done); reject(new Error('Service worker failed to activate')); }
+    };
+    sw.addEventListener('statechange', done);
+    done();
+  });
+  return reg;
+}
+
 async function load() {
   if (sseMode === 'unauthorized') return;
   if (loadRunning) { loadQueued = true; return; }
@@ -193,37 +199,50 @@ async function load() {
     const wsNames = new Map((Array.isArray(workspaces) ? workspaces : []).map(w => [w.workspace_id, w.name]));
     const liveRuns = data?.runs ?? [];
     const pending = liveRuns.filter(r => r.state === 'running' && r.pending_approval_id);
-    statusEl.textContent = pending.length ? c.pendingCount(pending.length) : c.allClear;
-    listEl.innerHTML = '';
-    const cards = [];
+    const baseStatus = pending.length ? c.pendingCount(pending.length) : c.allClear;
+    const keepBanner = lastActionMsg && Date.now() < lastActionUntil;
+    statusEl.textContent = keepBanner ? (lastActionMsg + ' · ' + baseStatus) : baseStatus;
+    const existing = new Map();
+    for (const el of [...listEl.children]) if (el.dataset?.approvalId) existing.set(el.dataset.approvalId, el);
+    const activeIds = new Set(pending.map(r => r.pending_approval_id));
+    for (const [aid, el] of existing) if (!activeIds.has(aid)) el.remove();
+    const toHydrate = [];
     for (const run of pending) {
-      const card = document.createElement('section');
-      card.className = 'card';
-      card.dataset.testid = 'mobile-approval-card';
+      const aid = run.pending_approval_id;
       const wsLabel = wsNames.get(run.environment_id) || run.environment_id;
-      card.innerHTML = '<div class="meta">' + esc(run.backend) + ' · ' + esc(wsLabel) + ' · ' + esc(run.pending_approval_id) + '</div>'
-        + '<pre>' + esc(c.fetchingPreview) + '</pre>'
-        + '<div class="row">'
-        + '<button class="allow" data-act="allow">' + esc(c.allow) + '</button>'
-        + '<button class="deny" data-act="deny">' + esc(c.deny) + '</button>'
-        + '<button data-act="interrupt">' + esc(c.interrupt) + '</button></div>';
-      card.querySelector('[data-act=allow]').onclick = () => decide(run.run_id, run.pending_approval_id, 'approve', 'allow', card);
-      card.querySelector('[data-act=deny]').onclick = () => decide(run.run_id, run.pending_approval_id, 'approve', 'deny', card);
-      card.querySelector('[data-act=interrupt]').onclick = () => decide(run.run_id, run.pending_approval_id, 'interrupt', null, card);
-      listEl.appendChild(card);
-      cards.push({ run, pre: card.querySelector('pre') });
+      let card = existing.get(aid);
+      if (!card) {
+        card = document.createElement('section');
+        card.className = 'card';
+        card.dataset.testid = 'mobile-approval-card';
+        card.dataset.approvalId = aid;
+        card.innerHTML = '<div class="meta"></div><pre></pre><div class="row">'
+          + '<button class="allow" data-act="allow"></button><button class="deny" data-act="deny"></button><button data-act="interrupt"></button></div>';
+        card.querySelector('pre').textContent = c.fetchingPreview;
+        listEl.appendChild(card);
+      }
+      card.querySelector('.meta').textContent = (run.backend || '') + ' · ' + wsLabel + ' · ' + aid;
+      const bAllow = card.querySelector('[data-act=allow]');
+      const bDeny = card.querySelector('[data-act=deny]');
+      const bInt = card.querySelector('[data-act=interrupt]');
+      bAllow.textContent = c.allow; bDeny.textContent = c.deny; bInt.textContent = c.interrupt;
+      bAllow.onclick = () => decide(run.run_id, aid, 'approve', 'allow', card);
+      bDeny.onclick = () => decide(run.run_id, aid, 'approve', 'deny', card);
+      bInt.onclick = () => decide(run.run_id, aid, 'interrupt', null, card);
+      setCardDisabled(card, inFlightApprovals.has(aid));
+      if (card.dataset.hydrated !== '1') toHydrate.push({ run, card, pre: card.querySelector('pre') });
     }
     const mergedMap = new Map();
     for (const r of (hist?.runs ?? [])) if (r?.run_id) mergedMap.set(r.run_id, r);
     for (const r of liveRuns) if (r?.run_id) mergedMap.set(r.run_id, { ...(mergedMap.get(r.run_id) || {}), ...r });
     renderOverview(hosts, [...mergedMap.values()], wsNames);
-    // Hydrate approval details in parallel after cards & overview are already rendered.
-    await Promise.all(cards.map(async ({ run, pre }) => {
+    await Promise.all(toHydrate.map(async ({ run, card, pre }) => {
       try {
-        const attached = await rpc('agent.control', { op_id: makeOpId(run.pending_approval_id), run_id: run.run_id, command: 'attach', last_seq: 0 });
+        const attached = await rpc('agent.control', { op_id: getStableOpId(run.run_id, run.pending_approval_id, 'attach', ''), run_id: run.run_id, command: 'attach', last_seq: 0 });
         if (seq !== loadSeq || sseMode === 'unauthorized') return;
         const reqEv = (attached?.events ?? []).slice().reverse().find(e => e.kind === 'approval_request' && (e.approval_id ?? e.data?.approval_id) === run.pending_approval_id);
         pre.textContent = reqEv ? JSON.stringify(reqEv.detail ?? reqEv.data ?? reqEv, null, 2) : ('Approval ID: ' + run.pending_approval_id);
+        card.dataset.hydrated = '1';
       } catch (e) {
         if (seq !== loadSeq || sseMode === 'unauthorized') return;
         pre.textContent = c.previewErr(e.message);
@@ -231,44 +250,44 @@ async function load() {
     }));
   } catch (err) {
     if (seq !== loadSeq || sseMode === 'unauthorized') return;
-    if (err && (err.status === 401 || err.status === 403 || /HTTP 40[13]/.test(String(err.message || '')))) {
-      markUnauthorized();
-      return;
-    }
+    if (err && (err.status === 401 || err.status === 403 || /HTTP 40[13]/.test(String(err.message || '')))) { markUnauthorized(); return; }
     statusEl.textContent = c.loadErr(err.message);
   } finally {
     loadRunning = false;
-    if (loadQueued && sseMode !== 'unauthorized') {
-      loadQueued = false;
-      void load();
-    }
+    if (loadQueued && sseMode !== 'unauthorized') { loadQueued = false; void load(); }
   }
 }
 
 langBtn.onclick = () => {
   lang = lang === 'zh' ? 'en' : 'zh';
   try { localStorage.setItem('agent-studio-pwa-lang', lang); } catch (err) { console.warn('[agent-studio-pwa] lang save skipped', err); }
-  void load();
+  applyChromeCopy();
+  if (sseMode === 'unauthorized') statusEl.textContent = tr().authExpired;
+  else void load();
 };
 
 pushBtn.onclick = async () => {
+  if (pushBtn.disabled) return;
   const c = tr();
+  pushBtn.disabled = true;
   try {
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error(c.pushUnsupported);
-    const reg = await navigator.serviceWorker.register('${MOBILE_PWA_PREFIX}/sw.js', { scope: '${MOBILE_PWA_PREFIX}/' });
+    const reg = await waitForActiveSw(await navigator.serviceWorker.register('${MOBILE_PWA_PREFIX}/sw.js', { scope: '${MOBILE_PWA_PREFIX}/' }));
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') throw new Error(c.pushDenied);
     const { public_key } = await rpc('notify.vapid_public_key', {});
+    if (typeof public_key !== 'string' || !public_key.trim()) throw new Error('Missing VAPID public key');
     const pad = '='.repeat((4 - (public_key.length % 4)) % 4);
     const keyBytes = Uint8Array.from(atob((public_key + pad).replace(/-/g, '+').replace(/_/g, '/')), c0 => c0.charCodeAt(0));
     const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
-    const json = sub.toJSON();
+    const json = sub?.toJSON?.() || {};
+    if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) throw new Error('Incomplete PushSubscription keys');
     await rpc('notify.push.subscribe', { endpoint: json.endpoint, p256dh: json.keys.p256dh, auth_secret: json.keys.auth, label: navigator.platform || 'Mobile' });
     statusEl.textContent = c.pushEnabled;
-  } catch (err) { statusEl.textContent = c.pushErr(err.message); }
+  } catch (err) { statusEl.textContent = c.pushErr(err.message); } finally { pushBtn.disabled = false; }
 };
 
-refreshBtn.onclick = () => void load();
+refreshBtn.onclick = () => { if (sseMode === 'unauthorized') location.reload(); else void load(); };
 applyChromeCopy();
 void load();
 function setPolling(on) {
@@ -278,26 +297,40 @@ function setPolling(on) {
 let es = null;
 function markUnauthorized() {
   if (sseMode === 'unauthorized') return;
-  sseMode = 'unauthorized'; loadSeq += 1; loadQueued = false; setPolling(false);
+  sseMode = 'unauthorized'; loadSeq += 1; loadQueued = false; probeGen += 1; setPolling(false);
+  if (changeDebounce) { clearTimeout(changeDebounce); changeDebounce = null; }
+  if (actionBannerTimer) { clearTimeout(actionBannerTimer); actionBannerTimer = null; }
   if (es) { try { es.close(); } catch (err) { console.warn('[agent-studio-pwa] close skipped', err); } es = null; }
   listEl.innerHTML = ''; overviewEl.innerHTML = '';
   statusEl.setAttribute('role', 'alert'); statusEl.textContent = tr().authExpired; renderSsePill();
 }
+const RELEVANT_TOPICS = new Set(['run', 'host', 'workspace']);
 try {
   es = new EventSource('/agent-studio-events');
-  const onLive = () => { if (sseMode === 'unauthorized') return; sseMode = 'live'; setPolling(false); renderSsePill(); };
+  const onLive = () => { if (sseMode === 'unauthorized') return; probeGen += 1; sseMode = 'live'; setPolling(false); renderSsePill(); };
   es.onopen = onLive; es.addEventListener('snapshot', onLive);
-  es.addEventListener('change', () => { onLive(); void load(); });
+  es.addEventListener('resync_required', () => { onLive(); scheduleLoad(100); });
+  es.addEventListener('change', ev => {
+    onLive();
+    try {
+      const p = ev && ev.data ? JSON.parse(ev.data) : null;
+      if (p && p.topic && !RELEVANT_TOPICS.has(String(p.topic))) return;
+    } catch (err) { console.warn('[agent-studio-pwa] change parse fallback', err); }
+    scheduleLoad(200);
+  });
   es.onerror = () => {
     if (sseMode === 'unauthorized') return;
+    const gen = ++probeGen;
     void fetch('/agent-studio-events', { method: 'HEAD', credentials: 'same-origin' })
       .then(probe => {
+        if (gen !== probeGen || sseMode === 'live' || sseMode === 'unauthorized') return;
         if (probe.status === 401 || probe.status === 403) { markUnauthorized(); return; }
-        if (sseMode !== 'unauthorized') { sseMode = 'polling'; setPolling(true); renderSsePill(); }
+        sseMode = 'polling'; setPolling(true); renderSsePill();
       })
       .catch(err => {
         console.warn('[agent-studio-pwa] auth probe skipped', err);
-        if (sseMode !== 'unauthorized') { sseMode = 'polling'; setPolling(true); renderSsePill(); }
+        if (gen !== probeGen || sseMode === 'live' || sseMode === 'unauthorized') return;
+        sseMode = 'polling'; setPolling(true); renderSsePill();
       });
   };
 } catch (err) {
@@ -337,16 +370,30 @@ function writeJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+function sendStatic(req, res, contentType, body, extraHeaders = {}) {
+  res.statusCode = 200;
+  res.setHeader('content-type', contentType);
+  res.setHeader('content-length', String(Buffer.byteLength(body)));
+  for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
 /** Create Mobile Approval PWA and Mode 7B IM Callback HTTP handlers mounted via `dsh` official `webServer.register` (N4). */
 export function createMobileApprovalHttp({ notifyService, admit }) {
   function handlePwa(req, res) {
-    if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('allow', 'GET, HEAD');
+      res.statusCode = 405;
+      res.end('method not allowed');
+      return;
+    }
     const pathname = String(req.url ?? '').split('?')[0];
     if (pathname === `${MOBILE_PWA_PREFIX}/manifest.json`) {
-      res.statusCode = 200;
-      res.setHeader('content-type', 'application/manifest+json; charset=utf-8');
-      res.setHeader('cache-control', 'no-cache');
-      res.end(req.method === 'HEAD' ? undefined : MANIFEST_JSON);
+      sendStatic(req, res, 'application/manifest+json; charset=utf-8', MANIFEST_JSON, { 'cache-control': 'no-cache' });
+      return;
+    }
+    if (pathname === `${MOBILE_PWA_PREFIX}/icon.svg`) {
+      sendStatic(req, res, 'image/svg+xml; charset=utf-8', ICON_SVG, { 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' });
       return;
     }
     const verdict = admit?.(req);
@@ -356,30 +403,24 @@ export function createMobileApprovalHttp({ notifyService, admit }) {
       res.end(status === 401 ? 'unauthorized' : 'forbidden');
       return;
     }
-    res.setHeader('cache-control', 'no-cache');
-    res.setHeader('x-content-type-options', 'nosniff');
+    const base = { 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' };
     if (pathname === `${MOBILE_PWA_PREFIX}/sw.js`) {
-      res.statusCode = 200;
-      res.setHeader('content-type', 'text/javascript; charset=utf-8');
-      res.setHeader('service-worker-allowed', `${MOBILE_PWA_PREFIX}/`);
-      res.end(req.method === 'HEAD' ? undefined : SERVICE_WORKER_JS);
+      sendStatic(req, res, 'text/javascript; charset=utf-8', SERVICE_WORKER_JS, { ...base, 'service-worker-allowed': `${MOBILE_PWA_PREFIX}/` });
       return;
     }
     if (pathname === `${MOBILE_PWA_PREFIX}/app.mjs`) {
-      res.statusCode = 200;
-      res.setHeader('content-type', 'text/javascript; charset=utf-8');
-      res.end(req.method === 'HEAD' ? undefined : MOBILE_APP_JS);
+      sendStatic(req, res, 'text/javascript; charset=utf-8', `${MOBILE_COPY_JS}\n${MOBILE_APP_JS}`, base);
       return;
     }
-    res.statusCode = 200;
-    res.setHeader('content-type', 'text/html; charset=utf-8');
-    res.setHeader('x-frame-options', 'DENY');
-    res.setHeader('content-security-policy', "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'");
-    res.end(req.method === 'HEAD' ? undefined : MOBILE_HTML);
+    sendStatic(req, res, 'text/html; charset=utf-8', MOBILE_HTML, {
+      ...base,
+      'x-frame-options': 'DENY',
+      'content-security-policy': "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    });
   }
 
   async function handleImCallback(req, res) {
-    if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
+    if (req.method !== 'POST') { res.setHeader('allow', 'POST'); writeJson(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
     const m = String(req.url ?? '').match(/^\/agent-studio\/im-callback\/([a-zA-Z0-9_-]{4,80})(?:\?.*)?$/);
     if (!m) { writeJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
     let rawBody;
@@ -395,9 +436,10 @@ export function createMobileApprovalHttp({ notifyService, admit }) {
 
   function mount(webServer) {
     const d0 = webServer.register({ kind: 'exact', path: `${MOBILE_PWA_PREFIX}/manifest.json`, auth: 'anonymous', handler: handlePwa });
+    const d0i = webServer.register({ kind: 'exact', path: `${MOBILE_PWA_PREFIX}/icon.svg`, auth: 'anonymous', handler: handlePwa });
     const d1 = webServer.register({ kind: 'prefix', path: MOBILE_PWA_PREFIX, handler: handlePwa });
     const d2 = webServer.register({ kind: 'prefix', path: IM_CALLBACK_PREFIX, auth: 'anonymous', handler: handleImCallback });
-    return () => { d2?.(); d1?.(); d0?.(); };
+    return () => { d2?.(); d1?.(); d0i?.(); d0?.(); };
   }
 
   return { handlePwa, handleImCallback, mount };

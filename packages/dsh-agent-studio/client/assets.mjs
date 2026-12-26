@@ -31,9 +31,34 @@ function loadAssetEntry(name) {
   const raw = name.endsWith('.mjs')
     ? Buffer.from(inlineLocal(name, new Set([name])), 'utf8')
     : readFileSync(new URL(`./${name}`, import.meta.url));
-  const etag = `"${createHash('sha256').update(raw).digest('hex').slice(0, 16)}"`;
+  const hash = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  const rawEtag = `"${hash}"`;
   const gzipped = raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : null;
-  return { raw, gzipped, etag };
+  const gzipEtag = gzipped ? `"${hash}-gzip"` : null;
+  return { raw, gzipped, rawEtag, gzipEtag };
+}
+
+function acceptsGzipEncoding(headerValue) {
+  if (typeof headerValue !== 'string' || !headerValue.trim()) return false;
+  let gzipQ = null;
+  let starQ = null;
+  for (const part of headerValue.split(',')) {
+    const segs = part.trim().split(';').map(s => s.trim());
+    const coding = (segs[0] || '').toLowerCase();
+    if (!coding) continue;
+    let q = 1;
+    for (let i = 1; i < segs.length; i++) {
+      const m = segs[i].match(/^q\s*=\s*([0-9.]+)$/i);
+      if (m) {
+        const parsed = Number(m[1]);
+        q = Number.isFinite(parsed) ? parsed : 0;
+      }
+    }
+    if (coding === 'gzip' || coding === 'x-gzip') gzipQ = gzipQ === null ? q : Math.max(gzipQ, q);
+    else if (coding === '*') starQ = starQ === null ? q : Math.max(starQ, q);
+  }
+  if (gzipQ !== null) return gzipQ > 0;
+  return starQ !== null && starQ > 0;
 }
 
 function etagMatches(ifNoneMatch, etag) {
@@ -58,27 +83,30 @@ export function installClientAssets({webServer, admit}) {
           res.end(status === 401 ? 'unauthorized' : 'forbidden');
           return;
         }
-        if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.setHeader('allow', 'GET, HEAD');
+          res.statusCode = 405;
+          res.end('method not allowed');
+          return;
+        }
         const entry = entries.get(name);
+        const useGzip = Boolean(entry.gzipped && acceptsGzipEncoding(String(req.headers?.['accept-encoding'] ?? '')));
+        const activeEtag = useGzip ? entry.gzipEtag : entry.rawEtag;
+        const body = useGzip ? entry.gzipped : entry.raw;
         res.setHeader('content-type', contentType);
         res.setHeader('cache-control', 'no-cache');
         res.setHeader('x-content-type-options', 'nosniff');
-        res.setHeader('etag', entry.etag);
+        res.setHeader('etag', activeEtag);
         res.setHeader('vary', 'Accept-Encoding');
-        if (etagMatches(req.headers?.['if-none-match'], entry.etag)) {
+        if (etagMatches(req.headers?.['if-none-match'], activeEtag)) {
           res.statusCode = 304;
           res.end();
           return;
         }
-        const acceptsGzip = entry.gzipped && /\bgzip\b/i.test(String(req.headers?.['accept-encoding'] ?? ''));
-        if (acceptsGzip) {
-          res.setHeader('content-encoding', 'gzip');
-          res.statusCode = 200;
-          res.end(req.method === 'HEAD' ? undefined : entry.gzipped);
-          return;
-        }
+        if (useGzip) res.setHeader('content-encoding', 'gzip');
+        res.setHeader('content-length', String(body.length));
         res.statusCode = 200;
-        res.end(req.method === 'HEAD' ? undefined : entry.raw);
+        res.end(req.method === 'HEAD' ? undefined : body);
       },
     }));
   }

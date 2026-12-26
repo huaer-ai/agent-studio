@@ -114,6 +114,7 @@ export function createEventStreamController({
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let probing = false;
+  let sourceGen = 0;
   let channel = null;
   let lockAbort = null;
   let releaseLock = null;
@@ -143,17 +144,12 @@ export function createEventStreamController({
   }
 
   function clearReconnectTimer() {
-    if (reconnectTimer !== null) {
-      clearTimer(reconnectTimer);
-      reconnectTimer = null;
-    }
+    if (reconnectTimer !== null) { clearTimer(reconnectTimer); reconnectTimer = null; }
   }
 
   function closeSource() {
-    if (es) {
-      try { es.close(); } catch { /* ignore */ }
-      es = null;
-    }
+    sourceGen += 1;
+    if (es) { try { es.close(); } catch { /* ignore */ } es = null; }
   }
 
   function applyAuthRevoked(status, broadcast) {
@@ -247,6 +243,7 @@ export function createEventStreamController({
   async function handleSourceError() {
     if (stopped || unauthorized || !isLeader) return;
     closeSource();
+    const gen = sourceGen;
     if (probing) return;
     probing = true;
     let authStatus = null;
@@ -260,7 +257,7 @@ export function createEventStreamController({
     } finally {
       probing = false;
     }
-    if (stopped || unauthorized) return;
+    if (stopped || unauthorized || gen !== sourceGen || !isLeader || es !== null) return;
     if (authStatus !== null) {
       applyAuthRevoked(authStatus, true);
       return;
@@ -392,10 +389,10 @@ export function createEventStreamController({
         isLeader = false;
         clearReconnectTimer();
         closeSource();
-        emitState({});
+        emitState({ mode: 'degraded' });
       } else if (!isLeader) {
         isLeader = true;
-        emitState({ mode: state.mode === 'idle' ? 'connecting' : state.mode });
+        emitState({ mode: state.mode === 'idle' || state.mode === 'degraded' ? 'connecting' : state.mode });
         openSource();
       }
     };

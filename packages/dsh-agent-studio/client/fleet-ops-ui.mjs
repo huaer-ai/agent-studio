@@ -100,9 +100,14 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
+    const reqSeqRef = useRef(0);
+    const wsIdRef = useRef(workspace.workspace_id);
+    wsIdRef.current = workspace.workspace_id;
 
     useEffect(() => {
       aliveRef.current = true;
+      const seq = ++reqSeqRef.current;
+      const targetWsId = workspace.workspace_id;
       setLoading(true);
       setInfo(null);
       setImage('');
@@ -110,32 +115,33 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
       setConfirmRebuild(false);
       setFeedback(null);
       setError(null);
-      void call('workspace.sandbox.inspect_image', { workspace_id: workspace.workspace_id })
+      void call('workspace.sandbox.inspect_image', { workspace_id: targetWsId })
         .then(res => {
-          if (!aliveRef.current) return;
+          if (!aliveRef.current || reqSeqRef.current !== seq) return;
           setInfo(res ?? null);
           setImage(res?.suggested_image ?? '');
         })
-        .catch(err => { if (aliveRef.current) setError(err); })
-        .finally(() => { if (aliveRef.current) setLoading(false); });
-      return () => { aliveRef.current = false; };
+        .catch(err => { if (aliveRef.current && reqSeqRef.current === seq) setError(err); })
+        .finally(() => { if (aliveRef.current && reqSeqRef.current === seq) setLoading(false); });
+      return () => { aliveRef.current = false; reqSeqRef.current += 1; };
     }, [workspace.workspace_id]);
 
     const doRestart = async () => {
       if (busy) return;
+      const targetWsId = workspace.workspace_id;
       setConfirmRebuild(false);
       setBusy('restart');
       setError(null);
       setFeedback(null);
       try {
-        const res = await call('workspace.sandbox.restart', { workspace_id: workspace.workspace_id, ...(force ? { force: true } : {}) });
-        if (!aliveRef.current) return;
+        const res = await call('workspace.sandbox.restart', { workspace_id: targetWsId, ...(force ? { force: true } : {}) });
+        if (!aliveRef.current || wsIdRef.current !== targetWsId) return;
         setFeedback(t.sandboxRestartDone ? t.sandboxRestartDone(res?.container_id?.slice(0, 12) ?? '') : `Container restarted (${res?.container_id?.slice(0, 12) ?? ''}).`);
         await onDone?.();
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (aliveRef.current && wsIdRef.current === targetWsId) setError(err);
       } finally {
-        if (aliveRef.current) setBusy('');
+        if (aliveRef.current && wsIdRef.current === targetWsId) setBusy('');
       }
     };
 
@@ -145,13 +151,14 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
       const img = image.trim();
       if (!img) return;
       if (!confirmRebuild) { setConfirmRebuild(true); return; }
+      const targetWsId = workspace.workspace_id;
       setConfirmRebuild(false);
       setBusy('rebuild');
       setError(null);
       setFeedback(null);
       try {
         const res = await call('workspace.sandbox.rebuild', {
-          workspace_id: workspace.workspace_id, image: img, confirm: true, ...(force ? { force: true } : {}),
+          workspace_id: targetWsId, image: img, confirm: true, ...(force ? { force: true } : {}),
         });
         if (!aliveRef.current) return;
         setFeedback(t.sandboxRebuildDone

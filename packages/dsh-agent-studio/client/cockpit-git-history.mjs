@@ -148,7 +148,8 @@ export function createCommitHistorySection({ React, call, Button }) {
       const snippet = String(detail.diff ?? '').slice(0, 6000);
       const prompt = `Please inspect commit \`${detail.short_hash}\` (${detail.subject}) by ${detail.author}:\n\`\`\`diff\n${snippet}\n\`\`\`\nSummarize key changes and flag any bugs or edge cases.`;
       try {
-        await onSendPrompt(prompt, 'queue');
+        const res = await onSendPrompt(prompt, 'queue');
+        if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to send commit diff');
         if (aliveRef.current) onFeedback?.(t.gitCommitSentAgent ?? 'Sent commit diff to Agent.');
       } catch (err) {
         if (aliveRef.current) onError?.(err);

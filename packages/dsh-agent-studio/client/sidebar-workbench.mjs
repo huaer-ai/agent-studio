@@ -344,15 +344,13 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const activeSecondary = secondaryTabs.find(it => it.id === effectiveSection) ?? null;
 
     const toggleMoreMenu = () => {
-      setMoreOpen(prev => {
-        const next = !prev;
-        if (next && rootRef.current && moreBtnRef.current) {
-          const rootRect = rootRef.current.getBoundingClientRect?.();
-          const btnRect = moreBtnRef.current.getBoundingClientRect?.();
-          if (rootRect && btnRect) setMoreAlign(btnRect.right - rootRect.left < 168 ? 'left' : 'right');
-        }
-        return next;
-      });
+      const next = !moreOpen;
+      if (next && rootRef.current && moreBtnRef.current) {
+        const rootRect = rootRef.current.getBoundingClientRect?.();
+        const btnRect = moreBtnRef.current.getBoundingClientRect?.();
+        if (rootRect && btnRect) setMoreAlign(btnRect.right - rootRect.left < 168 ? 'left' : 'right');
+      }
+      setMoreOpen(next);
     };
     const triggerRefresh = async () => {
       if (refreshing) return;
@@ -365,14 +363,15 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     return h('div', { ref: rootRef, className: 'as-wb-root', 'data-testid': 'studio-sidebar-workbench', 'data-section': effectiveSection },
       h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
       h('div', { className: 'as-wb-head' },
-        h('div', { className: 'as-wb-tabs', role: 'tablist', 'aria-label': t.wbTitle ?? 'Agent Studio Workbench' },
-          ...primaryTabs.map(item => h('button', {
-            key: item.id, type: 'button', role: 'tab', 'aria-selected': String(effectiveSection === item.id),
-            className: 'as-wb-tab', 'data-active': String(effectiveSection === item.id),
-            'data-warn': item.warn ? 'true' : undefined, 'data-testid': `wb-tab-${item.id}`,
-            ...(item.title ? { title: item.title } : {}),
-            onClick: () => pickSection(item.id),
-          }, item.label)),
+        h('div', { className: 'as-wb-tabs' },
+          h('div', { role: 'tablist', 'aria-label': t.wbTitle ?? 'Agent Studio Workbench', style: { display: 'contents' } },
+            ...primaryTabs.map(item => h('button', {
+              key: item.id, type: 'button', role: 'tab', 'aria-selected': String(effectiveSection === item.id),
+              className: 'as-wb-tab', 'data-active': String(effectiveSection === item.id),
+              'data-warn': item.warn ? 'true' : undefined, 'data-testid': `wb-tab-${item.id}`,
+              ...(item.title ? { title: item.title } : {}),
+              onClick: () => pickSection(item.id),
+            }, item.label))),
           secondaryTabs.length > 0 ? h('div', { ref: moreWrapRef, style: { position: 'relative', display: 'inline-flex' } },
             h('button', {
               ref: moreBtnRef, type: 'button', className: 'as-wb-tab', 'aria-haspopup': 'menu', 'aria-expanded': String(moreOpen),

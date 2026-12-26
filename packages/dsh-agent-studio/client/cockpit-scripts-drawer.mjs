@@ -28,29 +28,32 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
     const [subTab, setSubTab] = useState('scripts');
     const [feedback, setFeedback] = useState(null);
     const aliveRef = useRef(true);
+    const loadSeqRef = useRef(0);
 
     const loadAll = async (silent = false) => {
       if (!workspace?.workspace_id) return;
+      const seq = ++loadSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const res = await call('workspace.scripts.list', { workspace_id: workspace.workspace_id });
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || loadSeqRef.current !== seq) return;
         setScripts(Array.isArray(res?.scripts) ? res.scripts : []);
         const nextRuns = Array.isArray(res?.runs) ? res.runs : [];
         setRuns(nextRuns);
         setActiveRunId(cur => (cur && nextRuns.some(r => r.run_id === cur) ? cur : (nextRuns[0]?.run_id ?? null)));
         setError(null);
       } catch (err) {
-        if (aliveRef.current && !silent) setError(err);
+        if (aliveRef.current && loadSeqRef.current === seq && !silent) setError(err);
       } finally {
-        if (aliveRef.current && !silent) setLoading(false);
+        if (aliveRef.current && loadSeqRef.current === seq) setLoading(false);
       }
     };
 
     useEffect(() => {
       aliveRef.current = true;
+      setScripts([]); setRuns([]); setActiveRunId(null); setError(null); setFeedback(null);
       void loadAll(false);
-      return () => { aliveRef.current = false; };
+      return () => { aliveRef.current = false; loadSeqRef.current += 1; };
     }, [workspace?.workspace_id]);
     useEffect(() => { if (refreshTick) void loadAll(false); }, [refreshTick]);
 
@@ -151,7 +154,8 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
       const snippet = cleanScriptOutput.slice(-6000) || '(no output)';
       const prompt = `Script "${activeRun.name}" (${activeRun.state}${activeRun.exit_code !== null && activeRun.exit_code !== undefined ? `, exit ${activeRun.exit_code}` : ''}) output:\n\`\`\`\n${snippet}\n\`\`\`\nPlease inspect and fix any errors shown above.`;
       try {
-        await onSendPrompt(prompt, 'queue');
+        const res = await onSendPrompt(prompt, 'queue');
+        if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to send script output');
         if (aliveRef.current) {
           setFeedback(t.scriptsSentToAgent ?? 'Sent script output to Agent.');
           setTimeout(() => { if (aliveRef.current) setFeedback(null); }, 2500);
@@ -163,7 +167,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'cockpit-scripts-drawer' },
       h('div', { className: 'as-head' },
-        h('div', { className: 'as-seg', role: 'tablist' },
+        h('div', { className: 'as-seg', role: 'group', 'aria-label': t.wbTabScripts ?? 'Scripts views' },
           h(Button, { label: `▶ ${t.wbTabScripts ?? 'Scripts'}`, small: true, pressed: subTab === 'scripts', onClick: () => setSubTab('scripts'), testId: 'scripts-subtab-scripts' }),
           h(Button, { label: `⚡ ${t.acToggleBtn ?? 'Auto-Check'}`, small: true, pressed: subTab === 'autocheck', onClick: () => setSubTab('autocheck'), testId: 'scripts-subtab-autocheck' }),
           h(Button, { label: `📚 ${t.skillsSubTab ?? 'Skills & Templates'}`, small: true, pressed: subTab === 'skills', onClick: () => setSubTab('skills'), testId: 'scripts-subtab-skills' })),

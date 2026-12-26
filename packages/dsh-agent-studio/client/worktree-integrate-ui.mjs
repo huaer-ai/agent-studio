@@ -183,15 +183,18 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       if (busy || skippedCleanupIds.length === 0) return;
       setBusy('force-cleanup'); setError(null); setConfirmForceCleanup(false);
       let okCount = 0;
+      const remaining = [...skippedCleanupIds];
       try {
         for (const wid of skippedCleanupIds) {
           await call('workspace.worktree.settle', { workspace_id: wid, action: 'discard_and_remove', force_remove: true });
           okCount += 1;
+          const idx = remaining.indexOf(wid);
+          if (idx >= 0) remaining.splice(idx, 1);
         }
         setSkippedCleanupIds([]);
         setCleanupNote(typeof t.saIntegrateCleanupDone === 'function' ? t.saIntegrateCleanupDone(okCount) : `Removed ${okCount} merged worktree(s).`);
         await onDone?.();
-      } catch (err) { setError(err); } finally { setBusy(null); }
+      } catch (err) { setSkippedCleanupIds(remaining); setError(err); } finally { setBusy(null); }
     };
 
     const candidates = list
@@ -260,11 +263,15 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
           !preflight.can_apply_cleanly && typeof onSendPrompt === 'function' ? h(Button, {
             label: `🤝 ${t.saIntegrateResolveBtn ?? 'Ask Super Agent to resolve'}`,
             small: true, variant: 'primary',
-            onClick: () => {
+            onClick: async () => {
               const targetName = list.find(w => w.workspace_id === targetId)?.name ?? targetId;
               const zh = typeof t?.saIntegrateResolveBtn === 'string' && /[\u4e00-\u9fff]/.test(t.saIntegrateResolveBtn);
-              void onSendPrompt(buildWorktreeConflictPrompt({ preflight, targetName, zh }), 'queue');
-              setResolveSent(true);
+              setError(null);
+              try {
+                const res = await onSendPrompt(buildWorktreeConflictPrompt({ preflight, targetName, zh }), 'queue');
+                if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to deliver conflict prompt');
+                setResolveSent(true);
+              } catch (err) { setError(err); }
             },
             testId: 'wti-resolve-conflict-btn',
           }) : null),
@@ -395,14 +402,8 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
     const markAllUnread = async () => {
       if (markingRead || unreadIds.length === 0) return;
       setMarkingRead(true); setMarkErr(null);
-      try {
-        await call('agent.mark_read', { run_ids: unreadIds });
-        await onRefresh?.();
-      } catch (err) {
-        setMarkErr(err);
-      } finally {
-        setMarkingRead(false);
-      }
+      try { await call('inbox.settle', { run_ids: unreadIds }); await onRefresh?.(); }
+      catch (err) { setMarkErr(err); } finally { setMarkingRead(false); }
     };
 
     const triggerResume = () => {
@@ -417,22 +418,10 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
             h(Button, { label: t.saScopeSession ?? 'Session', small: true, pressed: runScope === 'session', onClick: () => onScopeChange('session'), testId: 'sa-scope-session' }),
             h(Button, { label: `${t.saScopeFleet ?? 'Fleet'}${fleetRunCount !== null ? ` (${fleetRunCount})` : ''}`, small: true, pressed: runScope === 'fleet', onClick: () => onScopeChange('fleet'), testId: 'sa-scope-fleet' })),
           h('span', { className: 'as-grow' }),
-          typeof onSendPrompt === 'function' ? h(Button, {
-            label: `🚀 ${t.saLaunchBtn ?? 'Orchestrate'}`, small: true, variant: activeTool === 'launcher' ? 'primary' : 'ghost',
-            onClick: () => setActiveTool(v => (v === 'launcher' ? null : 'launcher')), testId: 'sa-toggle-launcher',
-          }) : null,
-          canIntegrate ? h(Button, {
-            label: `🔀 ${t.saIntegrateBtn ?? 'Integrate'}`, small: true, variant: activeTool === 'integrate' ? 'primary' : 'ghost',
-            onClick: () => setActiveTool(v => (v === 'integrate' ? null : 'integrate')), testId: 'sa-toggle-integrate',
-          }) : null,
-          wsList.length > 0 ? h(Button, {
-            label: `⚡ ${t.acToggleBtn ?? 'Auto-Check'}`, small: true, variant: activeTool === 'autocheck' ? 'primary' : 'ghost',
-            onClick: () => setActiveTool(v => (v === 'autocheck' ? null : 'autocheck')), testId: 'sa-toggle-autocheck',
-          }) : null,
-          typeof onSendPrompt === 'function' && nextSteps.length > 0 ? h(Button, {
-            label: `↻ ${t.saResumeBtn ?? 'Resume pending'}`, small: true, variant: 'ghost',
-            onClick: triggerResume, testId: 'sa-resume-prompt-btn',
-          }) : null),
+          typeof onSendPrompt === 'function' ? h(Button, { label: `🚀 ${t.saLaunchBtn ?? 'Orchestrate'}`, small: true, variant: activeTool === 'launcher' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'launcher' ? null : 'launcher')), testId: 'sa-toggle-launcher' }) : null,
+          canIntegrate ? h(Button, { label: `🔀 ${t.saIntegrateBtn ?? 'Integrate'}`, small: true, variant: activeTool === 'integrate' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'integrate' ? null : 'integrate')), testId: 'sa-toggle-integrate' }) : null,
+          wsList.length > 0 ? h(Button, { label: `⚡ ${t.acToggleBtn ?? 'Auto-Check'}`, small: true, variant: activeTool === 'autocheck' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'autocheck' ? null : 'autocheck')), testId: 'sa-toggle-autocheck' }) : null,
+          typeof onSendPrompt === 'function' && nextSteps.length > 0 ? h(Button, { label: `↻ ${t.saResumeBtn ?? 'Resume pending'}`, small: true, variant: 'ghost', onClick: triggerResume, testId: 'sa-resume-prompt-btn' }) : null),
         h('div', { className: 'as-chips' },
           h('span', { className: 'as-chip', 'data-tone': fleet.hosts_ready > 0 ? 'ok' : 'warn' }, t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total} hosts`),
           h('span', { className: 'as-chip' }, t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected} envs`),
@@ -442,21 +431,15 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
           ...wsList.map(w => h('button', {
             key: w.workspace_id, type: 'button', className: 'as-btn as-btn-small as-btn-ghost',
             title: `${w.host_name ? `${w.host_name} / ` : ''}${w.name}${w.branch ? ` (${w.branch})` : ''}`,
-            disabled: !w.dsh_workspace_id || !onOpenWorkspace,
-            onClick: () => onOpenWorkspace?.(w),
+            disabled: !w.dsh_workspace_id || !onOpenWorkspace, onClick: () => onOpenWorkspace?.(w),
           }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`))) : null,
         nextSteps.length > 0 ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
           h('span', { className: 'as-muted', style: { fontSize: '11.5px', flex: '1 1 auto' }, 'data-testid': 'sa-next-steps' }, nextSteps.slice(0, 2).join(' · ')),
-          unreadIds.length > 0 ? h(Button, {
-            label: markingRead ? '…' : `✓ ${t.saMarkAllReadBtn ?? 'Mark read'}`,
-            small: true, variant: 'ghost', disabled: markingRead,
-            onClick: markAllUnread, testId: 'sa-mark-read-btn',
-          }) : null) : null,
+          unreadIds.length > 0 ? h(Button, { label: markingRead ? '…' : `✓ ${t.saMarkAllReadBtn ?? 'Mark read'}`, small: true, variant: 'ghost', disabled: markingRead, onClick: markAllUnread, testId: 'sa-mark-read-btn' }) : null) : null,
         markErr ? h(Problem, { t, error: markErr, testId: 'sa-mark-read-error' }) : null),
       activeTool === 'launcher' ? h(SuperAgentLauncherPanel, { t, workspaces: wsList, onSendPrompt, onClose: () => setActiveTool(null) }) : null,
       activeTool === 'integrate' ? h(WorktreeIntegratePanel, { t, workspaces: wsList, onSendPrompt, onDone: onRefresh, onClose: () => setActiveTool(null) }) : null,
       activeTool === 'autocheck' ? h(AutoCheckConfigPanel, { t, workspaces: wsList, onClose: () => setActiveTool(null) }) : null,
-      Array.isArray(resume?.missions) && resume.missions.length > 0
-        ? h(MissionBoardCard, { t, missions: resume.missions, onRefresh }) : null);
+      Array.isArray(resume?.missions) && resume.missions.length > 0 ? h(MissionBoardCard, { t, missions: resume.missions, onRefresh }) : null);
   };
 }

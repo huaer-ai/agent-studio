@@ -85,6 +85,8 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
     const [reviewerBackend, setReviewerBackend] = useState('claude-code');
     const [goal, setGoal] = useState('');
     const [sentNote, setSentNote] = useState(false);
+    const [sending, setSending] = useState(false);
+    const [sendErr, setSendErr] = useState(null);
 
     useEffect(() => {
       if (list.length > 0 && !list.some(w => w.workspace_id === wsId)) {
@@ -96,11 +98,25 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
     const selectedWs = list.find(w => w.workspace_id === wsId) ?? null;
 
     const launch = () => {
-      if (!goal.trim() || typeof onSendPrompt !== 'function') return;
-      const prompt = buildSuperAgentLaunchPrompt({ mode, goal, workspace: selectedWs, coderBackend, reviewerBackend, zh });
-      void onSendPrompt(prompt, 'queue');
-      setGoal('');
-      setSentNote(true);
+      if (!goal.trim() || sending || typeof onSendPrompt !== 'function') return;
+      setSendErr(null); setSentNote(false);
+      const finish = res => {
+        if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to dispatch prompt');
+        setGoal('');
+        setSentNote(true);
+      };
+      try {
+        const prompt = buildSuperAgentLaunchPrompt({ mode, goal, workspace: selectedWs, coderBackend, reviewerBackend, zh });
+        const res = onSendPrompt(prompt, 'queue');
+        if (res && typeof res.then === 'function') {
+          setSending(true);
+          Promise.resolve(res).then(finish).catch(err => setSendErr(err?.message || String(err))).finally(() => setSending(false));
+          return;
+        }
+        finish(res);
+      } catch (err) {
+        setSendErr(err?.message || String(err));
+      }
     };
 
     return h('div', {
@@ -111,7 +127,8 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
         h('strong', { style: { fontSize: '12px' } }, `🚀 ${t.saLaunchTitle ?? 'Quick Orchestrate'}`),
         h('span', { className: 'as-grow' }),
         onClose ? h(Button, { label: t.close ?? '✕', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'sal-close' }) : null),
-      h('div', { className: 'as-chips', role: 'radiogroup', 'aria-label': t.saLaunchTitle ?? 'Quick Orchestrate' },
+      sendErr ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'sal-error' }, sendErr) : null,
+      h('div', { className: 'as-chips', role: 'group', 'aria-label': t.saLaunchTitle ?? 'Quick Orchestrate' },
         ...SAL_TEMPLATES.map(tpl => h(Button, {
           key: tpl.id,
           label: `${tpl.icon} ${t[tpl.key] ?? tpl.fallback}`,

@@ -88,9 +88,11 @@ export function createOpsAuditPanel({ React, call, Button }) {
     const [notice, setNotice] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
-    useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
+    const auditSeqRef = useRef(0);
+    useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; auditSeqRef.current += 1; }; }, []);
 
     const loadAudit = async ({ append = false, before = null, action = actionFilter, outcome = outcomeFilter, query = queryText } = {}) => {
+      const seq = ++auditSeqRef.current;
       setAuditLoading(true);
       setError(null);
       try {
@@ -101,7 +103,7 @@ export function createOpsAuditPanel({ React, call, Button }) {
           ...(query.trim() ? { query: query.trim() } : {}),
           ...(before ? { before_created_at: before } : {}),
         });
-        if (!aliveRef.current || !res) return;
+        if (!aliveRef.current || auditSeqRef.current !== seq || !res) return;
         setAuditData(prev => ({
           events: append ? [...prev.events, ...(res.events ?? [])] : (res.events ?? []),
           has_more: Boolean(res.has_more),
@@ -110,9 +112,9 @@ export function createOpsAuditPanel({ React, call, Button }) {
           facets: res.facets ?? prev.facets,
         }));
       } catch (err) {
-        if (aliveRef.current) setError(err?.message || err?.code || String(err));
+        if (aliveRef.current && auditSeqRef.current === seq) setError(err?.message || err?.code || String(err));
       } finally {
-        if (aliveRef.current) setAuditLoading(false);
+        if (aliveRef.current && auditSeqRef.current === seq) setAuditLoading(false);
       }
     };
 

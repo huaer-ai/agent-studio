@@ -299,13 +299,11 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const shownTrigger = compact ? `${agentBadge} ▾` : triggerLabel;
 
     const toggleOpen = () => {
-      setOpen(v => {
-        const next = !v;
-        if (next && typeof wrapRef.current?.getBoundingClientRect === 'function') {
-          setPlacement(cpComputePopoverPlacement(wrapRef.current.getBoundingClientRect(), globalThis.innerHeight));
-        }
-        return next;
-      });
+      const next = !open;
+      if (next && typeof wrapRef.current?.getBoundingClientRect === 'function') {
+        setPlacement(cpComputePopoverPlacement(wrapRef.current.getBoundingClientRect(), globalThis.innerHeight));
+      }
+      setOpen(next);
     };
 
     return h('div', { className: 'as-picker-wrap', ref: wrapRef },
@@ -424,7 +422,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
               }))),
             h('div', { className: 'as-muted', style: { fontSize: '11.5px', lineHeight: 1.4 } }, t[activePerm[3]] ?? activePerm[5]))),
         h('div', { className: 'as-muted', style: { fontSize: '11px', marginTop: '6px', paddingTop: '5px', borderTop: '1px solid var(--as-soft)', display: 'flex', justifyContent: 'space-between', gap: '8px' } },
-          h('span', null, t.cockpitPickerKbdHint ?? '↑↓ Navigate · Enter Select · Tab Agent · Esc Close'),
+          h('span', null, t.cockpitPickerKbdHint ?? '↑↓ Navigate · Enter Select · ←→ Agent · Esc Close'),
           h('span', { className: 'as-mono' }, 'Alt+1..5')),
         feedback ? h('div', { className: 'as-note as-row', 'data-tone': feedback.tone, style: { marginTop: '6px', fontSize: '12px', flexWrap: 'wrap' }, 'data-testid': 'picker-feedback' },
           h('span', { className: 'as-grow' }, feedback.text),

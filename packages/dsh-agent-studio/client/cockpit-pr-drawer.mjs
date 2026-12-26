@@ -71,31 +71,35 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
+    const prSeqRef = useRef(0);
 
     const loadPr = async () => {
       if (!workspace?.workspace_id) return;
+      const seq = ++prSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         const list = await call('pr.list', { workspace_id: workspace.workspace_id });
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || prSeqRef.current !== seq) return;
         const active = Array.isArray(list) ? (list[0] ?? null) : null;
         setBinding(active);
         if (active?.binding_id) {
           const evs = await call('pr.events', { binding_id: active.binding_id, limit: 15 });
-          if (aliveRef.current) setEvents(Array.isArray(evs) ? evs : []);
+          if (aliveRef.current && prSeqRef.current === seq) setEvents(Array.isArray(evs) ? evs : []);
         } else {
           setEvents([]);
         }
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (aliveRef.current && prSeqRef.current === seq) setError(err);
       } finally {
-        if (aliveRef.current) setLoading(false);
+        if (aliveRef.current && prSeqRef.current === seq) setLoading(false);
       }
     };
 
     useEffect(() => {
       aliveRef.current = true;
+      setBinding(null);
+      setEvents([]);
       setCreateOpen(false);
       setCiLogs(null);
       setThreadsOpen(false);
@@ -105,23 +109,25 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
       setFallbackUrl(null);
       setDraftMeta(null);
       void loadPr();
-      return () => { aliveRef.current = false; };
+      return () => { aliveRef.current = false; prSeqRef.current += 1; };
     }, [workspace?.workspace_id]);
     useEffect(() => { if (refreshTick) void loadPr(); }, [refreshTick]);
 
     const runAction = async (key, method, payload, okMsg) => {
-      if (busy) return;
+      if (busy) return false;
       setBusy(key);
       setError(null);
       setFeedback(null);
       try {
         await call(method, payload);
-        if (!aliveRef.current) return;
+        if (!aliveRef.current) return true;
         if (okMsg) setFeedback(okMsg);
         await loadPr();
         await onChanged?.();
+        return true;
       } catch (err) {
         if (aliveRef.current) setError(err);
+        return false;
       } finally {
         if (aliveRef.current) setBusy(null);
       }
@@ -134,8 +140,8 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
       if (/^https?:\/\//i.test(raw)) payload.pr_url = raw;
       else if (/^#?\d+$/.test(raw)) payload.pr_number = Number(raw.replace(/^#/, ''));
       else if (workspace?.worktree?.branch) payload.branch = workspace.worktree.branch;
-      await runAction('bind', 'pr.bind', payload, t.cockpitPrBoundDone ?? 'PR bound to this workspace.');
-      setPrInput('');
+      const ok = await runAction('bind', 'pr.bind', payload, t.cockpitPrBoundDone ?? 'PR bound to this workspace.');
+      if (ok && aliveRef.current) setPrInput('');
     };
 
     const loadDraft = async () => {
@@ -226,7 +232,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'cockpit-pr-drawer' },
       h('div', { className: 'as-head' },
-        h('div', { className: 'as-seg', role: 'tablist' },
+        h('div', { className: 'as-seg', role: 'group', 'aria-label': t.cockpitPrDrawerTitle ?? 'PR and Issues' },
           h(Button, {
             label: binding ? `🔀 #${binding.pr_number}` : `🔀 ${t.cockpitPrSubTabPr ?? 'Pull Request'}`,
             small: true, pressed: subTab === 'pr', onClick: () => setSubTab('pr'), testId: 'cockpit-pr-subtab-pr',

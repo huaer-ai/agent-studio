@@ -142,25 +142,28 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
     const [openDiffKey, setOpenDiffKey] = useState('');
     const [compareRaceId, setCompareRaceId] = useState('');
     const alive = useRef(true);
+    const loadSeqRef = useRef(0);
 
     const loadRaces = async (silent = false) => {
       if (!workspace?.workspace_id) return;
+      const seq = ++loadSeqRef.current;
       if (!silent) setLoading(true);
       try {
         const res = await call('race.list', { workspace_id: workspace.workspace_id });
-        if (alive.current) {
+        if (alive.current && loadSeqRef.current === seq) {
           setRaces(Array.isArray(res?.races) ? res.races : []);
           setError(null);
         }
       } catch (err) {
-        if (alive.current) setError(err);
+        if (alive.current && loadSeqRef.current === seq) setError(err);
       } finally {
-        if (alive.current && !silent) setLoading(false);
+        if (alive.current && loadSeqRef.current === seq) setLoading(false);
       }
     };
 
     useEffect(() => {
       alive.current = true;
+      setRaces([]);
       setConfirmAdoptKey('');
       setConfirmCleanupId('');
       setOpenDiffKey('');
@@ -168,7 +171,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
       setNotice(null);
       setError(null);
       void loadRaces(false);
-      return () => { alive.current = false; };
+      return () => { alive.current = false; loadSeqRef.current += 1; };
     }, [workspace?.workspace_id]);
     useEffect(() => { if (refreshTick) void loadRaces(false); }, [refreshTick]);
 

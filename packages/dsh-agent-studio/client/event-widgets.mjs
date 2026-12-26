@@ -51,30 +51,35 @@ function ewPlayChime(kind = 'done') {
   } catch (err) { void err; }
 }
 
-function ewBackgroundAlertForChange(payload, isZh) {
+export function ewBackgroundAlertForChange(payload, isZh) {
   if (!payload || typeof payload !== 'object') return null;
-  const kind = String(payload.kind ?? payload.entity ?? '').toLowerCase();
-  const action = String(payload.action ?? payload.state ?? payload.status ?? '').toLowerCase();
+  const topic = String(payload.topic ?? payload.kind ?? payload.entity ?? '').toLowerCase();
+  const detail = payload.detail && typeof payload.detail === 'object' ? payload.detail : {};
+  const action = String(payload.action ?? '').toLowerCase();
+  const state = String(detail.state ?? payload.state ?? payload.status ?? '').toLowerCase();
+  const label = String(detail.label || payload.label || payload.resource_id || payload.id || payload.run_id || '');
   const zh = Boolean(isZh);
-  if (kind === 'run' && (action === 'completed' || action === 'failed')) {
+  if (topic === 'run' && (state === 'completed' || state === 'failed' || action === 'completed' || action === 'failed')) {
+    const failed = state === 'failed' || action === 'failed';
     return {
-      tone: action === 'failed' ? 'warn' : 'done',
-      title: zh ? (action === 'failed' ? '代理运行失败' : '代理任务已完成') : (action === 'failed' ? 'Agent run failed' : 'Agent run completed'),
-      body: payload.label || payload.id || payload.run_id || '',
+      tone: failed ? 'warn' : 'done',
+      title: zh ? (failed ? '代理运行失败' : '代理任务已完成') : (failed ? 'Agent run failed' : 'Agent run completed'),
+      body: label,
     };
   }
-  if (kind === 'pr' && (action === 'failing' || action === 'failed' || action === 'ci_failed')) {
+  const ciState = String(detail.ci_state ?? '').toLowerCase();
+  if (topic === 'pr' && (ciState === 'failing' || state === 'failing' || state === 'failed' || action === 'ci_failed' || action === 'failing' || action === 'failed')) {
     return {
       tone: 'warn',
       title: zh ? 'PR CI 检查失败' : 'PR CI checks failed',
-      body: payload.id || payload.repo || '',
+      body: String(detail.repo || payload.repo || payload.resource_id || payload.id || ''),
     };
   }
-  if (kind === 'autopilot' && (action === 'awaiting_human' || action === 'failed' || action === 'held')) {
+  if (topic === 'autopilot' && (state === 'awaiting_human' || state === 'failed' || action === 'held' || action === 'awaiting_human' || action === 'failed')) {
     return {
       tone: 'warn',
       title: zh ? 'Autopilot 需要人工确认' : 'Autopilot requires attention',
-      body: payload.id || payload.ap_run_id || '',
+      body: String(detail.ap_run_id || payload.ap_run_id || payload.resource_id || payload.id || ''),
     };
   }
   return null;

@@ -223,7 +223,7 @@ test('R28: SuperAgentLauncherPanel, RunRetryBar, and SuperAgentFleetCard polish 
   const Launcher = createSuperAgentLauncherPanel({ React, Button });
   const lProps = { t, workspaces: [{ workspace_id: 'w1', name: 'sb', kind: 'sandbox' }], onSendPrompt: () => {}, onClose: () => { salClosed = true; } };
   let lTree = render(Launcher, lProps);
-  assert.ok(findAll(lTree, n => n.props?.role === 'radiogroup')[0].props['aria-label']);
+  assert.ok(findAll(lTree, n => n.props?.role === 'group')[0].props['aria-label']);
   byId(lTree, 'sal-goal-input').props.onChange({ target: { value: 'Add unit tests' } });
   lTree = render(Launcher, lProps);
   byId(lTree, 'sal-dispatch-btn').props.onClick();

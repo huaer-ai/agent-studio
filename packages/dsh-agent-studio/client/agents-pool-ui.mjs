@@ -25,7 +25,7 @@ export function createSubscriptionPoolPanel({ React, call, Button, Problem }) {
     const [err, setErr] = useState(null);
 
     const runOp = async (key, method, payload, okMsgFn) => {
-      if (busy) return;
+      if (busy) return false;
       setBusy(key);
       setErr(null);
       setNotice(null);
@@ -33,8 +33,10 @@ export function createSubscriptionPoolPanel({ React, call, Button, Problem }) {
         const res = await call(method, payload);
         if (okMsgFn) setNotice(okMsgFn(res));
         await onChanged?.();
+        return true;
       } catch (e) {
         setErr(e);
+        return false;
       } finally {
         setBusy(null);
       }
@@ -43,13 +45,13 @@ export function createSubscriptionPoolPanel({ React, call, Button, Problem }) {
     const submitSave = async ev => {
       ev?.preventDefault?.();
       const cleanLabel = labelInput.trim();
-      await runOp('save', 'agent_auth.pool.save_slot', {
+      const ok = await runOp('save', 'agent_auth.pool.save_slot', {
         backend: agent.id,
         ...(cleanLabel ? { label: cleanLabel } : {}),
         ...(hostId && !agent.cluster_auth ? { host_id: hostId } : {}),
         activate: false,
       }, res => (t.agentPoolSavedDone ? t.agentPoolSavedDone(res?.slot_id ?? '') : `Saved account slot "${res?.slot_id ?? ''}".`));
-      setLabelInput('');
+      if (ok) setLabelInput('');
     };
 
     const triggerFailover = () => runOp('failover', 'agent_auth.pool.failover', {

@@ -24,13 +24,16 @@ export function ssbComputeSessionBadgeState({ sessionId, ws, host, runs = [], hi
 export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGlobalEvents, getDshWorkspaces }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
-  let sharedSnap = { hosts: [], workspaces: [], runs: [], historyRuns: [], sessionsById: new Map(), fetchedAt: 0, inflight: null };
+  let sharedSnap = { hosts: [], workspaces: [], runs: [], historyRuns: [], sessionsById: new Map(), fetchedAt: 0, lastResyncSeq: 0, inflight: null };
   const snapSubs = new Set();
 
-  function fetchSharedFleet(force = false) {
+  function fetchSharedFleet({ topicTick = 0, resyncSeq = 0, force = false } = {}) {
     const now = Date.now();
     if (sharedSnap.inflight) return sharedSnap.inflight;
-    if (!force && now - sharedSnap.fetchedAt < 4000) return Promise.resolve(sharedSnap);
+    const needsSync = force || sharedSnap.fetchedAt === 0 || topicTick > sharedSnap.fetchedAt || resyncSeq > sharedSnap.lastResyncSeq;
+    if (!needsSync && now - sharedSnap.fetchedAt < 4000) return Promise.resolve(sharedSnap);
+    if (!needsSync && sharedSnap.fetchedAt > 0) return Promise.resolve(sharedSnap);
+    const targetResync = Math.max(sharedSnap.lastResyncSeq, resyncSeq);
     sharedSnap.inflight = Promise.all([
       call('host.list', {}, { timeoutMs: readTimeoutMs }).catch(err => { void err; return sharedSnap.hosts; }),
       call('workspace.list', { include_failed: true }, { timeoutMs: readTimeoutMs }).catch(err => { void err; return sharedSnap.workspaces; }),
@@ -48,6 +51,7 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
         historyRuns: Array.isArray(historyRuns) ? historyRuns : [],
         sessionsById,
         fetchedAt: Date.now(),
+        lastResyncSeq: targetResync,
         inflight: null,
       };
       for (const fn of snapSubs) {
@@ -65,8 +69,9 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
     // F-P1-1: Call hook unconditionally at component top level before any early return or short-circuit.
     const hookedItems = typeof useWorkspaces === 'function' ? useWorkspaces(s => s?.items) : null;
     const topicTick = events.topicAt
-      ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.host ?? 0, events.topicAt.mission ?? 0, events.resyncSeq ?? 0)
+      ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.host ?? 0, events.topicAt.mission ?? 0)
       : events.lastEventAt;
+    const resyncSeq = events.resyncSeq ?? 0;
 
     useEffect(() => {
       const listObs = getDshWorkspaces?.()?.list;
@@ -78,14 +83,14 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
       if (events.mode === 'unauthorized') return undefined;
       const onNext = next => setFleet(next);
       snapSubs.add(onNext);
-      const force = topicTick > sharedSnap.fetchedAt;
-      if (!force && sharedSnap.fetchedAt > 0) {
+      const needs = sharedSnap.fetchedAt === 0 || topicTick > sharedSnap.fetchedAt || resyncSeq > sharedSnap.lastResyncSeq;
+      if (!needs) {
         return () => { snapSubs.delete(onNext); };
       }
-      const timer = setTimeout(() => { void fetchSharedFleet(force); }, sharedSnap.fetchedAt === 0 ? 0 : 180);
+      const timer = setTimeout(() => { void fetchSharedFleet({ topicTick, resyncSeq }); }, sharedSnap.fetchedAt === 0 ? 0 : 180);
       timer.unref?.();
       return () => { clearTimeout(timer); snapSubs.delete(onNext); };
-    }, [topicTick, events.resyncSeq, events.mode]);
+    }, [topicTick, resyncSeq, events.mode]);
 
     if (!sessionId || events.mode === 'unauthorized') return null;
     const dshItems = getDshWorkspaces?.()?.list?.getSnapshot?.()?.items ?? hookedItems ?? [];
