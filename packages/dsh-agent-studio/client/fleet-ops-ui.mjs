@@ -31,28 +31,34 @@ function foRenderMeter(h, label, pct, detail, testId) {
 export function createHostTelemetryBar({ React, Button }) {
   const h = React.createElement;
 
-  return function HostTelemetryBar({ t, host, telemetry, loading, upgrading, upgradeNote, onUpgrade }) {
-    if (!telemetry && !loading) return null;
+  return function HostTelemetryBar({ t, host, telemetry, loading, upgrading, upgradeNote, onUpgrade, onDismissUpgradeNote }) {
+    const renderUpgradeNote = testId => upgradeNote ? h('div', {
+      className: 'as-note', 'data-tone': upgradeNote.tone ?? 'ok',
+      role: upgradeNote.tone === 'bad' ? 'alert' : 'status',
+      style: { marginTop: '4px', display: 'flex', alignItems: 'center', gap: '8px' }, 'data-testid': testId,
+    },
+      h('span', { className: 'as-grow' }, upgradeNote.text),
+      onDismissUpgradeNote ? h(Button, {
+        label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss',
+        onClick: onDismissUpgradeNote, testId: `host-upgrade-note-dismiss-${host.name}`,
+      }) : null) : null;
+    if (!telemetry && !loading) return renderUpgradeNote(`host-upgrade-note-${host.name}`);
     if (!telemetry && loading) {
       return h('div', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': `host-telemetry-loading-${host.name}` },
         t.fleetTelemetryLoading ?? 'Sampling live CPU / RAM / Disk…');
     }
-    if (!telemetry.online) {
-      return upgradeNote
-        ? h('div', { className: 'as-note', 'data-tone': upgradeNote.tone ?? 'warn', role: 'status', 'data-testid': 'host-upgrade-note' }, upgradeNote.text)
-        : null;
-    }
+    if (!telemetry.online) return renderUpgradeNote('host-upgrade-note');
 
     const res = telemetry.resources;
     const cpuDetail = res?.cores != null && res?.load1 != null
       ? `${telemetry.cpu_pct ?? 0}% (${Number(res.load1).toFixed(2)} / ${res.cores}c)`
-      : (res?.cores != null ? `${res.cores} cores` : '—');
+      : (res?.cores != null ? (t.cores ? t.cores(res.cores) : `${res.cores} cores`) : '—');
     const memDetail = res?.memory_total_kb != null && telemetry.mem_used_kb != null
       ? `${foHumanKb(telemetry.mem_used_kb)} / ${foHumanKb(res.memory_total_kb)} (${telemetry.mem_pct ?? 0}%)`
       : '—';
     const diskText = foHumanKb(telemetry.disk_free_kb);
     const shaShort = telemetry.daemon_sha256 ? telemetry.daemon_sha256.slice(0, 8) : '';
-    const verLabel = [telemetry.daemon_version ? `v${telemetry.daemon_version}` : 'daemon', shaShort].filter(Boolean).join(' · ');
+    const verLabel = [telemetry.daemon_version ? `v${telemetry.daemon_version}` : (t.fleetDaemonLabel ?? 'daemon'), shaShort].filter(Boolean).join(' · ');
 
     return h('div', { className: 'as-telemetry-wrap', 'data-testid': `host-telemetry-${host.name}` },
       h('div', { className: 'as-telemetry-grid' },
@@ -76,10 +82,7 @@ export function createHostTelemetryBar({ React, Button }) {
             small: true, variant: 'primary', disabled: upgrading,
             onClick: () => onUpgrade(false), testId: `host-upgrade-daemon-${host.name}`,
           }) : null)),
-      upgradeNote ? h('div', {
-        className: 'as-note', 'data-tone': upgradeNote.tone ?? 'ok', role: 'status',
-        style: { marginTop: '4px' }, 'data-testid': `host-upgrade-note-${host.name}`,
-      }, upgradeNote.text) : null);
+      renderUpgradeNote(`host-upgrade-note-${host.name}`));
   };
 }
 
@@ -93,6 +96,7 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState('');
     const [force, setForce] = useState(false);
+    const [confirmRebuild, setConfirmRebuild] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
@@ -100,6 +104,11 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       aliveRef.current = true;
       setLoading(true);
+      setInfo(null);
+      setImage('');
+      setForce(false);
+      setConfirmRebuild(false);
+      setFeedback(null);
       setError(null);
       void call('workspace.sandbox.inspect_image', { workspace_id: workspace.workspace_id })
         .then(res => {
@@ -114,6 +123,7 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
 
     const doRestart = async () => {
       if (busy) return;
+      setConfirmRebuild(false);
       setBusy('restart');
       setError(null);
       setFeedback(null);
@@ -134,6 +144,8 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
       if (busy) return;
       const img = image.trim();
       if (!img) return;
+      if (!confirmRebuild) { setConfirmRebuild(true); return; }
+      setConfirmRebuild(false);
       setBusy('rebuild');
       setError(null);
       setFeedback(null);
@@ -153,24 +165,31 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
       }
     };
 
-    return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'sandbox-ops-drawer' },
+    return h('div', {
+      className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px' },
+      'data-testid': 'sandbox-ops-drawer',
+      onKeyDown: e => { if (e.key === 'Escape') { e.stopPropagation(); if (confirmRebuild) setConfirmRebuild(false); else onClose?.(); } },
+    },
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } },
           `🛠 ${t.sandboxOpsTitle ?? 'Sandbox container lifecycle'} · ${workspace.name}`),
-        h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'sandbox-ops-close' })),
+        h(Button, { label: t.close ?? '✕', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'sandbox-ops-close' })),
       h('div', { className: 'as-muted', style: { fontSize: '12px' } },
         t.sandboxOpsPreservesNote
           ? t.sandboxOpsPreservesNote(workspace.remote_root)
           : `Host files in ${workspace.remote_root} and existing chat sessions are preserved.`),
       loading ? h('div', { className: 'as-muted', style: { fontSize: '12px' } }, t.loading ?? 'Loading…') : null,
       error ? h(Problem, { t, error, testId: 'sandbox-ops-error' }) : null,
-      feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'sandbox-ops-feedback' }, feedback) : null,
+      feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { display: 'flex', alignItems: 'center', gap: '8px' }, 'data-testid': 'sandbox-ops-feedback' },
+        h('span', { className: 'as-grow' }, feedback),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setFeedback(null), testId: 'sandbox-ops-feedback-dismiss' })) : null,
       h('form', { className: 'as-row', style: { gap: '6px', flexWrap: 'wrap', alignItems: 'center' }, onSubmit: doRebuild },
         h('input', {
           className: 'as-input as-mono as-grow', style: { minWidth: '220px' },
           value: image, disabled: Boolean(busy),
+          'aria-label': t.sandboxOpsTitle ?? 'Sandbox container image',
           placeholder: t.sandboxImagePlaceholder ?? 'agent-studio-sandbox:local',
-          onChange: e => setImage(e.target.value),
+          onChange: e => { setImage(e.target.value); setConfirmRebuild(false); },
           'data-testid': 'sandbox-rebuild-image-input',
         }),
         !destroyed ? h(Button, {
@@ -178,20 +197,31 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
           small: true, disabled: Boolean(busy) || !workspace.container_id,
           onClick: () => void doRestart(), testId: 'sandbox-ops-restart',
         }) : null,
-        h(Button, {
-          label: busy === 'rebuild' ? (t.sandboxRebuilding ?? 'Rebuilding…') : `🛠 ${t.sandboxRebuildBtn ?? 'Rebuild container'}`,
-          small: true, variant: 'primary', submit: true,
-          disabled: Boolean(busy) || !image.trim(), testId: 'sandbox-ops-rebuild',
-        })),
+        !confirmRebuild
+          ? h(Button, {
+              label: busy === 'rebuild' ? (t.sandboxRebuilding ?? 'Rebuilding…') : `🛠 ${t.sandboxRebuildBtn ?? 'Rebuild container'}`,
+              small: true, variant: 'primary', submit: true,
+              disabled: Boolean(busy) || !image.trim(), testId: 'sandbox-ops-rebuild',
+            })
+          : h(React.Fragment, null,
+              h(Button, {
+                label: busy === 'rebuild' ? (t.sandboxRebuilding ?? 'Rebuilding…') : (t.sandboxConfirmRebuildBtn ?? 'Confirm rebuild?'),
+                small: true, danger: true, submit: true,
+                disabled: Boolean(busy) || !image.trim(), testId: 'sandbox-ops-rebuild-confirm',
+              }),
+              h(Button, {
+                label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', disabled: Boolean(busy),
+                onClick: () => setConfirmRebuild(false), testId: 'sandbox-ops-rebuild-cancel',
+              }))),
       h('div', { className: 'as-row', style: { justifyContent: 'space-between', alignItems: 'center', fontSize: '11.5px' } },
         h('div', { className: 'as-chips' },
           info?.current_image ? h('span', { className: 'as-chip as-mono', 'data-testid': 'sandbox-current-image' }, `${t.sandboxCurrentImage ?? 'Current'}: ${info.current_image}`) : null,
           info?.profile_image && info.profile_image !== info.current_image ? h('button', {
             type: 'button', className: 'as-chip as-mono', style: { cursor: 'pointer' },
-            onClick: () => setImage(info.profile_image),
+            onClick: () => { setImage(info.profile_image); setConfirmRebuild(false); },
           }, `${t.sandboxProfileImage ?? 'Profile'}: ${info.profile_image}`) : null),
         h('label', { className: 'as-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '4px', cursor: 'pointer' } },
-          h('input', { type: 'checkbox', checked: force, onChange: e => setForce(e.target.checked), 'data-testid': 'sandbox-ops-force' }),
+          h('input', { type: 'checkbox', checked: force, onChange: e => { setForce(e.target.checked); setConfirmRebuild(false); }, 'data-testid': 'sandbox-ops-force' }),
           t.sandboxForceStopRuns ?? 'Force stop active runs')));
   };
 }
