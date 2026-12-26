@@ -73,6 +73,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const wrapRef = useRef(null);
+    const toggleRef = useRef(null);
     const searchRef = useRef(null);
     const hadTurnRef = useRef(false);
     if (dshTurnOpen || dshHasTurns) hadTurnRef.current = true;
@@ -139,6 +140,8 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       if (open) {
         setActiveIdx(0);
         setTimeout(() => { searchRef.current?.focus?.(); }, 0);
+      } else {
+        setQuery('');
       }
     }, [open, policy.backend]);
 
@@ -151,7 +154,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
         setPlacement(cpComputePopoverPlacement(wrapRef.current.getBoundingClientRect(), globalThis.innerHeight));
       };
       syncPlacement();
-      const onKey = ev => { if (ev.key === 'Escape') setOpen(false); };
+      const onKey = ev => { if (ev.key === 'Escape') { setOpen(false); toggleRef.current?.focus?.(); } };
       const onDown = ev => { if (wrapRef.current && !wrapRef.current.contains(ev.target)) setOpen(false); };
       globalThis.addEventListener?.('keydown', onKey);
       globalThis.addEventListener?.('resize', syncPlacement);
@@ -306,15 +309,15 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
 
     return h('div', { className: 'as-picker-wrap', ref: wrapRef },
       h('button', {
-        type: 'button', className: 'as-cockpit-pill',
+        ref: toggleRef, type: 'button', className: 'as-cockpit-pill',
         title: compact || currentCliMissing ? triggerLabel : undefined,
         'data-warn': currentCliMissing ? 'true' : undefined,
-        'aria-expanded': String(open), 'data-active': String(open),
+        'aria-haspopup': 'dialog', 'aria-expanded': String(open), 'data-active': String(open),
         'data-testid': 'cockpit-model-picker-toggle',
         onClick: toggleOpen,
       }, shownTrigger),
       open ? h('div', {
-        className: 'as-picker-popover', role: 'dialog', 'aria-label': 'Code Agent & Model Picker',
+        className: 'as-picker-popover', role: 'dialog', 'aria-label': t.cockpitCodeAgentsTitle ?? 'Code Agent & Model Picker',
         'data-testid': 'cockpit-model-picker', onKeyDown: onPopoverKeyDown,
         style: {
           ...(placement?.below ? { top: 'calc(100% + 6px)', bottom: 'auto' } : {}),
@@ -394,7 +397,8 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             h('div', { className: 'as-picker-efforts' },
               ...['', ...efforts].map(lvl => {
                 const selected = sameSideAgent && (policy.reasoning_effort || '') === lvl;
-                const label = lvl ? lvl[0].toUpperCase() + lvl.slice(1) : 'Auto';
+                const eKey = (lvl || 'auto').toLowerCase();
+                const label = t.cockpitEfforts?.[eKey] ?? (lvl ? lvl[0].toUpperCase() + lvl.slice(1) : 'Auto');
                 const targetModel = sameSideAgent ? policy.model : (sideModelObj?.dsh_model || sideModelObj?.id || '');
                 const targetProvider = sameSideAgent ? policy.dsh_provider : (sideModelObj?.dsh_provider || sideAgent?.dsh_provider || '');
                 return h('button', {
