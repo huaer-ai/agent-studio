@@ -7,7 +7,7 @@ import { StudioError, requireThat, text } from '../store.mjs';
 const QUEUE_KV_PREFIX = 'session_prompt_queue:';
 const MAX_QUEUE_ITEMS = 30;
 const MAX_PROMPT_LEN = 8000;
-const VALID_ACTIONS = new Set(['add', 'edit', 'remove', 'move', 'clear', 'pop_next']);
+const VALID_ACTIONS = new Set(['add', 'prepend', 'edit', 'remove', 'move', 'clear', 'pop_next']);
 
 function legacyQueueKey(sessionId) {
   return `${QUEUE_KV_PREFIX}${sessionId}`;
@@ -63,7 +63,7 @@ export function listSessionPromptQueue(principal, input, { store }) {
 export function mutateSessionPromptQueue(principal, input, { store }) {
   const sessionId = text(input.session_id, 'session_id', 160);
   const action = text(input.action, 'action', 24);
-  requireThat(VALID_ACTIONS.has(action), 'invalid-input', 'action must be add, edit, remove, move, clear, or pop_next');
+  requireThat(VALID_ACTIONS.has(action), 'invalid-input', 'action must be add, prepend, edit, remove, move, clear, or pop_next');
   const runAtomic = fn => (typeof store?.transaction === 'function' ? store.transaction(fn) : fn());
   const nowIso = new Date().toISOString();
 
@@ -85,20 +85,23 @@ export function mutateSessionPromptQueue(principal, input, { store }) {
   return runAtomic(() => {
     const items = readQueue(store, principal, sessionId);
 
-    if (action === 'add') {
+    if (action === 'add' || action === 'prepend') {
       const body = String(input.text ?? '').trim();
       requireThat(body.length > 0 && body.length <= MAX_PROMPT_LEN, 'invalid-input', `text must be 1..${MAX_PROMPT_LEN} characters`);
-      requireThat(items.length < MAX_QUEUE_ITEMS, 'queue-limit-reached', `maximum ${MAX_QUEUE_ITEMS} queued prompts per session`);
+      const maxCap = action === 'prepend' ? MAX_QUEUE_ITEMS + 1 : MAX_QUEUE_ITEMS;
+      requireThat(items.length < maxCap, 'queue-limit-reached', `maximum ${MAX_QUEUE_ITEMS} queued prompts per session`);
+      const preservedId = action === 'prepend' && input.item_id !== undefined ? text(input.item_id, 'item_id', 64) : null;
       const entry = {
-        id: `q-${randomUUID().slice(0, 8)}`,
+        id: preservedId && !items.some(it => it.id === preservedId) ? preservedId : `q-${randomUUID().slice(0, 8)}`,
         text: body,
         mode: input.mode === 'steer' ? 'steer' : 'queue',
         created_at: nowIso,
         updated_at: nowIso,
       };
-      items.push(entry);
+      if (action === 'prepend') items.unshift(entry);
+      else items.push(entry);
       writeQueue(store, principal, sessionId, items);
-      store?.audit?.(principal, 'queue.add', sessionId, 'done', { item_id: entry.id });
+      store?.audit?.(principal, `queue.${action}`, sessionId, 'done', { item_id: entry.id });
       return { session_id: sessionId, item: entry, items };
     }
 

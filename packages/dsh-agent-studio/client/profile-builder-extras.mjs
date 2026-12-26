@@ -1,6 +1,12 @@
 // Sub-panels for VisualProfileBuilder: Git/MCP (HTTP + Stdio), Managed Git Plugins, and Sandbox Spec (v1.1).
 // Inlined into profiles-tab.mjs via profile-builder.mjs; top-level identifiers use `pbe` prefix.
 
+function pbeNextMcpId(map, prefix) {
+  let n = 1;
+  while (Object.hasOwn(map, `${prefix}-${n}`)) n += 1;
+  return `${prefix}-${n}`;
+}
+
 export function pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) {
   return h('div', { className: 'as-section', style: { gap: '8px' } },
     h('div', { className: 'as-grid-2' },
@@ -36,14 +42,14 @@ export function pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabl
         label: t.pbAddHttpMcp ?? '+ Add HTTP MCP', small: true, variant: 'ghost', disabled, testId: 'pb-add-http-mcp',
         onClick: () => patch(d => {
           d.mcp_servers ??= {};
-          d.mcp_servers[`mcp-${Object.keys(d.mcp_servers).length + 1}`] = { transport: 'http', url: 'https://mcp.example.com/sse', credentials: { AUTHORIZATION: 'AGENT_STUDIO_MCP_TOKEN' } };
+          d.mcp_servers[pbeNextMcpId(d.mcp_servers, 'mcp')] = { transport: 'http', url: 'https://mcp.example.com/sse', credentials: { AUTHORIZATION: 'AGENT_STUDIO_MCP_TOKEN' } };
         }),
       }),
       h(Button, {
         label: t.pbAddStdioMcp ?? '+ Add Stdio MCP', small: true, variant: 'ghost', disabled, testId: 'pb-add-stdio-mcp',
         onClick: () => patch(d => {
           d.mcp_servers ??= {};
-          d.mcp_servers[`stdio-${Object.keys(d.mcp_servers).length + 1}`] = { transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/workspace'] };
+          d.mcp_servers[pbeNextMcpId(d.mcp_servers, 'stdio')] = { transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/workspace'] };
         }),
       })),
     ...Object.entries(mcp).map(([mName, mSpec]) => h('div', { key: mName, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
@@ -90,7 +96,7 @@ export function pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabl
         }),
       })),
     plugins.length === 0 ? h('div', { className: 'as-muted' }, t.pbPluginsEmpty ?? 'No managed plugins configured yet.') : null,
-    ...plugins.map((pl, idx) => h('div', { key: `${idx}:${pl.name}`, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+    ...plugins.map((pl, idx) => h('div', { key: idx, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
       h('div', { className: 'as-head' },
         h('input', {
           className: 'as-input as-mono', style: { maxWidth: '140px' }, value: pl.name ?? '', placeholder: 'plugin-name', disabled,
@@ -177,10 +183,15 @@ export function pbeRenderSandbox({ h, SecretRefInput, t, sandbox, disabled, patc
         h('span', { className: 'as-label' }, t.pbMemoryMb ?? 'Memory (MB)'),
         h('input', {
           className: 'as-input as-mono', type: 'number', min: 256, step: 256, value: sandbox.memory_mb ?? '', placeholder: '4096', disabled,
+          'data-testid': 'pb-sandbox-memory',
           onChange: e => patch(d => {
             d.sandbox_spec ??= {};
             const v = Number.parseInt(e.target.value, 10);
-            if (v >= 256) d.sandbox_spec.memory_mb = v; else delete d.sandbox_spec.memory_mb;
+            if (Number.isFinite(v) && v > 0) d.sandbox_spec.memory_mb = v; else delete d.sandbox_spec.memory_mb;
+          }),
+          onBlur: e => patch(d => {
+            const v = Number.parseInt(e.target.value, 10);
+            if (Number.isFinite(v) && v > 0 && v < 256) { d.sandbox_spec ??= {}; d.sandbox_spec.memory_mb = 256; }
           }),
         })),
       h('label', { className: 'as-field' },
@@ -191,7 +202,11 @@ export function pbeRenderSandbox({ h, SecretRefInput, t, sandbox, disabled, patc
           onChange: e => patch(d => {
             d.sandbox_spec ??= {};
             const v = Number.parseInt(e.target.value, 10);
-            if (v >= 32) d.sandbox_spec.pids_limit = v; else delete d.sandbox_spec.pids_limit;
+            if (Number.isFinite(v) && v > 0) d.sandbox_spec.pids_limit = v; else delete d.sandbox_spec.pids_limit;
+          }),
+          onBlur: e => patch(d => {
+            const v = Number.parseInt(e.target.value, 10);
+            if (Number.isFinite(v) && v > 0 && v < 32) { d.sandbox_spec ??= {}; d.sandbox_spec.pids_limit = 32; }
           }),
         }))),
     sandbox.image || sandbox.registry_server ? h(SecretRefInput, {

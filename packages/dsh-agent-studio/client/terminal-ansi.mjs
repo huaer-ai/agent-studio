@@ -402,14 +402,7 @@ export function taSpanStyle(sp) {
   const fg = sp.inverse ? (sp.bg || '#0d1117') : sp.fg;
   const bg = sp.inverse ? (sp.fg || '#c9d1d9') : sp.bg;
   const deco = [sp.underline ? 'underline' : '', sp.strike ? 'line-through' : ''].filter(Boolean).join(' ');
-  return {
-    ...(fg ? { color: fg } : {}),
-    ...(bg ? { backgroundColor: bg } : {}),
-    ...(sp.bold ? { fontWeight: 600 } : {}),
-    ...(sp.dim ? { opacity: 0.7 } : {}),
-    ...(sp.italic ? { fontStyle: 'italic' } : {}),
-    ...(deco ? { textDecoration: deco } : {}),
-  };
+  return { ...(fg ? { color: fg } : {}), ...(bg ? { backgroundColor: bg } : {}), ...(sp.bold ? { fontWeight: 600 } : {}), ...(sp.dim ? { opacity: 0.7 } : {}), ...(sp.italic ? { fontStyle: 'italic' } : {}), ...(deco ? { textDecoration: deco } : {}) };
 }
 
 export function taPlainText(buf, maxLines = 120) {
@@ -418,38 +411,24 @@ export function taPlainText(buf, maxLines = 120) {
   return lines.slice(-maxLines).join('\n');
 }
 
-/** Wrap pasted text in DECSET 2004 bracketed paste escapes when enabled by the remote TUI/shell. */
 export function taWrapPaste(rawText, buf = null) {
   const s = String(rawText ?? '');
   if (!s || !buf?.bracketedPaste) return s;
-  const safe = s.replace(/\x1b\[20[01]~/g, '');
-  return `\x1b[200~${safe}\x1b[201~`;
+  return `\x1b[200~${s.replace(/\x1b\[20[01]~/g, '')}\x1b[201~`;
 }
 
-/** Encode a browser KeyboardEvent into a VT100/xterm byte string (returns null when key should be ignored). */
 export function taEncodeKeyEvent(ev, buf = null) {
-  if (!ev || ev.isComposing) return null;
+  if (!ev || ev.isComposing || ev.metaKey) return null;
   const key = ev.key;
   if (!key || key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta' || key === 'CapsLock') return null;
-  if (ev.metaKey) return null;
   if (ev.ctrlKey && !ev.altKey) {
-    if (key.length === 1) {
-      const code = key.toUpperCase().charCodeAt(0);
-      if (code >= 65 && code <= 90) return String.fromCharCode(code - 64);
-      if (key === '[') return '\x1b';
-      if (key === '\\') return '\x1c';
-      if (key === ']') return '\x1d';
-      if (key === ' ') return '\x00';
-    }
-    return null;
+    if (key.length !== 1) return null;
+    const code = key.toUpperCase().charCodeAt(0);
+    if (code >= 65 && code <= 90) return String.fromCharCode(code - 64);
+    return key === '[' ? '\x1b' : key === '\\' ? '\x1c' : key === ']' ? '\x1d' : key === ' ' ? '\x00' : null;
   }
   if (ev.altKey && key.length === 1) return `\x1b${key}`;
   const pfx = buf?.appCursorKeys ? '\x1bO' : '\x1b[';
-  const fixed = {
-    Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b',
-    ArrowUp: `${pfx}A`, ArrowDown: `${pfx}B`, ArrowRight: `${pfx}C`, ArrowLeft: `${pfx}D`,
-    Home: '\x1b[H', End: '\x1b[F', Delete: '\x1b[3~', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
-  };
-  if (Object.hasOwn(fixed, key)) return fixed[key];
-  return key.length === 1 ? key : null;
+  const fixed = { Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b', ArrowUp: `${pfx}A`, ArrowDown: `${pfx}B`, ArrowRight: `${pfx}C`, ArrowLeft: `${pfx}D`, Home: '\x1b[H', End: '\x1b[F', Delete: '\x1b[3~', PageUp: '\x1b[5~', PageDown: '\x1b[6~' };
+  return Object.hasOwn(fixed, key) ? fixed[key] : (key.length === 1 ? key : null);
 }

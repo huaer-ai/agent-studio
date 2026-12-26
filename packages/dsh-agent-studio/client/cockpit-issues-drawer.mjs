@@ -31,9 +31,11 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
+    const loadSeqRef = useRef(0);
 
     const loadIssues = async (nextState = stateFilter, nextQuery = query) => {
       if (!workspace?.workspace_id) return;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -43,21 +45,22 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
           ...(nextQuery.trim() ? { query: nextQuery.trim() } : {}),
           limit: 25,
         });
-        if (aliveRef.current) setData(res ?? null);
+        if (aliveRef.current && loadSeqRef.current === seq) setData(res ?? null);
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (aliveRef.current && loadSeqRef.current === seq) setError(err);
       } finally {
-        if (aliveRef.current) setLoading(false);
+        if (aliveRef.current && loadSeqRef.current === seq) setLoading(false);
       }
     };
 
     useEffect(() => {
       aliveRef.current = true;
+      setData(null);
       setExpandedNum(null);
       setCreatedResult(null);
       setFeedback(null);
       void loadIssues(stateFilter, query);
-      return () => { aliveRef.current = false; };
+      return () => { aliveRef.current = false; loadSeqRef.current += 1; };
     }, [workspace?.workspace_id]);
     useEffect(() => { if (refreshTick) void loadIssues(stateFilter, query); }, [refreshTick]);
 

@@ -10,17 +10,19 @@ export function createHostDiagnoseDrawer({ React, call, Button }) {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const alive = useRef(true);
+    const seqRef = useRef(0);
 
     const runDiagnose = async () => {
+      const seq = ++seqRef.current;
       setLoading(true);
       setError(null);
       try {
         const res = await call('host.diagnose', { host_id: host.host_id });
-        if (alive.current) setReport(res);
+        if (alive.current && seqRef.current === seq) setReport(res);
       } catch (err) {
-        if (alive.current) setError(err?.message || err?.code || String(err));
+        if (alive.current && seqRef.current === seq) setError(err?.message || err?.code || String(err));
       } finally {
-        if (alive.current) setLoading(false);
+        if (alive.current && seqRef.current === seq) setLoading(false);
       }
     };
 
@@ -29,7 +31,7 @@ export function createHostDiagnoseDrawer({ React, call, Button }) {
       setReport(null);
       setError(null);
       void runDiagnose();
-      return () => { alive.current = false; };
+      return () => { alive.current = false; seqRef.current += 1; };
     }, [host.host_id]);
 
     const findingText = item => {

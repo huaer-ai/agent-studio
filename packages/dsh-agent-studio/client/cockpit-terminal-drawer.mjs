@@ -35,6 +35,10 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     const writingRef = useRef(false);
     const activeIdRef = useRef(null);
     activeIdRef.current = activeId;
+    const wsIdRef = useRef(workspace?.workspace_id ?? null);
+    wsIdRef.current = workspace?.workspace_id ?? null;
+    const termsRef = useRef(terms);
+    termsRef.current = terms;
     const cmdHistRef = useRef({ items: [], cursor: -1, draft: '' });
 
     const getBufEntry = termId => {
@@ -67,7 +71,8 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
             await call('terminal.write', { term_id: first.termId, data });
           } catch (err) {
             if (aliveRef.current) setError(err);
-            break;
+            writeQueueRef.current = writeQueueRef.current.filter(x => x.termId !== first.termId);
+            continue;
           }
         }
       } finally {
@@ -82,19 +87,20 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     };
 
     const openNewShell = async () => {
-      if (!workspace?.workspace_id) return null;
+      const targetWsId = workspace?.workspace_id;
+      if (!targetWsId) return null;
       setBusy('open'); setError(null);
       try {
         const { cols, rows } = ctmMeasureGrid(screenRef.current || rootRef.current);
-        const created = await call('terminal.open', { workspace_id: workspace.workspace_id, cols, rows });
-        if (!aliveRef.current) return null;
+        const created = await call('terminal.open', { workspace_id: targetWsId, cols, rows });
+        if (!aliveRef.current || wsIdRef.current !== targetWsId) return null;
         taResize(getBufEntry(created.term_id).buf, created.cols ?? cols, created.rows ?? rows);
         setTerms(prev => [...prev.filter(x => x.term_id !== created.term_id), created]);
         setActiveId(created.term_id); setAutoFollow(true);
         setTimeout(() => { screenRef.current?.focus?.(); scrollToBottom(true); }, 40);
         return created;
-      } catch (err) { if (aliveRef.current) setError(err); return null; }
-      finally { if (aliveRef.current) setBusy(null); }
+      } catch (err) { if (aliveRef.current && wsIdRef.current === targetWsId) setError(err); return null; }
+      finally { if (aliveRef.current && wsIdRef.current === targetWsId) setBusy(null); }
     };
 
     const closeShell = async termId => {
@@ -104,11 +110,9 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         await call('terminal.close', { term_id: termId });
         if (!aliveRef.current) return;
         buffersRef.current.delete(termId);
-        setTerms(prev => {
-          const next = prev.filter(x => x.term_id !== termId);
-          if (activeIdRef.current === termId) setActiveId(next[0]?.term_id ?? null);
-          return next;
-        });
+        const nextList = termsRef.current.filter(x => x.term_id !== termId);
+        setTerms(nextList);
+        if (activeIdRef.current === termId) setActiveId(nextList[0]?.term_id ?? null);
       } catch (err) { if (aliveRef.current) setError(err); }
       finally { if (aliveRef.current) setBusy(null); }
     };
@@ -123,7 +127,8 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
     // Load existing shells for workspace on mount/workspace change; auto-open Shell 1 when none running.
     useEffect(() => {
-      aliveRef.current = true; setLoading(true); setError(null); setActiveId(null);
+      aliveRef.current = true; setLoading(true); setError(null); setTerms([]); setActiveId(null);
+      buffersRef.current.clear(); writeQueueRef.current = [];
       let cancelled = false;
       (async () => {
         if (!workspace?.workspace_id) { setLoading(false); return; }

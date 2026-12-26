@@ -96,6 +96,7 @@ export function installAgentCardBadges({ sidebar, React, call, isZh, useGlobalEv
     const events = typeof useGlobalEvents === 'function' ? useGlobalEvents() : null;
 
     useEffect(() => {
+      setFolder(sessionId ? cache.get(sessionId)?.data ?? null : null);
       if (!sessionId || disposed) return undefined;
       let alive = true;
       void loadFolder(sessionId).then(next => {

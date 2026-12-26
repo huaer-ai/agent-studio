@@ -67,7 +67,8 @@ export function createCockpitContextMeter({ React, call, Button }) {
       setBusyCompact(true);
       setNote(null);
       try {
-        await onCompact();
+        const res = await onCompact();
+        if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to send /compact');
         setNote({ tone: 'ok', text: t.ctxCompactSent ?? 'Compact command sent.' });
         setTimeout(() => setOpen(false), 700);
       } catch (err) {
@@ -98,12 +99,10 @@ export function createCockpitContextMeter({ React, call, Button }) {
         style: { fontSize: '11px', color: level === 'bad' ? 'var(--as-danger)' : level === 'warn' ? 'var(--as-warn)' : undefined },
         title: t.ctxMeterHint ?? 'Context window utilization & quick /compact',
         onClick: () => {
+          const next = !open;
           setNote(null);
-          setOpen(v => {
-            const next = !v;
-            if (next && typeof boxRef.current?.getBoundingClientRect === 'function') setAlignLeft(boxRef.current.getBoundingClientRect().right < 286);
-            return next;
-          });
+          if (next && typeof boxRef.current?.getBoundingClientRect === 'function') setAlignLeft(boxRef.current.getBoundingClientRect().right < 286);
+          setOpen(next);
         },
         'data-testid': 'cockpit-context-meter',
       }, `◔ ${pillLabel}${costStr ? ` · ${costStr}` : ''}`),

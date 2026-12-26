@@ -108,17 +108,22 @@ export function createDirectoryPicker({ React, call, Button, Problem, Icon, FOLD
 
 export function createDockerImagePicker({ React, call, Button }) {
   const h = React.createElement;
-  const { useState, useEffect } = React;
+  const { useState, useEffect, useRef } = React;
 
   return function DockerImagePicker({ t, hostId, dockerReady, selectedImage, onSelect }) {
     const [state, setState] = useState({ hostId: '', loaded: false, loading: false, pullingImage: '', images: [], prebuilt: [], error: null, notice: null });
     const [showOther, setShowOther] = useState(false);
+    const seqRef = useRef(0);
+    const hostIdRef = useRef(hostId);
+    hostIdRef.current = hostId;
 
     const load = async targetId => {
       if (!targetId || !dockerReady) return;
+      const seq = ++seqRef.current;
       setState(prev => ({ ...prev, hostId: targetId, loading: true, error: null, notice: null }));
       try {
         const res = await call('host.docker.images', { host_id: targetId });
+        if (seqRef.current !== seq || hostIdRef.current !== targetId) return;
         setState(prev => ({
           ...prev,
           hostId: targetId,
@@ -129,15 +134,19 @@ export function createDockerImagePicker({ React, call, Button }) {
           error: res?.error ?? null,
         }));
       } catch (err) {
+        if (seqRef.current !== seq || hostIdRef.current !== targetId) return;
         setState(prev => ({ ...prev, hostId: targetId, loaded: true, loading: false, images: [], error: err?.message || String(err) }));
       }
     };
 
     const pullImage = async imageRef => {
-      if (!hostId || !dockerReady || !imageRef || state.pullingImage) return;
+      const targetId = hostId;
+      if (!targetId || !dockerReady || !imageRef || state.pullingImage) return;
+      const seq = ++seqRef.current;
       setState(prev => ({ ...prev, pullingImage: imageRef, error: null, notice: null }));
       try {
-        const res = await call('host.docker.pull', { host_id: hostId, image: imageRef });
+        const res = await call('host.docker.pull', { host_id: targetId, image: imageRef });
+        if (seqRef.current !== seq || hostIdRef.current !== targetId) return;
         setState(prev => ({
           ...prev,
           loaded: true,
@@ -148,11 +157,13 @@ export function createDockerImagePicker({ React, call, Button }) {
         }));
         onSelect(imageRef);
       } catch (err) {
+        if (seqRef.current !== seq || hostIdRef.current !== targetId) return;
         setState(prev => ({ ...prev, pullingImage: '', error: err?.message || err?.code || String(err) }));
       }
     };
 
     useEffect(() => {
+      seqRef.current += 1;
       setState(prev => (prev.hostId === hostId ? prev : { hostId: '', loaded: false, loading: false, pullingImage: '', images: [], prebuilt: [], error: null, notice: null }));
     }, [hostId, dockerReady]);
 

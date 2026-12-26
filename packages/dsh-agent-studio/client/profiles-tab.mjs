@@ -36,27 +36,6 @@ TEMPLATES.enterprise = {
 };
 const PROFILE_TEMPLATE = JSON.stringify(TEMPLATES.claude, null, 2);
 
-const M8_UI_PRESETS = Object.freeze([
-  ['grok-build', 'Grok Build', { protocol: 'ndjson', executable: 'grok', args: ['--output-format', 'stream-json'], print_args: ['-p', '--output-format', 'stream-json'], model_flag: '--model', prompt_mode: 'arg' }],
-  ['muse-code', 'Muse Code (ACP)', { protocol: 'acp', executable: 'muse', args: ['acp'], prompt_mode: 'acp' }],
-  ['cursor-cli', 'Cursor CLI', { protocol: 'ndjson', executable: 'cursor-agent', args: ['--output-format', 'stream-json'], print_args: ['-p', '--output-format', 'stream-json'], model_flag: '--model', prompt_mode: 'arg' }],
-  ['kimi-cli', 'Kimi CLI (ACP)', { protocol: 'acp', executable: 'kimi', args: ['--acp'], prompt_mode: 'acp' }],
-  ['pi-cli', 'Pi CLI', { protocol: 'ndjson', executable: 'pi', args: ['--mode', 'json'], print_args: ['--mode', 'json', '-p'], model_flag: '--model', session_flag: '--session', prompt_mode: 'arg' }],
-]);
-
-function insertHarnessPresetJson(rawJson, presetId, spec) {
-  try {
-    const doc = JSON.parse(rawJson || '{}');
-    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return rawJson;
-    const harnesses = (doc.harnesses && typeof doc.harnesses === 'object' && !Array.isArray(doc.harnesses)) ? { ...doc.harnesses } : {};
-    harnesses[presetId] = spec;
-    return JSON.stringify({ ...doc, harnesses }, null, 2);
-  } catch (err) {
-    void err;
-    return rawJson;
-  }
-}
-
 export function profileEditorText(content) {
   const backends = content?.backends;
   // Normalization drops empty legacy entries. Offer the editable env map without

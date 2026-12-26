@@ -35,27 +35,33 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
     const [notice, setNotice] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
+    const seqRef = useRef(0);
+    const budgetInitRef = useRef(false);
 
-    const loadAnalytics = async (nextDays = days) => {
+    const loadAnalytics = async (nextDays = days, syncBudget = false) => {
+      const seq = ++seqRef.current;
       setLoading(true);
       setError(null);
       try {
         const res = await call('usage.analytics', { days: nextDays });
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || seqRef.current !== seq) return;
         setData(res ?? null);
-        setDailyInput(res?.budget?.daily_usd > 0 ? String(res.budget.daily_usd) : '');
-        setMonthlyInput(res?.budget?.monthly_usd > 0 ? String(res.budget.monthly_usd) : '');
+        if (syncBudget || !budgetInitRef.current) {
+          budgetInitRef.current = true;
+          setDailyInput(res?.budget?.daily_usd > 0 ? String(res.budget.daily_usd) : '');
+          setMonthlyInput(res?.budget?.monthly_usd > 0 ? String(res.budget.monthly_usd) : '');
+        }
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (aliveRef.current && seqRef.current === seq) setError(err);
       } finally {
-        if (aliveRef.current) setLoading(false);
+        if (aliveRef.current && seqRef.current === seq) setLoading(false);
       }
     };
 
     useEffect(() => {
       aliveRef.current = true;
-      void loadAnalytics(days);
-      return () => { aliveRef.current = false; };
+      void loadAnalytics(days, false);
+      return () => { aliveRef.current = false; seqRef.current += 1; };
     }, [days]);
 
     const saveBudget = async ev => {
@@ -70,7 +76,7 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
         await call('usage.budget.set', { daily_usd: d, monthly_usd: m });
         if (!aliveRef.current) return;
         setNotice(t.analyticsBudgetSaved ?? 'Soft budget alert thresholds saved.');
-        await loadAnalytics(days);
+        await loadAnalytics(days, true);
       } catch (err) {
         if (aliveRef.current) setError(err);
       } finally {

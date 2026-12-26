@@ -80,16 +80,18 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
         if (flow?.status === 'authorized') void onDone?.();
         return undefined;
       }
+      let cancelled = false;
       pollTimer.current = setInterval(() => {
         void call('agent_auth.login_poll', { host_id: hostId, flow_id: flow.flow_id })
           .then(next => {
+            if (cancelled) return;
             activeFlowRef.current = next;
             setFlow(next);
             if (isTerminal(next.status)) stopPoll();
           })
           .catch(e => { void e; });
       }, 2000);
-      return () => stopPoll();
+      return () => { cancelled = true; stopPoll(); };
     }, [flow?.flow_id, flow?.status, hostId]);
 
     const submitCode = async ev => {
@@ -174,16 +176,18 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
     const [expandedAgent, setExpandedAgent] = useState(null);
     const [poolAgentId, setPoolAgentId] = useState(null);
     const [clusterBusy, setClusterBusy] = useState(null);
+    const [confirmLogoutId, setConfirmLogoutId] = useState(null);
     const [notice, setNotice] = useState(null);
     const [err, setErr] = useState(null);
     const reqSeqRef = useRef(0);
     const isEn = t.agentsReady === 'Ready';
+    const hostKey = hosts.map(x => `${x.host_id}:${x.daemon_online ? 1 : 0}`).join(',');
 
     useEffect(() => {
-      if (!selectedHostId && (onlineHosts[0] || hosts[0])) {
+      if (!selectedHostId || !hosts.some(x => x.host_id === selectedHostId)) {
         setSelectedHostId(onlineHosts[0]?.host_id ?? hosts[0]?.host_id ?? '');
       }
-    }, [hosts.length, onlineHosts.length]);
+    }, [hostKey, selectedHostId]);
 
     const loadCatalog = useCallback(async (probeAuth = false) => {
       const seq = ++reqSeqRef.current;
@@ -229,14 +233,14 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
     };
 
     const logoutAgent = async agent => {
-      if (!selectedHostId) return;
-      setErr(null); setNotice(null);
+      if (!selectedHostId || clusterBusy) return;
+      setClusterBusy(`logout:${agent.id}`); setConfirmLogoutId(null); setErr(null); setNotice(null);
       try {
         await call('agent_auth.logout', { host_id: selectedHostId, backend: agent.id });
         const label = (isEn && agent.name_en) ? agent.name_en : agent.name;
         setNotice(t.agentsLogoutDone ? t.agentsLogoutDone(label) : `Signed out ${label}.`);
         await loadCatalog(true);
-      } catch (e) { setErr(e); }
+      } catch (e) { setErr(e); } finally { setClusterBusy(null); }
     };
 
     const adoptCluster = async agent => {
@@ -244,8 +248,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
       setClusterBusy(`adopt:${agent.id}`); setErr(null); setNotice(null);
       try {
         const res = await call('agent_auth.adopt_cluster', { host_id: selectedHostId, backend: agent.id });
-        const n = res?.host_sync?.synced?.length ?? 0;
-        const label = (isEn && agent.name_en) ? agent.name_en : agent.name;
+        const n = res?.host_sync?.synced?.length ?? 0, label = (isEn && agent.name_en) ? agent.name_en : agent.name;
         setNotice(t.agentsAdoptDone ? t.agentsAdoptDone(label, n) : `Promoted ${label} to cluster (${n} host(s)).`);
         await loadCatalog(true);
       } catch (e) { setErr(e); } finally { setClusterBusy(null); }
@@ -256,8 +259,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
       setClusterBusy(`refresh:${agent.id}`); setErr(null); setNotice(null);
       try {
         const res = await call('agent_auth.refresh_cluster', { backend: agent.id, force: true });
-        const n = res?.host_sync?.synced?.length ?? 0;
-        const label = (isEn && agent.name_en) ? agent.name_en : agent.name;
+        const n = res?.host_sync?.synced?.length ?? 0, label = (isEn && agent.name_en) ? agent.name_en : agent.name;
         setNotice(t.agentsRefreshDone ? t.agentsRefreshDone(label, n) : `Refreshed ${label} (${n} host(s)).`);
         await loadCatalog(true);
       } catch (e) { setErr(e); } finally { setClusterBusy(null); }
@@ -265,15 +267,13 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
 
     const dsh = catalog?.dsh_models ?? { auto_sync: true, providers: [], dsh_settings_writable: false };
     const visibleDshProviders = dsh.providers.filter(p => p.routable || (p.models?.length ?? 0) > 0);
-    const agents = catalog?.agents ?? [];
-    const totalDshModels = visibleDshProviders.reduce((sum, p) => sum + (p.models?.length ?? 0), 0);
+    const agents = catalog?.agents ?? [], totalDshModels = visibleDshProviders.reduce((sum, p) => sum + (p.models?.length ?? 0), 0);
 
     return h('div', { className: 'as-section', 'data-testid': 'agents-tab' },
       h(SectionHead, { title: t.agentsUnifiedModelsTitle ?? 'Unified Model Pool', count: visibleDshProviders.length },
         h('div', { className: 'as-actions' },
           h(Button, { label: syncing ? (t.agentsSyncing ?? 'Syncing…') : (t.agentsSyncNow ?? 'Sync all hosts'), small: true, disabled: syncing, onClick: () => toggleAutoSync(dsh.auto_sync), testId: 'dsh-models-sync-now' }),
           h(Button, { label: t.agentsAddProvider ?? '+ Add model provider', small: true, variant: 'primary', onClick: () => onOpenQuickSetup?.({ hostId: selectedHostId, targetMode: 'dsh' }), testId: 'dsh-models-add-btn' }))),
-
       h('div', { className: 'as-card' },
         h('div', { className: 'as-head' },
           h('label', { className: 'as-check-row as-grow' },
@@ -281,10 +281,8 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
             h('strong', null, t.agentsAutoSyncLabel ?? 'Auto-sync DSH Settings → Models to all remote hosts')),
           catalog !== null ? h('span', { className: 'as-chip', 'data-tone': totalDshModels > 0 ? 'ok' : 'warn' }, `${totalDshModels} ${t.qsModelsCount ?? 'models'}`) : null),
         h('div', { className: 'as-muted' }, t.agentsAutoSyncDesc ?? ''),
-        catalog === null
-          ? h('div', { className: 'as-muted' }, t.agentsLoadingPool ?? 'Loading Unified Model Pool & Code Agents…')
-          : visibleDshProviders.length === 0
-          ? h('div', { className: 'as-note', 'data-tone': 'warn' }, t.agentsNoDshProviders ?? 'No DSH providers yet.')
+        catalog === null ? h('div', { className: 'as-muted' }, t.agentsLoadingPool ?? 'Loading Unified Model Pool & Code Agents…')
+          : visibleDshProviders.length === 0 ? h('div', { className: 'as-note', 'data-tone': 'warn' }, t.agentsNoDshProviders ?? 'No DSH providers yet.')
           : h('div', { className: 'as-scroll', style: { maxHeight: '220px' } },
             ...visibleDshProviders.map(p => h('div', { key: p.route, className: 'as-list-row', 'data-testid': `dsh-provider-row-${p.route}` },
               h('span', { className: 'as-dot', 'data-tone': p.configured ? 'ok' : 'warn' }),
@@ -292,17 +290,10 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
               h('span', { className: 'as-chip' }, p.api),
               !p.configured ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.agentsKeyMissing ?? 'API Key unset') : null,
               h('span', { className: 'as-muted as-name', title: p.baseURL || 'builtin' }, `${p.models.length} ${t.qsModelsCount ?? 'models'} · ${p.baseURL || 'builtin'}`),
-              h(Button, {
-                label: !p.configured ? (t.agentsSetKeyBtn ?? 'Set key') : (t.edit ?? 'Edit'),
-                small: true, variant: !p.configured ? 'primary' : 'ghost',
-                onClick: () => onOpenQuickSetup?.({ hostId: selectedHostId, targetMode: 'dsh', initialProvider: p }),
-                testId: !p.configured ? `dsh-provider-set-key-${p.route}` : `dsh-provider-edit-${p.route}`,
-              }),
-              p.routable
-                ? h('label', { className: 'as-muted', style: { display: 'inline-flex', gap: '5px', alignItems: 'center', cursor: 'pointer', flex: 'none' } },
-                    h('input', { type: 'checkbox', checked: p.sync_enabled, disabled: syncing || !dsh.auto_sync, onChange: e => toggleRouteSync(p.route, e.target.checked) }),
-                    t.agentsSyncHostChk ?? 'Sync hosts')
-                : h('span', { className: 'as-chip' }, t.agentsDshOnlyChip ?? 'DSH only'))))),
+              h(Button, { label: !p.configured ? (t.agentsSetKeyBtn ?? 'Set key') : (t.edit ?? 'Edit'), small: true, variant: !p.configured ? 'primary' : 'ghost', onClick: () => onOpenQuickSetup?.({ hostId: selectedHostId, targetMode: 'dsh', initialProvider: p }), testId: !p.configured ? `dsh-provider-set-key-${p.route}` : `dsh-provider-edit-${p.route}` }),
+              p.routable ? h('label', { className: 'as-muted', style: { display: 'inline-flex', gap: '5px', alignItems: 'center', cursor: 'pointer', flex: 'none' } },
+                h('input', { type: 'checkbox', checked: p.sync_enabled, disabled: syncing || !dsh.auto_sync, onChange: e => toggleRouteSync(p.route, e.target.checked) }),
+                t.agentsSyncHostChk ?? 'Sync hosts') : h('span', { className: 'as-chip' }, t.agentsDshOnlyChip ?? 'DSH only'))))),
 
       err ? h(Problem, { t, error: err, className: 'as-note' }) : null,
       notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status' }, notice) : null,
@@ -410,9 +401,12 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                   onClick: () => refreshCluster(agent), testId: `agent-refresh-cluster-btn-${agent.id}`,
                 }) : null,
                 agent.supports_subscription && !headlessOk ? h('span', { className: 'as-muted', style: { fontSize: '12px' } }, t.agentsManualLoginHint ?? '') : null,
-                hostInfo?.subscription_authenticated && (hostInfo?.subscription_source === 'managed' || hostInfo?.subscription_source === 'cluster') ? h(Button, {
-                  label: t.agentsLogoutBtn ?? 'Sign out', small: true, variant: 'danger', onClick: () => logoutAgent(agent), testId: `agent-logout-btn-${agent.id}`,
-                }) : null,
+                hostInfo?.subscription_authenticated && (hostInfo?.subscription_source === 'managed' || hostInfo?.subscription_source === 'cluster')
+                  ? (confirmLogoutId === agent.id
+                    ? h(React.Fragment, null,
+                        h(Button, { label: t.confirm ?? 'Confirm', small: true, variant: 'danger', disabled: Boolean(clusterBusy), onClick: () => logoutAgent(agent), testId: `agent-logout-confirm-${agent.id}` }),
+                        h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmLogoutId(null), testId: `agent-logout-cancel-${agent.id}` }))
+                    : h(Button, { label: t.agentsLogoutBtn ?? 'Sign out', small: true, variant: 'danger', disabled: Boolean(clusterBusy), onClick: () => setConfirmLogoutId(agent.id), testId: `agent-logout-btn-${agent.id}` })) : null,
                 agent.supports_subscription ? h(Button, {
                   label: `👥 ${t.agentPoolToggleBtn ?? 'Accounts'}${poolInfo?.total_slots ? ` (${poolInfo.total_slots})` : ''}`,
                   small: true, variant: 'ghost', pressed: isPoolOpen,

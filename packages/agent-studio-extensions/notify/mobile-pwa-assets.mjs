@@ -1,6 +1,8 @@
 // Static HTML, Web App Manifest, and Service Worker templates for Mobile Approval PWA (/agent-studio-mobile/*).
 import { MOBILE_PWA_PREFIX } from './constants.mjs';
 
+export const ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" fill="#0f172a"/><path d="M36 88 64 28l28 60h-14l-14-31-14 31z" fill="#38bdf8"/><circle cx="64" cy="84" r="8" fill="#22c55e"/></svg>';
+
 export const MANIFEST_JSON = JSON.stringify({
   name: 'Agent Studio Approvals',
   short_name: 'Studio',
@@ -9,6 +11,9 @@ export const MANIFEST_JSON = JSON.stringify({
   display: 'standalone',
   background_color: '#0f172a',
   theme_color: '#0f172a',
+  icons: [
+    { src: `${MOBILE_PWA_PREFIX}/icon.svg`, sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' },
+  ],
 }, null, 2);
 
 export const SERVICE_WORKER_JS = `
@@ -20,15 +25,21 @@ self.addEventListener('push', event => {
   const title = data.workspace_name ? ('Approval · ' + data.workspace_name) : 'Agent Studio Approval';
   const body = (data.tool_name ? data.tool_name + ' on ' : '') + (data.host_name || 'host');
   const tag = data.approval_id || data.run_id || 'agent-studio-approval';
-  event.waitUntil(self.registration.showNotification(title, { body, tag, data: { path: data.path || '${MOBILE_PWA_PREFIX}/' } }));
+  const rawPath = typeof data.path === 'string' && data.path.startsWith('${MOBILE_PWA_PREFIX}') ? data.path : '${MOBILE_PWA_PREFIX}/';
+  event.waitUntil(self.registration.showNotification(title, { body, tag, data: { path: rawPath } }));
 });
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.path) || '${MOBILE_PWA_PREFIX}/';
+  const rawTarget = (event.notification.data && event.notification.data.path) || '${MOBILE_PWA_PREFIX}/';
+  const target = typeof rawTarget === 'string' && rawTarget.startsWith('${MOBILE_PWA_PREFIX}') ? rawTarget : '${MOBILE_PWA_PREFIX}/';
   event.waitUntil((async () => {
     const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const c of list) {
-      if (c.url.includes('${MOBILE_PWA_PREFIX}')) { await c.focus(); c.navigate?.(target); return; }
+      if (c.url.includes('${MOBILE_PWA_PREFIX}')) {
+        await c.focus();
+        try { if (typeof c.navigate === 'function') await c.navigate(target); } catch (err) { console.warn('[agent-studio-sw] navigate skipped', err); }
+        return;
+      }
     }
     await self.clients.openWindow(target);
   })());
@@ -42,6 +53,7 @@ export const MOBILE_HTML = `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
 <title>Agent Studio · Mobile Approvals</title>
 <link rel="manifest" href="${MOBILE_PWA_PREFIX}/manifest.json" />
+<link rel="icon" type="image/svg+xml" href="${MOBILE_PWA_PREFIX}/icon.svg" />
 <style>
   :root {
     color-scheme: dark light;
@@ -102,3 +114,48 @@ export const MOBILE_HTML = `<!doctype html>
 <script type="module" src="${MOBILE_PWA_PREFIX}/app.mjs"></script>
 </body>
 </html>`;
+
+export const MOBILE_COPY_JS = `
+const COPY = {
+  en: {
+    title: 'Studio Approvals', console: 'Console', langToggle: '中文', enablePush: 'Enable Push', refresh: 'Refresh',
+    loading: 'Loading pending approvals…', allClear: 'All clear — no pending approvals.',
+    pendingCount: n => n + ' pending approval(s)', submitted: d => 'Decision submitted (' + d + ').',
+    allow: 'Allow', deny: 'Deny', interrupt: 'Interrupt',
+    fetchingPreview: 'Fetching reviewed preview…', previewErr: m => 'Unable to load full preview: ' + m,
+    pushEnabled: 'WebPush enabled on this device.',
+    pushUnsupported: 'WebPush requires HTTPS (or localhost) with Service Worker & PushManager support (on iOS, Add to Home Screen first).',
+    pushDenied: 'Notification permission denied.',
+    pushErr: m => 'Push error: ' + m, errPrefix: m => 'Error: ' + m, loadErr: m => 'Load error: ' + m,
+    sseLive: 'Live', sseConnecting: 'Connecting…', ssePolling: 'Reconnecting · polling', sseExpired: 'Session expired',
+    authExpired: 'Session expired — reload or open Console to sign in again.',
+    streamUnavail: m => 'Live stream unavailable (polling active): ' + m,
+    defaultModel: 'default', decisions: { allow: 'allow', deny: 'deny', interrupt: 'interrupt' },
+    rel: (n, u) => n + u,
+    fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
+    runningRuns: n => n + ' running', failedRuns: n => n + ' failed',
+    noRecentRuns: 'No recent agent runs.', desktopTip: 'Open Desktop Console above to start tasks or edit profiles.',
+    state: { running: 'running', starting: 'starting', queued: 'queued', completed: 'done', failed: 'failed', interrupted: 'stopped' },
+  },
+  zh: {
+    title: '随身审批 · Studio', console: '桌面端', langToggle: 'EN', enablePush: '开启推送', refresh: '刷新',
+    loading: '正在加载待审批任务…', allClear: '全部已清空 — 当前无待审批任务。',
+    pendingCount: n => '有 ' + n + ' 项任务等待审批', submitted: d => '已提交裁决（' + d + '）。',
+    allow: '批准执行', deny: '拒绝', interrupt: '中止任务',
+    fetchingPreview: '正在加载完整命令预览…', previewErr: m => '无法加载完整预览：' + m,
+    pushEnabled: '当前设备已启用 WebPush 推送。',
+    pushUnsupported: 'WebPush 需要 HTTPS（或 localhost）且浏览器支持 Service Worker 与 PushManager（iOS 需先添加到主屏幕）。',
+    pushDenied: '通知权限已被拒绝。',
+    pushErr: m => '推送开启失败：' + m, errPrefix: m => '操作失败：' + m, loadErr: m => '加载失败：' + m,
+    sseLive: '实时推送', sseConnecting: '连接中…', ssePolling: '重连中 · 轮询', sseExpired: '会话已过期',
+    authExpired: '登录会话已过期 — 请刷新页面或点击上方「桌面端」重新认证。',
+    streamUnavail: m => '实时推送暂不可用，已切换定时刷新：' + m,
+    defaultModel: '默认模型', decisions: { allow: '批准执行', deny: '拒绝', interrupt: '中止任务' },
+    rel: (n, u) => n + ({ s: '秒前', m: '分钟前', h: '小时前', d: '天前' }[u] || u),
+    fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
+    runningRuns: n => '运行中 ' + n, failedRuns: n => '失败 ' + n,
+    noRecentRuns: '暂无近期运行记录。', desktopTip: '如需新建会话或调整档案，可随时点击上方「桌面端」进入完整控制台。',
+    state: { running: '运行中', starting: '启动中', queued: '排队中', completed: '已完成', failed: '失败', interrupted: '已中止' },
+  },
+};
+`.trim();

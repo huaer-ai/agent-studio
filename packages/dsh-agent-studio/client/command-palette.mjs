@@ -235,12 +235,12 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
       openRef.current = true;
       setOpen(true);
     };
-    const closePalette = () => {
+    const closePalette = ({ restoreFocus = true } = {}) => {
       openRef.current = false;
       setOpen(false);
       const prev = prevFocusRef.current;
       prevFocusRef.current = null;
-      if (prev && typeof prev.focus === 'function') setTimeout(() => { try { prev.focus(); } catch { /* ignore */ } }, 0);
+      if (restoreFocus && prev && typeof prev.focus === 'function') setTimeout(() => { try { prev.focus(); } catch { /* ignore */ } }, 0);
     };
 
     useEffect(() => {
@@ -258,7 +258,7 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
         if (ev.defaultPrevented || ev.shiftKey || ev.altKey) return;
         if ((ev.metaKey || ev.ctrlKey) && key === 'k') {
           const target = ev.target;
-          if (target?.closest?.('.xterm')) return;
+          if (target?.closest?.('.xterm, .as-term-screen')) return;
           ev.preventDefault();
           ev.stopPropagation();
           if (openRef.current) closePalette();
@@ -317,8 +317,19 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
     const activeOptionId = filtered[clampedIdx] ? `as-pal-opt-${clampedIdx}` : undefined;
 
     const executeItem = item => {
-      closePalette();
+      closePalette({ restoreFocus: false });
       if (item && typeof item.run === 'function') item.run();
+    };
+    const onDialogKeyDown = ev => {
+      if (ev.key !== 'Tab') return;
+      const focusables = [...(ev.currentTarget?.querySelectorAll?.('input,button,[tabindex]:not([tabindex="-1"])') ?? [])]
+        .filter(el => !el.disabled && el.offsetParent !== null);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = globalThis.document?.activeElement;
+      if (ev.shiftKey && (active === first || !ev.currentTarget.contains(active))) { ev.preventDefault(); last.focus(); }
+      else if (!ev.shiftKey && active === last) { ev.preventDefault(); first.focus(); }
     };
     const onInputKeyDown = ev => {
       if (ev.isComposing || ev.keyCode === 229) return;
@@ -340,6 +351,7 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
         className: 'as-palette-dialog', role: 'dialog', 'aria-modal': 'true',
         'aria-label': zh ? 'Agent Studio 全局命令面板' : 'Agent Studio Command Palette',
         'data-testid': 'studio-command-palette',
+        onKeyDown: onDialogKeyDown,
       },
         h('div', { className: 'as-palette-head' },
           h('input', {

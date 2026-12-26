@@ -37,48 +37,55 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     const [clientErrors, setClientErrors] = useState([]);
     const [reloadKey, setReloadKey] = useState(0);
     const alive = useRef(true);
+    const loadSeqRef = useRef(0);
+    const wsIdRef = useRef(workspace.workspace_id);
+    wsIdRef.current = workspace.workspace_id;
     const iframeRef = useRef(null);
     const autoOpenedPortRef = useRef(null);
 
     const loadList = async () => {
+      const seq = ++loadSeqRef.current;
+      const targetWsId = workspace.workspace_id;
       setLoading(true);
       try {
         const [res, portRes] = await Promise.all([
-          call('preview.list', { workspace_id: workspace.workspace_id }),
-          call('workspace.ports', { workspace_id: workspace.workspace_id }).catch(err => {
+          call('preview.list', { workspace_id: targetWsId }),
+          call('workspace.ports', { workspace_id: targetWsId }).catch(err => {
             if (err?.code !== 'unknown-method') console.warn('agent-studio: workspace.ports skipped:', err?.message ?? err);
             return null;
           }),
         ]);
         const list = Array.isArray(res) ? res : [];
-        if (alive.current) {
+        if (alive.current && loadSeqRef.current === seq && wsIdRef.current === targetWsId) {
           setItems(list);
           if (Array.isArray(portRes?.ports)) setDetectedPorts(portRes.ports);
         }
         return list;
       } catch (err) {
-        if (alive.current) setError(err);
+        if (alive.current && loadSeqRef.current === seq) setError(err);
         return [];
       } finally {
-        if (alive.current) setLoading(false);
+        if (alive.current && loadSeqRef.current === seq) setLoading(false);
       }
     };
 
     useEffect(() => {
       alive.current = true;
+      setItems([]); setDetectedPorts([]); setEmbedId(null); setError(null); setNotice(null);
       const p = Number(initialPort);
       const wantAuto = Number.isInteger(p) && p >= 1024 && p <= 65535;
       if (wantAuto) setPort(String(p));
+      const seq = loadSeqRef.current + 1;
       void loadList().then(list => {
-        if (!alive.current || !wantAuto) return;
+        if (!alive.current || loadSeqRef.current !== seq || !wantAuto) return;
         const key = `${workspace.workspace_id}:${p}`;
         if (autoOpenedPortRef.current === key) return;
         autoOpenedPortRef.current = key;
         const existing = list.find(x => Number(x?.target_port) === p);
-        if (existing?.preview_id) setEmbedId(existing.preview_id);
+        if (existing?.preview_id) selectEmbed(existing.preview_id);
         else void openPort(p, { autoEmbed: true });
       });
-      return () => { alive.current = false; };
+      return () => { alive.current = false; loadSeqRef.current += 1; };
     }, [workspace.workspace_id, initialPort]);
     useEffect(() => { if (refreshTick) void loadList(); }, [refreshTick]);
 
@@ -112,33 +119,35 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     };
 
     const selectEmbed = nextId => {
-      setEmbedId(cur => {
-        const resolved = typeof nextId === 'function' ? nextId(cur) : nextId;
-        if (resolved !== cur) {
-          setRouteInput('/');
-          setActiveRoute('/');
-          setClientErrors([]);
-        }
-        return resolved;
-      });
+      const resolved = typeof nextId === 'function' ? nextId(embedId) : nextId;
+      setEmbedId(resolved);
+      if (resolved !== embedId) {
+        setRouteInput('/');
+        setActiveRoute('/');
+        setClientErrors([]);
+      }
     };
 
     const openPort = async (overridePort = null, { autoEmbed = true } = {}) => {
       if (busy) return;
       const targetPort = Number(overridePort ?? port);
-      if (!Number.isInteger(targetPort) || targetPort < 1024) return;
+      if (!Number.isInteger(targetPort) || targetPort < 1024 || targetPort > 65535) {
+        setError(new Error(t.previewPortRangeErr ?? 'Port must be an integer between 1024 and 65535.'));
+        return;
+      }
+      const targetWsId = workspace.workspace_id;
       setPort(String(targetPort));
       setBusy('open');
       setError(null);
       try {
-        const created = await call('preview.open', { workspace_id: workspace.workspace_id, port: targetPort });
-        if (!alive.current) return;
+        const created = await call('preview.open', { workspace_id: targetWsId, port: targetPort });
+        if (!alive.current || wsIdRef.current !== targetWsId) return;
         setItems(prev => [created, ...prev.filter(x => x.preview_id !== created.preview_id)]);
         if (autoEmbed && created?.preview_id) selectEmbed(created.preview_id);
       } catch (err) {
-        if (alive.current) setError(err);
+        if (alive.current && wsIdRef.current === targetWsId) setError(err);
       } finally {
-        if (alive.current) setBusy(null);
+        if (alive.current && wsIdRef.current === targetWsId) setBusy(null);
       }
     };
 
@@ -259,19 +268,23 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
                 h(Button, { label: `↻ ${t.refresh ?? 'Reload'}`, small: true, variant: 'ghost', onClick: () => { setClientErrors([]); setReloadKey(k => k + 1); }, testId: 'preview-embed-reload' }),
                 pvSafeHref(pvfBuildFrameUrl(it.url, activeRoute)) ? h('a', { href: pvSafeHref(pvfBuildFrameUrl(it.url, activeRoute)), target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗') : null)),
             h('div', { className: 'as-preview-stage' },
-              h('iframe', {
-                ref: iframeRef,
-                key: `${it.preview_id}:${activeRoute}:${reloadKey}`,
-                src: pvfBuildFrameUrl(it.url, activeRoute),
-                title: `Preview :${it.target_port}`,
-                className: 'as-preview-iframe',
-                style: { width: PV_VIEWPORTS.find(v => v[0] === viewport)?.[2] ?? '100%' },
-                sandbox: it.mode === 'isolated_domain'
-                  ? 'allow-scripts allow-forms allow-same-origin allow-popups'
-                  : 'allow-scripts allow-forms allow-downloads',
-                onLoad: attachSameOriginErrorHooks,
-                'data-testid': 'preview-embed-frame',
-              })),
+              (() => {
+                const safeFrameSrc = pvSafeHref(pvfBuildFrameUrl(it.url, activeRoute));
+                if (!safeFrameSrc) return h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert' }, t.previewUnsafeUrl ?? 'Blocked unsafe preview URL.');
+                return h('iframe', {
+                  ref: iframeRef,
+                  key: `${it.preview_id}:${activeRoute}:${reloadKey}`,
+                  src: safeFrameSrc,
+                  title: `Preview :${it.target_port}`,
+                  className: 'as-preview-iframe',
+                  style: { width: PV_VIEWPORTS.find(v => v[0] === viewport)?.[2] ?? '100%' },
+                  sandbox: it.mode === 'isolated_domain'
+                    ? 'allow-scripts allow-forms allow-same-origin allow-popups'
+                    : 'allow-scripts allow-forms allow-downloads',
+                  onLoad: attachSameOriginErrorHooks,
+                  'data-testid': 'preview-embed-frame',
+                });
+              })()),
             h(PreviewFeedbackPanel, {
               t, preview: it, path: activeRoute, viewport, reloadKey, iframeRef, clientErrors,
               onClearClientErrors: () => setClientErrors([]), onSendPrompt,

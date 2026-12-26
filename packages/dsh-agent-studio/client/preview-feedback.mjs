@@ -286,33 +286,37 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
           h('span', { className: 'as-chip', 'data-tone': 'bad', style: { fontSize: '9.5px', padding: '0 5px', flex: 'none' } }, pvfKindLabel(t, item.kind)),
           h('span', { className: 'as-grow', style: { wordBreak: 'break-word' } }, item.message)))) : null,
 
-      snapshot?.dataUrl ? h('div', { className: 'as-pv-shot-card', 'data-testid': 'preview-screenshot-card' },
-        h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px' } },
-          h('div', { className: 'as-chips' },
-            h('span', { className: 'as-chip as-mono', 'data-tone': 'ok' }, `${snapshot.width}×${snapshot.height}`),
-            snapshot.latencyMs ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, `${snapshot.latencyMs}ms`) : null,
-            snapshot.blockedExternal > 0 ? h('span', { className: 'as-muted', style: { fontSize: '11px' }, title: t.previewShotBlockedExtHint ?? 'External URLs blocked during isolated capture' },
-              typeof t.previewBlockedExt === 'function' ? t.previewBlockedExt(snapshot.blockedExternal) : `${snapshot.blockedExternal} ext blocked`) : null),
-          h('div', { className: 'as-actions', style: { gap: '4px' } },
-            h(Button, {
-              label: shotExpanded ? (t.previewShotCollapse ?? 'Compact') : (t.previewShotExpand ?? 'Expand'),
-              small: true, variant: 'ghost', onClick: () => setShotExpanded(v => !v), testId: 'preview-screenshot-toggle-size',
-            }),
-            h('a', {
-              href: snapshot.dataUrl,
-              download: `preview-${preview?.target_port ?? 'shot'}.${snapshot.mimeType === 'image/jpeg' ? 'jpg' : 'png'}`,
-              className: 'as-btn as-btn-small as-btn-ghost',
-              'data-testid': 'preview-screenshot-download',
-            }, `⬇ ${snapshot.mimeType === 'image/jpeg' ? 'JPG' : 'PNG'}`),
-            h(Button, { label: '✕', small: true, variant: 'ghost', onClick: () => setSnapshot(null), testId: 'preview-screenshot-dismiss' }))),
-        h('img', {
-          src: snapshot.dataUrl,
-          alt: `Preview :${preview?.target_port ?? ''} ${path || '/'}`,
-          className: 'as-pv-shot-img',
-          style: { maxHeight: shotExpanded ? '520px' : '180px' },
-          onClick: () => setShotExpanded(v => !v),
-          'data-testid': 'preview-screenshot-img',
-        })) : null,
+      (() => {
+        const safeShotUrl = typeof snapshot?.dataUrl === 'string' && /^data:image\/(png|jpeg|webp);base64,[a-z0-9+/=]+$/i.test(snapshot.dataUrl)
+          ? snapshot.dataUrl : null;
+        return safeShotUrl ? h('div', { className: 'as-pv-shot-card', 'data-testid': 'preview-screenshot-card' },
+          h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px' } },
+            h('div', { className: 'as-chips' },
+              h('span', { className: 'as-chip as-mono', 'data-tone': 'ok' }, `${snapshot.width}×${snapshot.height}`),
+              snapshot.latencyMs ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, `${snapshot.latencyMs}ms`) : null,
+              snapshot.blockedExternal > 0 ? h('span', { className: 'as-muted', style: { fontSize: '11px' }, title: t.previewShotBlockedExtHint ?? 'External URLs blocked during isolated capture' },
+                typeof t.previewBlockedExt === 'function' ? t.previewBlockedExt(snapshot.blockedExternal) : `${snapshot.blockedExternal} ext blocked`) : null),
+            h('div', { className: 'as-actions', style: { gap: '4px' } },
+              h(Button, {
+                label: shotExpanded ? (t.previewShotCollapse ?? 'Compact') : (t.previewShotExpand ?? 'Expand'),
+                small: true, variant: 'ghost', onClick: () => setShotExpanded(v => !v), testId: 'preview-screenshot-toggle-size',
+              }),
+              h('a', {
+                href: safeShotUrl,
+                download: `preview-${preview?.target_port ?? 'shot'}.${snapshot.mimeType === 'image/jpeg' ? 'jpg' : 'png'}`,
+                className: 'as-btn as-btn-small as-btn-ghost',
+                'data-testid': 'preview-screenshot-download',
+              }, `⬇ ${snapshot.mimeType === 'image/jpeg' ? 'JPG' : 'PNG'}`),
+              h(Button, { label: '✕', small: true, variant: 'ghost', onClick: () => setSnapshot(null), testId: 'preview-screenshot-dismiss' }))),
+          h('img', {
+            src: safeShotUrl,
+            alt: `Preview :${preview?.target_port ?? ''} ${path || '/'}`,
+            className: 'as-pv-shot-img',
+            style: { maxHeight: shotExpanded ? '520px' : '180px' },
+            onClick: () => setShotExpanded(v => !v),
+            'data-testid': 'preview-screenshot-img',
+          })) : null;
+      })(),
 
       h('form', { className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' }, onSubmit: sendToAgent },
         h('input', {

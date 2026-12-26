@@ -29,47 +29,63 @@ export function usePromptQueueAutoDrain({ React, call, sessionId, isBusy, sendDs
   const { useEffect, useRef } = React;
   const wasBusyRef = useRef(false);
   const busyNowRef = useRef(Boolean(isBusy));
-  const drainingRef = useRef(false);
-  const lastDrainedIdRef = useRef('');
+  const sessionIdRef = useRef(sessionId);
+  const drainingSessionsRef = useRef(new Set());
+  const lastDrainedBySessionRef = useRef(new Map());
+  const callRef = useRef(call);
+  const sendRef = useRef(sendDshPrompt);
 
   busyNowRef.current = Boolean(isBusy);
+  sessionIdRef.current = sessionId;
+  callRef.current = call;
+  sendRef.current = sendDshPrompt;
 
   useEffect(() => {
     wasBusyRef.current = Boolean(isBusy);
-    drainingRef.current = false;
-    lastDrainedIdRef.current = '';
   }, [sessionId]);
 
   useEffect(() => {
     const prevBusy = wasBusyRef.current;
     wasBusyRef.current = Boolean(isBusy);
-    if (!sessionId || typeof sendDshPrompt !== 'function') return undefined;
-    if (!prevBusy || isBusy || drainingRef.current || !cquGetAutoDrain(sessionId)) return undefined;
+    const targetSession = sessionId;
+    if (!targetSession || typeof sendRef.current !== 'function') return undefined;
+    if (!prevBusy || isBusy || drainingSessionsRef.current.has(targetSession) || !cquGetAutoDrain(targetSession)) return undefined;
 
     let cancelled = false;
     const timer = setTimeout(async () => {
-      if (cancelled || busyNowRef.current || drainingRef.current || !cquGetAutoDrain(sessionId)) return;
-      drainingRef.current = true;
+      if (cancelled || sessionIdRef.current !== targetSession || busyNowRef.current
+        || drainingSessionsRef.current.has(targetSession) || !cquGetAutoDrain(targetSession)) return;
+      drainingSessionsRef.current.add(targetSession);
+      const requeueFront = async (popped, mode) => {
+        lastDrainedBySessionRef.current.delete(targetSession);
+        await callRef.current('queue.mutate', {
+          session_id: targetSession, action: 'prepend', item_id: popped.id, text: popped.text, mode,
+        }).then(r => {
+          if (Array.isArray(r?.items)) cquNotifyQueueChanged(targetSession, r.items);
+        }).catch(reAddErr => console.warn('agent-studio: prompt queue requeue failed:', reAddErr?.message ?? reAddErr));
+      };
       try {
         // Atomic server-side pop_next prevents multi-tab double-dispatch and remove-failure replay.
-        const popRes = await call('queue.mutate', { session_id: sessionId, action: 'pop_next' });
+        const popRes = await callRef.current('queue.mutate', { session_id: targetSession, action: 'pop_next' });
         const popped = popRes?.popped;
-        if (Array.isArray(popRes?.items)) cquNotifyQueueChanged(sessionId, popRes.items);
-        if (!popped || !popped.id || !popped.text || popped.id === lastDrainedIdRef.current) return;
-        lastDrainedIdRef.current = popped.id;
+        if (Array.isArray(popRes?.items)) cquNotifyQueueChanged(targetSession, popRes.items);
+        if (!popped || !popped.id || !popped.text || popped.id === lastDrainedBySessionRef.current.get(targetSession)) return;
+        lastDrainedBySessionRef.current.set(targetSession, popped.id);
         const mode = popped.mode === 'steer' ? 'steer' : 'queue';
-        const delivered = await sendDshPrompt(sessionId, popped.text, mode);
-        if (delivered?.ok === false) {
-          lastDrainedIdRef.current = '';
-          await call('queue.mutate', { session_id: sessionId, action: 'add', text: popped.text, mode }).then(r => {
-            if (Array.isArray(r?.items)) cquNotifyQueueChanged(sessionId, r.items);
-          }).catch(reAddErr => console.warn('agent-studio: prompt queue requeue failed:', reAddErr?.message ?? reAddErr));
+        let delivered;
+        try {
+          delivered = await sendRef.current(targetSession, popped.text, mode);
+        } catch (sendErr) {
+          console.warn('agent-studio: prompt queue send rejected; requeuing at front:', sendErr?.message ?? sendErr);
+          await requeueFront(popped, mode);
+          return;
         }
+        if (delivered?.ok === false) await requeueFront(popped, mode);
       } catch (err) {
-        lastDrainedIdRef.current = '';
+        lastDrainedBySessionRef.current.delete(targetSession);
         console.warn('agent-studio: prompt queue auto-drain skipped:', err?.message ?? err);
       } finally {
-        drainingRef.current = false;
+        drainingSessionsRef.current.delete(targetSession);
       }
     }, 300);
     timer.unref?.();
@@ -170,15 +186,17 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
 
     const dispatchItem = async (item, mode) => {
       if (busy) return;
+      const targetSession = sessionId;
       setBusy(`${mode}:${item.id}`);
       setError(null);
       setFeedback(null);
       try {
         const deliver = typeof onSendPrompt === 'function' ? text => onSendPrompt(text, mode) : undefined;
         const out = await cdrDeliverPrompt(deliver, item.text, t);
+        const next = await call('queue.mutate', { session_id: targetSession, action: 'remove', item_id: item.id });
+        if (Array.isArray(next?.items)) cquNotifyQueueChanged(targetSession, next.items);
         if (!aliveRef.current) return;
-        const next = await call('queue.mutate', { session_id: sessionId, action: 'remove', item_id: item.id });
-        if (aliveRef.current && Array.isArray(next?.items)) applyItems(next.items);
+        if (Array.isArray(next?.items)) applyItems(next.items);
         setFeedback(mode === 'steer'
           ? (t.queueSteeredDone ?? 'Promoted to live steer immediately.')
           : (out?.message ?? t.queueSentDone ?? 'Queued prompt delivered to session.'));

@@ -86,9 +86,9 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
     if (method === 'agent.retry') {
       return ok(route, { previous_run_id: payload.run_id, switched_backend: payload.backend !== 'agy', carried_context: true, run: { run_id: 'r-retry-99', backend: payload.backend } });
     }
-    if (method === 'agent.mark_read') {
+    if (method === 'inbox.settle') {
       unreadRuns = [];
-      return ok(route, { acknowledged: payload.run_ids?.length ?? 0 });
+      return ok(route, { settled: payload.run_ids?.length ?? 0 });
     }
     if (method === 'workspace.worktree.integrate') {
       const resolvedShared = payload.file_resolutions?.['shared.txt']?.action === 'use_source';
@@ -197,10 +197,10 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
   assert.equal(retryCall.payload.backend, 'codex');
   assert.equal(retryCall.payload.extra_instruction, 'Finish remaining tests');
 
-  // Mark-read button
+  // Mark-read button (settles unread terminal runs via inbox.settle)
   await ui('sa-mark-read-btn').click();
   await page.waitForFunction(() => !document.querySelector('[data-testid="sa-mark-read-btn"]'), { timeout: 5000 });
-  assert.ok(rpcLog.some(r => r.method === 'agent.mark_read' && r.payload.run_ids?.includes('r-fail')));
+  assert.ok(rpcLog.some(r => r.method === 'inbox.settle' && r.payload.run_ids?.includes('r-fail')));
 
   // Worktree Integrate: preflight -> cherry-pick uncheck -> 1-click "采用此源" -> apply -> cleanup merged worktrees!
   await ui('sa-toggle-integrate').click();
@@ -246,6 +246,7 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
   await ui('ac-dock-logs-btn').click();
   assert.match(await ui('ac-dock-failure').innerText(), /AssertionError: expected 2 to equal 1/);
   await ui('ac-dock-fix-btn').click();
+  await page.waitForFunction(() => /已发送修复指令/.test(document.querySelector('[data-testid="ac-dock-fix-btn"]')?.textContent || ''), { timeout: 5000 });
   assert.match(await ui('ac-dock-fix-btn').innerText(), /已发送修复指令/);
   await ui('ac-dock-rerun-btn').click();
   await ui('ac-dock-failure').waitFor({ state: 'detached', timeout: 10000 });

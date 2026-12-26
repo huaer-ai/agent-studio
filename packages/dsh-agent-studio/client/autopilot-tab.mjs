@@ -284,7 +284,10 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     }, [refresh]);
 
     useEffect(() => {
-      if (eventTick) void refresh();
+      if (!eventTick || eventTick === '0:0:0') return undefined;
+      const timer = setTimeout(() => { void refresh(); }, 200);
+      timer.unref?.();
+      return () => clearTimeout(timer);
     }, [eventTick, refresh]);
 
     const toggleRunLog = async item => {
@@ -313,23 +316,18 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
 
     const copyUrl = async (id, path) => {
       const full = apOriginUrl(path);
-      try {
-        if (typeof globalThis.navigator?.clipboard?.writeText === 'function') {
-          await globalThis.navigator.clipboard.writeText(full);
-        } else if (globalThis.document?.createElement && globalThis.document?.body) {
-          const ta = globalThis.document.createElement('textarea');
-          ta.value = full; ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
-          globalThis.document.body.appendChild(ta);
-          try { ta.select(); if (!globalThis.document.execCommand?.('copy')) throw new Error('copy-failed'); }
-          finally { globalThis.document.body.removeChild(ta); }
-        } else {
-          throw new Error(full);
-        }
-        setCopiedId(id);
-        setTimeout(() => { if (alive.current) setCopiedId(c => (c === id ? null : c)); }, 1500);
-      } catch (err) {
-        setNotice(`${t.copyManually} (${err?.message ?? full})`);
+      let ok = false;
+      if (typeof globalThis.navigator?.clipboard?.writeText === 'function') {
+        try { await globalThis.navigator.clipboard.writeText(full); ok = true; } catch (err) { void err; }
       }
+      if (!ok && globalThis.document?.createElement && globalThis.document?.body) {
+        const ta = globalThis.document.createElement('textarea');
+        ta.value = full; ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+        globalThis.document.body.appendChild(ta);
+        try { ta.select(); ok = Boolean(globalThis.document.execCommand?.('copy')); } catch (err) { void err; } finally { globalThis.document.body.removeChild(ta); }
+      }
+      if (ok) { setCopiedId(id); setTimeout(() => { if (alive.current) setCopiedId(c => (c === id ? null : c)); }, 1500); }
+      else { setNotice(`${t.copyManually} (${full})`); }
     };
 
     const wsName = id => data.workspaces?.find(w => w.workspace_id === id)?.name ?? id;

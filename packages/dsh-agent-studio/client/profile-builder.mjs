@@ -145,7 +145,7 @@ export function createVisualProfileBuilder({ React, call, Button }) {
     ];
 
     return h('div', { className: 'as-visual-builder', 'data-testid': 'visual-profile-builder' },
-      h('div', { className: 'as-chips as-builder-tabs', role: 'tablist' },
+      h('div', { className: 'as-chips as-builder-tabs', role: 'group', 'aria-label': t.visualBuilderSections ?? 'Profile sections' },
         ...tabs.map(([id, label, count]) => h(Button, {
           key: id, label: count > 0 ? `${label} (${count})` : label, small: true, pressed: sec === id,
           disabled, onClick: () => setSec(id), testId: `visual-tab-${id}`,
