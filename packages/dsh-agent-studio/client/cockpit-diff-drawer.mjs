@@ -343,8 +343,8 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                       : null,
                     f.binary ? h('span', { className: 'as-muted' }, 'bin')
                       : (f.additions !== null || f.deletions !== null) ? h('span', { style: { flex: 'none' } },
-                          h('span', { style: { color: '#2e9d57' } }, `+${f.additions ?? 0}`), ' ',
-                          h('span', { style: { color: '#d6453d' } }, `-${f.deletions ?? 0}`)) : null,
+                          h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${f.additions ?? 0}`), ' ',
+                          h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${f.deletions ?? 0}`)) : null,
                     h('div', { className: 'as-actions', style: { flex: 'none' }, onClick: e => e.stopPropagation() },
                       (f.unstaged || f.untracked) ? h(Button, {
                         label: '+', small: true, variant: 'ghost', title: t.cockpitStageBtn ?? 'Stage', disabled: Boolean(busy),

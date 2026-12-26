@@ -19,15 +19,16 @@ function ibxSaveChime(on) {
   try { globalThis.localStorage?.setItem(IBX_CHIME_KEY, on ? '1' : '0'); } catch { /* ignore */ }
 }
 
-function ibxRelativeTime(iso) {
+export function ibxRelativeTime(iso, isZh = false) {
   if (!iso) return '';
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '';
   const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-  return `${Math.floor(sec / 86400)}d`;
+  const fmt = (n, u) => (isZh ? `${n}${{ s: '秒前', m: '分钟前', h: '小时前', d: '天前' }[u]}` : `${n}${u}`);
+  if (sec < 60) return fmt(sec, 's');
+  if (sec < 3600) return fmt(Math.floor(sec / 60), 'm');
+  if (sec < 86400) return fmt(Math.floor(sec / 3600), 'h');
+  return fmt(Math.floor(sec / 86400), 'd');
 }
 
 function ibxUsageLabel(u) {
@@ -179,9 +180,10 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       { id: 'unread', label: `✓ ${t.inboxFilterUnread ?? 'Unread'} (${counts.unread})` },
     ];
 
+    const isZh = typeof t?.inboxTitle === 'string' && /[\u4e00-\u9fff]/.test(t.inboxTitle);
     const renderItem = item => {
       const where = [item.host_name, item.workspace_name].filter(Boolean).join(' / ');
-      const ago = ibxRelativeTime(item.timestamp);
+      const ago = ibxRelativeTime(item.timestamp, isZh);
       if (item.kind === 'autopilot') {
         const held = item.state === 'awaiting_human';
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': held ? 'warn' : 'bad', 'data-testid': `inbox-item-${item.id}` },
@@ -230,8 +232,8 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
           where ? h('span', { className: 'as-chip' }, where) : null,
           usage ? h('span', { className: 'as-chip' }, `🪙 ${usage}`) : null,
           (adds > 0 || dels > 0) ? h('span', { className: 'as-chip' },
-            h('span', { style: { color: '#2e9d57' } }, `+${adds}`), ' ',
-            h('span', { style: { color: '#d6453d' } }, `-${dels}`)) : null),
+            h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${adds}`), ' ',
+            h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${dels}`)) : null),
         (item.state === 'failed' || item.state === 'interrupted') && item.error
           ? h('div', { className: 'as-mono', style: { fontSize: '11px', color: 'var(--as-danger, #e5484d)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: item.error, 'data-testid': `inbox-err-${item.run_id}` }, `⚠ ${item.error}`)
           : null,
