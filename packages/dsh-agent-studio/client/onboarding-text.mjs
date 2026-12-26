@@ -211,6 +211,8 @@ export const ONBOARDING = {
     prEventDispositions: { dispatched: 'Dispatched', held_for_human: 'Needs review', queued: 'Queued', ignored: 'Ignored', failed: 'Failed' },
     prEventKinds: { ci_failure: 'CI failure', review_comment: 'Review comment', changes_requested: 'Changes requested', merge_conflict: 'Merge conflict' },
     prThreadOutdated: 'Outdated',
+    profileClone: 'Clone as new', egressProxyInvalidHint: 'Use http:// or https:// host:port (no embedded username/password).',
+    secretRefRuleHint: 'Credential ref must match AGENT_STUDIO_* (A–Z, 0–9, _).',
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -423,5 +425,7 @@ export const ONBOARDING = {
     prEventDispositions: { dispatched: '已派发', held_for_human: '待人工处理', queued: '排队中', ignored: '已忽略', failed: '失败' },
     prEventKinds: { ci_failure: 'CI 失败', review_comment: '审阅评论', changes_requested: '要求修改', merge_conflict: '合并冲突' },
     prThreadOutdated: '已过时',
+    profileClone: '复制为新档案', egressProxyInvalidHint: '请填写 http:// 或 https:// 主机:端口（勿在地址内嵌账号密码）。',
+    secretRefRuleHint: '凭据引用名须以 AGENT_STUDIO_ 开头（仅含大写字母、数字与下划线）。',
   },
 };

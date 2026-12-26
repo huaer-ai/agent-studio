@@ -121,6 +121,16 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
             'aria-label': `${t.credentialValue} (${entry.ref})`,
             value: values[entry.ref] ?? '', 'data-testid': 'credential-input',
             onChange: event => setValues(current => ({ ...current, [entry.ref]: event.target.value })),
+            onKeyDown: event => {
+              if (event.key === 'Enter' && busy === null && (values[entry.ref] ?? '').length) {
+                event.preventDefault();
+                run(`credential:${entry.ref}`, async () => {
+                  await invokeCred('credential.set', { ref: entry.ref, value: values[entry.ref] });
+                  setValues(current => ({ ...current, [entry.ref]: '' }));
+                  await changed();
+                });
+              }
+            },
           }),
           h(Button, {
             label: t.setValue, small: true, disabled: busy !== null || !(values[entry.ref] ?? '').length, testId: 'credential-save',
@@ -157,7 +167,9 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
       event.target.value = '';
       if (!file) return;
       run('profile-import-plan', async () => {
-        const document_ = JSON.parse(await file.text());
+        let document_;
+        try { document_ = JSON.parse(await file.text()); }
+        catch (err) { throw Object.assign(new Error(err?.message || 'invalid JSON'), { code: 'invalid-json' }); }
         const preview = await call('profile.import', { document: document_, dry_run: true });
         setPlan({ document: document_, results: preview.results });
       });
@@ -184,7 +196,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           h(Button, { label: t.cancel, onClick: () => setPlan(null), testId: 'profile-import-cancel' }))) : null);
   }
 
-  function ProfileRow({ t, profile, hosts = [], egress = {}, boundHosts, hostNames, run, busy, onDone, draft, setDraft, credVersion, onCredChanged, staleCheck }) {
+  function ProfileRow({ t, profile, hosts = [], egress = {}, boundHosts, hostNames, run, busy, onDone, draft, setDraft, onClone, credVersion, onCredChanged, staleCheck }) {
     const [localDraft, setLocalDraft] = useState(null);
     const [showJson, setShowJson] = useState(true);
     const activeDraft = draft !== undefined ? draft : localDraft;
@@ -245,10 +257,16 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
         h('div', { className: 'as-actions' },
           h(Button, { label: editing ? t.cancel : t.edit, small: true, disabled: saving, onClick: toggleEdit, testId: 'profile-edit' }),
           h(Menu, {
-            label: t.moreActions, testId: 'profile-menu', items: [{
-              label: t.remove, danger: true, testId: 'profile-remove', disabled: busy === key('remove') || saving,
-              onClick: () => { if (globalThis.confirm(t.confirmRemoveProfile(profile.name))) run(key('remove'), async () => { await call('profile.remove', { profile_id: profile.profile_id }); setActiveDraft(null); await onDone(); }); },
-            }],
+            label: t.moreActions, testId: 'profile-menu', items: [
+              ...(onClone ? [{
+                label: t.profileClone ?? 'Clone as new', testId: 'profile-clone', disabled: saving,
+                onClick: () => onClone(profile),
+              }] : []),
+              {
+                label: t.remove, danger: true, testId: 'profile-remove', disabled: busy === key('remove') || saving,
+                onClick: () => { if (globalThis.confirm(t.confirmRemoveProfile(profile.name))) run(key('remove'), async () => { await call('profile.remove', { profile_id: profile.profile_id }); setActiveDraft(null); await onDone(); }); },
+              },
+            ],
           }))),
       editing ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
         hasConflict ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-conflict-banner' },
@@ -269,6 +287,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
               className: 'as-input', style: { minHeight: '110px', maxHeight: '220px', fontFamily: 'var(--as-mono)', fontSize: '12px' },
               value: text, disabled: saving, spellCheck: false, 'aria-label': t.profileContent, 'data-testid': 'profile-content',
               onChange: event => setActiveDraft({ text: event.target.value, baseDigest, keptDraft, conflict: serverConflict }),
+              onKeyDown: event => { if ((event.metaKey || event.ctrlKey) && (event.key === 's' || event.key === 'Enter')) { event.preventDefault(); saveEdit(); } },
             }))) : null),
         keptDraft !== null ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'profile-kept-draft' },
           h('div', { className: 'as-muted' }, t.profileDraftRef),
@@ -328,22 +347,28 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
 
   return function ProfilesTab({ t, data, hostName, run, busy, load, go, profileDrafts, setProfileDrafts }) {
     const [addingLocal, setAddingLocal] = useState(false);
+    const [cloneDraft, setCloneDraft] = useState(null);
     const [quickOpen, setQuickOpen] = useState(false);
     const [notesOpen, setNotesOpen] = useState(false);
     const [credVersion, setCredVersion] = useState(0);
     const { callWithFeedback, feedback: importFeedback } = useHostSyncFeedback({ t, run, busy, onDone: load, hostName });
-    const newDraft = profileDrafts?.__new__;
+    const newDraft = profileDrafts?.__new__ ?? cloneDraft;
     const adding = Boolean(newDraft) || addingLocal;
-    const setAdding = next => {
+    const setAdding = (next, seed = null) => {
       setAddingLocal(next);
+      setCloneDraft(next ? seed : null);
       if (setProfileDrafts) {
         setProfileDrafts(prev => {
           const copy = { ...(prev ?? {}) };
-          if (next) copy.__new__ = copy.__new__ ?? { name: '', text: PROFILE_TEMPLATE };
+          if (next) copy.__new__ = seed ?? copy.__new__ ?? { name: '', text: PROFILE_TEMPLATE };
           else delete copy.__new__;
           return copy;
         });
       }
+    };
+    const cloneProfile = profile => {
+      const base = String(profile.name ?? 'profile').slice(0, 90);
+      setAdding(true, { name: `${base}-copy`, text: profileEditorText(profile.content) });
     };
     const setDraftFor = id => next => {
       if (!setProfileDrafts) return;
@@ -377,11 +402,12 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
         t, hosts: data.hosts ?? [], profiles: data.profiles ?? [],
         onDone: async () => { setCredVersion(n => n + 1); await load?.(); },
       }) : null,
-      adding ? h(NewProfile, { t, hosts: data.hosts ?? [], run, busy, onDone: load, onClose: () => setAdding(false), draft: newDraft, setDraft: setProfileDrafts ? setDraftFor('__new__') : undefined }) : null,
+      adding ? h(NewProfile, { t, hosts: data.hosts ?? [], run, busy, onDone: load, onClose: () => setAdding(false), draft: newDraft, setDraft: setProfileDrafts ? setDraftFor('__new__') : setCloneDraft }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noProfiles }))
         : data.profiles.map(profile => h(ProfileRow, {
           key: profile.profile_id, t, profile, hosts: data.hosts ?? [], egress: data.egress ?? {}, boundHosts, hostNames: hostName, run, busy, onDone: load,
+          onClone: cloneProfile,
           draft: setProfileDrafts ? (profileDrafts?.[profile.profile_id] ?? null) : undefined,
           setDraft: setProfileDrafts ? setDraftFor(profile.profile_id) : undefined,
           credVersion, onCredChanged: () => setCredVersion(n => n + 1),
