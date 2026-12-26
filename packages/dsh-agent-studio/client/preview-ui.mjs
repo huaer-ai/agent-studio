@@ -1,5 +1,12 @@
 // Inline Port Preview Drawer with Embedded Responsive Viewport Frame & Live Diagnostics Feedback (Phase B · M5 + v1.7 + v2.2; inlined into /agent-studio-assets/workspaces-tab.mjs).
 import { createPreviewFeedbackPanel, pvfBuildFrameUrl } from './preview-feedback.mjs';
+import { ctmCopyText } from './terminal-helpers.mjs';
+
+function pvFormatTtlMin(expiresAt) {
+  if (!expiresAt) return null;
+  const ms = new Date(expiresAt).getTime() - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, Math.ceil(ms / 60000)) : null;
+}
 
 const PV_VIEWPORTS = Object.freeze([
   ['desktop', '🖥️', '100%'],
@@ -21,6 +28,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
     const [copiedId, setCopiedId] = useState(null);
+    const [notice, setNotice] = useState(null);
     const [embedId, setEmbedId] = useState(null);
     const [viewport, setViewport] = useState('desktop');
     const [routeInput, setRouteInput] = useState('/');
@@ -132,13 +140,17 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
       }
     };
 
-    const runAction = async (key, method, payload) => {
+    const runAction = async (key, method, payload, okMsg = null) => {
       if (busy) return;
       setBusy(key);
       setError(null);
+      setNotice(null);
       try {
         await call(method, payload);
-        if (alive.current) await loadList();
+        if (alive.current) {
+          await loadList();
+          if (okMsg) { setNotice(okMsg); setTimeout(() => { if (alive.current) setNotice(null); }, 2000); }
+        }
       } catch (err) {
         if (alive.current) setError(err);
       } finally {
@@ -147,10 +159,10 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     };
 
     const copyUrl = async (item) => {
-      try {
-        await globalThis.navigator?.clipboard?.writeText?.(item.url);
-        if (alive.current) { setCopiedId(item.preview_id); setTimeout(() => { if (alive.current) setCopiedId(null); }, 1500); }
-      } catch (err) { void err; }
+      if (await ctmCopyText(item.url) && alive.current) {
+        setCopiedId(item.preview_id);
+        setTimeout(() => { if (alive.current) setCopiedId(null); }, 1500);
+      }
     };
 
     const hasCspMode = items.some(it => it.mode === 'csp_sandbox');
@@ -166,6 +178,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
         h(Button, { label: t.refresh ?? 'Refresh', small: true, disabled: loading || Boolean(busy), onClick: loadList, testId: 'preview-refresh' }),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'preview-close-drawer' })),
       error ? h(Problem, { t, error, testId: 'preview-error' }) : null,
+      notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'preview-notice' }, notice) : null,
       detectedPorts.length > 0 ? h('div', { className: 'as-row', style: { gap: '5px', flexWrap: 'wrap' }, 'data-testid': 'preview-detected-ports' },
         h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.previewDetectedLabel ?? 'Listening:'),
         ...shownPorts.map(dp => h(Button, {
@@ -204,11 +217,18 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
       items.length === 0 && !loading ? h('div', { className: 'as-muted' }, t.previewEmpty ?? 'No active port previews for this workspace.') : null,
       ...items.map(it => {
         const isEmbedded = embedId === it.preview_id;
+        const ttlMin = pvFormatTtlMin(it.expires_at);
         return h('div', { key: it.preview_id, style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
           h('div', { className: 'as-list-row', 'data-testid': 'preview-item' },
             h('span', { className: 'as-chip as-mono' }, `:${it.target_port}`),
             h('span', { className: 'as-chip', 'data-tone': it.mode === 'isolated_domain' ? 'ok' : 'warn' }, it.mode === 'isolated_domain' ? '5A' : '5B'),
-            h('a', { href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-mono as-grow', 'data-testid': 'preview-link' }, it.base_url ?? it.url),
+            ttlMin !== null ? h('span', { className: 'as-chip as-mono', 'data-tone': ttlMin <= 5 ? 'warn' : undefined, 'data-testid': `preview-ttl-${it.preview_id}` },
+              t.previewTtlRemaining ? t.previewTtlRemaining(ttlMin) : `${ttlMin}m left`) : null,
+            h('a', {
+              href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-mono as-grow',
+              style: { color: 'var(--as-accent)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+              title: it.base_url ?? it.url, 'data-testid': 'preview-link',
+            }, it.base_url ?? it.url),
             h(Button, {
               label: isEmbedded ? (t.previewEmbedHide ?? 'Hide') : `👁 ${t.previewEmbedBtn ?? 'Embed'}`,
               small: true, variant: isEmbedded ? 'primary' : 'ghost',
@@ -216,7 +236,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
               testId: 'preview-embed-toggle',
             }),
             h(Button, { label: copiedId === it.preview_id ? (t.copied ?? 'Copied') : (t.previewCopyBtn ?? 'Copy URL'), small: true, onClick: () => copyUrl(it), testId: 'preview-copy' }),
-            h(Button, { label: t.previewExtendBtn ?? '+30m', small: true, disabled: Boolean(busy), onClick: () => runAction(`ext:${it.preview_id}`, 'preview.extend', { preview_id: it.preview_id, ttl_minutes: 30 }), testId: 'preview-extend' }),
+            h(Button, { label: t.previewExtendBtn ?? '+30m', small: true, disabled: Boolean(busy), onClick: () => runAction(`ext:${it.preview_id}`, 'preview.extend', { preview_id: it.preview_id, ttl_minutes: 30 }, t.previewExtendedMsg ?? 'Extended preview by 30m.'), testId: 'preview-extend' }),
             h(Button, { label: t.close ?? 'Close', small: true, danger: true, disabled: Boolean(busy), onClick: () => { if (isEmbedded) setEmbedId(null); void runAction(`cls:${it.preview_id}`, 'preview.close', { preview_id: it.preview_id }); }, testId: 'preview-close' })),
           isEmbedded ? h('div', { className: 'as-preview-embed', 'data-testid': 'preview-embed-box' },
             h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '6px', gap: '6px' } },

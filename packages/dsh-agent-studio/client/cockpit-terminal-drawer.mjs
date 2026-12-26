@@ -3,7 +3,7 @@
 // supports multi-shell tabs, keyboard/IME/paste input, resize, Ctrl+C, port jump & Send-to-Agent.
 // Inlined into workspaces-tab.mjs via assets.mjs (`ctm` / `CTM_` prefix).
 import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taResize, taSpanStyle, taWrapPaste } from './terminal-ansi.mjs';
-import { ctmCopyText, ctmFormatAgentPrompt, ctmMeasureGrid, ctmPushCmdHistory, ctmRenderTerminalLines, ctmStepCmdHistory } from './terminal-helpers.mjs';
+import { ctmCopyText, ctmCountSearchMatches, ctmFormatAgentPrompt, ctmMeasureGrid, ctmPushCmdHistory, ctmRenderSearchBar, ctmRenderTerminalLines, ctmStepCmdHistory } from './terminal-helpers.mjs';
 
 export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
@@ -18,6 +18,8 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     const [focused, setFocused] = useState(false);
     const [autoFollow, setAutoFollow] = useState(true);
     const [expanded, setExpanded] = useState(false);
+    const [searchOpen, setSearchOpen] = useState(false);
+    const [searchQuery, setSearchQuery] = useState('');
     const [quickCmd, setQuickCmd] = useState('');
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
@@ -88,7 +90,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         const created = await call('terminal.open', { workspace_id: workspace.workspace_id, cols, rows });
         if (!aliveRef.current) return null;
         taResize(getBufEntry(created.term_id).buf, created.cols ?? cols, created.rows ?? rows);
-        setTerms(prev => [created, ...prev.filter(x => x.term_id !== created.term_id)]);
+        setTerms(prev => [...prev.filter(x => x.term_id !== created.term_id), created]);
         setActiveId(created.term_id);
         setAutoFollow(true);
         setTimeout(() => { screenRef.current?.focus?.(); scrollToBottom(true); }, 40);
@@ -430,11 +432,8 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
             label: `↓ ${t.riFollowBtn ?? 'Follow'}`, small: true, variant: 'primary',
             onClick: () => { setAutoFollow(true); scrollToBottom(true); }, testId: 'terminal-follow-btn',
           }) : null,
-          h(Button, {
-            label: expanded ? '⤡' : '⤢', small: true, variant: 'ghost',
-            title: expanded ? (t.terminalCompactBtn ?? 'Compact height') : (t.terminalExpandBtn ?? 'Expand height'),
-            onClick: () => setExpanded(v => !v), testId: 'terminal-expand-btn',
-          }),
+          h(Button, { label: `🔍 ${t.terminalSearchBtn ?? 'Find'}`, small: true, variant: 'ghost', pressed: searchOpen, disabled: !activeId, onClick: () => setSearchOpen(v => { if (v) setSearchQuery(''); return !v; }), testId: 'terminal-search-toggle' }),
+          h(Button, { label: expanded ? '⤡' : '⤢', small: true, variant: 'ghost', title: expanded ? (t.terminalCompactBtn ?? 'Compact height') : (t.terminalExpandBtn ?? 'Expand height'), onClick: () => setExpanded(v => !v), testId: 'terminal-expand-btn' }),
           isRunning ? h(Button, { label: 'Ctrl+C', small: true, variant: 'ghost', onClick: () => void sendSigint(), testId: 'terminal-sigint-btn' }) : null,
           h(Button, { label: t.terminalCopyBtn ?? 'Copy', small: true, variant: 'ghost', disabled: !activeId, onClick: () => void copyOutput(), testId: 'terminal-copy-btn' }),
           isRunning ? h(Button, { label: t.terminalPasteBtn ?? 'Paste', small: true, variant: 'ghost', onClick: () => void pasteClipboard(), testId: 'terminal-paste-btn' }) : null,
@@ -444,6 +443,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
       error ? h(Problem, { t, error, testId: 'terminal-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'terminal-feedback' }, feedback) : null,
+      searchOpen && activeTerm ? ctmRenderSearchBar({ React, Button, t, query: searchQuery, setQuery: setSearchQuery, matchCount: ctmCountSearchMatches(lines, searchQuery), onClose: () => { setSearchOpen(false); setSearchQuery(''); } }) : null,
 
       loading && !activeTerm
         ? h('div', { className: 'as-muted', style: { padding: '12px 4px' } }, t.terminalConnecting ?? 'Starting interactive PTY shell…')
@@ -465,7 +465,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
                 onScroll: handleScreenScroll, onKeyDown: handleKeyDown,
                 onCompositionStart: () => { composingRef.current = true; }, onCompositionEnd: handleCompositionEnd, onPaste: handlePaste,
               },
-                ...ctmRenderTerminalLines({ React, lines, taSpanStyle, t, onOpenPreviewPort })),
+                ...ctmRenderTerminalLines({ React, lines, taSpanStyle, t, onOpenPreviewPort, searchQuery: searchOpen ? searchQuery : '' })),
               h('form', { className: 'as-row', style: { gap: '5px', flexWrap: 'nowrap' }, onSubmit: submitQuickCmd, 'data-testid': 'terminal-cmd-form' },
                 h('input', {
                   className: 'as-input as-mono as-grow', style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
