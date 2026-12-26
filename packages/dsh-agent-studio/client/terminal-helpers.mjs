@@ -21,13 +21,71 @@ export function ctmFormatAgentPrompt(workspace, snippet) {
   return `Here is output from the interactive shell in ${where}:\n\`\`\`\n${String(snippet ?? '').slice(-6000)}\n\`\`\`\nPlease inspect and help resolve any issues shown above.`;
 }
 
-/** Render ANSI terminal buffer lines with cross-span clickable localhost preview URLs. */
-export function ctmRenderTerminalLines({ React, lines, taSpanStyle, t, onOpenPreviewPort }) {
+/** Count case-insensitive occurrences of query across rendered terminal span lines. */
+export function ctmCountSearchMatches(lines, rawQuery) {
+  const q = String(rawQuery ?? '').trim().toLowerCase();
+  if (!q || !Array.isArray(lines)) return 0;
+  let total = 0;
+  for (const spans of lines) {
+    const full = (spans ?? []).map(s => String(s?.text ?? '')).join('').toLowerCase();
+    let idx = 0;
+    while ((idx = full.indexOf(q, idx)) !== -1) { total++; idx += q.length; }
+  }
+  return total;
+}
+
+function ctmHighlightText(h, text, lowerQ, keyPrefix) {
+  if (!lowerQ || !text) return [text];
+  const lower = text.toLowerCase();
+  let pos = 0;
+  let idx = lower.indexOf(lowerQ, pos);
+  if (idx === -1) return [text];
+  const out = [];
+  let n = 0;
+  while (idx !== -1) {
+    if (idx > pos) out.push(text.slice(pos, idx));
+    out.push(h('mark', {
+      key: `${keyPrefix}-m${n++}`,
+      'data-testid': 'terminal-search-hit',
+      style: { background: '#f59e0b', color: '#111827', borderRadius: '2px', padding: '0 1px' },
+    }, text.slice(idx, idx + lowerQ.length)));
+    pos = idx + lowerQ.length;
+    idx = lower.indexOf(lowerQ, pos);
+  }
+  if (pos < text.length) out.push(text.slice(pos));
+  return out;
+}
+
+/** Compact scrollback search bar for CockpitTerminalDrawer. */
+export function ctmRenderSearchBar({ React, Button, t, query, setQuery, matchCount, onClose }) {
   const h = React.createElement;
+  const hasQ = Boolean(String(query ?? '').trim());
+  return h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'nowrap' }, 'data-testid': 'terminal-search-bar' },
+    h('input', {
+      type: 'search', className: 'as-input as-mono as-grow', style: { padding: '3px 8px', fontSize: '11.5px', minWidth: 0 },
+      value: query, autoFocus: true,
+      placeholder: t.terminalSearchPlaceholder ?? 'Search terminal output…',
+      onChange: e => setQuery(e.target.value),
+      onKeyDown: e => { if (e.key === 'Escape') { e.preventDefault(); onClose(); } },
+      'data-testid': 'terminal-search-input',
+    }),
+    hasQ ? h('span', { className: 'as-chip as-mono', 'data-tone': matchCount > 0 ? 'ok' : 'warn', 'data-testid': 'terminal-search-count' },
+      t.terminalSearchMatches ? t.terminalSearchMatches(matchCount) : `${matchCount} matches`) : null,
+    h(Button, { label: '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'terminal-search-close' }));
+}
+
+/** Render ANSI terminal buffer lines with cross-span clickable localhost preview URLs and optional search highlights. */
+export function ctmRenderTerminalLines({ React, lines, taSpanStyle, t, onOpenPreviewPort, searchQuery = '' }) {
+  const h = React.createElement;
+  const lowerQ = String(searchQuery ?? '').trim().toLowerCase();
   return lines.map((spans, idx) => h('div', { key: idx, className: 'as-term-line' },
     spans.length === 0 ? '\u00A0'
       : (onOpenPreviewPort ? ctmLinkifySpans(spans) : spans.map(span => ({ port: null, parts: [{ span, text: span.text }] }))).map((seg, j) => {
-          const kids = seg.parts.map((pt, k) => { const st = taSpanStyle(pt.span); return st ? h('span', { key: k, style: st }, pt.text) : pt.text; });
+          const kids = seg.parts.flatMap((pt, k) => {
+            const st = taSpanStyle(pt.span);
+            const pieces = ctmHighlightText(h, pt.text, lowerQ, `${idx}-${j}-${k}`);
+            return st ? [h('span', { key: k, style: st }, ...pieces)] : pieces;
+          });
           if (!seg.port) return h(React.Fragment, { key: j }, ...kids);
           return h('button', {
             key: `p-${j}`, type: 'button', 'data-testid': `terminal-port-link-${seg.port}`,

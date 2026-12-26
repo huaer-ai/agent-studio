@@ -196,7 +196,8 @@ export function createCockpitSkillsDrawer({ React, call, Button, Problem }) {
                 const tone = it.kind === 'rule' ? 'warn' : it.kind === 'skill' ? 'ok' : undefined;
                 return h('div', { key: it.id, className: 'as-issue-card', 'data-testid': `skill-item-${it.slug}` },
                   h('div', { className: 'as-row', style: { gap: '6px' } },
-                    h('span', { className: 'as-chip', 'data-tone': tone, style: { fontSize: '10px', padding: '0 6px', flex: 'none' } }, it.kind),
+                    h('span', { className: 'as-chip', 'data-tone': tone, style: { fontSize: '10px', padding: '0 6px', flex: 'none' }, 'data-testid': `skill-kind-${it.slug}` },
+                      t.skillsKindBadge?.[it.kind] ?? it.kind),
                     h('button', {
                       type: 'button', className: 'as-cockpit-link as-grow',
                       style: { textAlign: 'left', color: 'inherit', fontWeight: 550, padding: 0 },

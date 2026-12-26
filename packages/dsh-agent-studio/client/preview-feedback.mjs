@@ -281,6 +281,11 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       error ? h(Problem, { t, error, testId: 'preview-inspect-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'preview-feedback-sent' }, feedback) : null,
 
+      hasErrors ? h('div', { className: 'as-pv-errors as-mono', 'data-testid': 'preview-error-list' },
+        ...allErrors.slice(0, 8).map((item, idx) => h('div', { key: idx, className: 'as-pv-err-row' },
+          h('span', { className: 'as-chip', 'data-tone': 'bad', style: { fontSize: '9.5px', padding: '0 5px', flex: 'none' } }, pvfKindLabel(t, item.kind)),
+          h('span', { className: 'as-grow', style: { wordBreak: 'break-word' } }, item.message)))) : null,
+
       snapshot?.dataUrl ? h('div', { className: 'as-pv-shot-card', 'data-testid': 'preview-screenshot-card' },
         h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px' } },
           h('div', { className: 'as-chips' },
@@ -308,11 +313,6 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
           onClick: () => setShotExpanded(v => !v),
           'data-testid': 'preview-screenshot-img',
         })) : null,
-
-      hasErrors ? h('div', { className: 'as-pv-errors as-mono', 'data-testid': 'preview-error-list' },
-        ...allErrors.slice(0, 8).map((item, idx) => h('div', { key: idx, className: 'as-pv-err-row' },
-          h('span', { className: 'as-chip', 'data-tone': 'bad', style: { fontSize: '9.5px', padding: '0 5px', flex: 'none' } }, pvfKindLabel(t, item.kind)),
-          h('span', { className: 'as-grow', style: { wordBreak: 'break-word' } }, item.message)))) : null,
 
       h('form', { className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' }, onSubmit: sendToAgent },
         h('input', {
