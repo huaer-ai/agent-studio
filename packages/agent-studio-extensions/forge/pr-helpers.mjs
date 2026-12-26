@@ -1,5 +1,5 @@
 // Pure Git, event formatting, and M2 settle push helpers for PrReactionService (zero PrBindingState writes).
-import { EnvironmentKind, RunState, id, now, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { ChannelState, EnvironmentKind, EnvironmentState, RunState, id, now, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { PrBindingState } from '../schema.mjs';
 import { formatBindingView, isProtectedDefaultBranch } from './forge-policy.mjs';
 import { BASE_CONFIG, BASE_ENV, LIMITS } from '../../dsh-agent-studio/ext-sdk.mjs';
@@ -177,9 +177,9 @@ export function lookupCoordinatorRun(coordinator, principal, runId) {
 }
 
 /** Reconcile stuck `reacting` bindings across restarts or missed run exits (C-P1-7). */
-export function reconcileReactingBindings({ store, coordinator, runUnsubs, watchRun, onComplete, setBindingState }) {
+export function reconcileReactingBindings({ store, workspaces, coordinator, runUnsubs, watchRun, onComplete, setBindingState }) {
   if (!store?.db) return 0;
-  const rows = store.db.prepare('SELECT binding_id, principal_id, active_run_id FROM pr_bindings WHERE state=?').all(PrBindingState.reacting);
+  const rows = store.db.prepare('SELECT binding_id, principal_id, environment_id, active_run_id FROM pr_bindings WHERE state=?').all(PrBindingState.reacting);
   let recovered = 0;
   for (const r of rows) {
     if (!r.active_run_id) {
@@ -189,6 +189,10 @@ export function reconcileReactingBindings({ store, coordinator, runUnsubs, watch
     }
     const run = lookupCoordinatorRun(coordinator, r.principal_id, r.active_run_id);
     if (!run) {
+      let ws = null;
+      if (workspaces?.get && r.environment_id) { try { ws = workspaces.get(r.principal_id, r.environment_id); } catch { ws = null; } }
+      // Defer abandoning if workspace is ready but still reconnecting after restart (runs haven't reattached yet).
+      if (ws && ws.state === EnvironmentState.ready && ws.connection?.state !== ChannelState.connected) continue;
       setBindingState(r.binding_id, PrBindingState.awaitingHuman, { errorCode: 'pr-reaction-interrupted', activeRunId: null });
       recovered += 1;
     } else if (run.state === RunState.running) {

@@ -15,14 +15,8 @@ const MAX_FRAGMENTS = 1024;
 const PING_INTERVAL_MS = 20_000;
 const VALID_OPCODES = new Set([0x0, 0x1, 0x2, 0x8, 0x9, 0xA]);
 
-function sha256Hex(value) {
-  return createHash('sha256').update(String(value), 'utf8').digest('hex');
-}
-
-function safeEqualHex(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
-}
+const sha256Hex = value => createHash('sha256').update(String(value), 'utf8').digest('hex');
+const safeEqualHex = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 
 function encodeServerFrame(opcode, payloadBuf) {
   const len = payloadBuf.length;
@@ -45,73 +39,43 @@ class ByteQueue {
     this.chunks = initial && initial.length > 0 ? [Buffer.from(initial)] : [];
     this.length = this.chunks.reduce((n, b) => n + b.length, 0);
   }
-  push(chunk) {
-    if (!chunk || chunk.length === 0) return;
-    this.chunks.push(chunk);
-    this.length += chunk.length;
-  }
+  push(chunk) { if (!chunk || chunk.length === 0) return; this.chunks.push(chunk); this.length += chunk.length; }
   peekHeader(n) {
     if (this.length < n) return null;
     if (this.chunks[0].length >= n) return this.chunks[0].subarray(0, n);
-    const flat = Buffer.concat(this.chunks, this.length);
-    this.chunks = [flat];
-    return flat.subarray(0, n);
+    const flat = Buffer.concat(this.chunks, this.length); this.chunks = [flat]; return flat.subarray(0, n);
   }
   consume(n) {
     if (n === 0) return Buffer.alloc(0);
     if (this.chunks.length === 1) {
-      const first = this.chunks[0];
-      const out = Buffer.from(first.subarray(0, n));
-      this.chunks = first.length > n ? [first.subarray(n)] : [];
-      this.length -= n;
-      return out;
+      const first = this.chunks[0], out = Buffer.from(first.subarray(0, n));
+      this.chunks = first.length > n ? [first.subarray(n)] : []; this.length -= n; return out;
     }
     const out = Buffer.allocUnsafe(n);
     let copied = 0;
     while (copied < n) {
-      const head = this.chunks[0];
-      const take = Math.min(head.length, n - copied);
-      head.copy(out, copied, 0, take);
-      copied += take;
-      if (take === head.length) this.chunks.shift();
-      else this.chunks[0] = head.subarray(take);
+      const head = this.chunks[0], take = Math.min(head.length, n - copied);
+      head.copy(out, copied, 0, take); copied += take;
+      if (take === head.length) this.chunks.shift(); else this.chunks[0] = head.subarray(take);
     }
-    this.length -= n;
-    return out;
+    this.length -= n; return out;
   }
 }
 
-/**
- * Upgrade one raw TCP/TLS socket to RFC 6455 WebSocket and return a DaemonClient transport adapter.
- * Supports masked client frames up to 16 MiB, fragmented messages, ping/pong, and clean teardown.
- */
+/** Upgrade one raw TCP/TLS socket to RFC 6455 WebSocket and return a DaemonClient transport adapter. */
 export function acceptWebSocket(req, socket, head) {
   const key = req.headers['sec-websocket-key'];
-  if (typeof key !== 'string' || key.length === 0) {
-    rejectUpgrade(socket, 400, 'Bad Request');
-    return null;
-  }
+  if (typeof key !== 'string' || key.length === 0) { rejectUpgrade(socket, 400, 'Bad Request'); return null; }
   const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
-  socket.write(
-    'HTTP/1.1 101 Switching Protocols\r\n'
-    + 'Upgrade: websocket\r\n'
-    + 'Connection: Upgrade\r\n'
-    + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-  );
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
 
   const queue = new ByteQueue(head);
-  let fragments = [];
-  let fragBytes = 0;
-  let inFragment = false;
-  let closed = false;
-  let lineHandler = null;
-  let closeHandler = null;
+  let fragments = [], fragBytes = 0, inFragment = false, closed = false, lineHandler = null, closeHandler = null;
   const queuedLines = [];
 
   const finish = reason => {
     if (closed) return;
-    closed = true;
-    clearInterval(pingTimer);
+    closed = true; clearInterval(pingTimer);
     if (!socket.destroyed) socket.destroy();
     closeHandler?.(reason);
   };
@@ -120,77 +84,50 @@ export function acceptWebSocket(req, socket, head) {
     try { socket.write(buf); return true; }
     catch (err) { console.warn(`daemon-hub: ${label} failed:`, err?.message ?? err); finish(`${label}-error`); return false; }
   };
-
   const emitMessage = text => {
     for (const part of text.split('\n')) {
       const trimmed = part.trim();
       if (!trimmed) continue;
-      if (lineHandler) lineHandler(trimmed);
-      else queuedLines.push(trimmed);
+      if (lineHandler) lineHandler(trimmed); else queuedLines.push(trimmed);
     }
   };
-
   const drain = () => {
     while (!closed && queue.length >= 2) {
-      const h2 = queue.peekHeader(2);
-      const b0 = h2[0], b1 = h2[1];
-      const fin = (b0 & 0x80) !== 0;
-      const opcode = b0 & 0x0f;
+      const h2 = queue.peekHeader(2), b0 = h2[0], b1 = h2[1], fin = (b0 & 0x80) !== 0, opcode = b0 & 0x0f;
       if (!VALID_OPCODES.has(opcode)) { finish('protocol-error'); socket.destroy(); return; }
       const masked = (b1 & 0x80) !== 0;
-      let len = b1 & 0x7f;
+      let len = b1 & 0x7f, offset = 2;
       if (opcode >= 0x8 && (!fin || len > 125)) { finish('protocol-error'); socket.destroy(); return; }
-      let offset = 2;
-
-      if (len === 126) {
-        const h4 = queue.peekHeader(4);
-        if (!h4) return;
-        len = h4.readUInt16BE(2);
-        offset = 4;
-      } else if (len === 127) {
-        const h10 = queue.peekHeader(10);
-        if (!h10) return;
+      if (len === 126) { const h4 = queue.peekHeader(4); if (!h4) return; len = h4.readUInt16BE(2); offset = 4; }
+      else if (len === 127) {
+        const h10 = queue.peekHeader(10); if (!h10) return;
         const big = h10.readBigUInt64BE(2);
         if (big > BigInt(MAX_FRAME_BYTES)) { finish('frame-too-large'); socket.destroy(); return; }
-        len = Number(big);
-        offset = 10;
+        len = Number(big); offset = 10;
       }
       if (len > MAX_FRAME_BYTES) { finish('frame-too-large'); socket.destroy(); return; }
       const maskLen = masked ? 4 : 0;
       if (queue.length < offset + maskLen + len) return;
-
       const frame = queue.consume(offset + maskLen + len);
       const mask = masked ? frame.subarray(offset, offset + 4) : null;
       const payload = frame.subarray(offset + maskLen);
-      if (mask) {
-        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
-      }
-
+      if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
       if (opcode === 0x8) {
-        if (!socket.destroyed && !socket.writableEnded) {
-          try { socket.end(encodeServerFrame(0x8, Buffer.alloc(0))); } catch (err) { console.warn('daemon-hub: peer close ack failed:', err?.message ?? err); }
-        }
+        if (!socket.destroyed && !socket.writableEnded) { try { socket.end(encodeServerFrame(0x8, Buffer.alloc(0))); } catch (err) { console.warn('daemon-hub: peer close ack failed:', err?.message ?? err); } }
         finish('peer-closed'); return;
       }
       if (opcode === 0x9) { safeWrite(encodeServerFrame(0xA, payload), 'pong'); continue; }
       if (opcode === 0xA) continue;
       if (opcode === 0x0 ? !inFragment : inFragment) { finish('protocol-error'); socket.destroy(); return; }
       if (fragments.length >= MAX_FRAGMENTS) { finish('too-many-fragments'); socket.destroy(); return; }
-      fragments.push(payload);
-      fragBytes += payload.length;
+      fragments.push(payload); fragBytes += payload.length;
       if (fragBytes > MAX_FRAME_BYTES) { finish('message-too-large'); socket.destroy(); return; }
       if (fin) {
         const full = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, fragBytes);
-        fragments = [];
-        fragBytes = 0;
-        inFragment = false;
-        emitMessage(full.toString('utf8'));
-      } else {
-        inFragment = true;
-      }
+        fragments = []; fragBytes = 0; inFragment = false; emitMessage(full.toString('utf8'));
+      } else { inFragment = true; }
     }
   };
-
   let lastSeen = Date.now();
   const pingTimer = setInterval(() => {
     if (closed || socket.destroyed) return;
@@ -198,45 +135,23 @@ export function acceptWebSocket(req, socket, head) {
     safeWrite(encodeServerFrame(0x9, Buffer.from('hb')), 'ping');
   }, PING_INTERVAL_MS);
   pingTimer.unref?.();
-
-  // dsh's HTTP server sockets are half-open capable: a peer FIN (daemon killed) must tear the link down, not linger.
   socket.once('end', () => finish('peer-end'));
-  socket.on('data', chunk => {
-    lastSeen = Date.now();
-    queue.push(chunk);
-    drain();
-  });
+  socket.on('data', chunk => { lastSeen = Date.now(); queue.push(chunk); drain(); });
   socket.once('close', () => finish('socket-closed'));
   socket.on('error', err => finish(err?.message ?? 'socket-error'));
   if (queue.length > 0) queueMicrotask(drain);
-
   return {
     sendLine(line) {
       if (closed || socket.destroyed || socket.writableEnded) throw new Error('websocket closed');
-      try {
-        socket.write(encodeServerFrame(0x1, Buffer.from(line, 'utf8')));
-      } catch (err) {
-        finish(err?.message ?? 'write-error');
-        throw err;
-      }
+      try { socket.write(encodeServerFrame(0x1, Buffer.from(line, 'utf8'))); }
+      catch (err) { finish(err?.message ?? 'write-error'); throw err; }
     },
-    onLine(fn) {
-      lineHandler = fn;
-      while (queuedLines.length > 0) fn(queuedLines.shift());
-    },
-    onClose(fn) {
-      closeHandler = fn;
-      if (closed) queueMicrotask(() => fn('socket-closed'));
-    },
+    onLine(fn) { lineHandler = fn; while (queuedLines.length > 0) fn(queuedLines.shift()); },
+    onClose(fn) { closeHandler = fn; if (closed) queueMicrotask(() => fn('socket-closed')); },
     close() {
       if (closed) return;
-      closed = true;
-      clearInterval(pingTimer);
-      try {
-        if (!socket.destroyed) socket.end(encodeServerFrame(0x8, Buffer.alloc(0)));
-      } catch (err) {
-        console.warn('daemon-hub: close frame failed:', err?.message ?? err);
-      }
+      closed = true; clearInterval(pingTimer);
+      try { if (!socket.destroyed) socket.end(encodeServerFrame(0x8, Buffer.alloc(0))); } catch (err) { console.warn('daemon-hub: close frame failed:', err?.message ?? err); }
       socket.destroy();
     },
   };
@@ -442,7 +357,8 @@ export class DaemonHub {
       }
       this.lastMismatchId.delete(host_id);
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : (Object.values(HostArch).includes(hdrArch) ? hdrArch : row.arch);
-      const sha = /^[a-f0-9]{64}$/.test(hdrSha) ? hdrSha : row.daemon_sha256;
+      const infoSha = typeof info?.sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.sha256) ? info.sha256 : null;
+      const sha = /^[a-f0-9]{64}$/.test(hdrSha) ? hdrSha : (infoSha ?? row.daemon_sha256);
       const mergedTools = mergeDaemonTools(row.tools_json, info.tools, info.docker?.rootless === true);
       // K4 (B3/#37/#60): never write hosts.state or wipe unrelated error_code; clear ONLY host-identity-changed once liveId === row.identity.
       this.store.db.prepare(
@@ -464,7 +380,8 @@ export class DaemonHub {
         }
       });
       this.logger?.info?.('agent-studio: host %s online via Reverse WebSocket (%s, docker=%s)', host_id, arch ?? 'unknown', Boolean(info.docker?.available));
-      await this.onHostOnline(host_id, client);
+      try { await this.onHostOnline(host_id, client); }
+      catch (err) { this.logger?.warn?.('agent-studio: host %s onHostOnline callback failed: %s', host_id, err?.message ?? String(err)); }
     } catch (err) {
       untrack();
       client.close();

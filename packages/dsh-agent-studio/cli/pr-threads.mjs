@@ -100,8 +100,13 @@ async function gitlabDiscussionsBase(host, hostSpec, repo, mrIid, fetchImpl, opt
 
 async function resolveScopedThreadAuth(principal, binding, { workspaces, profiles, getCredentialProvider }) {
   let hostId = '';
-  if (binding?.environment_id && workspaces?.get) {
-    try { hostId = workspaces.get(principal, binding.environment_id)?.host_id ?? ''; } catch { hostId = ''; }
+  if (binding?.environment_id) {
+    if (typeof workspaces?.get === 'function') {
+      try { hostId = workspaces.get(principal, binding.environment_id)?.host_id ?? ''; } catch { hostId = ''; }
+    }
+    if (!hostId && typeof workspaces?.list === 'function') {
+      try { hostId = workspaces.list(principal, { include_failed: true })?.find(w => w.workspace_id === binding.environment_id)?.host_id ?? ''; } catch { hostId = ''; }
+    }
   }
   const spec = hostId && profiles
     ? resolveProfileHostSpec(principal, hostId, binding.host, profiles)
@@ -192,8 +197,8 @@ export async function listPrReviewThreads(principal, input, {
           })),
         });
       }
-      const nextPage = headers?.get?.('x-next-page');
-      if (!nextPage || items.length < 50) break;
+      const nextPage = Number(headers?.get?.('x-next-page') || 0);
+      if (!nextPage || nextPage <= page) break;
     }
   } else {
     const { owner, name } = splitOwnerRepo(binding.repo);

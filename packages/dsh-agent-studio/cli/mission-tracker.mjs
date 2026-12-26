@@ -58,6 +58,8 @@ export class MissionTracker {
   #store = null;
   #hydrated = new Set();
 
+  constructor({ store } = {}) { if (store) this.bindStore(store); }
+
   /** Bind SQLite StateStore so mission blackboards survive control-plane restarts (zero schema change). */
   bindStore(store) {
     if (store?.db && this.#store !== store) {
@@ -109,6 +111,7 @@ export class MissionTracker {
   #persist(principal) {
     const p = String(principal ?? '');
     if (!this.#store?.db || !p) return;
+    this.#hydrate(p);
     try {
       const views = [];
       for (const rec of this.#missions.values()) {
@@ -196,6 +199,7 @@ export class MissionTracker {
         }
       }
     }
+    this.#persist(rec.principal);
     this.#emit('started', rec);
     return { mission_id: missionId, signal: ctrl.signal, view: this.#view(rec) };
   }

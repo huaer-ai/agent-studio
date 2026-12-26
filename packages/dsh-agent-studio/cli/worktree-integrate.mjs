@@ -14,37 +14,30 @@ const MAX_PREVIEW_FILES_PER_WT = 24;
 const MAX_PREVIEW_CHARS_PER_FILE = 10_000;
 const MAX_PREVIEW_TOTAL_CHARS = 64_000;
 
-function extractPatchHeaderPath(headerLine) {
-  // Handle standard `diff --git a/foo b/foo` and quoted paths `diff --git "a/..." "b/..."`.
+function extractPatchHeaderPaths(headerLine) {
   const m = headerLine.match(/^diff --git (?:"a\/([^"]+)"|a\/(.+?)) (?:"b\/([^"]+)"|b\/(.+))$/);
-  return (m?.[3] ?? m?.[4] ?? m?.[1] ?? m?.[2] ?? '').trim();
+  const oldPath = (m?.[1] ?? m?.[2] ?? '').trim(), newPath = (m?.[3] ?? m?.[4] ?? oldPath).trim();
+  return { oldPath, path: newPath || oldPath };
 }
+const extractPatchHeaderPath = headerLine => extractPatchHeaderPaths(headerLine).path;
 
 function splitPatchSections(rawPatch) {
   if (typeof rawPatch !== 'string' || !rawPatch) return [];
-  return rawPatch.split(/(?=^diff --git )/m)
-    .filter(s => s.startsWith('diff --git '))
-    .map(sec => {
-      const nl = sec.indexOf('\n');
-      const path = extractPatchHeaderPath(nl >= 0 ? sec.slice(0, nl) : sec);
-      return { path, section: sec };
-    })
-    .filter(item => Boolean(item.path));
+  return rawPatch.split(/(?=^diff --git )/m).filter(s => s.startsWith('diff --git ')).map(sec => {
+    const nl = sec.indexOf('\n');
+    const { oldPath, path } = extractPatchHeaderPaths(nl >= 0 ? sec.slice(0, nl) : sec);
+    return { oldPath, path, section: sec };
+  }).filter(item => Boolean(item.path));
 }
 
 /** Filter a captured patch pack down to a caller-selected subset of relative file paths (per-file cherry-pick). */
 export function filterWorkspacePatch(patchPack, selectedPaths) {
   if (!Array.isArray(selectedPaths)) return patchPack;
   const allow = new Set(selectedPaths.map(p => String(p ?? '').trim()).filter(Boolean));
-  const keptSections = splitPatchSections(patchPack.patch).filter(s => allow.has(s.path));
+  const keptSections = splitPatchSections(patchPack.patch).filter(s => allow.has(s.path) || (s.oldPath && allow.has(s.oldPath)));
   const tracked_files = (patchPack.tracked_files ?? []).filter(f => allow.has(f));
   const untracked = (patchPack.untracked ?? []).filter(u => allow.has(u.path));
-  return {
-    patch: keptSections.map(s => s.section).join(''),
-    tracked_files,
-    untracked,
-    all_files: [...new Set([...tracked_files, ...untracked.map(u => u.path)])],
-  };
+  return { patch: keptSections.map(s => s.section).join(''), tracked_files, untracked, all_files: [...new Set([...tracked_files, ...untracked.map(u => u.path)])] };
 }
 
 /** Extract original-file line intervals touched by unified diff hunks (for 3-way auto-merge preflight). */
@@ -286,10 +279,13 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
     const patchPack = fileResolutions.size > 0 ? filterWorkspacePatch(previewPack, patchFiles) : previewPack;
     const check = await checkWorkspacePatch(targetEntry, patchPack, { signal });
 
-    for (const file of patchPack.all_files) {
-      const owners = fileOwners.get(file) ?? [];
-      owners.push(srcId);
-      fileOwners.set(file, owners);
+    const touchedPaths = new Set(patchPack.all_files);
+    for (const sec of splitPatchSections(patchPack.patch)) {
+      if (sec.path) touchedPaths.add(sec.path);
+      if (sec.oldPath && sec.oldPath !== sec.path) touchedPaths.add(sec.oldPath);
+    }
+    for (const file of touchedPaths) {
+      const owners = fileOwners.get(file) ?? []; owners.push(srcId); fileOwners.set(file, owners);
     }
     if (!check.ok) {
       conflicts.push({ workspace_id: srcId, name: srcWs.name, branch: srcWs.worktree?.branch ?? null, error: check.error });
@@ -379,7 +375,7 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
   for (const rel of candidateTargets) {
     if (!targetUntrackedSet.has(rel)) continue;
     try {
-      const b64 = await readSafeWorkspaceFileB64(targetEntry, rel, { signal });
+      const b64 = await readSafeWorkspaceFileB64(targetEntry, rel, { signal, maxBytes: 4 * 1024 * 1024 });
       if (b64 !== null) savedUntracked.push({ path: rel, b64 });
     } catch { /* best-effort snapshot */ }
   }

@@ -57,7 +57,7 @@ export class PrReactionService {
 
   #reconcileReacting() {
     if (this.disposed) return 0;
-    return reconcileReactingBindings({ store: this.store, coordinator: this.coordinator, runUnsubs: this.runUnsubs, watchRun: (p, b, r) => this.#watchRunCompletion(p, b, r), onComplete: (p, b, r, ev) => this.#onReactionRunComplete(p, b, r, ev), setBindingState: (b, st, patch) => this.#setBindingState(b, st, patch) });
+    return reconcileReactingBindings({ store: this.store, workspaces: this.workspaces, coordinator: this.coordinator, runUnsubs: this.runUnsubs, watchRun: (p, b, r) => this.#watchRunCompletion(p, b, r), onComplete: (p, b, r, ev) => this.#onReactionRunComplete(p, b, r, ev), setBindingState: (b, st, patch) => this.#setBindingState(b, st, patch) });
   }
 
   async #tick() {
@@ -65,21 +65,14 @@ export class PrReactionService {
     try {
       this.#reconcileReacting();
       const nowMs = this.nowFn();
-      if (nowMs - this.lastPruneAt > 6 * 3600 * 1000) {
-        this.lastPruneAt = nowMs;
-        this.store.prunePrEvents();
-      }
-      const due = this.store.db.prepare(
-        `SELECT binding_id, principal_id FROM pr_bindings WHERE state IN (?,?) AND (next_poll_at IS NULL OR next_poll_at <= ?)`,
-      ).all(PrBindingState.watching, PrBindingState.readyToMerge, nowMs);
+      if (nowMs - this.lastPruneAt > 6 * 3600 * 1000) { this.lastPruneAt = nowMs; this.store.prunePrEvents(); }
+      const due = this.store.db.prepare('SELECT binding_id, principal_id FROM pr_bindings WHERE state IN (?,?) AND (next_poll_at IS NULL OR next_poll_at <= ?)').all(PrBindingState.watching, PrBindingState.readyToMerge, nowMs);
       for (const row of due) {
         if (this.disposed || this.inFlight.has(row.binding_id)) continue;
         try { await this.pollAndReact(row.principal_id, row.binding_id, { nowMs }); }
         catch (err) { console.warn(`pr poll ${row.binding_id} error:`, err?.message ?? err); }
       }
-    } catch (err) {
-      if (!this.disposed) console.warn('prReactions tick error:', err?.message ?? err);
-    }
+    } catch (err) { if (!this.disposed) console.warn('prReactions tick error:', err?.message ?? err); }
   }
 
   #profileHostSpec(principal, hostId, host) {
@@ -87,10 +80,7 @@ export class PrReactionService {
       const assigned = this.profiles?.assignedForExecution?.(principal, hostId)
         ?? (this.profiles?.assigned?.(hostId) ? this.profiles.get(principal, this.profiles.assigned(hostId)) : null);
       return assigned?.content?.forge?.hosts?.[host] ?? null;
-    } catch (err) {
-      console.warn('forge profile host lookup skipped:', err?.message ?? err);
-      return null;
-    }
+    } catch (err) { console.warn('forge profile host lookup skipped:', err?.message ?? err); return null; }
   }
 
   #row(principal, bindingId) {
@@ -100,21 +90,16 @@ export class PrReactionService {
   }
 
   get(principal, bindingId) { return formatBindingView(this.#row(principal, bindingId)); }
-
   list(principal, { environment_id, include_closed = false } = {}) {
-    const clauses = ['principal_id=?'];
-    const args = [principal];
+    const clauses = ['principal_id=?'], args = [principal];
     if (environment_id) { clauses.push('environment_id=?'); args.push(environment_id); }
     if (!include_closed) { clauses.push('state!=?'); args.push(PrBindingState.closed); }
-    return this.store.db.prepare(`SELECT * FROM pr_bindings WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC`)
-      .all(...args).map(formatBindingView);
+    return this.store.db.prepare(`SELECT * FROM pr_bindings WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC`).all(...args).map(formatBindingView);
   }
-
   listEvents(principal, bindingId, { limit = 50 } = {}) {
     this.#row(principal, bindingId);
     const cap = Math.max(1, Math.min(200, Number(limit) || 50));
-    return this.store.db.prepare('SELECT * FROM pr_reaction_events WHERE binding_id=? ORDER BY created_at DESC LIMIT ?')
-      .all(bindingId, cap).map(formatEventRow);
+    return this.store.db.prepare('SELECT * FROM pr_reaction_events WHERE binding_id=? ORDER BY created_at DESC LIMIT ?').all(bindingId, cap).map(formatEventRow);
   }
 
   /** Public snapshot fetcher for PR CI logs (avoids reaching into private adapterFactory/requester fields). */
@@ -135,50 +120,29 @@ export class PrReactionService {
     const target = parsePrTarget(input, ws);
     const hostSpec = this.#profileHostSpec(principal, ws.host_id, target.host);
     const policy = normalizeAutoPolicy(input.policy, hostSpec);
-    if (policy.api_route === 'central_direct') {
-      assertCentralDirectHostAllowed({ profiles: this.profiles, principal, hostId: ws.host_id, hostSpec, target });
-    }
+    if (policy.api_route === 'central_direct') assertCentralDirectHostAllowed({ profiles: this.profiles, principal, hostId: ws.host_id, hostSpec, target });
     const adapter = this.adapterFactory(target.provider, this.requester);
     const reqCtx = { host_id: ws.host_id, host: target.host, repo: target.repo, api_route: policy.api_route, hostSpec, signal };
-
-    let prNumber = target.pr_number;
-    let branch = target.branch;
+    let prNumber = target.pr_number, branch = target.branch;
     if (!prNumber) {
       requireThat(Boolean(branch), 'invalid-input', 'pr_number, pr_url, or worktree branch is required to discover an open PR');
       const found = await adapter.findOpenPullRequest({ ...reqCtx, branch });
       requireThat(Boolean(found), 'pr-not-found', `no open pull request found for branch ${branch} in ${target.repo}`);
-      prNumber = found.pr_number;
-      branch = found.branch || branch;
+      prNumber = found.pr_number; branch = found.branch || branch;
     }
-
     const snap = await adapter.fetchPullRequestSnapshot({ ...reqCtx, prNumber, fetchLogs: false });
     requireThat(!snap.closed, 'pr-already-closed', `PR #${prNumber} is already closed or merged`);
     branch = branch || snap.branch;
     requireThat(Boolean(branch), 'invalid-input', 'cannot determine PR branch');
-
-    const bindingId = id('prb');
-    const at = now();
+    const bindingId = id('prb'), at = now();
     try {
       this.store.transaction(() => {
-        this.store.db.prepare(`
-          INSERT INTO pr_bindings(
-            binding_id,principal_id,environment_id,provider,host,repo,pr_number,branch,last_head_sha,
-            state,ci_state,review_state,mergeable_state,auto_policy_json,auto_rounds_used,
-            active_run_id,etag,next_poll_at,last_polled_at,error_code,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?,?,NULL,?,?)`,
-        ).run(
-          bindingId, principal, ws.workspace_id, target.provider, target.host, target.repo, prNumber, branch,
-          snap.head_sha || null, PrBindingState.watching, snap.ci_state, snap.review_state, snap.mergeable_state,
-          JSON.stringify(policy), snap.etag || null, this.nowFn() + policy.poll_interval_sec * 1000, at, at, at,
-        );
-        this.store.audit(principal, 'pr.bind', bindingId, PrBindingState.watching, {
-          environment_id: ws.workspace_id, provider: target.provider, host: target.host, repo: target.repo, pr_number: prNumber,
-        });
+        this.store.db.prepare(`INSERT INTO pr_bindings(binding_id,principal_id,environment_id,provider,host,repo,pr_number,branch,last_head_sha,state,ci_state,review_state,mergeable_state,auto_policy_json,auto_rounds_used,active_run_id,etag,next_poll_at,last_polled_at,error_code,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?,?,NULL,?,?)`)
+          .run(bindingId, principal, ws.workspace_id, target.provider, target.host, target.repo, prNumber, branch, snap.head_sha || null, PrBindingState.watching, snap.ci_state, snap.review_state, snap.mergeable_state, JSON.stringify(policy), snap.etag || null, this.nowFn() + policy.poll_interval_sec * 1000, at, at, at);
+        this.store.audit(principal, 'pr.bind', bindingId, PrBindingState.watching, { environment_id: ws.workspace_id, provider: target.provider, host: target.host, repo: target.repo, pr_number: prNumber });
       });
     } catch (err) {
-      if (String(err?.message ?? '').includes('UNIQUE constraint')) {
-        throw new StudioError('pr-binding-exists', 'environment or pull request already has an active binding');
-      }
+      if (String(err?.message ?? '').includes('UNIQUE constraint')) throw new StudioError('pr-binding-exists', 'environment or pull request already has an active binding');
       throw err;
     }
     const view = this.get(principal, bindingId);
@@ -222,6 +186,7 @@ export class PrReactionService {
         etag: force ? '' : (row.etag ?? ''), api_route: policy.api_route, hostSpec, signal,
       });
     } catch (err) {
+      if (this.disposed) return { unchanged: true };
       const code = F11_DEGRADE_CODES.has(err?.code) ? err.code : 'forge-unavailable';
       const retrySec = Number(err?.retryAfter) || (code === 'forge-rate-limited' ? 300 : policy.poll_interval_sec * 2);
       const nextState = code === 'forge-rate-limited' ? row.state : PrBindingState.paused;
@@ -229,12 +194,12 @@ export class PrReactionService {
       this.store.audit(principal, 'pr.poll', bindingId, code, { retry_sec: retrySec });
       return { unchanged: false, error_code: code, binding: this.get(principal, bindingId) };
     }
+    if (this.disposed) return { unchanged: true };
 
     const at = now();
     const adaptiveMs = (snap.ci_state === 'pending' || snap.checks_in_progress ? Math.min(30, policy.poll_interval_sec) : policy.poll_interval_sec) * 1000;
     if (snap.unchanged) {
-      this.store.db.prepare('UPDATE pr_bindings SET last_polled_at=?, next_poll_at=?, updated_at=? WHERE binding_id=?')
-        .run(at, nowMs + adaptiveMs, at, bindingId);
+      this.store.db.prepare('UPDATE pr_bindings SET last_polled_at=?, next_poll_at=?, updated_at=? WHERE binding_id=?').run(at, nowMs + adaptiveMs, at, bindingId);
       return { unchanged: true, binding: this.get(principal, bindingId) };
     }
     if (snap.closed) {
@@ -246,6 +211,7 @@ export class PrReactionService {
     }
 
     const localHead = await readLocalHead(this.git, ws, signal);
+    if (this.disposed) return { unchanged: true };
     if (localHead && snap.head_sha && localHead !== snap.head_sha) {
       this.#setBindingState(bindingId, PrBindingState.awaitingHuman, {
         headSha: snap.head_sha, ciState: snap.ci_state, reviewState: snap.review_state,
@@ -256,7 +222,7 @@ export class PrReactionService {
     }
 
     this.store.db.prepare(
-      `UPDATE pr_bindings SET last_head_sha=?, ci_state=?, review_state=?, mergeable_state=?, etag=?, last_polled_at=?, next_poll_at=?, updated_at=? WHERE binding_id=?`,
+      'UPDATE pr_bindings SET last_head_sha=?, ci_state=?, review_state=?, mergeable_state=?, etag=?, last_polled_at=?, next_poll_at=?, updated_at=? WHERE binding_id=?',
     ).run(snap.head_sha || row.last_head_sha, snap.ci_state, snap.review_state, snap.mergeable_state, snap.etag || null, at, nowMs + adaptiveMs, at, bindingId);
 
     if (snap.mergeable_state === 'conflict') {
@@ -274,9 +240,8 @@ export class PrReactionService {
       return { unchanged: false, held: newHuman.length, binding: this.get(principal, bindingId) };
     }
 
-    const queued = this.store.db.prepare(
-      `SELECT * FROM pr_reaction_events WHERE binding_id=? AND head_sha=? AND disposition='queued'`,
-    ).all(bindingId, snap.head_sha);
+    const canAutoReact = row.state === PrBindingState.watching || row.state === PrBindingState.readyToMerge;
+    const queued = canAutoReact ? this.store.db.prepare("SELECT * FROM pr_reaction_events WHERE binding_id=? AND head_sha=? AND disposition='queued'").all(bindingId, snap.head_sha) : [];
     if (queued.length > 0) {
       const key = `${bindingId}:${snap.head_sha}`;
       const firstSeen = this.firstFailureSeen.get(key) ?? nowMs;
@@ -289,21 +254,19 @@ export class PrReactionService {
       if (row.state === PrBindingState.readyToMerge) this.#setBindingState(bindingId, PrBindingState.watching, { errorCode: null });
 
       if (!consumeAutoRoundBudget(this.store.db, bindingId, policy.max_auto_rounds)) {
-        this.store.db.prepare(`UPDATE pr_reaction_events SET disposition='held_for_human' WHERE binding_id=? AND head_sha=? AND disposition='queued'`)
-          .run(bindingId, snap.head_sha);
+        this.store.db.prepare("UPDATE pr_reaction_events SET disposition='held_for_human' WHERE binding_id=? AND head_sha=? AND disposition='queued'").run(bindingId, snap.head_sha);
         this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-budget-exhausted' });
-        this.store.audit(principal, 'pr.budget_exhausted', bindingId, PrBindingState.awaitingHuman, {
-          auto_rounds_used: row.auto_rounds_used, max_auto_rounds: policy.max_auto_rounds, head_sha: snap.head_sha,
-        });
+        this.store.audit(principal, 'pr.budget_exhausted', bindingId, PrBindingState.awaitingHuman, { auto_rounds_used: row.auto_rounds_used, max_auto_rounds: policy.max_auto_rounds, head_sha: snap.head_sha });
         return { unchanged: false, budget_exhausted: true, binding: this.get(principal, bindingId) };
       }
 
       const dispatched = await this.#dispatchReactionRun(principal, this.#row(principal, bindingId), ws, policy, snap, queued);
+      if (this.disposed) return { unchanged: true };
       this.lastDispatchAt.set(bindingId, nowMs);
       return { unchanged: false, dispatched_run_id: dispatched.run_id, binding: this.get(principal, bindingId) };
     }
 
-    if (snap.ci_state === 'passing' && snap.review_state !== 'changes_requested' && snap.mergeable_state !== 'conflict' && row.state !== PrBindingState.awaitingHuman) {
+    if (snap.ci_state === 'passing' && snap.review_state !== 'changes_requested' && snap.mergeable_state !== 'conflict' && row.state !== PrBindingState.awaitingHuman && row.state !== PrBindingState.paused) {
       this.#setBindingState(bindingId, PrBindingState.readyToMerge, { errorCode: null });
       return { unchanged: false, ready_to_merge: true, binding: this.get(principal, bindingId) };
     }
@@ -349,31 +312,33 @@ export class PrReactionService {
       return view;
     }
     if (cmd === 'trigger_fix') {
-      const ws = this.#loadLiveWorkspace(principal, row.environment_id);
-      requireThat(Boolean(ws && ws.connection?.state === ChannelState.connected), 'environment-unavailable', 'workspace must be connected to trigger PR fix');
-      requireThat(!this.#hasRunningEnvRun(row.environment_id, principal), 'run-already-active', 'an AgentRun is already running in this environment');
-      const held = this.store.db.prepare(
-        `SELECT * FROM pr_reaction_events WHERE binding_id=? AND disposition IN ('held_for_human','queued') ORDER BY created_at ASC LIMIT 20`,
-      ).all(bindingId);
-      let snap = { head_sha: row.last_head_sha ?? '', failed_checks: [], feedback: [] };
-      try {
-        const hostSpec = this.#profileHostSpec(principal, ws.host_id, row.host);
-        const adapter = this.adapterFactory(row.provider, this.requester);
-        if (typeof adapter?.fetchPullRequestSnapshot === 'function') {
-          const liveSnap = await adapter.fetchPullRequestSnapshot({
-            host_id: ws.host_id, host: row.host, repo: row.repo, prNumber: row.pr_number,
-            api_route: policy.api_route, hostSpec, fetchLogs: true,
-          });
-          if (liveSnap && !liveSnap.unchanged) snap = liveSnap;
-        }
-      } catch (err) {
-        console.warn('pr-reactions: live snapshot fetch during trigger_fix skipped:', err?.message ?? err);
-      }
-      this.#setBindingState(bindingId, PrBindingState.reacting, { errorCode: null });
-      const fresh = this.#row(principal, bindingId);
-      const dispatched = await this.#dispatchReactionRun(principal, fresh, ws, policy, snap, held);
-      this.store.audit(principal, 'pr.trigger_fix', bindingId, PrBindingState.reacting, { run_id: dispatched.run_id, events: held.length, checks: snap.failed_checks?.length ?? 0 });
-      return { run_id: dispatched.run_id, binding: this.get(principal, bindingId) };
+      requireThat(!this.inFlight.has(bindingId), 'pr-reaction-in-progress', 'a PR reaction or poll is already in progress for this binding');
+      const task = (async () => {
+        const ws = this.#loadLiveWorkspace(principal, row.environment_id);
+        requireThat(Boolean(ws && ws.connection?.state === ChannelState.connected), 'environment-unavailable', 'workspace must be connected to trigger PR fix');
+        requireThat(!this.#hasRunningEnvRun(row.environment_id, principal), 'run-already-active', 'an AgentRun is already running in this environment');
+        const claimed = this.store.db.prepare('UPDATE pr_bindings SET state=?, error_code=NULL, updated_at=? WHERE binding_id=? AND state NOT IN (?,?)')
+          .run(PrBindingState.reacting, now(), bindingId, PrBindingState.closed, PrBindingState.reacting);
+        requireThat(claimed.changes === 1, 'run-already-active', 'PR binding is already reacting or closed');
+        const held = this.store.db.prepare("SELECT * FROM pr_reaction_events WHERE binding_id=? AND disposition IN ('held_for_human','queued') ORDER BY created_at ASC LIMIT 20").all(bindingId);
+        let snap = { head_sha: row.last_head_sha ?? '', failed_checks: [], feedback: [] };
+        try {
+          const hostSpec = this.#profileHostSpec(principal, ws.host_id, row.host);
+          const adapter = this.adapterFactory(row.provider, this.requester);
+          if (typeof adapter?.fetchPullRequestSnapshot === 'function') {
+            const liveSnap = await adapter.fetchPullRequestSnapshot({ host_id: ws.host_id, host: row.host, repo: row.repo, prNumber: row.pr_number, api_route: policy.api_route, hostSpec, fetchLogs: true, signal });
+            if (liveSnap && !liveSnap.unchanged) snap = liveSnap;
+          }
+        } catch (err) { console.warn('pr-reactions: live snapshot fetch during trigger_fix skipped:', err?.message ?? err); }
+        requireThat(!this.disposed, 'service-disposed', 'PR reaction service stopped');
+        const fresh = this.#row(principal, bindingId);
+        const dispatched = await this.#dispatchReactionRun(principal, fresh, ws, policy, snap, held);
+        requireThat(!this.disposed, 'service-disposed', 'PR reaction service stopped');
+        this.store.audit(principal, 'pr.trigger_fix', bindingId, PrBindingState.reacting, { run_id: dispatched.run_id, events: held.length, checks: snap.failed_checks?.length ?? 0 });
+        return { run_id: dispatched.run_id, binding: this.get(principal, bindingId) };
+      })().finally(() => { this.inFlight.delete(bindingId); });
+      this.inFlight.set(bindingId, task);
+      return task;
     }
     throw new StudioError('invalid-input', `unsupported pr control command: ${cmd}`);
   }
@@ -383,13 +348,10 @@ export class PrReactionService {
     const { prompt } = wrapUntrustedFeedback({
       provider: row.provider, host: row.host, repo: row.repo, prNumber: row.pr_number,
       branch: row.branch, headSha: row.last_head_sha ?? snap.head_sha ?? '',
-      round: Math.max(1, row.auto_rounds_used), maxRounds: policy.max_auto_rounds,
-      checks, comments,
+      round: Math.max(1, row.auto_rounds_used), maxRounds: policy.max_auto_rounds, checks, comments,
     });
     const dispatchFn = this.dispatchRun ?? (({ principal: p, ...req }) => (
-      typeof this.coordinator?.dispatchAgentRun === 'function'
-        ? this.coordinator.dispatchAgentRun(p, req)
-        : this.coordinator.dispatch({ principal: p, ...req })
+      typeof this.coordinator?.dispatchAgentRun === 'function' ? this.coordinator.dispatchAgentRun(p, req) : this.coordinator.dispatch({ principal: p, ...req })
     ));
     let result;
     try {
@@ -399,13 +361,14 @@ export class PrReactionService {
         prompt, label: `PR #${row.pr_number} fix #${Math.max(1, row.auto_rounds_used)}`,
       });
     } catch (err) {
-      this.#setBindingState(row.binding_id, PrBindingState.awaitingHuman, { errorCode: err?.code ?? 'pr-dispatch-failed', activeRunId: null });
+      if (!this.disposed) this.#setBindingState(row.binding_id, PrBindingState.awaitingHuman, { errorCode: err?.code ?? 'pr-dispatch-failed', activeRunId: null });
       throw err;
     }
     const runId = result?.run_id ?? result?.id ?? id('run');
+    if (this.disposed) return { run_id: runId };
     this.store.transaction(() => {
       this.store.db.prepare('UPDATE pr_bindings SET active_run_id=?, updated_at=? WHERE binding_id=?').run(runId, now(), row.binding_id);
-      const upd = this.store.db.prepare(`UPDATE pr_reaction_events SET disposition='dispatched', run_id=? WHERE event_id=?`);
+      const upd = this.store.db.prepare("UPDATE pr_reaction_events SET disposition='dispatched', run_id=? WHERE event_id=?");
       for (const ev of eventRows) upd.run(runId, ev.event_id);
     });
     this.#watchRunCompletion(principal, row.binding_id, runId);
@@ -462,7 +425,10 @@ export class PrReactionService {
         setBindingState: (bId, st, patch) => this.#setBindingState(bId, st, patch),
       });
     } catch (err) {
-      if (!this.disposed) console.warn('prReactions completion error:', err?.message ?? err);
+      if (!this.disposed) {
+        console.warn('prReactions completion error:', err?.message ?? err);
+        this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: err?.code ?? 'pr-settle-failed', activeRunId: null });
+      }
     }
   }
 

@@ -164,14 +164,14 @@ async function runGit(gitSvc, args, { maxBytes = MAX_PATCH_BYTES, signal } = {})
   });
 }
 
-async function spawnPiped(subprocess, { argv, cwd, env, stdinBuf, timeoutMs = 20_000, signal }) {
+async function spawnPiped(subprocess, { argv, cwd, env, stdinBuf, maxStdoutBytes = 256 * 1024, timeoutMs = 20_000, signal }) {
   const limit = AbortSignal.timeout(timeoutMs);
   const combined = signal ? AbortSignal.any([signal, limit]) : limit;
   const hasStdin = stdinBuf && stdinBuf.length > 0;
   const handle = subprocess.spawn({
     argv, cwd,
     ...(env ? { env } : {}),
-    stdio: { stdin: hasStdin ? 'pipe' : 'ignore', stdout: { maxBytes: 256 * 1024 }, stderr: { maxBytes: 32 * 1024 } },
+    stdio: { stdin: hasStdin ? 'pipe' : 'ignore', stdout: { maxBytes: maxStdoutBytes }, stderr: { maxBytes: 32 * 1024 } },
     graceMs: 1500, signal: combined,
   });
   if (hasStdin && handle.stdin) {
@@ -180,18 +180,20 @@ async function spawnPiped(subprocess, { argv, cwd, env, stdinBuf, timeoutMs = 20
     handle.stdin.end();
   }
   const outcome = await handle.done;
-  const stdout = handle.collected?.stdout?.readFrom?.(0)?.text ?? '';
+  const outRead = handle.collected?.stdout?.readFrom?.(0);
+  const stdout = outRead?.text ?? '';
+  const truncated = Boolean(outRead?.truncated || outcome?.stdoutTruncated || Buffer.byteLength(stdout, 'utf8') >= maxStdoutBytes);
   const stderr = handle.collected?.stderr?.readFrom?.(0)?.text ?? '';
-  return { exitCode: outcome?.exitCode ?? -1, stdout, stderr };
+  return { exitCode: outcome?.exitCode ?? -1, stdout, stderr, truncated };
 }
 
-export async function readSafeWorkspaceFileB64({ subprocess, root }, relPath, { signal, timeoutMs = 4000 } = {}) {
+export async function readSafeWorkspaceFileB64({ subprocess, root }, relPath, { signal, timeoutMs = 4000, maxBytes = 256 * 1024 } = {}) {
   assertSafeRelativeRepoPath(relPath);
   const res = await spawnPiped(subprocess, {
     argv: ['/bin/sh', '-c', SAFE_READ_B64_SH, '--', relPath],
-    cwd: root, stdinBuf: Buffer.alloc(0), timeoutMs, signal,
+    cwd: root, stdinBuf: Buffer.alloc(0), maxStdoutBytes: maxBytes, timeoutMs, signal,
   });
-  if (res.exitCode !== 0) return null;
+  if (res.exitCode !== 0 || res.truncated) return null;
   return String(res.stdout ?? '').trim();
 }
 
@@ -332,21 +334,32 @@ export async function handoffToWorktree(principal, input, { workspaces, router, 
 
   let appliedFiles = [];
   let checkpointBackupId = null;
-  if (transferChanges && patchPack.all_files.length > 0) {
-    const dstEntry = router?.serving?.(created.anchor_path) ?? { subprocess: srcEntry?.subprocess, root: created.remote_root };
-    const applied = await applyWorkspacePatch(dstEntry, patchPack, { signal });
-    appliedFiles = applied.applied_files;
-    if (cleanSource) {
-      const cp = await createWorkspaceCheckpoint(gitSvc, store, ws.workspace_id, {
-        label: `Before handoff to ${created.worktree?.branch ?? created.name}`, auto: true, signal,
-      });
-      checkpointBackupId = cp.id;
-      await runGit(gitSvc, ['reset', '-q', 'HEAD'], { signal });
-      await runGit(gitSvc, ['checkout', '--', '.'], { signal });
-      if (patchPack.untracked.length > 0) {
-        await runGit(gitSvc, ['clean', '-fd', '--', ...patchPack.untracked.map(u => u.path)], { signal });
+  let sourceMutated = false;
+  try {
+    if (transferChanges && patchPack.all_files.length > 0) {
+      const dstEntry = router?.serving?.(created.anchor_path) ?? { subprocess: srcEntry?.subprocess, root: created.remote_root };
+      const applied = await applyWorkspacePatch(dstEntry, patchPack, { signal });
+      appliedFiles = applied.applied_files;
+      if (cleanSource) {
+        const cp = await createWorkspaceCheckpoint(gitSvc, store, ws.workspace_id, {
+          label: `Before handoff to ${created.worktree?.branch ?? created.name}`, auto: true, signal,
+        });
+        checkpointBackupId = cp.id;
+        sourceMutated = true;
+        await runGit(gitSvc, ['reset', '-q', 'HEAD'], { signal });
+        await runGit(gitSvc, ['checkout', '--', '.'], { signal });
+        if (patchPack.untracked.length > 0) {
+          await runGit(gitSvc, ['clean', '-fd', '--', ...patchPack.untracked.map(u => u.path)], { signal });
+        }
       }
     }
+  } catch (err) {
+    if (!sourceMutated && created?.workspace_id && typeof workspaces.remove === 'function') {
+      await workspaces.remove(principal, created.workspace_id, { force: true }).catch(cleanupErr => {
+        console.warn(`[worktree-handoff] rollback worktree ${created.workspace_id} failed:`, cleanupErr?.message || cleanupErr);
+      });
+    }
+    throw err;
   }
 
   const sessionRuns = input.session_id && runLineage?.journal?.hasTables?.()

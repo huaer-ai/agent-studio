@@ -16,19 +16,11 @@ const withRoot = (params, opts) => (typeof opts?.root === 'string' && opts.root 
  */
 export class DaemonClient {
   constructor({ input, output, sendLine, onLine, onClose, close = () => {} }) {
-    this.input = input;
-    this.output = output;
-    this.sendLineImpl = sendLine;
-    this.closeImpl = close;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.listeners = new Set();
-    this.notificationListeners = new Map();
-    this.closeListeners = new Set();
-    this.lastSeqByRun = new Map();
-    this.subState = new Map();
-    this.closed = false;
-
+    Object.assign(this, {
+      input, output, sendLineImpl: sendLine, closeImpl: close, nextId: 1, closed: false,
+      pending: new Map(), listeners: new Set(), notificationListeners: new Map(),
+      closeListeners: new Set(), lastSeqByRun: new Map(), subState: new Map(),
+    });
     if (typeof onLine === 'function') {
       onLine(line => this.#onLine(line));
       if (typeof onClose === 'function') onClose(reason => this.#onClosed(reason ?? 'daemon-disconnected'));
@@ -37,9 +29,7 @@ export class DaemonClient {
       this.reader.on('line', line => this.#onLine(line));
       this.input.once('close', () => this.#onClosed('daemon-disconnected'));
       this.input.once('error', err => this.#onClosed(err?.message ?? 'daemon-io-error'));
-      if (this.output !== this.input && typeof this.output?.once === 'function') {
-        this.output.once('error', err => this.#onClosed(err?.message ?? 'daemon-io-error'));
-      }
+      if (this.output !== this.input && typeof this.output?.once === 'function') this.output.once('error', err => this.#onClosed(err?.message ?? 'daemon-io-error'));
     }
   }
 
@@ -79,53 +69,19 @@ export class DaemonClient {
   lastSeqOf(runId) { return this.lastSeqByRun.get(runId) ?? 0; }
 
   call(method, params, { timeoutMs = 30000, signal } = {}) {
-    if (this.closed) {
-      const err = new StudioError('daemon-disconnected', 'daemon connection closed');
-      err.unsent = true;
-      return Promise.reject(err);
-    }
-    if (signal?.aborted) {
-      const err = new StudioError('cancelled', 'request aborted');
-      err.unsent = true;
-      return Promise.reject(err);
-    }
+    if (this.closed) return Promise.reject(Object.assign(new StudioError('daemon-disconnected', 'daemon connection closed'), { unsent: true }));
+    if (signal?.aborted) return Promise.reject(Object.assign(new StudioError('cancelled', 'request aborted'), { unsent: true }));
     const id = this.nextId++;
-    const frame = params === undefined
-      ? { jsonrpc: '2.0', id, method }
-      : { jsonrpc: '2.0', id, method, params };
+    const frame = params === undefined ? { jsonrpc: '2.0', id, method } : { jsonrpc: '2.0', id, method, params };
     return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-      };
-      const onAbort = () => {
-        if (!this.pending.delete(id)) return;
-        cleanup();
-        const err = new StudioError('cancelled', `daemon_rpc ${method} aborted`);
-        err.sent = true;
-        reject(err);
-      };
-      const timer = setTimeout(() => {
-        if (!this.pending.delete(id)) return;
-        cleanup();
-        const err = new StudioError('daemon-timeout', `daemon_rpc ${method} timed out`);
-        err.sent = true;
-        reject(err);
-      }, timeoutMs);
+      const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); };
+      const onAbort = () => { if (!this.pending.delete(id)) return; cleanup(); reject(Object.assign(new StudioError('cancelled', `daemon_rpc ${method} aborted`), { sent: true })); };
+      const timer = setTimeout(() => { if (!this.pending.delete(id)) return; cleanup(); reject(Object.assign(new StudioError('daemon-timeout', `daemon_rpc ${method} timed out`), { sent: true })); }, timeoutMs);
       signal?.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, { resolve, reject, cleanup, method });
       const raw = JSON.stringify(frame);
-      try {
-        if (this.sendLineImpl) this.sendLineImpl(raw);
-        else this.output.write(`${raw}\n`);
-      } catch (err) {
-        if (this.pending.delete(id)) {
-          cleanup();
-          const out = new StudioError('daemon-disconnected', err?.message ?? 'write failed');
-          out.unsent = true;
-          reject(out);
-        }
-      }
+      try { if (this.sendLineImpl) this.sendLineImpl(raw); else this.output.write(`${raw}\n`); }
+      catch (err) { if (this.pending.delete(id)) { cleanup(); reject(Object.assign(new StudioError('daemon-disconnected', err?.message ?? 'write failed'), { unsent: true })); } }
     });
   }
 
@@ -154,7 +110,10 @@ export class DaemonClient {
   inspectSandbox(container_id, { guard, ...opts } = {}) { return this.#sandbox('sandbox.inspect', { ...guard, container_id }, opts); }
   startSandbox(container_id, { guard, ...opts } = {}) { return this.#sandbox('sandbox.start', { ...guard, container_id }, { timeoutMs: 60000, ...opts }); }
   listSandboxes(opts) { return this.call('sandbox.list', {}, opts); }
-  removeSandbox(container_id, force = true, opts) { return this.call('sandbox.remove', { container_id, force }, opts); }
+  removeSandbox(container_id, force = true, opts) {
+    const { env_id, ...rpcOpts } = opts ?? {};
+    return this.call('sandbox.remove', { container_id, force, ...(typeof env_id === 'string' && env_id ? { env_id } : {}) }, rpcOpts);
+  }
   async startAgent(params, opts) {
     const needInfo = async () => this.sandboxInfo ?? await this.info(opts).catch(err => { if (err && typeof err === 'object') err.unsent = true; throw err; });
     if (params?.harness && (await needInfo())?.harness_support !== true) throw new StudioError('daemon-harness-unsupported', 'host daemon does not advertise M8 harness_support; upgrade host daemon');
@@ -268,14 +227,29 @@ export class DaemonClient {
     if (!sub) {
       sub = createSubState();
       this.subState.set(run_id, sub);
+      if (this.subState.size > 1024) {
+        for (const [k, s] of this.subState) {
+          if (k !== run_id && s.active === 0 && s.holdback.size === 0) { this.subState.delete(k); if (this.subState.size <= 768) break; }
+        }
+      }
     }
     return sub;
+  }
+
+  #setLastSeq(run_id, seq) {
+    if (seq <= this.lastSeqOf(run_id)) return;
+    this.lastSeqByRun.set(run_id, seq);
+    if (this.lastSeqByRun.size > 2048) {
+      for (const k of this.lastSeqByRun.keys()) {
+        if (k !== run_id && !this.subState.has(k)) { this.lastSeqByRun.delete(k); if (this.lastSeqByRun.size <= 1536) break; }
+      }
+    }
   }
 
   #emitAgentEvent(ev, sub) {
     if (!ev || typeof ev !== 'object') return;
     if (typeof ev.run_id === 'string' && typeof ev.seq === 'number') {
-      if (ev.seq > this.lastSeqOf(ev.run_id)) this.lastSeqByRun.set(ev.run_id, ev.seq);
+      this.#setLastSeq(ev.run_id, ev.seq);
       if (sub && ev.seq > sub.cursor) sub.cursor = ev.seq;
     }
     for (const listener of this.listeners) {
@@ -359,15 +333,12 @@ export class DaemonClient {
     const committed = prepareReattachCommit(sub);
     if (!committed) {
       if (!sub.initialized && sub.holdback.has(1)) {
-        const first = sub.holdback.get(1);
-        sub.holdback.delete(1);
-        sub.initialized = true;
-        this.#emitAgentEvent(first, sub);
-        this.#drainHoldback(sub);
+        const first = sub.holdback.get(1); sub.holdback.delete(1); sub.initialized = true;
+        this.#emitAgentEvent(first, sub); this.#drainHoldback(sub);
       }
       return;
     }
-    if (sub.cursor > this.lastSeqOf(run_id)) this.lastSeqByRun.set(run_id, sub.cursor);
+    this.#setLastSeq(run_id, sub.cursor);
     for (const hook of committed.onAttachedHooks) hook(committed.ordered);
     for (const ev of committed.ordered) this.#emitAgentEvent(ev, sub);
     for (const hook of committed.onFlushedHooks) hook();
@@ -380,10 +351,16 @@ export class DaemonClient {
     for (const run of runs) {
       if (onDiscovered && onDiscovered(run) === false) continue;
       const fromSeq = fromSeqByRun?.get(run.run_id) ?? this.lastSeqOf(run.run_id);
-      const attached = await this.attachAndReplay(run.run_id, fromSeq, {
-        onAttached: onAttached ? (att, ordered) => onAttached(run.run_id, att, ordered, run) : undefined,
-        onFlushed: onFlushed ? att => onFlushed(run.run_id, { ...att, summary: run }) : undefined,
-      });
+      let attached;
+      try {
+        attached = await this.attachAndReplay(run.run_id, fromSeq, {
+          onAttached: onAttached ? (att, ordered) => onAttached(run.run_id, att, ordered, run) : undefined,
+          onFlushed: onFlushed ? att => onFlushed(run.run_id, { ...att, summary: run }) : undefined,
+        });
+      } catch (err) {
+        if (err?.code === 'daemon-rpc-error' && /(?:run-not-found|run-replay-expired)/.test(err.message)) continue;
+        throw err;
+      }
       if (typeof this.onAttachedRun === 'function') {
         try { await this.onAttachedRun(env_id, run, attached); }
         catch (err) { console.warn('daemon attachActiveRuns lineage hook error', err); }
@@ -395,11 +372,8 @@ export class DaemonClient {
 
   close() {
     if (this.closed) return;
-    this.closed = true;
-    this.reader?.close();
-    this.closeImpl();
-    this.#rejectAll('daemon-closed');
-    this.#notifyClose('daemon-closed');
+    this.closed = true; this.reader?.close(); this.closeImpl(); this.subState.clear();
+    this.#rejectAll('daemon-closed'); this.#notifyClose('daemon-closed');
   }
 
   #onLine(line) {
@@ -443,9 +417,7 @@ export class DaemonClient {
 
   #onClosed(reason) {
     if (this.closed) return;
-    this.closed = true;
-    this.#rejectAll(reason);
-    this.#notifyClose(reason);
+    this.closed = true; this.subState.clear(); this.#rejectAll(reason); this.#notifyClose(reason);
   }
 
   #notifyClose(reason) {

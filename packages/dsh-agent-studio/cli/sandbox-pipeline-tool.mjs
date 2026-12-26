@@ -128,6 +128,7 @@ export function createSandboxPipelineTool({
 
       const stopOnStageError = args.stop_on_stage_error !== false;
       const defaultCap = Math.max(1, Math.min(args.max_concurrency ?? limits.maxConcurrentRuns, limits.maxConcurrentRuns));
+      if (store) missionTracker.bindStore?.(store);
       const mission = missionTracker.start({
         principal, kind: 'pipeline',
         title: args.stages.map((s, i) => s.name || `stage-${i + 1}`).join(' → '),

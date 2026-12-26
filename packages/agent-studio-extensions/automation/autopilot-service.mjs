@@ -267,9 +267,8 @@ export class AutopilotService {
 
   /** Handle signed inbound POST /agent-studio/webhooks/:rule_id as role=automation (I5, I16, F13). */
   async handleWebhook({ ruleId, headers, rawBody, nowMs = Date.now() }) {
-    const rawRow = this.#store.db.prepare('SELECT * FROM autopilot_rules WHERE rule_id=? AND state=? AND trigger_kind=?').get(
-      ruleId, AutopilotRuleState.enabled, AutopilotTriggerKind.webhook,
-    );
+    if (this.#disposed) return { status: 503, body: { ok: false, error: 'service-disposed' } };
+    const rawRow = this.#store.db.prepare('SELECT * FROM autopilot_rules WHERE rule_id=? AND state=? AND trigger_kind=?').get(ruleId, AutopilotRuleState.enabled, AutopilotTriggerKind.webhook);
     if (!rawRow) {
       this.#store.audit(this.#store.principal, 'autopilot.webhook', String(ruleId).slice(0, 80), 'denied', { actor: 'automation', reason: 'rule-unavailable' });
       return { status: 401, body: { ok: false, error: 'unauthorized' } };
@@ -281,58 +280,32 @@ export class AutopilotService {
       const r = credProvider ? await credProvider.resolve(rule.webhook_secret_ref) : null;
       secret = typeof r === 'string' ? r : (typeof r?.value === 'string' ? r.value : null);
     } catch { secret = null; }
+    if (this.#disposed) return { status: 503, body: { ok: false, error: 'service-disposed' } };
     const verified = verifyWebhookRequest({ provider: rule.webhook_provider, secret, headers, rawBody, nowMs });
     if (!verified.ok) {
       this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, 'denied', { actor: 'automation', reason: verified.reason });
       return { status: 401, body: { ok: false, error: 'unauthorized' } };
     }
-
     let parsedPayload;
     try { parsedPayload = JSON.parse(Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody ?? '')); }
     catch { return { status: 400, body: { ok: false, error: 'invalid-json' } }; }
-
-    const extracted = extractAndSanitizeWebhookPayload({
-      provider: rule.webhook_provider,
-      event: verified.event,
-      payload: parsedPayload,
-      secrets: secret ? [secret] : [],
-    });
+    const extracted = extractAndSanitizeWebhookPayload({ provider: rule.webhook_provider, event: verified.event, payload: parsedPayload, secrets: secret ? [secret] : [] });
     const decision = evaluateWebhookFilter(rule.filter, { provider: rule.webhook_provider, ...extracted });
     if (decision.disposition === 'ignored') {
       this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, 'ignored', { actor: 'automation', delivery_id: verified.deliveryId, reason: decision.reason });
       return { status: 202, body: { ok: true, ignored: true, reason: decision.reason } };
     }
-
-    const triggerKey = `delivery:${verified.deliveryId}`;
-    const heldForHuman = decision.disposition === AutopilotRunState.awaitingHuman;
+    const triggerKey = `delivery:${verified.deliveryId}`, heldForHuman = decision.disposition === AutopilotRunState.awaitingHuman;
     const initialState = heldForHuman ? AutopilotRunState.awaitingHuman : AutopilotRunState.queued;
-    const inserted = this.#insertRunAtomic(rule, {
-      triggerKind: AutopilotTriggerKind.webhook,
-      triggerKey,
-      initialState,
-      summary: extracted.framedPromptBlock,
-      errorCode: heldForHuman ? decision.reason : null,
-      nowMs,
-    });
-    if (inserted.deduplicated) {
-      return { status: 202, body: { ok: true, deduplicated: true, ap_run_id: inserted.run.ap_run_id } };
-    }
+    const inserted = this.#insertRunAtomic(rule, { triggerKind: AutopilotTriggerKind.webhook, triggerKey, initialState, summary: extracted.framedPromptBlock, errorCode: heldForHuman ? decision.reason : null, nowMs });
+    if (inserted.deduplicated) return { status: 202, body: { ok: true, deduplicated: true, ap_run_id: inserted.run.ap_run_id } };
     if (!inserted.inserted) {
       this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, 'rejected', { actor: 'automation', delivery_id: verified.deliveryId, code: inserted.code, reason: inserted.reason });
       return { status: 429, body: { ok: false, error: inserted.code, reason: inserted.reason } };
     }
-
-    this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, initialState, {
-      actor: 'automation',
-      ap_run_id: inserted.run.ap_run_id,
-      delivery_id: verified.deliveryId,
-      sender: extracted.sender,
-      event: extracted.eventKey,
-    });
+    this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, initialState, { actor: 'automation', ap_run_id: inserted.run.ap_run_id, delivery_id: verified.deliveryId, sender: extracted.sender, event: extracted.eventKey });
     this.#emit({ type: initialState === AutopilotRunState.awaitingHuman ? 'run_awaiting_human' : 'run_queued', rule_id: rule.rule_id, run: inserted.run });
-    if (initialState === AutopilotRunState.queued) {
-      this.#launchRun(inserted.run.ap_run_id, { contextBlock: extracted.framedPromptBlock });
-    }
+    if (initialState === AutopilotRunState.queued) this.#launchRun(inserted.run.ap_run_id, { contextBlock: extracted.framedPromptBlock });
     return { status: 202, body: { ok: true, ap_run_id: inserted.run.ap_run_id, state: inserted.run.state } };
   }
 
@@ -372,11 +345,19 @@ export class AutopilotService {
   /** Manually trigger a rule or release a held awaiting_human webhook run (owner/orchestrator). */
   async triggerManual(principal, { rule_id, ap_run_id, context = '' } = {}) {
     if (ap_run_id) {
-      const held = this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=? AND principal_id=?').get(ap_run_id, principal);
-      requireThat(Boolean(held), 'autopilot-run-not-found', `autopilot run ${ap_run_id} not found`);
-      requireThat(held.state === AutopilotRunState.awaitingHuman, 'invalid-state', 'only awaiting_human runs can be released');
-      this.#store.db.prepare('UPDATE autopilot_runs SET state=?, error_code=NULL WHERE ap_run_id=?').run(AutopilotRunState.queued, ap_run_id);
-      const updated = formatRunRow(this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(ap_run_id));
+      const { held, updated } = this.#store.transaction(() => {
+        const cur = this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=? AND principal_id=?').get(ap_run_id, principal);
+        requireThat(Boolean(cur), 'autopilot-run-not-found', `autopilot run ${ap_run_id} not found`);
+        requireThat(cur.state === AutopilotRunState.awaitingHuman, 'invalid-state', 'only awaiting_human runs can be released');
+        const ruleRow = this.#rawRule(principal, cur.rule_id);
+        const [q1, q2, q3] = ACTIVE_AUTOPILOT_RUN_STATES;
+        const active = this.#store.db.prepare('SELECT COUNT(*) AS n FROM autopilot_runs WHERE rule_id=? AND state IN (?,?,?)').get(ruleRow.rule_id, q1, q2, q3).n;
+        requireThat(active < (ruleRow.max_concurrent_runs ?? 1), 'autopilot-quota-exceeded', 'rule concurrency limit reached');
+        const upd = this.#store.db.prepare('UPDATE autopilot_runs SET state=?, error_code=NULL, finished_at=NULL WHERE ap_run_id=? AND state=?')
+          .run(AutopilotRunState.queued, ap_run_id, AutopilotRunState.awaitingHuman);
+        requireThat(upd.changes === 1, 'invalid-state', 'run state changed concurrently');
+        return { held: cur, updated: formatRunRow(this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(ap_run_id)) };
+      });
       this.#store.audit(principal, 'autopilot.release', ap_run_id, AutopilotRunState.queued, { rule_id: held.rule_id });
       this.#emit({ type: 'run_queued', rule_id: held.rule_id, run: updated });
       this.#launchRun(ap_run_id, { contextBlock: held.summary ?? '' });
@@ -384,11 +365,8 @@ export class AutopilotService {
     }
     const rule = formatRuleRow(this.#rawRule(principal, rule_id), this.#getCentralOrigin());
     const inserted = this.#insertRunAtomic(rule, {
-      triggerKind: AutopilotTriggerKind.manual,
-      triggerKey: `manual:${id('m')}`,
-      initialState: AutopilotRunState.queued,
-      summary: context ? String(context).slice(0, 4000) : null,
-      ignoreCooldown: true,
+      triggerKind: AutopilotTriggerKind.manual, triggerKey: `manual:${id('m')}`,
+      initialState: AutopilotRunState.queued, summary: context ? String(context).slice(0, 4000) : null, ignoreCooldown: true,
     });
     requireThat(inserted.inserted, inserted.code ?? 'autopilot-quota-exceeded', inserted.reason ?? 'cannot trigger rule');
     this.#store.audit(principal, 'autopilot.trigger', rule.rule_id, AutopilotRunState.queued, { ap_run_id: inserted.run.ap_run_id });
@@ -400,20 +378,23 @@ export class AutopilotService {
   async cancelRun(principal, apRunId) {
     const row = this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=? AND principal_id=?').get(apRunId, principal);
     requireThat(Boolean(row), 'autopilot-run-not-found', `autopilot run ${apRunId} not found`);
-    const ctrl = this.#activeTasks.get(apRunId);
-    ctrl?.abort();
+    this.#activeTasks.get(apRunId)?.abort();
     if (row.coder_run_id && this.#coordinator?.controlAgentRun) {
       await this.#coordinator.controlAgentRun(principal, { op_id: `ap-cancel:${apRunId}`, run_id: row.coder_run_id, command: 'interrupt' })
         .catch(err => this.#logger?.warn?.('autopilot cancel interrupt failed for %s: %s', apRunId, err?.message ?? err));
     }
-    this.#store.db.prepare('UPDATE autopilot_runs SET state=?, finished_at=? WHERE ap_run_id=?').run(AutopilotRunState.cancelled, now(), apRunId);
+    const upd = this.#store.db.prepare('UPDATE autopilot_runs SET state=?, finished_at=? WHERE ap_run_id=? AND state IN (?,?,?,?)').run(
+      AutopilotRunState.cancelled, now(), apRunId, AutopilotRunState.queued, AutopilotRunState.coding, AutopilotRunState.verifying, AutopilotRunState.awaitingHuman,
+    );
     const updated = formatRunRow(this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId));
-    this.#store.audit(principal, 'autopilot.cancel_run', apRunId, AutopilotRunState.cancelled, {});
-    this.#emit({ type: 'run_cancelled', rule_id: row.rule_id, run: updated });
+    if (upd.changes === 1) {
+      this.#store.audit(principal, 'autopilot.cancel_run', apRunId, AutopilotRunState.cancelled, {});
+      this.#emit({ type: 'run_cancelled', rule_id: row.rule_id, run: updated });
+    }
     return updated;
   }
 
-  async runStandaloneVerifier(principal, input) {
+  async runStandaloneVerifier(principal, input, { signal } = {}) {
     return runReadOnlyVerifier({
       store: this.#store, hosts: this.#hosts, workspaces: this.#workspaces,
       profiles: this.#profiles, daemons: this.#daemons, principal,
@@ -421,7 +402,7 @@ export class AutopilotService {
       image: input.image, backend: input.backend ?? 'codex', model: input.model,
       prompt: input.prompt, approvalTimeoutSec: input.approval_timeout_sec,
       approvalOnTimeout: input.approval_on_timeout, retainOnFail: input.retain_on_fail === true,
-      onEvent: ev => this.#emit(ev),
+      signal, onEvent: ev => this.#emit(ev),
     });
   }
 

@@ -8,7 +8,7 @@ import {
 import { formatRuleRow, formatRunRow } from './autopilot-helpers.mjs';
 import { createApprovalWatchdog, runReadOnlyVerifier } from './verifier-runner.mjs';
 
-async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envId, prompt, signal, emit }) {
+async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envId, prompt, signal, isDisposed = () => false, emit }) {
   const dispatched = await coordinator.dispatchAgentRun(principal, {
     op_id: `ap-coder:${apRunId}:${id('r')}`,
     environment_id: envId,
@@ -18,9 +18,22 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
     prompt,
   });
   const runId = dispatched.run_id ?? dispatched.run?.run_id;
-  store.db.prepare('UPDATE autopilot_runs SET coder_env_id=?, coder_run_id=? WHERE ap_run_id=?').run(envId, runId, apRunId);
+  if (!isDisposed()) {
+    store.db.prepare('UPDATE autopilot_runs SET coder_env_id=?, coder_run_id=? WHERE ap_run_id=?').run(envId, runId, apRunId);
+  }
+  if (signal?.aborted) {
+    if (runId && coordinator.controlAgentRun) {
+      await coordinator.controlAgentRun(principal, { op_id: `ap-cancel:${apRunId}:${runId}`, run_id: runId, command: 'interrupt' }).catch(cancelErr => {
+        console.warn(`[autopilot] interrupt aborted coder run ${runId} failed:`, cancelErr?.message || cancelErr);
+      });
+    }
+    throw new StudioError('cancelled', 'autopilot run cancelled');
+  }
 
   let timedOut = false;
+  let exitState = null;
+  let exitCode = null;
+  let exitError = null;
   const watchdog = createApprovalWatchdog({
     apRunId,
     timeoutSec: rule.approval_timeout_sec,
@@ -47,6 +60,9 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
       unsub = coordinator.subscribe?.(runId, ev => {
         watchdog.observeEvent(ev);
         if (ev?.kind === 'exited') {
+          exitState = ev.data?.state ?? ev.state ?? null;
+          exitCode = ev.data?.exit_code ?? ev.exit_code ?? null;
+          exitError = ev.data?.error ?? ev.error ?? null;
           resolve();
         }
       });
@@ -56,11 +72,12 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
         const cur = coordinator.get?.(principal, runId);
         if (cur?.pending_approval_id) watchdog.observeEvent({ kind: 'approval_request', approval_id: cur.pending_approval_id });
         if (cur && (cur.state === RunState.completed || cur.state === RunState.failed || cur.state === RunState.interrupted)) {
+          exitState = cur.state; exitCode = cur.exit_code ?? null; exitError = cur.error ?? null;
           resolve();
         }
       } catch (err) { console.warn('autopilot coder catch-up lookup skipped:', err?.message ?? err); }
     });
-    return { runId, approvalTimedOut: timedOut };
+    return { runId, approvalTimedOut: timedOut, exitState, exitCode, exitError };
   } finally {
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     try { unsub?.(); } catch (err) { console.warn('autopilot coder unsub failed:', err?.message ?? err); }
@@ -166,12 +183,21 @@ export async function executeAutopilotRun({
       );
       const coderPrompt = [rule.template.prompt, feedback].filter(Boolean).join('\n\n');
       const coderRes = await runCoderTurn({
-        store, coordinator, principal: rule.principal_id, apRunId, rule, envId: coderEnvId, prompt: coderPrompt, signal: ctrl.signal, emit,
+        store, coordinator, principal: rule.principal_id, apRunId, rule, envId: coderEnvId, prompt: coderPrompt, signal: ctrl.signal, isDisposed, emit,
       });
       if (coderRes.approvalTimedOut) {
         return finish(AutopilotRunState.awaitingHuman, {
           summary: 'Autopilot Coder approval timed out and was Fail-Closed.',
           error_code: 'autopilot-approval-timeout',
+          verify_round: round,
+        });
+      }
+      const coderFailed = coderRes.exitState === RunState.failed || coderRes.exitState === RunState.interrupted
+        || (typeof coderRes.exitCode === 'number' && coderRes.exitCode !== 0);
+      if (coderFailed) {
+        return finish(AutopilotRunState.failed, {
+          summary: String(coderRes.exitError || `Autopilot Coder run failed (state=${coderRes.exitState ?? 'failed'}, exit=${coderRes.exitCode ?? 'unknown'})`).slice(0, 1000),
+          error_code: 'coder-run-failed',
           verify_round: round,
         });
       }

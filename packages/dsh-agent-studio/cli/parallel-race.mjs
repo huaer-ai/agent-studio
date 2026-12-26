@@ -95,8 +95,9 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
   const spawned = await Promise.all(normalized.map(async cand => {
     const slug = `${shortRace}-${cand.idx + 1}-${cand.backend.replace(/[^a-z0-9]+/gi, '').slice(0, 12)}`.toLowerCase();
     const branch = `race/${slug}`;
+    let wt = null;
     try {
-      const wt = await workspaces.create(principal, {
+      wt = await workspaces.create(principal, {
         host_id: ws.host_id,
         root: parentRoot,
         name: `${stem}-race-${cand.idx + 1}`.slice(0, 96),
@@ -108,14 +109,19 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
       });
       const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(cand.model, cand.backend, envTarget);
-      if (isSubscription && typeof ensureFreshSubscription === 'function') await ensureFreshSubscription(ws.host_id, cand.backend);
+      const subBinding = (isSubscription && typeof ensureFreshSubscription === 'function')
+        ? await ensureFreshSubscription(ws.host_id, cand.backend)
+        : null;
       const sessId = parentSessionId ?? `race:${raceId}:${cand.id}`;
       const meta = { parent_session_id: parentSessionId, label: `Race: ${cand.label}` };
-      const onRunRegistered = runLineage?.recordDispatched
-        ? runId => runLineage.recordDispatched(principal, {
-            run_id: runId, environment_id: wt.workspace_id, session_id: sessId,
-            backend: cand.backend, model: effectiveModel, state: RunState.running, last_seq: 0,
-          }, meta)
+      const onRunRegistered = (runLineage?.recordDispatched || subBinding?.recordRun)
+        ? runId => {
+            subBinding?.recordRun?.(runId);
+            runLineage?.recordDispatched?.(principal, {
+              run_id: runId, environment_id: wt.workspace_id, session_id: sessId,
+              backend: cand.backend, model: effectiveModel, state: RunState.running, last_seq: 0,
+            }, meta);
+          }
         : undefined;
       const dispatch = () => coordinator.dispatchAgentRun(principal, {
         op_id: `race:${raceId}:${cand.id}`,
@@ -129,36 +135,25 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         prompt,
       });
       const run = runLineage?.withDispatchMeta ? await runLineage.withDispatchMeta(meta, dispatch) : await dispatch();
+      const dispatchedId = run?.id ?? run?.run_id ?? null;
+      if (dispatchedId) subBinding?.recordRun?.(dispatchedId);
       runLineage?.recordDispatched?.(principal, run, meta);
       return {
-        id: cand.id,
-        label: cand.label,
-        backend: cand.backend,
-        model: cand.model,
-        reasoning_effort: cand.reasoning_effort,
-        workspace_id: wt.workspace_id,
-        dsh_workspace_id: wt.dsh_workspace_id ?? null,
-        branch: wt.worktree?.branch ?? branch,
-        base_commit: wt.worktree?.base_commit ?? 'HEAD',
-        run_id: run?.id ?? run?.run_id ?? null,
-        setup_run_ids: setupRuns.map(r => r.run_id),
-        spawn_error: null,
-        removed: false,
+        id: cand.id, label: cand.label, backend: cand.backend, model: cand.model, reasoning_effort: cand.reasoning_effort,
+        workspace_id: wt.workspace_id, dsh_workspace_id: wt.dsh_workspace_id ?? null,
+        branch: wt.worktree?.branch ?? branch, base_commit: wt.worktree?.base_commit ?? 'HEAD',
+        run_id: dispatchedId, setup_run_ids: setupRuns.map(r => r.run_id), spawn_error: null, removed: false,
       };
     } catch (err) {
+      if (wt?.workspace_id && typeof workspaces.remove === 'function') {
+        await workspaces.remove(principal, wt.workspace_id, { force: true }).catch(cleanupErr => {
+          console.warn(`[parallel-race] cleanup worktree ${wt.workspace_id} failed:`, cleanupErr?.message || cleanupErr);
+        });
+      }
       return {
-        id: cand.id,
-        label: cand.label,
-        backend: cand.backend,
-        model: cand.model,
-        reasoning_effort: cand.reasoning_effort,
-        workspace_id: null,
-        dsh_workspace_id: null,
-        branch,
-        base_commit: null,
-        run_id: null,
-        spawn_error: err?.message || err?.code || 'failed to spawn candidate',
-        removed: false,
+        id: cand.id, label: cand.label, backend: cand.backend, model: cand.model, reasoning_effort: cand.reasoning_effort,
+        workspace_id: null, dsh_workspace_id: null, branch, base_commit: null, run_id: null,
+        spawn_error: err?.message || err?.code || 'failed to spawn candidate', removed: false,
       };
     }
   }));

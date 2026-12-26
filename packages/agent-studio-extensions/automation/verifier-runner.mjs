@@ -35,8 +35,12 @@ function resolveVerifierDefaultModel(profileContent, backend) {
  */
 export function parseVerifierVerdict(rawOutput) {
   const text = String(rawOutput ?? '');
-  const tagMatch = text.match(/<verifier_verdict>\s*([\s\S]*?)\s*<\/verifier_verdict>/i);
-  const jsonText = tagMatch?.[1] ?? text.match(/```json\s*([\s\S]*?"verdict"[\s\S]*?)\s*```/i)?.[1];
+  const tagMatches = [...text.matchAll(/<verifier_verdict>\s*([\s\S]*?)\s*<\/verifier_verdict>/gi)];
+  let jsonText = tagMatches.length > 0 ? tagMatches.at(-1)[1] : null;
+  if (!jsonText) {
+    const fenced = [...text.matchAll(/```json\s*([\s\S]*?)\s*```/gi)].map(m => m[1]).filter(b => /"verdict"/i.test(b));
+    if (fenced.length > 0) jsonText = fenced.at(-1);
+  }
   if (!jsonText) {
     return {
       verdict: VerifierVerdict.needsHuman,
@@ -191,6 +195,8 @@ export async function runReadOnlyVerifier({
     resolvedRoot = src.remote_root;
     sourceLabel = `${src.name} (${src.workspace_id})`;
     if (src.worktree || src.worktree_meta) {
+      const wtMode = src.worktree?.mode ?? (typeof src.worktree_meta === 'object' ? src.worktree_meta?.mode : null);
+      requireThat(wtMode !== 'host-worktree', 'verifier-host-worktree-unsupported', 'read-only Docker verifier requires a sandbox-clone worktree or standalone sandbox');
       verifySourceEnvId = src.workspace_id;
     }
   }
@@ -202,6 +208,7 @@ export async function runReadOnlyVerifier({
 
   const assignedProfile = profiles?.assignedForExecution?.(principal, resolvedHostId)?.content;
   const daemon = await daemons.ensureConnected(resolvedHostId);
+  if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
   let sourceImage = '';
   if (!image && sourceEnvId) {
     try {
@@ -214,6 +221,7 @@ export async function runReadOnlyVerifier({
       console.warn('verifier source sandbox image probe skipped:', err?.message ?? err);
     }
   }
+  if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
   const resolvedImage = String(image ?? (sourceImage || assignedProfile?.sandbox_spec?.image || '')).trim();
   requireThat(resolvedImage.length > 0, 'invalid-input', 'sandbox image is required for read-only verifier');
   const verifierEnvId = id('verify');
@@ -231,38 +239,26 @@ export async function runReadOnlyVerifier({
     ...(assignedProfile?.sandbox_spec?.cpus ? { cpus: assignedProfile.sandbox_spec.cpus } : {}),
     ...(assignedProfile?.sandbox_spec?.memory_mb ? { memory_mb: assignedProfile.sandbox_spec.memory_mb } : {}),
     ...(assignedProfile?.sandbox_spec?.pids_limit ? { pids_limit: assignedProfile.sandbox_spec.pids_limit } : {}),
-  });
-  requireThat(created?.workspace_read_only === true, 'sandbox-read-only-unsupported', 'daemon did not confirm read-only verifier mount');
+  }, signal ? { signal } : undefined);
 
   const runId = id('run');
-  const chunks = [];
-  const stderrLines = [];
-  const errorMsgs = [];
-  let approvalTimedOut = false;
-  let exitCode = null;
-  let unsub = null;
-
+  const chunks = [], stderrLines = [], errorMsgs = [];
+  let approvalTimedOut = false, exitCode = null, unsub = null;
+  let retained = false, hardTimer = null, unsubClose = null, onAbort = null;
   const watchdog = createApprovalWatchdog({
-    apRunId,
-    timeoutSec: approvalPolicy.timeoutSec,
-    onTimeout: approvalPolicy.onTimeout,
+    apRunId, timeoutSec: approvalPolicy.timeoutSec, onTimeout: approvalPolicy.onTimeout,
     onPending: info => onEvent?.({ type: 'verifier_approval_pending', verifier_env_id: verifierEnvId, run_id: runId, ...info }),
     onExpire: async ({ approvalId, onTimeout }) => {
       approvalTimedOut = true;
       onEvent?.({ type: 'verifier_approval_timeout', verifier_env_id: verifierEnvId, run_id: runId, approval_id: approvalId, action: onTimeout });
-      if (onTimeout === ApprovalOnTimeout.interrupt) {
-        await daemon.cancelAgent(runId, false);
-      } else {
-        await daemon.approve({ run_id: runId, approval_id: approvalId, decision: 'deny', reason: 'autopilot-approval-timeout' });
-      }
+      if (onTimeout === ApprovalOnTimeout.interrupt) await daemon.cancelAgent(runId, false);
+      else await daemon.approve({ run_id: runId, approval_id: approvalId, decision: 'deny', reason: 'autopilot-approval-timeout' });
     },
   });
 
-  let retained = false;
-  let hardTimer = null;
-  let unsubClose = null;
-  let onAbort = null;
   try {
+    requireThat(created?.workspace_read_only === true, 'sandbox-read-only-unsupported', 'daemon did not confirm read-only verifier mount');
+    if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
     let resolveDone;
     const seenSeqs = new Set();
     let done = false;
@@ -331,6 +327,7 @@ export async function runReadOnlyVerifier({
     const verifierPermissionMode = backend === 'codex' ? 'full_access' : undefined;
     const effectiveModel = (typeof model === 'string' && model.trim()) ? model.trim() : resolveVerifierDefaultModel(assignedProfile, backend);
 
+    if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
     await daemon.startAgent({
       run_id: runId,
       env_id: verifierEnvId,
@@ -342,7 +339,7 @@ export async function runReadOnlyVerifier({
       container_id: created.container_id,
       workdir: '/workspace',
       prompt: buildVerifierPrompt({ userPrompt: prompt, sourceLabel }),
-    });
+    }, signal ? { signal } : undefined);
     if (typeof daemon.attachAndReplay === 'function') {
       const att = await daemon.attachAndReplay(runId, 0, signal ? { signal } : undefined);
       for (const ev of att?.events ?? []) handleEvent(ev);
@@ -392,7 +389,7 @@ export async function runReadOnlyVerifier({
     try { unsub?.(); } catch (err) { console.warn('verifier unsub failed:', err?.message ?? err); }
     try { unsubClose?.(); } catch (err) { console.warn('verifier close unsub failed:', err?.message ?? err); }
     if (!retained && created?.container_id) {
-      await daemon.removeSandbox(created.container_id, true).catch(err => console.warn('verifier sandbox cleanup failed:', err?.message ?? err));
+      await daemon.removeSandbox(created.container_id, true, { env_id: verifierEnvId }).catch(err => console.warn('verifier sandbox cleanup failed:', err?.message ?? err));
     }
   }
 }

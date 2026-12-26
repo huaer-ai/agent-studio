@@ -86,10 +86,11 @@ export function createStudioSandboxSubagentProvider({
           throw new StudioError('super-agent-concurrency-limit',
             `Super Agent concurrency cap reached (${occupied}/${limits.maxConcurrentRuns} active runs); wait before spawning more sandbox subagents.`);
         }
-        if (limits.hardCostUsd > 0 && m.fleetCostUsd >= limits.hardCostUsd) {
+        const effectiveCostUsd = Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
+        if (limits.hardCostUsd > 0 && effectiveCostUsd >= limits.hardCostUsd) {
           if (store) auditRpcFailure(store, { method: 'subagent.studio_sandbox', principal, code: 'super-agent-budget-exceeded' });
           throw new StudioError('super-agent-budget-exceeded',
-            `Super Agent fleet USD budget cap reached ($${m.fleetCostUsd.toFixed(4)} >= $${limits.hardCostUsd}); ask the operator before spawning more sandbox subagents.`);
+            `Super Agent fleet USD budget cap reached ($${effectiveCostUsd.toFixed(4)} >= $${limits.hardCostUsd}); ask the operator before spawning more sandbox subagents.`);
         }
       }
 

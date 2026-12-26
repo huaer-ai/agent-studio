@@ -134,15 +134,7 @@ export class HostProvider {
   async verify(alias, { node, installRoot, npm, source = 'upload', executables } = {}) {
     requireThat(['upload', 'registry'].includes(source), 'invalid-helper-source');
     const local = await this.localDigest();
-    return this.provision(alias, {
-      version: local.version,
-      expectedSha256: local.sha256,
-      node,
-      installRoot,
-      npm,
-      executables,
-      ...(source === 'upload' ? { upload: this.modules } : {}),
-    });
+    return this.provision(alias, { version: local.version, expectedSha256: local.sha256, node, installRoot, npm, executables, ...(source === 'upload' ? { upload: this.modules } : {}) });
   }
 
   async refresh(principal, host_id, { node, installRoot, npm, source, executables } = {}) {
@@ -154,9 +146,10 @@ export class HostProvider {
       const info = await daemon.info();
       const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
       requireThat(liveId !== null, 'invalid-host-identity', 'host daemon did not report a valid 64-hex machine identity');
+      const infoSha = typeof info?.sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.sha256) ? info.sha256 : null;
       let changed = false, nextGen = row.generation;
       this.store.transaction(() => {
-        const fresh = this.store.db.prepare('SELECT state,identity,generation,hostname,arch,managed_config_dir,tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+        const fresh = this.store.db.prepare('SELECT state,identity,generation,hostname,arch,daemon_sha256,managed_config_dir,tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
         requireThat(fresh !== undefined, 'host-not-found');
         requireThat(fresh.state !== HostState.registering, 'host-registering', 'host registration is still in progress');
         changed = fresh.identity !== null && fresh.identity !== liveId;
@@ -166,19 +159,16 @@ export class HostProvider {
         const mergedTools = mergeDaemonTools(fresh.tools_json, info.tools, info.docker?.rootless === true);
         const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, fresh.tools_json, fresh.identity, liveId);
         if (pendingWs) mergedTools.pending_identity_workspaces = pendingWs; else delete mergedTools.pending_identity_workspaces;
-        const upd = this.store.db.prepare(`UPDATE hosts SET state=?,generation=?,identity=?,hostname=?,arch=?,
+        const upd = this.store.db.prepare(`UPDATE hosts SET state=?,generation=?,identity=?,hostname=?,arch=?,daemon_sha256=?,
           docker_ready=?,managed_config_dir=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=? AND state IN (?,?)`)
-          .run(HostState.ready, nextGen, liveId, nextHost, arch ?? null,
+          .run(HostState.ready, nextGen, liveId, nextHost, arch ?? null, infoSha ?? fresh.daemon_sha256 ?? null,
             info.docker?.available ? 1 : 0, info.managed_config_dir ?? fresh.managed_config_dir, JSON.stringify(mergedTools), now(), host_id, HostState.ready, HostState.failed);
         requireThat(upd.changes === 1, 'host-not-found');
         this.store.audit(principal, 'host.refresh', host_id, changed ? 'identity-changed' : HostState.ready, {
           transport: 'daemon', identity: liveId, arch, docker_ready: Boolean(info.docker?.available),
         });
       });
-      if (changed) {
-        await this.closeHost(host_id);
-        this.emit({ type: 'generation', host_id, generation: nextGen });
-      }
+      if (changed) { await this.closeHost(host_id); this.emit({ type: 'generation', host_id, generation: nextGen }); }
       return this.get(principal, host_id);
     }
     const pinned = executables ?? parseToolsJson(row.tools_json).pinned ?? {};
@@ -355,6 +345,7 @@ export class HostProvider {
       this.store.audit(principal, 'host.remove', host_id, HostState.removed, {});
     });
     this.onRemove(host_id, row.name, principal);
+    this.emit({ type: 'removed', host_id });
   }
 
   async browse(principal, host_id, { path, hidden = false } = {}) {
@@ -379,26 +370,19 @@ export class HostProvider {
       const daemon = this.getDaemon(host_id);
       if (isReverseWs(row) || (container_id && daemon)) {
         requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
-        // I4 / #37 / #53: verify live daemon identity matches pinned row.identity before opening any environment.
         let generation = row.generation;
         if (row.identity) {
           if (daemon._verifiedIdentity !== row.identity && typeof daemon.info === 'function') {
             const info = await daemon.info();
             const live = await this.#verifyOpenIdentity(principal, row, info?.identity, 'daemon', row.name);
-            daemon._verifiedIdentity = live.identity;
-            generation = live.generation;
+            daemon._verifiedIdentity = live.identity; generation = live.generation;
           } else if (daemon._verifiedIdentity === row.identity && row.error_code === 'host-identity-changed') {
             this.#clearIdentityMismatchError(host_id, row.identity, row.generation);
           }
         }
-        const opened = openDaemonEnvironment({
-          daemon, host_id, root, key, generation, container_id,
-          applyPatchHunks: this.applyPatchHunks,
-        });
+        const opened = openDaemonEnvironment({ daemon, host_id, root, key, generation, container_id, applyPatchHunks: this.applyPatchHunks });
         const environment = {
-          ...opened,
-          node: undefined,
-          // Host probes return absolute host paths. Docker exec resolves tools on the image's PATH instead.
+          ...opened, node: undefined,
           executables: executablesFromTools(container_id ? {} : JSON.parse(row.tools_json)),
           close: async opts => { this.environments.delete(key); await opened.close(opts); },
         };
@@ -413,16 +397,12 @@ export class HostProvider {
       }
       let generation = row.generation;
       if (row.identity !== null) {
-        const liveId = await this.identityImpl(row.alias);
-        const live = await this.#verifyOpenIdentity(principal, row, liveId, undefined, row.alias);
+        const live = await this.#verifyOpenIdentity(principal, row, await this.identityImpl(row.alias), undefined, row.alias);
         generation = live.generation;
       }
       const opened = await this.openImpl({
-        alias: row.alias,
-        workspace: root,
-        modules: this.modules,
+        alias: row.alias, workspace: root, modules: this.modules, sandboxUnavailable: this.sandboxUnavailable,
         helper: { helper: row.helper_path, sha256: row.helper_sha256, node: row.node_path },
-        sandboxUnavailable: this.sandboxUnavailable,
       });
       const search = this.residentSearch && row.node_path
         ? new ResidentSearch({ subprocess: opened.subprocess, node: row.node_path, cwd: root, onEvent: event => this.emit({ type: `search-${event.type}`, key, host_id, message: event.message }) })

@@ -58,12 +58,14 @@ function compactUsageSummary(raw) {
   if (!u || typeof u !== 'object') return null;
   const totalTokens = Number(u.total_tokens ?? ((u.input_tokens ?? 0) + (u.output_tokens ?? 0))) || 0;
   const costUsd = Number(u.cost_usd ?? 0) || 0;
+  const estimatedCostUsd = Number(u.estimated_cost_usd ?? 0) || 0;
   const toolCalls = Number(u.tool_calls ?? 0) || 0;
   const durationMs = Number(u.duration_ms ?? 0) || 0;
-  if (totalTokens === 0 && costUsd === 0 && toolCalls === 0 && durationMs === 0) return null;
+  if (totalTokens === 0 && costUsd === 0 && estimatedCostUsd === 0 && toolCalls === 0 && durationMs === 0) return null;
   return {
     total_tokens: totalTokens,
     cost_usd: Math.round(costUsd * 1e6) / 1e6,
+    ...(estimatedCostUsd > 0 ? { estimated_cost_usd: Math.round(estimatedCostUsd * 1e6) / 1e6 } : {}),
     ...(toolCalls > 0 ? { tool_calls: toolCalls } : {}),
     ...(durationMs > 0 ? { duration_ms: durationMs } : {}),
   };
@@ -71,12 +73,13 @@ function compactUsageSummary(raw) {
 
 /** Aggregate batch-level token, USD cost, and diff totals across settled delegation results. */
 export function aggregateBatchTotals(results = []) {
-  let total_tokens = 0, cost_usd = 0, files_changed = 0, additions = 0, deletions = 0;
+  let total_tokens = 0, cost_usd = 0, estimated_cost_usd = 0, files_changed = 0, additions = 0, deletions = 0;
   for (const r of results) {
     if (!r || typeof r !== 'object') continue;
     if (r.usage_summary) {
       total_tokens += Number(r.usage_summary.total_tokens ?? 0) || 0;
       cost_usd += Number(r.usage_summary.cost_usd ?? 0) || 0;
+      estimated_cost_usd += Number(r.usage_summary.estimated_cost_usd ?? 0) || 0;
     }
     if (r.diff_summary) {
       files_changed += Number(r.diff_summary.total_files ?? 0) || 0;
@@ -87,6 +90,7 @@ export function aggregateBatchTotals(results = []) {
   return {
     total_tokens,
     cost_usd: Math.round(cost_usd * 1e6) / 1e6,
+    ...(estimated_cost_usd > 0 ? { estimated_cost_usd: Math.round(estimated_cost_usd * 1e6) / 1e6 } : {}),
     files_changed,
     additions,
     deletions,
@@ -275,33 +279,38 @@ export async function runSandboxDelegationTask({
       }
     }
 
-    // Optional physically :ro Verifier gate after a completed Docker sandbox run (strictly budget & concurrency guarded).
-    if (task.verify === true && settled.stopReason === 'completed' && wsId && targetWs?.kind === 'sandbox' && typeof invoke === 'function' && !signal?.aborted) {
-      const m = typeof collectMetrics === 'function' ? collectMetrics() : { activeRuns: 0, fleetCostUsd: 0, fleetEstimatedCostUsd: 0 };
-      const effCost = (m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0);
-      const occupied = (m.activeRuns ?? 0) + (slotTracker?.unregisteredCount?.(coordinator) ?? 0);
-      if (limits && occupied >= limits.maxConcurrentRuns) {
-        if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-concurrency-limit' });
-        result.verifier = { verdict: 'skipped', reason: `concurrency cap reached (${occupied}/${limits.maxConcurrentRuns})` };
-      } else if (limits && limits.hardCostUsd > 0 && effCost >= limits.hardCostUsd) {
-        if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-budget-exceeded' });
-        result.verifier = { verdict: 'skipped', reason: `USD budget cap reached ($${effCost.toFixed(4)} >= $${limits.hardCostUsd})` };
+    // Optional physically :ro Verifier gate after a completed run (fail-closed on non-sandbox workspaces; budget & concurrency guarded).
+    if (task.verify === true && settled.stopReason === 'completed' && !signal?.aborted) {
+      if (!wsId || targetWs?.kind !== 'sandbox' || typeof invoke !== 'function') {
+        result.verifier = { verdict: 'skipped', reason: 'read-only verifier requires a Docker sandbox workspace' };
       } else {
-        const releaseSlot = slotTracker?.acquire?.() ?? (() => {});
-        try {
-          const vRes = await invoke('verifier.run', {
-            workspace_id: wsId,
-            ...(typeof task.verify_prompt === 'string' && task.verify_prompt.trim() ? { prompt: task.verify_prompt.trim() } : {}),
-          }, signal);
-          result.verifier = {
-            verdict: vRes?.verdict ?? (vRes?.passed ? 'pass' : 'fail'),
-            ...(vRes?.run_id ? { run_id: vRes.run_id } : {}),
-            ...(vRes?.summary ? { summary: redactSubagentDiagnostic(vRes.summary, 1024) } : {}),
-          };
-        } catch (vErr) {
-          result.verifier = { verdict: 'error', reason: redactSubagentDiagnostic(vErr?.message ?? String(vErr), 512) };
-        } finally {
-          releaseSlot();
+        const m = typeof collectMetrics === 'function' ? collectMetrics() : { activeRuns: 0, fleetCostUsd: 0, fleetEstimatedCostUsd: 0 };
+        const effCost = (m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0);
+        const occupied = (m.activeRuns ?? 0) + (slotTracker?.unregisteredCount?.(coordinator) ?? 0);
+        if (limits && occupied >= limits.maxConcurrentRuns) {
+          if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-concurrency-limit' });
+          result.verifier = { verdict: 'skipped', reason: `concurrency cap reached (${occupied}/${limits.maxConcurrentRuns})` };
+        } else if (limits && limits.hardCostUsd > 0 && effCost >= limits.hardCostUsd) {
+          if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-budget-exceeded' });
+          result.verifier = { verdict: 'skipped', reason: `USD budget cap reached ($${effCost.toFixed(4)} >= $${limits.hardCostUsd})` };
+        } else {
+          const releaseSlot = slotTracker?.acquire?.() ?? (() => {});
+          try {
+            const vRes = await invoke('verifier.run', {
+              workspace_id: wsId,
+              ...(typeof task.verify_prompt === 'string' && task.verify_prompt.trim() ? { prompt: task.verify_prompt.trim() } : {}),
+            }, signal);
+            const verifierRunId = vRes?.verifier_run_id ?? vRes?.run_id;
+            result.verifier = {
+              verdict: vRes?.verdict ?? (vRes?.passed ? 'pass' : 'fail'),
+              ...(verifierRunId ? { run_id: verifierRunId } : {}),
+              ...(vRes?.summary ? { summary: redactSubagentDiagnostic(vRes.summary, 1024) } : {}),
+            };
+          } catch (vErr) {
+            result.verifier = { verdict: 'error', reason: redactSubagentDiagnostic(vErr?.message ?? String(vErr), 512) };
+          } finally {
+            releaseSlot();
+          }
         }
       }
     }

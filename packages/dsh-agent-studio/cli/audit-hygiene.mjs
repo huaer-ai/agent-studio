@@ -6,10 +6,10 @@
 export const DEFAULT_AUDIT_RETENTION_DAYS = 30;
 export const AUDIT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-export const READ_ONLY_RPC = /^status$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify)$/;
+export const READ_ONLY_RPC = /^(?:status|super_agent\.resume)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify|images|ports|commits|show|suggest_commit|screenshot|wait)$/;
 // External write audit (`rpc.external` on success) skips read-only calls and per-chunk upload data windows
 // (upload writes are audited at file.upload.begin / file.upload.commit), while failed chunks remain audited as rpc.failed (#200).
-export const SKIP_EXTERNAL_AUDIT_RPC = /^status$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify)$/;
+export const SKIP_EXTERNAL_AUDIT_RPC = /^(?:status|super_agent\.resume)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify|images|ports|commits|show|suggest_commit|screenshot|wait)$/;
 
 export const AUTH_DENIED_CODES = Object.freeze(new Set([
   'unauthorized',
@@ -25,6 +25,13 @@ export const AUTH_DENIED_CODES = Object.freeze(new Set([
 export function isReadOnlyRpc(method, input) {
   const name = String(method ?? '');
   if (READ_ONLY_RPC.test(name)) return true;
+  if (name === 'agent.control' && input !== null && typeof input === 'object' && input.command === 'attach') return true;
+  return false;
+}
+
+export function shouldSkipExternalAudit(method, input) {
+  const name = String(method ?? '');
+  if (SKIP_EXTERNAL_AUDIT_RPC.test(name)) return true;
   if (name === 'agent.control' && input !== null && typeof input === 'object' && input.command === 'attach') return true;
   return false;
 }
@@ -60,21 +67,25 @@ export function pruneAuditEvents(store, days = DEFAULT_AUDIT_RETENTION_DAYS, now
 export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['host.register', 'host'], ['host.refresh', 'host'], ['host.tags', 'host'],
   ['host.profile', 'host'], ['host.remove', 'host'], ['host.daemon.upgrade', 'host'],
-  ['host.mkdir', 'host'], ['host.git.clone', 'host'], ['host.docker.pull', 'host'],
+  ['host.mkdir', 'host'], ['host.git.clone', 'host'], ['host.docker.pull', 'host'], ['daemon.sync_profile', 'host'],
   ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'],
   ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.integrate', 'workspace'],
-  ['workspace.worktree.batch_remove', 'workspace'], ['workspace.autocheck.set', 'workspace'],
+  ['workspace.worktree.batch_remove', 'workspace'], ['workspace.autocheck.set', 'workspace'], ['workspace.autocheck.run', 'workspace'],
   ['workspace.sandbox.restart', 'workspace'], ['workspace.sandbox.rebuild', 'workspace'],
-  ['workspace.scripts.save', 'workspace'], ['workspace.scripts.run', 'workspace'], ['workspace.scripts.stop', 'workspace'],
+  ['workspace.scripts.save', 'workspace'], ['workspace.scripts.remove', 'workspace'], ['workspace.scripts.run', 'workspace'], ['workspace.scripts.stop', 'workspace'],
+  ['git.checkpoint.create', 'workspace'], ['git.checkpoint.restore', 'workspace'], ['git.hunk.apply', 'workspace'],
   ['worktree.handoff', 'workspace'], ['race.start', 'workspace'], ['race.adopt', 'workspace'], ['race.cleanup', 'workspace'],
   ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'], ['profile.quick_setup', 'profile'],
   ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.unset', 'profile'],
+  ['dsh.models.sync_toggle', 'profile'], ['dsh.models.upsert', 'profile'],
+  ['agent_auth.logout', 'profile'], ['agent_auth.adopt_cluster', 'profile'], ['agent_auth.refresh_cluster', 'profile'],
+  ['agent_auth.pool.save_slot', 'profile'], ['agent_auth.pool.activate', 'profile'], ['agent_auth.pool.failover', 'profile'], ['agent_auth.pool.remove_slot', 'profile'],
   ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.retry', 'run'], ['agent.mark_read', 'run'],
-  ['session.switch_model', 'run'], ['session.policy.set', 'run'], ['inbox.settle', 'run'], ['queue.mutate', 'run'],
+  ['session.switch_model', 'run'], ['session.policy.set', 'run'], ['session.pin', 'run'], ['inbox.settle', 'run'], ['queue.mutate', 'run'],
   ['mission.steer', 'mission'], ['mission.abort', 'mission'],
   ['pr.bind', 'pr'], ['pr.control', 'pr'], ['pr.pause', 'pr'], ['pr.resume', 'pr'], ['pr.reset_budget', 'pr'],
-  ['pr.trigger_fix', 'pr'], ['pr.unbind', 'pr'], ['pr.create', 'pr'], ['pr.merge', 'pr'],
-  ['pr.threads.reply', 'pr'], ['pr.threads.resolve', 'pr'], ['issues.link', 'pr'], ['issues.start_worktree', 'workspace'],
+  ['pr.trigger_fix', 'pr'], ['pr.sync_now', 'pr'], ['pr.unbind', 'pr'], ['pr.create', 'pr'], ['pr.merge', 'pr'],
+  ['pr.thread.reply', 'pr'], ['pr.thread.resolve', 'pr'], ['issues.link', 'pr'], ['issues.start_worktree', 'workspace'],
   ['preview.open', 'preview'], ['preview.extend', 'preview'], ['preview.close', 'preview'],
   ['autopilot.create', 'autopilot'], ['autopilot.update', 'autopilot'], ['autopilot.pause', 'autopilot'],
   ['autopilot.resume', 'autopilot'], ['autopilot.remove', 'autopilot'], ['autopilot.trigger', 'autopilot'],

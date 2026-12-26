@@ -30,7 +30,7 @@ import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { ORCHESTRATOR_TOOL_NAMES, installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { installSuperAgentLayer } from './cli/super-agent.mjs';
-import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
+import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, auditRpcFailure, pruneAuditEvents, shouldSkipExternalAudit } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { withDshModelSyncProfiles } from './cli/dsh-model-sync-helpers.mjs';
 import { createModelSyncAndCodeAgents } from './cli/code-agents-wire.mjs';
@@ -84,36 +84,24 @@ export async function apply(ctx, config = {}) {
     catch (err) { ctx.logger?.warn?.('agent-studio: periodic audit prune failed: %s', err?.message ?? String(err)); }
   }, AUDIT_PRUNE_INTERVAL_MS);
   auditPruneTimer.unref?.();
-  let credentialProvider;
-  let workspaces;
-  let daemons;
-  let daemonHub;
-  let bootstrap;
-  let profiles;
+  let credentialProvider, workspaces, daemons, daemonHub, bootstrap, profiles;
   const hosts = new HostProvider({
     store, modules, residentSearch: config.residentSearch !== false,
     getDaemon: id => daemons?.getClient(id),
     onRemove: (host_id, hostName, principal) => {
-      daemons?.disconnectHost(host_id);
-      daemonHub?.revokeHostToken(host_id);
-      bootstrap?.revokeForHost?.(hostName, principal);
-      profiles?.dropHost?.(host_id);
+      daemons?.disconnectHost(host_id); daemonHub?.revokeHostToken(host_id);
+      bootstrap?.revokeForHost?.(hostName, principal); profiles?.dropHost?.(host_id);
     },
     applyPatchHunks: applyHunks,
-    // The isolated SSH package tree's error is not an instance of the central SDK's HarnessError.
     sandboxUnavailable: detail => new SandboxUnavailableError('workspace-write', detail),
   });
   const router = new SessionRouter();
-
   profiles = new ProfileService({
-    store,
-    credentials: () => credentialProvider,
+    store, credentials: () => credentialProvider,
     onCatalogChange: protocols => {
       if (disposed) return;
       for (const provider of REMOTE_PROVIDERS) {
-        if (BACKEND_PROTOCOLS[provider.slice('studio:'.length)].some(protocol => protocols.has(protocol))) {
-          ctx.emit('llm/models-updated', provider);
-        }
+        if (BACKEND_PROTOCOLS[provider.slice('studio:'.length)].some(protocol => protocols.has(protocol))) ctx.emit('llm/models-updated', provider);
       }
     },
   });
@@ -126,15 +114,10 @@ export async function apply(ctx, config = {}) {
         syncHostProfile: id => (disposed ? Promise.resolve({ synced: false, reason: 'daemon-not-connected' }) : daemons?.syncHostProfile(id)),
       },
       workspaces: { reconnectHost: id => (disposed ? Promise.resolve() : workspaces?.reconnectHost(id)) },
-      store: {
-        get db() { return disposed ? null : store.db; },
-        get principal() { return store.principal; },
-        audit: (...args) => { if (!disposed) store.audit(...args); },
-      },
+      store: { get db() { return disposed ? null : store.db; }, get principal() { return store.principal; }, audit: (...args) => { if (!disposed) store.audit(...args); } },
       logger: { warn: (...args) => { if (!disposed) ctx.logger?.warn?.(...args); } },
     })(hostIds, opts);
   };
-
   const onIdentityMismatch = async (host_id, generation) => {
     if (disposed) return;
     await hosts.closeHost(host_id);
@@ -193,30 +176,16 @@ export async function apply(ctx, config = {}) {
 
   const dshHome = resolveDshHome(config.dshHome);
   const centralRoots = [dshHome, resolveAgentsHome(config.agentsHome), process.env.DSH_BUNDLED_SKILL_DIR, ...(config.centralRoots ?? [])].filter(Boolean);
-  let coordinator;
-  let transfers;
-  let git;
-  let workspaceChanges;
+  let coordinator, transfers, git, workspaceChanges;
   workspaces = new WorkspaceProvider({
     store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, dshHome, privateRoots: [root, ...centralRoots], profiles, daemons,
     getCoordinator: () => coordinator,
-    onSuspend: anchor => {
-      transfers?.forget?.(anchor);
-      git?.forget?.(anchor);
-      void workspaceChanges?.forgetAnchor?.(anchor);
-    },
+    onSuspend: anchor => { transfers?.forget?.(anchor); git?.forget?.(anchor); void workspaceChanges?.forgetAnchor?.(anchor); },
     retry: config.retry ?? { minMs: 1000, maxMs: 30000 }, watch: config.watch,
     inUse: createWorkspaceInUseCheck({
-      sessions: ctx.sessions,
-      agents: ctx.agents,
-      workingDirectory: ctx.workingDirectory,
-      workspaceRegistry: ctx.workspaceRegistry,
-      router,
-      querySessionActivity: typeof ctx.waterfall === 'function'
-        ? sessionId => ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
-        : undefined,
-      getCoordinator: () => coordinator,
-      daemons,
+      sessions: ctx.sessions, agents: ctx.agents, workingDirectory: ctx.workingDirectory, workspaceRegistry: ctx.workspaceRegistry, router,
+      querySessionActivity: typeof ctx.waterfall === 'function' ? sessionId => ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([])) : undefined,
+      getCoordinator: () => coordinator, daemons,
     }),
   });
 
@@ -388,10 +357,10 @@ export async function apply(ctx, config = {}) {
     original: () => ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/, ''))?.handler,
   }), 'agent-studio: Sidebar bridge for host workspaces');
 
-  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, credentials: () => credentialProvider });
+  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, ensureFreshSubscription, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
   const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: withDshModelSyncProfiles(profiles, dshModelSync), daemons, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
-  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
+  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
   let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
@@ -406,7 +375,7 @@ export async function apply(ctx, config = {}) {
     buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service }),
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
-  const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, hub: ownerEvents, isDisposed: () => disposed });
+  const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, hub: ownerEvents, isDisposed: () => disposed });
 
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);
   const principalOf = peer => { requireThat(peer?.principal?.kind === 'owner', 'unauthorized'); return store.principal; };
@@ -423,7 +392,7 @@ export async function apply(ctx, config = {}) {
         input = Object.fromEntries(Object.entries(input).filter(([key]) => key !== '_via'));
       }
       const value = await dispatch(method, input, signal, principal);
-      if (via !== undefined && !SKIP_EXTERNAL_AUDIT_RPC.test(String(method))) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
+      if (via !== undefined && !shouldSkipExternalAudit(method, input)) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
       if (!disposed) { publishMutatingRpcEvent(ownerEvents, method, input, value); notifyRuntime.onRpc?.(method, input); }
       return { ok: true, value };
     } catch (error) {

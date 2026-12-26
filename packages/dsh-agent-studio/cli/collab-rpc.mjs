@@ -3,6 +3,7 @@
 // - `agent.retry`: one-click retry or cross-backend engineering handoff carrying redacted failure tail + live git diff.
 import { randomUUID } from 'node:crypto';
 import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
+import { HARNESS_BACKEND_RE } from '../profiles/harness-presets.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { redactSubagentText } from './sandbox-subagent-helpers.mjs';
@@ -68,11 +69,13 @@ function extractFailureTail(runLineage, principal, runId, fallbackErr = '', know
   const lines = [];
   if (runLineage?.journal?.hasTables?.() && typeof runLineage.journal.replayEvents === 'function') {
     try {
-      const tailAfter = Math.max(0, (Number(knownLastSeq) || 0) - 200);
+      const storedSeq = typeof runLineage.journal.getRun === 'function' ? (runLineage.journal.getRun(principal, runId)?.last_seq ?? 0) : 0;
+      const effectiveLastSeq = Math.max(Number(knownLastSeq) || 0, Number(storedSeq) || 0);
+      const tailAfter = Math.max(0, effectiveLastSeq - 200);
       const rep = runLineage.journal.replayEvents(principal, runId, { after_seq: tailAfter, limit: 200 });
       const evs = Array.isArray(rep?.events) ? rep.events : [];
-      for (const ev of evs.slice(-40)) {
-        if (ev.kind === 'error' || ev.kind === 'stderr') {
+      for (const ev of evs) {
+        if (ev.kind === 'error' || ev.kind === 'stderr' || (ev.kind === 'exited' && typeof ev.data?.error === 'string' && ev.data.error.trim())) {
           const msg = typeof ev.data?.message === 'string' ? ev.data.message
             : typeof ev.data?.text === 'string' ? ev.data.text
               : typeof ev.data?.error === 'string' ? ev.data.error : '';
@@ -121,7 +124,7 @@ export function buildRetryHandoffPrompt({
 }
 
 function isValidRetryBackend(b) {
-  return typeof b === 'string' && (ALLOWED_RETRY_BACKENDS.has(b) || /^harness:[a-z0-9][a-z0-9._-]{0,63}$/.test(b));
+  return typeof b === 'string' && (ALLOWED_RETRY_BACKENDS.has(b) || HARNESS_BACKEND_RE.test(b));
 }
 
 export async function handleAgentRetry(principal, input, signal, deps) {
@@ -272,6 +275,7 @@ export async function dispatchCollabRpc(method, input, signal, principal, deps) 
   if (method === 'mission.abort') {
     fields(input, ['mission_id', 'reason'], ['mission_id']);
     const tracker = deps.missionTracker ?? sharedMissionTracker;
+    if (deps.store) tracker.bindStore?.(deps.store);
     const missionId = text(input.mission_id, 'mission_id', 80);
     const reason = input.reason !== undefined ? text(input.reason, 'reason', 240) : 'operator aborted mission';
     const prior = tracker.get(principal, missionId);
