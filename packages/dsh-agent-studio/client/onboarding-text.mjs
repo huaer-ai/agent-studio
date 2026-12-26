@@ -164,6 +164,9 @@ export const ONBOARDING = {
     pickerFilterPlaceholder: 'Filter folders in current directory…',
     dockerImagesOtherBtn: n => `Other local images (+${n})`, dockerImagesHideOtherBtn: 'Hide other images',
     pbEgressActions: { direct: 'direct (allow)', llm_gateway: 'llm_gateway (inject key)', upstream_proxy: 'upstream_proxy (via proxy)', deny: 'deny (block)' },
+    saRetryOrigTag: 'orig', riDiffFilesCount: n => `${n} file(s)`, cpFilesCount: n => `${n}f`,
+    cpUntrackedTag: 'untracked', branchRemoteTag: 'remote',
+    relTimeSec: n => `${n}s`, relTimeMin: n => `${n}m`, relTimeHour: n => `${n}h`, relTimeDay: n => `${n}d`,
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -329,5 +332,8 @@ export const ONBOARDING = {
     pickerFilterPlaceholder: '过滤当前目录中的文件夹…',
     dockerImagesOtherBtn: n => `展开其他本地镜像 (+${n})`, dockerImagesHideOtherBtn: '收起其他镜像',
     pbEgressActions: { direct: 'direct（直连放行）', llm_gateway: 'llm_gateway（LLM 密钥注入）', upstream_proxy: 'upstream_proxy（上游代理）', deny: 'deny（拦截）' },
+    saRetryOrigTag: '原', riDiffFilesCount: n => `${n} 个文件`, cpFilesCount: n => `${n} 文件`,
+    cpUntrackedTag: '未跟踪', branchRemoteTag: '远程',
+    relTimeSec: n => `${n}秒前`, relTimeMin: n => `${n}分钟前`, relTimeHour: n => `${n}小时前`, relTimeDay: n => `${n}天前`,
   },
 };

@@ -426,7 +426,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
           feedback.forkOffer ? h(Button, {
             label: `■ ${t.cockpitStopAndSwitchBtn ?? 'Stop & switch here'}`, small: true, danger: true, disabled: busy,
             testId: 'picker-stop-switch-btn',
-            onClick: () => void applyPolicy({ ...feedback.forkOffer, stop_active: true }, true),
+            onClick: () => void applyPolicy({ ...feedback.forkOffer, stop_active: true, _closeOnSuccess: true }),
           }) : null,
           feedback.forkOffer && onForkSession ? h(Button, {
             label: `⚡ ${t.cockpitForkAndSwitchBtn ?? 'New session & switch'}`, small: true, variant: 'primary',

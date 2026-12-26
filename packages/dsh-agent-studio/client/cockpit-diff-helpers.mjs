@@ -3,14 +3,23 @@
 
 const CDH_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
-function cdhRelTime(iso) {
+function cdhRelTime(iso, t = {}) {
   const ts = iso ? Date.parse(iso) : 0;
   if (!ts || !Number.isFinite(ts)) return '';
   const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-  return `${Math.floor(sec / 86400)}d`;
+  if (sec < 60) return t.relTimeSec ? t.relTimeSec(sec) : `${sec}s`;
+  if (sec < 3600) { const m = Math.floor(sec / 60); return t.relTimeMin ? t.relTimeMin(m) : `${m}m`; }
+  if (sec < 86400) { const h = Math.floor(sec / 3600); return t.relTimeHour ? t.relTimeHour(h) : `${h}h`; }
+  const d = Math.floor(sec / 86400);
+  return t.relTimeDay ? t.relTimeDay(d) : `${d}d`;
+}
+
+function cdhClassifyDiffLine(raw) {
+  if (raw.startsWith('@@ ')) return 'hunk';
+  if (/^(?:diff --git |index |--- |\+\+\+ |\\ |new file|deleted file mode |old mode |new mode |rename (?:from|to) |copy (?:from|to) |(?:dis)?similarity index |Binary files )/.test(raw)) return 'meta';
+  if (raw.startsWith('+')) return 'add';
+  if (raw.startsWith('-')) return 'del';
+  return 'ctx';
 }
 
 /** Parse unified diff text lines into side-by-side paired rows with old/new line numbers. */
@@ -207,7 +216,7 @@ export function createCheckpointsSection({ React, call, Button }) {
                     cp.auto ? (t.cockpitCheckpointAuto ?? 'Auto') : (t.cockpitCheckpointManual ?? 'Saved')),
                   h('span', { className: 'as-name', title: cp.label }, cp.label),
                   h('span', { className: 'as-muted as-mono', style: { flex: 'none' } },
-                    `${cp.short_oid}${cp.dirty ? ` · ${cp.changed_files}f` : ''}${cp.created_at ? ` · ${cdhRelTime(cp.created_at)}` : ''}`),
+                    `${cp.short_oid}${cp.dirty ? ` · ${t.cpFilesCount ? t.cpFilesCount(cp.changed_files) : `${cp.changed_files}f`}` : ''}${cp.created_at ? ` · ${cdhRelTime(cp.created_at, t)}` : ''}`),
                   h(Button, {
                     label: showingDiff ? `▾ ${t.cockpitCpDiffBtn ?? 'Diff'}` : (t.cockpitCpDiffBtn ?? 'Diff'), small: true, variant: 'ghost',
                     disabled: Boolean(busy), onClick: () => void toggleCpDiff(cp), testId: `cockpit-cp-diff-${cp.id}`,
@@ -230,10 +239,10 @@ export function createCheckpointsSection({ React, call, Button }) {
                     : (!cpDiff?.diff_text && !(cpDiff?.added_untracked?.length > 0))
                       ? h('div', { className: 'as-muted', style: { padding: '4px 6px' } }, t.runDiffClean ?? 'No differences from this checkpoint.')
                       : h('pre', { className: 'as-diff-view as-mono', style: { maxHeight: '160px', margin: 0 } },
-                          ...(cpDiff?.added_untracked ?? []).map(p => h('div', { key: `u:${p}`, className: 'as-diff-line', 'data-kind': 'del' }, `- [untracked] ${p}`)),
+                          ...(cpDiff?.added_untracked ?? []).map(p => h('div', { key: `u:${p}`, className: 'as-diff-line', 'data-kind': 'del' }, `- [${t.cpUntrackedTag ?? 'untracked'}] ${p}`)),
                           ...String(cpDiff?.diff_text ?? '').split('\n').slice(0, 120).map((line, i) => h('div', {
                             key: `d:${i}`, className: 'as-diff-line',
-                            'data-kind': line.startsWith('@@ ') ? 'hunk' : (line.startsWith('+') ? 'add' : (line.startsWith('-') ? 'del' : 'ctx')),
+                            'data-kind': cdhClassifyDiffLine(line),
                           }, line || ' ')))) : null);
             })));
   };
@@ -287,7 +296,7 @@ export function createBranchPanel({ React, call, Button }) {
             ...list.map(b => h('div', { key: `${b.remote ? 'r:' : ''}${b.name}`, className: 'as-list-row as-mono', style: { minHeight: '28px', fontSize: '12px' }, 'data-testid': `cockpit-branch-${b.name}` },
               h('span', { style: { flex: 'none', color: b.current ? 'var(--as-ok)' : 'var(--as-muted)' } }, b.current ? '✓' : (b.remote ? '☁' : '⎇')),
               h('span', { className: 'as-name', style: b.current ? { fontWeight: 600 } : undefined }, b.name),
-              b.remote ? h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px' } }, 'remote') : null,
+              b.remote ? h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px' } }, t.branchRemoteTag ?? 'remote') : null,
               b.commit ? h('span', { className: 'as-muted' }, b.commit) : null,
               !b.current ? h(Button, {
                 label: b.remote ? (t.cockpitCheckoutRemoteBtn ?? 'Checkout') : (t.cockpitSwitchBranchBtn ?? 'Switch'),
