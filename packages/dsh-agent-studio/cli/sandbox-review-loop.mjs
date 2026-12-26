@@ -87,7 +87,9 @@ export function buildCoderRevisionPrompt(basePrompt, round, prevEntry) {
 /** Build read-only Reviewer prompt containing redacted Coder handoff & real diff summary. */
 export function buildReviewerPrompt({ customPrompt, round, maxRounds, coderResult, verifyCommands = [] }) {
   const ds = coderResult?.diff_summary;
-  const files = Array.isArray(ds?.files) ? ds.files.slice(0, 24).join(', ') : '';
+  const files = Array.isArray(ds?.files)
+    ? ds.files.slice(0, 24).map(f => (typeof f === 'string' ? f : (f?.path ?? ''))).filter(Boolean).join(', ')
+    : '';
   const diffLine = ds
     ? `${ds.total_files ?? 0} file(s), +${ds.additions ?? 0}/-${ds.deletions ?? 0}${files ? ` [${files}]` : ''}`
     : '(no tracked diff metadata captured — inspect git status/diff directly)';
@@ -111,9 +113,10 @@ export function buildReviewerPrompt({ customPrompt, round, maxRounds, coderResul
 function checkFleetBudget({ limits, collectMetrics, store, principal }) {
   if (!limits || typeof collectMetrics !== 'function') return null;
   const m = collectMetrics();
-  if (limits.hardCostUsd > 0 && m.fleetCostUsd >= limits.hardCostUsd) {
+  const effectiveCost = Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
+  if (limits.hardCostUsd > 0 && effectiveCost >= limits.hardCostUsd) {
     if (store) auditRpcFailure(store, { method: STUDIO_SANDBOX_REVIEW_LOOP_TOOL, principal, code: 'super-agent-budget-exceeded' });
-    return `Super Agent fleet USD budget cap reached ($${m.fleetCostUsd.toFixed(4)} >= $${limits.hardCostUsd})`;
+    return `Super Agent fleet USD budget cap reached ($${effectiveCost.toFixed(4)} >= $${limits.hardCostUsd})`;
   }
   return null;
 }
@@ -324,12 +327,18 @@ export function createSandboxReviewLoopTool({
         }
       }
 
-      // Optional mechanical :ro Verifier gate after peer approval (budget-guarded).
+      // Optional mechanical :ro Verifier gate after peer approval (budget & concurrency guarded; O-P1-2 & P0-11).
       if (finalStatus === 'approved' && args?.verify === true && activeWorkspaceId && typeof invoke === 'function' && !signal?.aborted) {
         const vBudgetErr = checkFleetBudget({ limits, collectMetrics, store, principal });
+        const m = typeof collectMetrics === 'function' ? collectMetrics() : null;
+        const occupied = m ? (m.activeRuns + (slotTracker?.unregisteredCount?.(coordinator) ?? 0)) : 0;
         if (vBudgetErr) {
           verifier = { verdict: 'skipped', reason: vBudgetErr };
+        } else if (limits && m && occupied >= limits.maxConcurrentRuns) {
+          if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-concurrency-limit' });
+          verifier = { verdict: 'skipped', reason: `concurrency cap reached (${occupied}/${limits.maxConcurrentRuns})` };
         } else {
+          const releaseSlot = slotTracker?.acquire?.() ?? (() => {});
           try {
             const vRes = await invoke('verifier.run', {
               workspace_id: activeWorkspaceId,
@@ -342,7 +351,13 @@ export function createSandboxReviewLoopTool({
             };
           } catch (vErr) {
             verifier = { verdict: 'error', reason: redactSubagentDiagnostic(vErr?.message ?? String(vErr), 512) };
+          } finally {
+            releaseSlot();
           }
+        }
+        if (verifier?.verdict !== 'pass') {
+          finalStatus = 'verifier_failed';
+          stopReasonDetail = verifier?.summary || verifier?.reason || `read-only verifier verdict: ${verifier?.verdict ?? 'unknown'}`;
         }
       }
 
@@ -354,22 +369,26 @@ export function createSandboxReviewLoopTool({
         && typeof invoke === 'function' && !signal?.aborted;
       if (canIntegrate) {
         const targetId = args.integrate_into.trim();
-        const pre = await invoke('workspace.worktree.integrate', {
-          target_workspace_id: targetId, source_workspace_ids: [activeWorkspaceId], dry_run: true,
-        }, signal);
-        if (!pre?.can_apply_cleanly) {
-          integration = { applied: false, target_workspace_id: targetId, reason: 'overlap-or-conflict', preflight: pre };
-        } else {
-          const applied = await invoke('workspace.worktree.integrate', {
-            target_workspace_id: targetId, source_workspace_ids: [activeWorkspaceId], dry_run: false,
-            label: `Review loop approved (${activeWorkspaceName || activeWorkspaceId})`,
+        try {
+          const pre = await invoke('workspace.worktree.integrate', {
+            target_workspace_id: targetId, source_workspace_ids: [activeWorkspaceId], dry_run: true,
           }, signal);
-          integration = {
-            applied: true,
-            target_workspace_id: targetId,
-            applied_files: applied?.applied_files ?? [],
-            backup_checkpoint_id: applied?.backup_checkpoint?.id ?? null,
-          };
+          if (!pre?.can_apply_cleanly) {
+            integration = { applied: false, target_workspace_id: targetId, reason: 'overlap-or-conflict', preflight: pre };
+          } else {
+            const applied = await invoke('workspace.worktree.integrate', {
+              target_workspace_id: targetId, source_workspace_ids: [activeWorkspaceId], dry_run: false,
+              label: `Review loop approved (${activeWorkspaceName || activeWorkspaceId})`,
+            }, signal);
+            integration = {
+              applied: true,
+              target_workspace_id: targetId,
+              applied_files: applied?.applied_files ?? [],
+              backup_checkpoint_id: applied?.backup_checkpoint?.id ?? null,
+            };
+          }
+        } catch (intErr) {
+          integration = { applied: false, blocked: true, target_workspace_id: targetId, error: redactSubagentDiagnostic(intErr?.message ?? String(intErr), 512) };
         }
       }
 

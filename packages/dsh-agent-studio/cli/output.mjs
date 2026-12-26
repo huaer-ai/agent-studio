@@ -76,9 +76,10 @@ export function formatResult(argv, value, format) {
         p.id, p.protocol, p.executable, p.description,
       ]));
     case 'harness list':
-      return table(['ID', 'PROTOCOL', 'EXEC', 'PRESENT', 'DESCRIPTION'], (value.harnesses ?? value).map(h => [
-        h.id, h.protocol, h.executable, h.present === undefined ? '-' : (h.present ? 'yes' : 'no'), h.description,
-      ]));
+      return table(['ID', 'PROTOCOL', 'EXEC', 'INSTALLED', 'DESCRIPTION'], (value.harnesses ?? value).map(h => {
+        const installed = h.installed ?? h.present;
+        return [h.id, h.protocol, h.executable, installed === undefined ? '-' : (installed ? 'yes' : 'no'), h.description];
+      }));
     case 'agent history': {
       const fmtCost = u => {
         if (!u) return '-';
@@ -86,9 +87,23 @@ export function formatResult(argv, value, format) {
         if (typeof u.estimated_cost_usd === 'number' && u.estimated_cost_usd > 0) return `~$${u.estimated_cost_usd.toFixed(3)}`;
         return '-';
       };
-      return table(['BACKEND', 'MODEL', 'STATE', 'TOKENS', 'COST', 'RUN ID'], (value.runs ?? value).map(r => [
-        r.backend, r.model, r.state, r.usage_summary?.total_tokens ?? '-', fmtCost(r.usage_summary), r.run_id,
-      ]));
+      const flat = [];
+      if (Array.isArray(value?.roots)) {
+        const walk = (nodes, depth) => {
+          for (const node of nodes) {
+            if (!node) continue;
+            const prefix = depth > 0 ? `${'  '.repeat(depth)}└─ ` : '';
+            flat.push([`${prefix}${node.backend ?? '-'}`, node.model, node.state, node.usage_summary?.total_tokens ?? '-', fmtCost(node.usage_summary), node.run_id]);
+            if (Array.isArray(node.children) && node.children.length > 0) walk(node.children, depth + 1);
+          }
+        };
+        walk(value.roots, 0);
+      } else {
+        for (const r of (Array.isArray(value?.runs) ? value.runs : (Array.isArray(value) ? value : []))) {
+          flat.push([r.backend, r.model, r.state, r.usage_summary?.total_tokens ?? '-', fmtCost(r.usage_summary), r.run_id]);
+        }
+      }
+      return table(['BACKEND', 'MODEL', 'STATE', 'TOKENS', 'COST', 'RUN ID'], flat);
     }
     case 'super-agent status': {
       const est = Number(value.fleet_estimated_cost_usd ?? 0) || 0;

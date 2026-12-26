@@ -18,11 +18,17 @@ function utcDayKey(ms) {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-export function readUsageBudget(store) {
+function budgetKvKey(principal) {
+  const scope = typeof principal === 'string' && principal.trim() ? principal.trim() : 'owner';
+  return `${BUDGET_KV_KEY}:${scope}`;
+}
+
+export function readUsageBudget(store, principal = undefined) {
   const empty = { daily_usd: 0, monthly_usd: 0, updated_at: null };
   if (!store?.db) return empty;
   try {
-    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(BUDGET_KV_KEY);
+    const row = (principal ? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(budgetKvKey(principal)) : null)
+      ?? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(BUDGET_KV_KEY);
     if (!row?.value) return empty;
     const parsed = JSON.parse(row.value);
     return {
@@ -38,14 +44,15 @@ export function readUsageBudget(store) {
 
 export function saveUsageBudget(principal, input, { store }) {
   requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
-  const prev = readUsageBudget(store);
+  const prev = readUsageBudget(store, principal);
   const daily = input.daily_usd !== undefined ? Number(input.daily_usd) : prev.daily_usd;
   const monthly = input.monthly_usd !== undefined ? Number(input.monthly_usd) : prev.monthly_usd;
   requireThat(Number.isFinite(daily) && daily >= 0 && daily <= 100_000, 'invalid-input', 'daily_usd must be between 0 and 100000');
   requireThat(Number.isFinite(monthly) && monthly >= 0 && monthly <= 1_000_000, 'invalid-input', 'monthly_usd must be between 0 and 1000000');
   const next = { daily_usd: roundUsd(daily), monthly_usd: roundUsd(monthly), updated_at: new Date().toISOString() };
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-    .run(BUDGET_KV_KEY, JSON.stringify(next));
+    .run(budgetKvKey(principal), JSON.stringify(next));
+  store.db.prepare('DELETE FROM deployment WHERE key=?').run(BUDGET_KV_KEY);
   store?.audit?.(principal, 'usage.budget.set', 'global', 'done', { daily_usd: next.daily_usd, monthly_usd: next.monthly_usd });
   return { budget: next };
 }
@@ -168,7 +175,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     modelAgg.set(mKey, mCur);
   }
 
-  const budgetCfg = readUsageBudget(store);
+  const budgetCfg = readUsageBudget(store, principal);
   const dailyPct = budgetCfg.daily_usd > 0 ? Math.round((todayCost / budgetCfg.daily_usd) * 100) : 0;
   const monthlyPct = budgetCfg.monthly_usd > 0 ? Math.round((monthCost / budgetCfg.monthly_usd) * 100) : 0;
   const maxPct = Math.max(dailyPct, monthlyPct);

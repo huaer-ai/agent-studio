@@ -343,17 +343,19 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
           console.warn('agent.dispatch default model lookup skipped:', err?.message ?? err);
         }
       }
-      if (typeof ensureFreshSubscription === 'function' && workspaces?.get && (input.backend === 'agy' || String(effectiveModel ?? '').startsWith('subscription/'))) {
+      let subBinding = null;
+      if (typeof ensureFreshSubscription === 'function' && workspaces?.get && (['agy', 'claude-code', 'codex'].includes(input.backend) || String(effectiveModel ?? '').startsWith('subscription/'))) {
         const ws = workspaces.get(principal, input.environment_id);
-        if (ws?.host_id) await ensureFreshSubscription(ws.host_id, input.backend);
+        if (ws?.host_id) subBinding = (await ensureFreshSubscription(ws.host_id, input.backend)) ?? null;
       }
       const meta = runLineage ? await runLineage.validateDispatchLineage(principal, input) : null;
-      // Register run_history & coordinator listener BEFORE daemon.startAgent emits seq 1..N (prevents startup event loss).
+      // Register run_history, subscription slot binding & coordinator listener BEFORE daemon.startAgent emits seq 1..N.
       let registeredRunId = null;
-      const onRunRegistered = runLineage
+      const onRunRegistered = (runLineage || typeof subBinding?.recordRun === 'function')
         ? runId => {
           registeredRunId = runId;
-          runLineage.recordDispatched(principal, {
+          subBinding?.recordRun?.(runId);
+          runLineage?.recordDispatched(principal, {
             run_id: runId, environment_id: input.environment_id, session_id: input.session_id,
             backend: input.backend, model: effectiveModel ?? '', state: RunState.running, last_seq: 0,
           }, meta);
@@ -385,6 +387,7 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
         }
         throw err;
       }
+      if (run?.run_id && run.run_id !== registeredRunId) subBinding?.recordRun?.(run.run_id);
       runLineage?.recordDispatched(principal, run, meta);
       if (run?.run_id && input?.prompt) saveRunPromptDigest(store ?? runLineage?.store, principal, run.run_id, input.prompt);
       return runLineage ? runLineage.decorateRun(run) : run;

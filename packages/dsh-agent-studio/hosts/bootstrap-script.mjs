@@ -140,7 +140,7 @@ SSH_USER="$(id -un)"
 PERSIST_MODE="nohup"
 if command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ] && [ -d /run/systemd/system ]; then
   PERSIST_MODE="systemd-system"
-elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+elif command -v systemctl >/dev/null 2>&1 && { systemctl --user is-system-running 2>/dev/null | grep -Eq '^(running|degraded)$' || systemctl --user status >/dev/null 2>&1; }; then
   PERSIST_MODE="systemd-user-no-linger"
   if command -v loginctl >/dev/null 2>&1; then
     loginctl enable-linger "$SSH_USER" >/dev/null 2>&1 || true
@@ -245,6 +245,10 @@ if [ -f "$PIDFILE" ]; then
   stop_old_daemon
   rm -f "$SOCK_PATH"
 fi
+sd_esc() { printf '%s' "$1" | sed 's/%/%%/g'; }
+SD_PATH="$(sd_esc "$PATH")"
+SD_HOME="$(sd_esc "$HOME")"
+SD_DOCKER_HOST="$(sd_esc "\${DOCKER_HOST:-}")"
 echo "==> Starting persistent Go Host Daemon (mode=$PERSIST_MODE, Reverse WS -> $WS_URL, UDS: $SOCK_PATH)"
 if [ "$PERSIST_MODE" = "systemd-system" ]; then
   cat > /etc/systemd/system/agent-studio-daemon.service <<UNIT
@@ -253,8 +257,9 @@ Description=Agent Studio Host Daemon (Reverse WS)
 After=network-online.target
 
 [Service]
-Environment="PATH=$PATH"
-\${DOCKER_HOST:+Environment="DOCKER_HOST=$DOCKER_HOST"}
+Environment="HOME=$SD_HOME"
+Environment="PATH=$SD_PATH"
+\${SD_DOCKER_HOST:+Environment="DOCKER_HOST=$SD_DOCKER_HOST"}
 ExecStart="$BIN_PATH" --state-dir "$STATE_DIR" --listen-uds "$SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$TOKEN_FILE"${insecureFlag}
 Restart=always
 RestartSec=2
@@ -263,7 +268,7 @@ RestartSec=2
 WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
-  systemctl enable --now agent-studio-daemon.service
+  systemctl enable agent-studio-daemon.service
   systemctl restart agent-studio-daemon.service
 elif [ "$PERSIST_MODE" = "systemd-user-linger" ] || [ "$PERSIST_MODE" = "systemd-user-no-linger" ]; then
   UNIT_DIR="$HOME/.config/systemd/user"
@@ -274,8 +279,9 @@ Description=Agent Studio Host Daemon (Reverse WS)
 After=network-online.target
 
 [Service]
-Environment="PATH=$PATH"
-\${DOCKER_HOST:+Environment="DOCKER_HOST=$DOCKER_HOST"}
+Environment="HOME=$SD_HOME"
+Environment="PATH=$SD_PATH"
+\${SD_DOCKER_HOST:+Environment="DOCKER_HOST=$SD_DOCKER_HOST"}
 ExecStart="$BIN_PATH" --state-dir "$STATE_DIR" --listen-uds "$SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$TOKEN_FILE"${insecureFlag}
 Restart=always
 RestartSec=2
@@ -284,7 +290,7 @@ RestartSec=2
 WantedBy=default.target
 UNIT
   systemctl --user daemon-reload
-  systemctl --user enable --now agent-studio-daemon.service
+  systemctl --user enable agent-studio-daemon.service
   systemctl --user restart agent-studio-daemon.service
   if [ "$PERSIST_MODE" = "systemd-user-no-linger" ]; then
     echo "WARNING: systemd user lingering is NOT enabled for $SSH_USER; run 'sudo loginctl enable-linger $SSH_USER' or the daemon will stop when you log out or reboot (#71)." >&2

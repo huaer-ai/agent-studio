@@ -1,5 +1,5 @@
 // Owner RPC dispatcher for Phase B · M6 Autopilot & Read-Only Verifier, plus unified Phase B router.
-import { fields, requireThat, text } from '../store.mjs';
+import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { dispatchPrRpc } from './pr-rpc.mjs';
 import { dispatchPreviewRpc } from './preview-rpc.mjs';
 import { dispatchNotifyRpc } from './notify-rpc.mjs';
@@ -62,7 +62,7 @@ export async function dispatchAutopilotRpc(method, input, _signal, principal, { 
       }
       return autopilot.runStandaloneVerifier(principal, input);
     default:
-      return undefined;
+      throw new StudioError('unknown-method', `unknown autopilot RPC method: ${method}`);
   }
 }
 

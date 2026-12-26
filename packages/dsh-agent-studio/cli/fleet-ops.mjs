@@ -178,18 +178,27 @@ const INSTALL_AND_RESTART_SH = [
   'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"',
   'GOT="$(sha256sum "$TMP" | awk \'{print $1}\')"',
   'if [ "$GOT" != "$EXPECT" ]; then rm -f "$TMP"; echo "sha256-mismatch:$GOT" >&2; exit 11; fi',
+  'IS_SYS=0; IS_USR=0',
+  'if [ "$MODE" = "systemd-system" ] && command -v systemctl >/dev/null 2>&1; then IS_SYS=1; fi',
+  'if [ "$IS_SYS" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active agent-studio-daemon.service >/dev/null 2>&1; then IS_USR=1; fi',
+  'ARGS=""',
+  'if [ "$IS_SYS" -eq 0 ] && [ "$IS_USR" -eq 0 ]; then',
+  '  ARGS="$(tr \'\\0\' \'\\n\' < "/proc/$PPID/cmdline" 2>/dev/null | tail -n +2 | sed "s/\'/\'\\\\\\\\\'\'/g; s/^/\'/; s/$/\'/" | tr \'\\n\' \' \' || true)"',
+  '  if [ -z "$(printf "%s" "$ARGS" | tr -d "[:space:]")" ]; then',
+  '    rm -f "$TMP"; echo "nohup-args-unavailable: cannot inspect /proc/$PPID/cmdline (e.g. hidepid=2); refuse unsafe upgrade" >&2; exit 12',
+  '  fi',
+  'fi',
   'chmod 0755 "$TMP"',
   'mv -f "$TMP" "$BIN"',
-  'if [ "$MODE" = "systemd-system" ] && command -v systemctl >/dev/null 2>&1; then',
+  'if [ "$IS_SYS" -eq 1 ]; then',
   '  nohup sh -c \'sleep 0.4; systemctl restart agent-studio-daemon.service\' >/dev/null 2>&1 </dev/null &',
   '  echo "restarting:systemd-system"',
-  'elif command -v systemctl >/dev/null 2>&1 && systemctl --user is-active agent-studio-daemon.service >/dev/null 2>&1; then',
+  'elif [ "$IS_USR" -eq 1 ]; then',
   '  nohup sh -c "sleep 0.4; XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR systemctl --user restart agent-studio-daemon.service" >/dev/null 2>&1 </dev/null &',
   '  echo "restarting:systemd-user"',
   'else',
   '  STATE_DIR="${HOME}/.agent-studio/daemon-state"',
-  '  ARGS="$(tr \'\\0\' \'\\n\' < "/proc/$PPID/cmdline" 2>/dev/null | tail -n +2 | sed "s/\'/\'\\\\\\\\\'\'/g; s/^/\'/; s/$/\'/" | tr \'\\n\' \' \' || true)"',
-  '  nohup sh -c "sleep 0.4; kill $PPID 2>/dev/null || true; sleep 0.6; exec \\"$BIN\\" $ARGS >>\\"$STATE_DIR/daemon.log\\" 2>&1" >/dev/null 2>&1 </dev/null &',
+  '  nohup sh -c "sleep 0.4; kill $PPID 2>/dev/null || true; w=0; while [ \\$w -lt 50 ] && kill -0 $PPID 2>/dev/null; do w=\\$((w+1)); sleep 0.1; done; exec \\"$BIN\\" $ARGS >>\\"$STATE_DIR/daemon.log\\" 2>&1" >/dev/null 2>&1 </dev/null &',
   '  echo "restarting:nohup"',
   'fi',
 ].join('\n');
@@ -264,13 +273,16 @@ export async function upgradeHostDaemon(principal, input, { hosts, daemons, stor
     return { upgraded: true, reconnecting: true, transport: 'daemon', restart_mode: restartMode, previous_sha256: prevSha, sha256: artifact.sha256 };
   }
   const nextInfo = await nextClient.info({ timeoutMs: 8_000 });
-  const nextSha = nextInfo?.sha256 ?? artifact.sha256;
-  store.db.prepare('UPDATE hosts SET daemon_sha256=?,updated_at=? WHERE host_id=? AND principal_id=?').run(nextSha, now(), hostId, principal);
-  store.audit(principal, 'host.daemon.upgrade', hostId, 'upgraded', { transport: 'daemon', previous_sha256: prevSha, sha256: nextSha, restart_mode: restartMode });
+  const reportedSha = typeof nextInfo?.sha256 === 'string' && nextInfo.sha256.trim() ? nextInfo.sha256.trim() : null;
+  const verified = Boolean(reportedSha && reportedSha === artifact.sha256);
+  if (reportedSha) {
+    store.db.prepare('UPDATE hosts SET daemon_sha256=?,updated_at=? WHERE host_id=? AND principal_id=?').run(reportedSha, now(), hostId, principal);
+  }
+  store.audit(principal, 'host.daemon.upgrade', hostId, verified ? 'upgraded' : 'unverified', { transport: 'daemon', previous_sha256: prevSha, sha256: reportedSha, expected_sha256: artifact.sha256, verified, restart_mode: restartMode });
   try { await syncHosts?.([hostId]); } catch (syncErr) { console.warn('fleet-ops post-upgrade host sync skipped:', syncErr?.message ?? syncErr); }
   return {
     upgraded: true, reconnecting: false, transport: 'daemon', restart_mode: restartMode,
-    previous_sha256: prevSha, sha256: nextSha, verified: nextSha === artifact.sha256,
+    previous_sha256: prevSha, sha256: reportedSha, expected_sha256: artifact.sha256, verified,
     version: nextInfo?.version ?? null, reconnect_ms: Date.now() - reconnectStart,
   };
 }

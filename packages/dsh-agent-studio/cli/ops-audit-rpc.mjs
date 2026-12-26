@@ -35,13 +35,17 @@ function resolveBackupsDir(store) {
   return join(resolveStateDir(store), 'backups');
 }
 
+function escapeLike(str) {
+  return String(str).replace(/[\\%_]/g, ch => `\\${ch}`);
+}
+
 function redactDetails(value, depth = 0) {
   if (depth > 4 || value === null || value === undefined) return value;
   if (Array.isArray(value)) return value.slice(0, 50).map(v => redactDetails(v, depth + 1));
   if (typeof value !== 'object') return value;
   const out = {};
   for (const [k, v] of Object.entries(value)) {
-    if (SENSITIVE_KEY_RE.test(k) && typeof v === 'string' && v.length > 16 && !v.startsWith('AGENT_STUDIO_')) {
+    if (SENSITIVE_KEY_RE.test(k) && typeof v === 'string' && v.length > 0 && !v.startsWith('AGENT_STUDIO_')) {
       out[k] = '[redacted]';
     } else {
       out[k] = redactDetails(v, depth + 1);
@@ -75,8 +79,8 @@ export function listAuditEvents(principal, input, { store }) {
   const params = [principal];
   if (action) {
     if (action.endsWith('.*')) {
-      where.push('action LIKE ?');
-      params.push(`${action.slice(0, -1)}%`);
+      where.push("action LIKE ? ESCAPE '\\'");
+      params.push(`${escapeLike(action.slice(0, -1))}%`);
     } else {
       where.push('action = ?');
       params.push(action);
@@ -87,8 +91,8 @@ export function listAuditEvents(principal, input, { store }) {
     params.push(outcome);
   }
   if (query) {
-    where.push('(action LIKE ? OR resource_id LIKE ? OR outcome LIKE ? OR details_json LIKE ?)');
-    const pat = `%${query}%`;
+    where.push("(action LIKE ? ESCAPE '\\' OR resource_id LIKE ? ESCAPE '\\' OR outcome LIKE ? ESCAPE '\\' OR details_json LIKE ? ESCAPE '\\')");
+    const pat = `%${escapeLike(query)}%`;
     params.push(pat, pat, pat, pat);
   }
   if (before) {
@@ -269,10 +273,11 @@ export function runScheduledBackupIfDue({ store, clock = () => new Date(), logge
     return { ran: true, backup: res.backup, schedule: next };
   } catch (err) {
     const msg = String(err?.message ?? err?.code ?? 'backup-failed').slice(0, 240);
+    const retryMs = Math.min(sched.interval_hours, 1) * 3_600_000;
     const next = {
       ...sched,
       last_run_at: nowIso,
-      next_run_at: computeNextRunAt(true, sched.interval_hours, nowMs),
+      next_run_at: new Date(nowMs + retryMs).toISOString(),
       last_status: 'failed',
       last_error: msg,
       updated_at: nowIso,

@@ -168,12 +168,14 @@ export function createSandboxPipelineTool({
           const label = sanitizeSubagentLabel(rawTask.label) ?? fallbackLabel;
           try {
             let resolvedWorkspace = rawTask.workspace;
+            let inheritedDerivedWorktree = false;
             if (typeof rawTask.inherit_workspace_from === 'string' && rawTask.inherit_workspace_from.trim()) {
               const refLabel = rawTask.inherit_workspace_from.trim();
               const prior = prevByLabel.get(refLabel);
               requireThat(Boolean(prior?.workspace_id), 'invalid-input',
                 `inherit_workspace_from "${refLabel}" has no available workspace_id`);
               resolvedWorkspace = prior.workspace_id;
+              inheritedDerivedWorktree = Boolean(prior.derived_worktree);
             }
             const prompt = `${interpolatePipelinePrompt(rawTask.prompt, prevByLabel)}${guidanceSuffix}`;
             const task = { ...rawTask, label, workspace: resolvedWorkspace, prompt };
@@ -182,9 +184,11 @@ export function createSandboxPipelineTool({
               workspaces, hosts, router, principal, invoke, limits, collectMetrics, slotTracker, coordinator, store,
               onChildStarted: rid => { liveRunIds.add(rid); missionTracker.update(mission.mission_id, { active_run_ids: [...liveRunIds] }); },
             });
+            if (inheritedDerivedWorktree && res && !res.derived_worktree) res.derived_worktree = true;
             if (res?.run_id) { liveRunIds.delete(res.run_id); missionTracker.update(mission.mission_id, { active_run_ids: [...liveRunIds] }); }
             stageResults[tIdx] = res;
-            if (stopOnTaskError && res.stop_reason !== 'completed') stageAc.abort('stop_on_error');
+            const taskFailed = res.stop_reason !== 'completed' || (res.verifier && res.verifier.verdict !== 'pass');
+            if (stopOnTaskError && taskFailed) stageAc.abort('stop_on_error');
           } catch (err) {
             stageResults[tIdx] = {
               index: tIdx, label, stop_reason: 'error', output: '',
@@ -213,7 +217,8 @@ export function createSandboxPipelineTool({
           }
         }
 
-        const failedCount = stageResults.filter(r => r?.stop_reason !== 'completed').length;
+        const isTaskPassed = r => r?.stop_reason === 'completed' && (!r.verifier || r.verifier.verdict === 'pass');
+        const failedCount = stageResults.filter(r => !isTaskPassed(r)).length;
         let integration = null;
 
         // Optional stage-end preflight + atomic checkpoint integration of derived worktrees into target workspace.
@@ -221,7 +226,7 @@ export function createSandboxPipelineTool({
           const targetId = stage.integrate_into.trim();
           const sourceIds = [...new Set(
             stageResults
-              .filter(r => r?.stop_reason === 'completed' && r.derived_worktree && r.workspace_id && r.workspace_id !== targetId)
+              .filter(r => isTaskPassed(r) && r.derived_worktree && r.workspace_id && r.workspace_id !== targetId)
               .map(r => r.workspace_id),
           )];
           if (sourceIds.length > 0) {

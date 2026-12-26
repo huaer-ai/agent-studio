@@ -158,7 +158,7 @@ export function createModelSyncAndCodeAgents({
     });
   };
   const ensureFreshSubscription = async (hostId, backend) => {
-    if (!subAuthHub.hasClusterAuth(backend)) return;
+    if (!subAuthHub.hasClusterAuth(backend)) return null;
     const principal = store?.principal ?? hosts.store?.principal ?? ctx?.principal;
     const prevSlot = subPool.getActiveSlotId(backend);
     const activeSlot = await subPool.ensureHealthyActiveSlot(principal, backend) ?? prevSlot;
@@ -169,21 +169,62 @@ export function createModelSyncAndCodeAgents({
     if (!wasHydrated || activeSlot !== prevSlot || subAuthHub.getMeta(backend, activeSlot)?.updated_at !== before) {
       await syncBoundHosts([hostId], { reconnect: false });
     }
+    return { backend, slotId: activeSlot, recordRun: runId => subPool.recordRunSlot(runId, backend, activeSlot) };
   };
   const attachCoordinator = coordinator => {
-    if (typeof coordinator?.subscribeAll !== 'function') return;
     const principal = store?.principal ?? hosts.store?.principal ?? ctx?.principal;
-    const off = coordinator.subscribeAll(change => {
-      if (isDisposed() || !change) return;
-      const run = change.run;
-      const errText = change.detail?.error ?? change.detail?.message ?? change.detail?.text ?? run?.error ?? '';
-      if ((change.kind === 'run_state' && run?.state === 'failed') || (change.kind === 'error' && errText)) {
-        void subPool.handleFailedRunEvent(principal, {
-          runId: run?.run_id ?? change.run_id, backend: run?.backend ?? change.backend, errorText: errText,
-        }).catch(err => console.warn('agent-studio: auto 429 failover skipped:', err?.message ?? err));
+    const triggerFailover = (runId, backend, errText) => {
+      if (isDisposed() || !runId || !backend || !errText) return;
+      void subPool.handleFailedRunEvent(principal, { runId, backend, errorText: errText })
+        .catch(err => console.warn('agent-studio: auto 429 failover skipped:', err?.message ?? err));
+    };
+    if (typeof coordinator?.subscribeAll === 'function') {
+      const off = coordinator.subscribeAll(change => {
+        if (isDisposed() || !change) return;
+        const run = change.run;
+        const errText = change.detail?.error ?? change.detail?.message ?? change.detail?.text ?? run?.error ?? '';
+        if ((change.kind === 'run_state' && run?.state === 'failed') || (change.kind === 'error' && errText) || (change.kind === 'exited' && run?.state === 'failed')) {
+          triggerFailover(run?.run_id ?? change.run_id, run?.backend ?? change.backend, errText);
+        }
+      });
+      if (typeof off === 'function') unsubs.push(off);
+      return;
+    }
+    // Production wiring fallback (P0-12): AgentRunCoordinator has no subscribeAll; watch DaemonClient events directly.
+    if (!daemons) return;
+    const hooked = new WeakSet();
+    const clientUnsubs = new Map();
+    const hookClient = (hostId, client) => {
+      if (!client || typeof client.onEvent !== 'function' || hooked.has(client)) return;
+      hooked.add(client);
+      if (hostId && clientUnsubs.has(hostId)) {
+        try { clientUnsubs.get(hostId)(); } catch (err) { console.warn('agent-studio: 429 prev unsub failed:', err?.message ?? err); }
+        clientUnsubs.delete(hostId);
       }
+      const off = client.onEvent(ev => {
+        if (isDisposed() || !ev?.run_id) return;
+        if (ev.kind !== 'error' && ev.kind !== 'stderr' && ev.kind !== 'exited') return;
+        const errText = ev.data?.error ?? ev.data?.message ?? ev.data?.text ?? '';
+        if (!errText) return;
+        let run = null;
+        try { run = coordinator?.get?.(principal, ev.run_id) ?? null; } catch { run = null; }
+        if (run?.backend) triggerFailover(ev.run_id, run.backend, errText);
+      });
+      if (typeof off === 'function') {
+        if (hostId) {
+          clientUnsubs.set(hostId, off);
+          client.onClose?.(() => { if (clientUnsubs.get(hostId) === off) { clientUnsubs.delete(hostId); off(); } });
+        } else {
+          unsubs.push(off);
+        }
+      }
+    };
+    for (const [hid, client] of daemons.clients?.entries?.() ?? []) hookClient(hid, client);
+    if (typeof daemons.onClient === 'function') unsubs.push(daemons.onClient(hookClient));
+    unsubs.push(() => {
+      for (const fn of clientUnsubs.values()) { try { fn(); } catch (err) { console.warn('agent-studio: 429 unsub failed:', err?.message ?? err); } }
+      clientUnsubs.clear();
     });
-    if (typeof off === 'function') unsubs.push(off);
   };
   const onCredentialsMounted = () => {
     if (isDisposed()) return;

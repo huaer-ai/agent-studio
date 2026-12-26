@@ -144,9 +144,9 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
     if (!isLive && !wsFilter && !isKnownOrCentral(run.environment_id)) continue;
     if (isLive && run.state === RunState.running && run.pending_approval_id) {
       approvals.push(buildRunItem('approval', run, wsById, hostById));
-    } else if (isLive && (run.state === RunState.running || run.state === RunState.queued)) {
+    } else if (isLive && run.state === RunState.running) {
       running.push(buildRunItem('running', run, wsById, hostById));
-    } else if (!isLive && (run.state === RunState.running || run.state === RunState.queued)) {
+    } else if (!isLive && run.state === RunState.running) {
       const orphaned = { ...run, state: RunState.interrupted };
       if (isUnreadTerminalRun(orphaned)) unread.push(buildRunItem('unread', orphaned, wsById, hostById));
     } else if (isUnreadTerminalRun(run)) {

@@ -1,5 +1,5 @@
 // Owner RPC & Layer 2 orchestrator handlers for Phase B M4 PR / CI / Review Comment Reactions (`pr.*`).
-import { fields, requireThat, text } from '../store.mjs';
+import { StudioError, fields, requireThat, text } from '../store.mjs';
 
 const CONTROL_ALIASES = new Map([
   ['pr.pause', 'pause'],
@@ -67,5 +67,5 @@ export async function dispatchPrRpc(method, input, signal, principal, { prReacti
     }, { signal });
   }
 
-  return undefined;
+  throw new StudioError('unknown-method', `unknown PR RPC method: ${method}`);
 }

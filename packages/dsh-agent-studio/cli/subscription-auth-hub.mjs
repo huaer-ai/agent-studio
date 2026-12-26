@@ -10,7 +10,7 @@ import {
   SUB_AUTH_BACKENDS, extractBackendProxyHost, normalizeInstallationId, parseRawSubscriptionAuth,
   refreshClaudeOAuthToken, refreshCodexOAuthToken, subCredRef, subMetaKey, toWireProjection,
 } from './subscription-auth-parse.mjs';
-import { refreshAgyViaHostCli, refreshOAuthViaHostProxy } from './subscription-auth-exec.mjs';
+import { buildHostAuthAdoptCandidates, readHostAuthTextFile, refreshAgyViaHostCli, refreshOAuthViaHostProxy } from './subscription-auth-exec.mjs';
 
 export const PROACTIVE_RENEW_MARGIN_SEC = 12 * 60;
 export const DISPATCH_RENEW_MARGIN_SEC = 10 * 60;
@@ -197,25 +197,6 @@ export class SubscriptionAuthHub {
     return this.getMeta(backend, toInst);
   }
 
-  async #readHostTextFile(client, path) {
-    try {
-      if (typeof client.fsReadText === 'function') {
-        const res = await client.fsReadText({ targetKey: path, displayPath: path }, { timeoutMs: 8000 });
-        if (typeof res?.text === 'string' && res.text.trim()) return res.text;
-        if (typeof res?.content === 'string' && res.content.trim()) return res.content;
-      } else if (typeof client.call === 'function') {
-        const res = await client.call('fs.readText', { target: { targetKey: path, displayPath: path } }, { timeoutMs: 8000 });
-        if (typeof res?.text === 'string' && res.text.trim()) return res.text;
-      }
-    } catch (err) { void err; }
-    return null;
-  }
-
-  #resolveHostHome(host) {
-    const m = String(host?.managed_config_dir ?? '').match(/^(\/home\/[^/]+|\/root)\//);
-    return m ? m[1] : '';
-  }
-
   async adoptFromHost(principal, hostId, backend, instance = 'default', { deleteManagedHostCopy = false } = {}) {
     const inst = sanitizeInstance(instance);
     requireThat(SUB_AUTH_BACKENDS.includes(backend), 'invalid-backend', `unsupported cluster subscription backend: ${backend}`);
@@ -223,22 +204,11 @@ export class SubscriptionAuthHub {
     const client = this.daemons?.getClient?.(hostId);
     requireThat(Boolean(client && !client.closed), 'daemon-offline', `host ${host.name} daemon is offline`);
 
-    let authDir = '';
-    try { authDir = authDirForHost(host, backend, inst); } catch (err) { void err; }
-    const candidates = [];
-    if (authDir) {
-      for (const p of authMarkerPaths(authDir, backend)) candidates.push({ path: p, managed: true });
-      if (backend === 'agy') candidates.push({ path: `${authDir}/.gemini/antigravity-cli/antigravity-oauth-token`, managed: true });
-    }
-    const home = this.#resolveHostHome(host);
-    if (home) {
-      for (const p of ambientMarkerPaths(home, backend)) candidates.push({ path: p, managed: false });
-    }
-
+    const { authDir, candidates } = buildHostAuthAdoptCandidates(host, backend, inst, { authDirForHost, authMarkerPaths, ambientMarkerPaths });
     let foundText = null;
     let foundEntry = null;
     for (const c of candidates) {
-      const txt = await this.#readHostTextFile(client, c.path);
+      const txt = await readHostAuthTextFile(client, c.path);
       if (txt) { foundText = txt; foundEntry = c; break; }
     }
     requireThat(Boolean(foundText), 'subscription-auth-missing', `no ${backend} subscription credentials found on host ${host.name}`);
@@ -246,7 +216,7 @@ export class SubscriptionAuthHub {
     let installationId = '';
     if (backend === 'agy' && foundEntry?.path) {
       const sibling = posix.join(dirname(foundEntry.path), 'installation_id');
-      const rawId = await this.#readHostTextFile(client, sibling);
+      const rawId = await readHostAuthTextFile(client, sibling);
       installationId = normalizeInstallationId(rawId);
     }
     const originProxyHint = this.#resolveHostProxy(hostId, backend).proxyHost;
@@ -452,14 +422,19 @@ export class SubscriptionAuthHub {
     if (!this.hydrated) await this.hydrateAll().catch(err => { void err; });
     const now = this.nowSec();
     for (const backend of SUB_AUTH_BACKENDS) {
-      const meta = this.#readMeta(backend, 'default');
-      if (!meta || !meta.has_refresh || !meta.expires_at) continue;
-      // Active-window guard: never churn OAuth tokens 24x7 when idle; on-demand dispatch refreshes seamlessly!
-      const lastUsed = meta.last_used_at || (Date.parse(meta.updated_at || '') / 1000 || 0);
-      if (this.activeRenewWindowSec > 0 && (!lastUsed || now - lastUsed > this.activeRenewWindowSec)) continue;
-      if (meta.expires_at - now <= PROACTIVE_RENEW_MARGIN_SEC) {
-        try { await this.ensureFreshProjection(backend, 'default', { minTtlSec: PROACTIVE_RENEW_MARGIN_SEC, fromProactive: true }); }
-        catch (err) { void err; }
+      const slotIds = typeof this.slotListResolver === 'function'
+        ? [...new Set([this.getActiveInstance(backend), ...(this.slotListResolver(backend) ?? [])])]
+        : [this.getActiveInstance(backend)];
+      for (const inst of slotIds) {
+        const meta = this.#readMeta(backend, inst);
+        if (!meta || !meta.has_refresh || !meta.expires_at) continue;
+        // Active-window guard: never churn OAuth tokens 24x7 when idle; on-demand dispatch refreshes seamlessly!
+        const lastUsed = meta.last_used_at || (Date.parse(meta.updated_at || '') / 1000 || 0);
+        if (this.activeRenewWindowSec > 0 && (!lastUsed || now - lastUsed > this.activeRenewWindowSec)) continue;
+        if (meta.expires_at - now <= PROACTIVE_RENEW_MARGIN_SEC) {
+          try { await this.ensureFreshProjection(backend, inst, { minTtlSec: PROACTIVE_RENEW_MARGIN_SEC, fromProactive: true }); }
+          catch (err) { this.logger?.debug?.('agent-studio: proactive renew %s:%s skipped: %s', backend, inst, err?.message ?? err); }
+        }
       }
     }
   }

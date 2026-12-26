@@ -10,8 +10,11 @@ import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 import { startBackupScheduler } from './ops-audit-rpc.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
+import { sharedScriptRunner } from './workspace-scripts.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
 import { attachDirectTurnAutoCheck } from './workspace-autocheck.mjs';
+import { MUTATING_RPC_TOPIC } from './audit-hygiene.mjs';
+export { MUTATING_RPC_TOPIC };
 
 export function createPrReactions(opts = {}) {
   const dispatchRun = opts.dispatchRun ?? (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
@@ -218,26 +221,9 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
   const stopBackupScheduler = startBackupScheduler({ store, logger: ctx?.logger });
   const unhook = lineage.hookDaemons(daemons);
   const origDispose = lineage.dispose.bind(lineage);
-  lineage.dispose = () => { stopBackupScheduler(); unhook(); origDispose(); };
+  lineage.dispose = () => { stopBackupScheduler(); sharedScriptRunner.dispose(); unhook(); origDispose(); };
   return lineage;
 }
-
-export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
-  ['host.register', 'host'], ['host.refresh', 'host'], ['host.tags', 'host'],
-  ['host.profile', 'host'], ['host.remove', 'host'],
-  ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.integrate', 'workspace'], ['workspace.worktree.batch_remove', 'workspace'], ['workspace.autocheck.set', 'workspace'],
-  ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'], ['profile.quick_setup', 'profile'],
-  ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.unset', 'profile'],
-  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.retry', 'run'], ['agent.mark_read', 'run'], ['session.switch_model', 'run'], ['mission.steer', 'mission'], ['mission.abort', 'mission'],
-  ['pr.bind', 'pr'], ['pr.control', 'pr'], ['pr.pause', 'pr'], ['pr.resume', 'pr'], ['pr.reset_budget', 'pr'], ['pr.trigger_fix', 'pr'], ['pr.unbind', 'pr'],
-  ['preview.open', 'preview'], ['preview.extend', 'preview'], ['preview.close', 'preview'],
-  ['autopilot.create', 'autopilot'], ['autopilot.update', 'autopilot'], ['autopilot.pause', 'autopilot'],
-  ['autopilot.resume', 'autopilot'], ['autopilot.remove', 'autopilot'], ['autopilot.trigger', 'autopilot'],
-  ['autopilot.cancel_run', 'autopilot'], ['verifier.run', 'autopilot'],
-  ['notify.push.subscribe', 'notify'], ['notify.push.unsubscribe', 'notify'],
-  ['notify.channel.create', 'notify'], ['notify.channel.update', 'notify'],
-  ['notify.channel.pause', 'notify'], ['notify.channel.resume', 'notify'], ['notify.channel.remove', 'notify'],
-]));
 
 /** Build a strictly sanitized control-plane summary snapshot (lightweight in-memory lineage; zero SQLite scan storm). */
 export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews, autopilot } = {}) {
@@ -372,6 +358,7 @@ export function wireOwnerEvents({ principal, store, router, hosts, workspaces, c
     unsubs.push(workspaces.onEvent(ev => {
       if (ev?.workspace_id && (ev.type === 'removed' || (ev.type === 'connection' && ev.state === ChannelState.suspended))) {
         sharedTerminalManager.closeWorkspace(ev.workspace_id);
+        sharedScriptRunner.stopWorkspace(ev.workspace_id);
       }
       if (!isDisposed()) hub.publish({ topic: 'workspace', action: ev?.type ?? 'changed', resource_id: ev?.workspace_id ?? null, detail: ev });
     }));

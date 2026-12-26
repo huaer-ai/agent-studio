@@ -6,7 +6,8 @@ const VERDICT_VALUES = new Set(Object.values(VerifierVerdict));
 const VERIFIER_PROTOCOLS = Object.freeze({
   'claude-code': ['anthropic-messages'],
   codex: ['openai-responses'],
-  opencode: ['anthropic-messages', 'openai-responses', 'openai-completions'],
+  agy: ['google-generative-ai', 'anthropic-messages', 'openai-responses', 'openai-completions'],
+  opencode: ['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'],
 });
 
 function resolveVerifierDefaultModel(profileContent, backend) {

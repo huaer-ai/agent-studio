@@ -267,3 +267,32 @@ export function aggregateFleetUsage(runs = []) {
     by_backend: [...byBackend.values()].sort((a, b) => b.total_tokens - a.total_tokens || b.run_count - a.run_count),
   };
 }
+
+/** Normalize a raw approval_request event into a concise, sanitized pending_approval descriptor. */
+export function extractPendingApprovalDetail(ev) {
+  const d = ev?.data && typeof ev.data === 'object' ? ev.data : {};
+  const item = d.item && typeof d.item === 'object' ? d.item : null;
+  const raw = d.raw && typeof d.raw === 'object' ? d.raw : null;
+  const tc = raw?.toolCall && typeof raw.toolCall === 'object' ? raw.toolCall : null;
+  const req = (d.request && typeof d.request === 'object' ? d.request : null) ?? item ?? tc ?? raw ?? d;
+  const inp = (req.input && typeof req.input === 'object' ? req.input : null)
+    ?? (req.arguments && typeof req.arguments === 'object' ? req.arguments : null)
+    ?? (req.rawInput && typeof req.rawInput === 'object' ? req.rawInput : null) ?? req;
+  const toolName = String(req.tool_name || req.tool || req.name || d.tool_name || d.tool || req.title || req.kind || req.type || '').trim();
+  const cmd = String(req.command || req.cmd || inp.command || inp.cmd || d.cmd || d.command || '').trim();
+  const filePath = String(req.file_path || req.path || inp.file_path || inp.path || d.file_path || d.path || '').trim();
+  const editDetail = (inp.old_string !== undefined || inp.new_string !== undefined)
+    ? `${filePath ? `${filePath}\n` : ''}- ${String(inp.old_string ?? '').slice(0, 400)}\n+ ${String(inp.new_string ?? '').slice(0, 400)}`
+    : '';
+  const rawSummary = String(req.summary || req.description || d.summary || cmd || filePath || '').trim();
+  const detailText = (cmd || editDetail || rawSummary).slice(0, 2000);
+  return {
+    approval_id: String(d.approval_id ?? ''),
+    tool_name: toolName.slice(0, 80),
+    summary: rawSummary.slice(0, 240),
+    ...(filePath ? { file_path: filePath.slice(0, 260) } : {}),
+    ...(detailText ? { detail_text: detailText } : {}),
+    truncated: Boolean(d.truncated || req.truncated || d.incomplete || req.incomplete),
+    has_details: Boolean(toolName || rawSummary || detailText),
+  };
+}

@@ -1,5 +1,5 @@
 // Owner RPC dispatcher for Phase C · M7 Mobile Approval (WebPush PWA & IM Channels).
-import { fields, requireThat, text } from '../store.mjs';
+import { StudioError, fields, requireThat, text } from '../store.mjs';
 
 const CHANNEL_FIELDS = [
   'kind', 'name', 'config', 'secret_ref', 'signing_secret_ref',
@@ -46,6 +46,6 @@ export async function dispatchNotifyRpc(method, input, _signal, principal, { not
       fields(input, ['channel_id'], ['channel_id']);
       return notify.removeChannel(principal, text(input.channel_id, 'channel_id'));
     default:
-      return undefined;
+      throw new StudioError('unknown-method', `unknown notify RPC method: ${method}`);
   }
 }

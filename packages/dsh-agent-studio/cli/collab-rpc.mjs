@@ -64,11 +64,12 @@ export function loadRunPromptDigest(store, principal, runId) {
   }
 }
 
-function extractFailureTail(runLineage, principal, runId, fallbackErr = '') {
+function extractFailureTail(runLineage, principal, runId, fallbackErr = '', knownLastSeq = 0) {
   const lines = [];
   if (runLineage?.journal?.hasTables?.() && typeof runLineage.journal.replayEvents === 'function') {
     try {
-      const rep = runLineage.journal.replayEvents(principal, runId, { after_seq: 0, limit: 200 });
+      const tailAfter = Math.max(0, (Number(knownLastSeq) || 0) - 200);
+      const rep = runLineage.journal.replayEvents(principal, runId, { after_seq: tailAfter, limit: 200 });
       const evs = Array.isArray(rep?.events) ? rep.events : [];
       for (const ev of evs.slice(-40)) {
         if (ev.kind === 'error' || ev.kind === 'stderr') {
@@ -100,7 +101,9 @@ export function buildRetryHandoffPrompt({
   parts.push(`- Previous run status: ${prevState || 'failed'}${exitCode !== null && exitCode !== undefined ? ` (exit ${exitCode})` : ''}`);
   if (branch) parts.push(`- Current branch: ${branch}`);
   if (diffSummary && (diffSummary.total_files > 0 || diffSummary.dirty)) {
-    const files = Array.isArray(diffSummary.files) ? diffSummary.files.slice(0, 16).join(', ') : '';
+    const files = Array.isArray(diffSummary.files)
+      ? diffSummary.files.slice(0, 16).map(f => (typeof f === 'string' ? f : (f?.path ?? ''))).filter(Boolean).join(', ')
+      : '';
     parts.push(`- Existing workspace edits on disk: ${diffSummary.total_files ?? 0} file(s), +${diffSummary.additions ?? 0}/-${diffSummary.deletions ?? 0}${files ? ` [${files}]` : ''}. Inspect and build on existing valid edits rather than discarding work blindly.`);
   }
   if (failureTail) {
@@ -161,7 +164,7 @@ export async function handleAgentRetry(principal, input, signal, deps) {
       console.warn('agent-studio: retry diff refresh skipped:', err?.message ?? err);
     }
   }
-  const failureTail = carryContext ? extractFailureTail(runLineage, principal, runId, prior.error ?? prior.error_code ?? '') : '';
+  const failureTail = carryContext ? extractFailureTail(runLineage, principal, runId, prior.error ?? prior.error_code ?? '', prior.last_seq ?? 0) : '';
 
   const finalPrompt = carryContext || !originalPrompt
     ? buildRetryHandoffPrompt({
@@ -222,26 +225,49 @@ export async function dispatchCollabRpc(method, input, signal, principal, deps) 
     fields(input, ['mission_id', 'text'], ['mission_id', 'text']);
     const tracker = deps.missionTracker ?? sharedMissionTracker;
     if (deps.store) tracker.bindStore?.(deps.store);
-    const res = tracker.addGuidance(principal, text(input.mission_id, 'mission_id', 80), text(input.text, 'text', 2000));
+    const missionId = text(input.mission_id, 'mission_id', 80);
+    const steerText = text(input.text, 'text', 2000);
+    const snap = tracker.get(principal, missionId);
+    requireThat(snap.state === 'running', 'invalid-state', `mission ${missionId} is no longer running`);
+    const activeIds = Array.isArray(snap.active_run_ids) ? snap.active_run_ids : [];
     const delivered = [];
-    if (deps.coordinator && res.active_run_ids.length > 0) {
-      for (const rid of res.active_run_ids) {
+    const liveSkipped = [];
+    if (deps.coordinator && activeIds.length > 0) {
+      for (const rid of activeIds) {
         try {
           const live = deps.coordinator.get(principal, rid);
           if (live && live.state === RunState.running && !live.pending_approval_id) {
             await deps.coordinator.controlAgentRun(principal, {
               op_id: `msteer-${randomUUID()}`, run_id: rid, command: 'input',
-              text: `[Operator Mid-Flight Guidance]\n${res.text}`,
+              text: `[Operator Mid-Flight Guidance]\n${redactSubagentText(steerText.trim()).slice(0, 1600)}`,
             });
             delivered.push(rid);
+          } else if (live?.pending_approval_id) {
+            liveSkipped.push({ run_id: rid, reason: 'pending-approval' });
           }
         } catch (err) {
+          liveSkipped.push({ run_id: rid, reason: err?.code ?? 'input-failed' });
           console.warn('agent-studio: mission live steer forward skipped for %s: %s', rid, err?.message ?? err);
         }
       }
     }
-    deps.store?.audit?.(principal, 'mission.steer', res.mission.mission_id, 'steered', { delivered_live: delivered.length });
-    return { mission: res.mission, delivered_live_runs: delivered };
+    // Queue for next step if live stdin did not reach all active runs OR if a review_loop coder steer must also inform the upcoming reviewer phase (O-P1-4).
+    const allDeliveredLive = activeIds.length > 0 && delivered.length === activeIds.length;
+    const hasUpcomingReviewer = snap.kind === 'review_loop' && snap.phase === 'coding';
+    const shouldQueueNext = !allDeliveredLive || hasUpcomingReviewer;
+    const res = tracker.addGuidance(principal, missionId, steerText, { queueForNextStep: shouldQueueNext });
+    const delivery_mode = allDeliveredLive
+      ? (shouldQueueNext ? 'live_and_next_step' : 'live_stdin')
+      : (delivered.length > 0 ? 'mixed' : 'queued_next_step');
+    const onFinalStep = !allDeliveredLive && !hasUpcomingReviewer && Number.isInteger(res.mission.total_steps) && res.mission.current_step >= res.mission.total_steps;
+    deps.store?.audit?.(principal, 'mission.steer', res.mission.mission_id, 'steered', { delivered_live: delivered.length, delivery_mode });
+    return {
+      mission: res.mission,
+      delivered_live_runs: delivered,
+      delivery_mode,
+      ...(liveSkipped.length > 0 ? { live_skipped: liveSkipped } : {}),
+      ...(onFinalStep ? { warning: 'Mission is already on its final step; queued guidance will only apply if another round/stage runs.' } : {}),
+    };
   }
   if (method === 'mission.abort') {
     fields(input, ['mission_id', 'reason'], ['mission_id']);

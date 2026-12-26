@@ -86,10 +86,21 @@ export function normalizeSkillSlug(raw, fallbackName = '') {
   return cleaned;
 }
 
-function readCustomItems(store) {
+function libraryKvKey(principal) {
+  const scope = typeof principal === 'string' && principal.trim() ? principal.trim() : 'owner';
+  return `${LIBRARY_KV_KEY}:${scope}`;
+}
+
+function syncKvKey(principal, workspaceId) {
+  const scope = typeof principal === 'string' && principal.trim() ? principal.trim() : 'owner';
+  return `${SYNC_KV_PREFIX}${scope}:${workspaceId}`;
+}
+
+function readCustomItems(store, principal) {
   if (!store?.db) return [];
   try {
-    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(LIBRARY_KV_KEY);
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(libraryKvKey(principal))
+      ?? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(LIBRARY_KV_KEY);
     if (!row?.value) return [];
     const parsed = JSON.parse(row.value);
     return Array.isArray(parsed) ? parsed.filter(it => it && typeof it.id === 'string' && SLUG_RE.test(String(it.slug ?? ''))) : [];
@@ -99,16 +110,18 @@ function readCustomItems(store) {
   }
 }
 
-function writeCustomItems(store, items) {
+function writeCustomItems(store, principal, items) {
   requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-    .run(LIBRARY_KV_KEY, JSON.stringify(items));
+    .run(libraryKvKey(principal), JSON.stringify(items));
+  store.db.prepare('DELETE FROM deployment WHERE key=?').run(LIBRARY_KV_KEY);
 }
 
-function readSyncReceipt(store, workspaceId) {
+function readSyncReceipt(store, principal, workspaceId) {
   if (!store?.db || !workspaceId) return null;
   try {
-    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`${SYNC_KV_PREFIX}${workspaceId}`);
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(syncKvKey(principal, workspaceId))
+      ?? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`${SYNC_KV_PREFIX}${workspaceId}`);
     return row?.value ? JSON.parse(row.value) : null;
   } catch (err) {
     console.warn('agent-studio: skills sync receipt read skipped:', err?.message ?? err);
@@ -116,10 +129,11 @@ function readSyncReceipt(store, workspaceId) {
   }
 }
 
-function writeSyncReceipt(store, workspaceId, receipt) {
+function writeSyncReceipt(store, principal, workspaceId, receipt) {
   if (!store?.db || !workspaceId) return;
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-    .run(`${SYNC_KV_PREFIX}${workspaceId}`, JSON.stringify(receipt));
+    .run(syncKvKey(principal, workspaceId), JSON.stringify(receipt));
+  store.db.prepare('DELETE FROM deployment WHERE key=?').run(`${SYNC_KV_PREFIX}${workspaceId}`);
 }
 
 export function listLibraryItems(principal, input, { store, workspaces } = {}) {
@@ -128,7 +142,7 @@ export function listLibraryItems(principal, input, { store, workspaces } = {}) {
   const wsId = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
   if (wsId && workspaces?.get) workspaces.get(principal, wsId);
 
-  const custom = readCustomItems(store).map(it => ({ ...it, builtin: false }));
+  const custom = readCustomItems(store, principal).map(it => ({ ...it, builtin: false }));
   const customSlugs = new Set(custom.map(it => `${it.kind}:${it.slug}`));
   const merged = [
     ...custom,
@@ -143,7 +157,7 @@ export function listLibraryItems(principal, input, { store, workspaces } = {}) {
       skill: merged.filter(i => i.kind === 'skill').length,
       rule: merged.filter(i => i.kind === 'rule').length,
     },
-    ...(wsId ? { last_sync: readSyncReceipt(store, wsId) } : {}),
+    ...(wsId ? { last_sync: readSyncReceipt(store, principal, wsId) } : {}),
   };
 }
 
@@ -160,7 +174,7 @@ export function saveLibraryItem(principal, input, { store }) {
     : [];
   const autoSync = input.auto_sync === true || (input.auto_sync === undefined && kind !== 'template');
 
-  const items = readCustomItems(store);
+  const items = readCustomItems(store, principal);
   const existingIdx = input.id
     ? items.findIndex(it => it.id === String(input.id))
     : items.findIndex(it => it.kind === kind && it.slug === slug);
@@ -182,7 +196,7 @@ export function saveLibraryItem(principal, input, { store }) {
   };
   if (existingIdx >= 0) items[existingIdx] = entry;
   else items.unshift(entry);
-  writeCustomItems(store, items);
+  writeCustomItems(store, principal, items);
   store?.audit?.(principal, 'skills.save', entry.id, 'done', { kind, slug });
   return { item: entry };
 }
@@ -190,10 +204,10 @@ export function saveLibraryItem(principal, input, { store }) {
 export function removeLibraryItem(principal, input, { store }) {
   const id = text(input.id, 'id', 80);
   requireThat(!id.startsWith('builtin:'), 'invalid-input', 'built-in starter items cannot be deleted');
-  const items = readCustomItems(store);
+  const items = readCustomItems(store, principal);
   const next = items.filter(it => it.id !== id);
   requireThat(next.length < items.length, 'not-found', `library item ${id} not found`);
-  writeCustomItems(store, next);
+  writeCustomItems(store, principal, next);
   store?.audit?.(principal, 'skills.remove', id, 'done', {});
   return { removed: true, id };
 }
@@ -260,7 +274,7 @@ export async function syncLibraryToWorkspace(principal, input, { store, workspac
     files: syncedFiles,
     synced_at: new Date().toISOString(),
   };
-  writeSyncReceipt(store, ws.workspace_id, receipt);
+  writeSyncReceipt(store, principal, ws.workspace_id, receipt);
   store?.audit?.(principal, 'skills.sync_workspace', ws.workspace_id, 'done', { count: syncedFiles.length });
   return receipt;
 }
