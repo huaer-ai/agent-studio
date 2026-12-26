@@ -83,8 +83,8 @@ const parseTags=text=>text.split(`,`).map(tag=>tag.trim().toLowerCase()).filter(
 function Badge({state,label}) {
   return h(`span`,{className:`as-pill`,style:{border:`0`,padding:`0`},'data-state':state},h(`span`,{className:`as-dot`,'data-tone':TONE[state]}),label);
 }
-function Button({label,onClick,disabled,testId,variant,small,pressed,title,submit,ariaLabel,buttonRef}) {
-  const className=[`as-btn`,variant&&`as-btn-${variant}`,small&&`as-btn-small`].filter(Boolean).join(` `);
+function Button({label,onClick,disabled,testId,variant,small,pressed,title,submit,danger,ariaLabel,buttonRef}) {
+  const className=[`as-btn`,variant&&`as-btn-${variant}`,danger&&`as-btn-danger`,small&&`as-btn-small`].filter(Boolean).join(` `);
   return h(`button`,{ref:buttonRef,type:submit?`submit`:`button`,className,disabled,onClick,title,'aria-label':ariaLabel,'data-testid':testId,...(pressed===undefined?{}:{'aria-pressed':String(pressed)})},label);
 }
 function Problem({t,error,testId,className}) {

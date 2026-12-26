@@ -188,7 +188,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         const held = item.state === 'awaiting_human';
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': held ? 'warn' : 'bad', 'data-testid': `inbox-item-${item.id}` },
           h('div', { className: 'as-head' },
-            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🤖 ${item.ap_run_id}${item.trigger_kind ? ` · ${item.trigger_kind}` : ''}`),
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🤖 ${item.ap_run_id}${item.trigger_kind ? ` · ${t.apTriggers?.[item.trigger_kind] ?? item.trigger_kind}` : ''}`),
             h('span', { className: 'as-chip', 'data-tone': held ? 'warn' : 'bad' }, t.apStates?.[item.state] ?? item.state),
             ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
           item.summary ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.summary).slice(0, 140)) : null,
@@ -252,11 +252,12 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     };
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' }, 'data-testid': 'cockpit-inbox-drawer' },
-      h('div', { className: 'as-head' },
+      h('div', { className: 'as-head', style: { flexWrap: 'wrap', gap: '6px' } },
         h('strong', { className: 'as-title as-grow' }, `📥 ${t.inboxTitle ?? 'Fleet Attention Inbox'}`),
         h(Button, {
           label: chimeOn ? '🔔' : '🔕', small: true, variant: 'ghost', pressed: chimeOn,
           title: t.inboxChimeToggle ?? 'Toggle subtle sound chime on background alerts',
+          ariaLabel: t.inboxChimeToggle ?? 'Toggle subtle sound chime on background alerts',
           onClick: () => { const next = !chimeOn; setChimeOn(next); ibxSaveChime(next); },
           testId: 'inbox-chime-toggle',
         }),
@@ -271,7 +272,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
           onClick: () => void settleAll(false), testId: 'inbox-mark-all-read',
         }) : null,
         h(Button, { label: loading ? '…' : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadInbox(false), testId: 'inbox-refresh' }),
-        h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'inbox-close' })),
+        h(Button, { label: t.close ?? 'Close', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'inbox-close' })),
       (counts.approvals > 0 || failedUnread.length > 0 || completedUnreadCount > 0) ? h('div', { className: 'as-muted', style: { fontSize: '11px' }, 'data-testid': 'inbox-breakdown' },
         [
           counts.approvals > 0 ? `${t.inboxFilterApprovals ?? 'Approvals'} ${counts.approvals}` : null,

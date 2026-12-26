@@ -378,6 +378,7 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
   return function SuperAgentFleetCard({ t, fleet, resume, runScope, onScopeChange, onOpenWorkspace, onSendPrompt, onRefresh }) {
     const [activeTool, setActiveTool] = useState(null); // 'integrate' | 'launcher' | 'autocheck' | null
     const [markingRead, setMarkingRead] = useState(false);
+    const [markErr, setMarkErr] = useState(null);
     if (!fleet) return null;
     const wsList = Array.isArray(fleet.workspaces) ? fleet.workspaces : [];
     const nextSteps = wtiFormatNextSteps(t, resume);
@@ -393,12 +394,12 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
 
     const markAllUnread = async () => {
       if (markingRead || unreadIds.length === 0) return;
-      setMarkingRead(true);
+      setMarkingRead(true); setMarkErr(null);
       try {
         await call('agent.mark_read', { run_ids: unreadIds });
         await onRefresh?.();
       } catch (err) {
-        console.warn('agent-studio: mark_read failed:', err?.message ?? err);
+        setMarkErr(err);
       } finally {
         setMarkingRead(false);
       }
@@ -412,7 +413,7 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
     return h(React.Fragment, null,
       h('div', { className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' }, 'data-testid': 'wb-super-agent-fleet' },
         h('div', { className: 'as-head', style: { gap: '6px', flexWrap: 'wrap' } },
-          h('div', { className: 'as-seg' },
+          h('div', { className: 'as-seg', role: 'group', 'aria-label': t.saScopeFleet ?? 'Scope' },
             h(Button, { label: t.saScopeSession ?? 'Session', small: true, pressed: runScope === 'session', onClick: () => onScopeChange('session'), testId: 'sa-scope-session' }),
             h(Button, { label: `${t.saScopeFleet ?? 'Fleet'}${fleetRunCount !== null ? ` (${fleetRunCount})` : ''}`, small: true, pressed: runScope === 'fleet', onClick: () => onScopeChange('fleet'), testId: 'sa-scope-fleet' })),
           h('span', { className: 'as-grow' }),
@@ -450,7 +451,8 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
             label: markingRead ? '…' : `✓ ${t.saMarkAllReadBtn ?? 'Mark read'}`,
             small: true, variant: 'ghost', disabled: markingRead,
             onClick: markAllUnread, testId: 'sa-mark-read-btn',
-          }) : null) : null),
+          }) : null) : null,
+        markErr ? h(Problem, { t, error: markErr, testId: 'sa-mark-read-error' }) : null),
       activeTool === 'launcher' ? h(SuperAgentLauncherPanel, { t, workspaces: wsList, onSendPrompt, onClose: () => setActiveTool(null) }) : null,
       activeTool === 'integrate' ? h(WorktreeIntegratePanel, { t, workspaces: wsList, onSendPrompt, onDone: onRefresh, onClose: () => setActiveTool(null) }) : null,
       activeTool === 'autocheck' ? h(AutoCheckConfigPanel, { t, workspaces: wsList, onClose: () => setActiveTool(null) }) : null,

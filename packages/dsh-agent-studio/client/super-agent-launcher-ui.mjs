@@ -103,12 +103,15 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
       setSentNote(true);
     };
 
-    return h('div', { className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' }, 'data-testid': 'sal-panel' },
+    return h('div', {
+      className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' }, 'data-testid': 'sal-panel',
+      onKeyDown: e => { if (e.key === 'Escape' && onClose) { e.stopPropagation(); onClose(); } },
+    },
       h('div', { className: 'as-head' },
         h('strong', { style: { fontSize: '12px' } }, `🚀 ${t.saLaunchTitle ?? 'Quick Orchestrate'}`),
         h('span', { className: 'as-grow' }),
-        onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'sal-close' }) : null),
-      h('div', { className: 'as-chips', role: 'radiogroup' },
+        onClose ? h(Button, { label: t.close ?? '✕', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'sal-close' }) : null),
+      h('div', { className: 'as-chips', role: 'radiogroup', 'aria-label': t.saLaunchTitle ?? 'Quick Orchestrate' },
         ...SAL_TEMPLATES.map(tpl => h(Button, {
           key: tpl.id,
           label: `${tpl.icon} ${t[tpl.key] ?? tpl.fallback}`,
@@ -142,7 +145,7 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
         h('input', {
           type: 'text', className: 'as-input',
           style: { flex: '1 1 auto', fontSize: '12px', padding: '4px 8px' },
-          value: goal,
+          value: goal, 'aria-label': t.saLaunchGoalPlaceholder ?? 'Task goal',
           placeholder: t.saLaunchGoalPlaceholder ?? 'Describe task goal (Enter to dispatch)…',
           onChange: e => { setGoal(e.target.value); setSentNote(false); },
           onKeyDown: e => { if (e.key === 'Enter' && goal.trim()) { e.preventDefault(); launch(); } },
@@ -153,8 +156,9 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
           disabled: !goal.trim() || typeof onSendPrompt !== 'function',
           onClick: launch, testId: 'sal-dispatch-btn',
         })),
-      sentNote ? h('div', { className: 'as-note', 'data-tone': 'ok', style: { fontSize: '11.5px' }, 'data-testid': 'sal-sent-note' },
-        t.saLaunchSent ?? 'Dispatched orchestration brief to Super Agent.') : null);
+      sentNote ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { fontSize: '11.5px', display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'sal-sent-note' },
+        h('span', { className: 'as-grow' }, t.saLaunchSent ?? 'Dispatched orchestration brief to Super Agent.'),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setSentNote(false), testId: 'sal-sent-dismiss' })) : null);
   };
 }
 
@@ -200,16 +204,19 @@ export function createRunRetryBar({ React, call, Button, Problem }) {
 
     return h('form', {
       onSubmit: submit,
+      onKeyDown: e => { if (e.key === 'Escape' && onClose) { e.stopPropagation(); onClose(); } },
       style: { display: 'flex', flexDirection: 'column', gap: '5px', margin: '4px 6px 4px 20px', padding: '6px 8px', borderRadius: '6px', background: 'var(--as-layer)', border: '1px solid var(--as-soft)' },
       'data-testid': `run-retry-bar-${run.run_id}`,
     },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
         h('select', {
           className: 'as-input', style: { padding: '2px 6px', fontSize: '11.5px', flex: 'none' },
+          'aria-label': t.saLaunchPrimary ?? 'Backend',
           value: backend, onChange: e => setBackend(e.target.value), 'data-testid': `run-retry-backend-${run.run_id}`,
         }, ...selectableBackends.map(b => h('option', { key: b, value: b }, b === origBackend ? `${b} (${t.saRetryOrigTag ?? 'orig'})` : b))),
         h('input', {
           type: 'text', className: 'as-input', style: { flex: '1 1 140px', fontSize: '11.5px', padding: '3px 7px' },
+          'aria-label': t.saRetryNotePlaceholder ?? 'Retry hint',
           value: note, onChange: e => setNote(e.target.value),
           placeholder: t.saRetryNotePlaceholder ?? 'Optional hint (carries git diff & failure tail)…',
           'data-testid': `run-retry-note-${run.run_id}`,
@@ -221,9 +228,9 @@ export function createRunRetryBar({ React, call, Button, Problem }) {
           small: true, variant: 'primary', submit: true, disabled: busy,
           testId: `run-retry-submit-${run.run_id}`,
         }),
-        onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose }) : null),
+        onClose ? h(Button, { label: t.close ?? '✕', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: `run-retry-close-${run.run_id}` }) : null),
       error ? h(Problem, { t, error }) : null,
-      sent ? h('div', { className: 'as-muted', style: { color: 'var(--as-ok)', fontSize: '11.5px' }, 'data-testid': `run-retry-sent-${run.run_id}` },
+      sent ? h('div', { className: 'as-muted', role: 'status', style: { color: 'var(--as-ok)', fontSize: '11.5px' }, 'data-testid': `run-retry-sent-${run.run_id}` },
         typeof t.saRetryDispatched === 'function' ? t.saRetryDispatched(backend, sent) : `Dispatched retry on ${backend} (${sent}).`) : null);
   };
 }
