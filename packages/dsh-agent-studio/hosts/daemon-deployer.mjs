@@ -166,7 +166,8 @@ export class DaemonDeployer {
       }
       await this.#verifyDaemonIdentity(row, client, info);
       // Finding 6 / #199: merge against fresh SQLite row inside a transaction so concurrent refresh/tag/token updates are never clobbered.
-      const reportedSha = (typeof info?.daemon_sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.daemon_sha256)) ? info.daemon_sha256 : null;
+      const rawSha = info?.sha256 ?? info?.daemon_sha256;
+      const reportedSha = (typeof rawSha === 'string' && /^[a-f0-9]{64}$/.test(rawSha)) ? rawSha : null;
       this.store.transaction(() => {
         const fresh = this.store.db.prepare('SELECT state,identity,generation,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
         requireThat(fresh !== undefined, 'host-not-found');

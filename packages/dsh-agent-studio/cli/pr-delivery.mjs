@@ -193,10 +193,14 @@ export async function resolveForgeToken({
 
 async function forgeWriteJson({ provider, host, hostSpec, path, method, payload, token, fetchImpl = globalThis.fetch, signal }) {
   requireThat(typeof fetchImpl === 'function', 'forge-unavailable', 'fetch API unavailable');
-  const apiBase = hostSpec?.api_base
+  const rawBase = hostSpec?.api_base
     || (provider === 'github' ? (host === 'github.com' ? 'https://api.github.com' : `https://${host}/api/v3`) : `https://${host}`);
+  let apiBase = String(rawBase).replace(/\/+$/, '');
+  if (provider === 'gitlab' && apiBase.endsWith('/api/v4') && path.startsWith('/api/v4/')) {
+    apiBase = apiBase.slice(0, -'/api/v4'.length);
+  }
   await assertSafeCentralUrl(apiBase, {
-    allowPrivate: provider === 'gitlab',
+    allowPrivate: Boolean(hostSpec),
     allowHttp: false,
     skipDns: fetchImpl !== globalThis.fetch,
     code: 'forge-egress-denied',
@@ -210,7 +214,7 @@ async function forgeWriteJson({ provider, host, hostSpec, path, method, payload,
   };
   const limit = AbortSignal.timeout(FORGE_WRITE_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, limit]) : limit;
-  const resp = await fetchImpl(`${apiBase.replace(/\/+$/, '')}${path}`, {
+  const resp = await fetchImpl(`${apiBase}${path}`, {
     method, headers, ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}), redirect: 'manual', signal: combined,
   });
   const raw = await resp.text();
@@ -261,8 +265,9 @@ export async function createPullRequest(principal, input, {
   const apiPath = isGitLab
     ? `/api/v4/projects/${encodeURIComponent(draftInfo.repo)}/merge_requests`
     : `/repos/${draftInfo.repo}/pulls`;
+  const mrTitle = isGitLab && input.draft === true && !/^draft:\s*/i.test(title) ? `Draft: ${title}` : title;
   const payload = isGitLab
-    ? { source_branch: branch, target_branch: base, title, description: body }
+    ? { source_branch: branch, target_branch: base, title: mrTitle, description: body }
     : { head: branch, base, title, body, draft: input.draft === true };
 
   const res = await forgeWriteJson({

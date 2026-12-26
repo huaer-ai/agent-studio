@@ -62,7 +62,7 @@ export async function runCreateFailureCleanup({
     && !(await runAuditedCleanup(store, principal, 'workspace.registry_cleanup', workspace_id, { dsh_workspace_id: dshId }, () => registry.delete(dshId)));
   const cleanupClient = daemons?.getClient?.(host_id) ?? daemonClient;
   const cleanupFailed = Boolean(containerId && cleanupClient && !ambiguous && before?.state !== EnvironmentState.ready)
-    && !(await runAuditedCleanup(store, principal, 'workspace.sandbox_cleanup', workspace_id, { container_id: containerId }, () => cleanupClient.removeSandbox(containerId, true)));
+    && !(await runAuditedCleanup(store, principal, 'workspace.sandbox_cleanup', workspace_id, { container_id: containerId }, () => cleanupClient.removeSandbox(containerId, true, { env_id: workspace_id })));
   if (before?.state !== EnvironmentState.ready) {
     await closeWorkspace();
     await rm(anchorHome, { recursive: true, force: true });
@@ -168,7 +168,7 @@ export function isPendingSandboxRow(row) {
 }
 
 export function shouldSkipAutoReconnect(cur, identityVerified) {
-  if (!cur?.code || cur.code === 'container-stopped') return false;
+  if (!cur?.code || cur.code === 'container-stopped' || cur.code === 'daemon-offline') return false;
   if (identityVerified && cur.code === HOST_IDENTITY_CHANGED) return false;
   return PERMANENT_RETRY_STOP.has(cur.code);
 }

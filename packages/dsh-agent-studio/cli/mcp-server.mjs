@@ -59,9 +59,9 @@ export const TOOLS=Object.freeze([
 ]);
 
 const stripConfirm=args=>{const out={...args};delete out.confirm;return out;};
-const HARNESS_BACKEND_PATTERN='^harness:[a-z0-9][a-z0-9_-]{0,63}$';
-const DISPATCH_BACKEND_SCHEMA={oneOf:[{type:'string',enum:['claude-code','codex','agy','opencode']},{type:'string',pattern:HARNESS_BACKEND_PATTERN,minLength:9,maxLength:72}]};
-const SWITCH_BACKEND_SCHEMA={oneOf:[{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},{type:'string',pattern:HARNESS_BACKEND_PATTERN,minLength:9,maxLength:72}]};
+const HARNESS_BACKEND_PATTERN='^harness:[a-z][a-z0-9-]{0,30}[a-z0-9]$';
+const DISPATCH_BACKEND_SCHEMA={oneOf:[{type:'string',enum:['claude-code','codex','agy','opencode']},{type:'string',pattern:HARNESS_BACKEND_PATTERN,minLength:10,maxLength:40}]};
+const SWITCH_BACKEND_SCHEMA={oneOf:[{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},{type:'string',pattern:HARNESS_BACKEND_PATTERN,minLength:10,maxLength:40}]};
 
 export const ORCHESTRATOR_TOOLS=Object.freeze([
   {name:'host_bootstrap',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'host.bootstrap_token',description:'Generate an onboarding command for a Linux execution host. Requires confirm: true. Use a reachable HTTPS origin; only the owner can opt in to plaintext HTTP via the panel or CLI. Pass replace_host: true to replace an existing host name.',
@@ -82,12 +82,12 @@ export const ORCHESTRATOR_TOOLS=Object.freeze([
     schema:object({environment_id:id,session_id:id})},
   {name:'agent_get',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'agent.get',description:'Get one managed AgentRun summary.',
     schema:object({run_id:id},['run_id'])},
-  {name:'agent_wait',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'agent.wait',description:'Wait until one or more managed AgentRuns exit or request approval (long-poll without busy-spinning).',
-    schema:object({run_ids:{type:'array',items:{type:'string'},maxItems:32},timeout_ms:{type:'integer',minimum:100,maximum:300000},wait_for:{type:'string',enum:['any_change','all_finished','approval_or_exit']}},['run_ids'])},
+  {name:'agent_wait',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'agent.wait',description:'Wait until one or more managed AgentRuns exit or request approval (level-triggered long-poll without busy-spinning).',
+    schema:object({run_ids:{type:'array',items:{type:'string',minLength:1,maxLength:200},minItems:1,maxItems:64},events:{type:'array',items:{type:'string',enum:['approval_request','exited']},minItems:1,maxItems:4},since:{type:'object',additionalProperties:{type:'integer',minimum:0}},timeout_ms:{type:'integer',minimum:50,maximum:300000}},['run_ids'])},
   {name:'session_switch_model',mode:'orchestrator',method:'session.switch_model',description:'Switch model or reasoning effort within the same backend live, or report fork_required for cross-backend switch.',
     schema:object({session_id:id,backend:SWITCH_BACKEND_SCHEMA,model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},expected_run_id:id},['session_id','backend','model'])},
-  {name:'harness_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'harness.list',description:'List configured M8 declarative ACP/CLI harnesses and their installation status on a host or workspace.',
-    schema:object({host_id:id,workspace_id:id})},
+  {name:'harness_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'harness.list',description:'List configured M8 declarative ACP/CLI harnesses and their installation status on a host or profile.',
+    schema:object({host_id:id,profile_id:id})},
   {name:'pr_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'pr.list',description:'List watched Pull Requests / Merge Requests and their CI/review reaction state.',
     schema:object({environment_id:id,include_closed:{type:'boolean'}})},
   {name:'preview_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'preview.list',description:'List active zero-hole port preview sessions.',
@@ -116,8 +116,18 @@ function matchesRule(rule,value) {
   }
   if(rule.type==='boolean') return typeof value==='boolean';
   if(rule.type==='integer') return Number.isSafeInteger(value) && value>=(rule.minimum ?? -Infinity) && value<=(rule.maximum ?? Infinity);
-  if(rule.type==='array') return Array.isArray(value) && value.length<=(rule.maxItems ?? Infinity) && value.every(item=>typeof item==='string' && item.length<=200 && !/[\u0000-\u001f]/.test(item));
-  if(rule.type==='object') return value!==null && typeof value==='object' && !Array.isArray(value);
+  if(rule.type==='array') {
+    if(!Array.isArray(value) || value.length<(rule.minItems ?? 0) || value.length>(rule.maxItems ?? Infinity)) return false;
+    const itemRule=rule.items && typeof rule.items==='object' ? rule.items : {type:'string',maxLength:200};
+    return value.every(item=>matchesRule({maxLength:200,...itemRule},item));
+  }
+  if(rule.type==='object') {
+    if(value===null || typeof value!=='object' || Array.isArray(value)) return false;
+    if(rule.additionalProperties && typeof rule.additionalProperties==='object') {
+      return Object.entries(value).every(([k,v])=>k.length<=200 && !/[\u0000-\u001f]/.test(k) && matchesRule(rule.additionalProperties,v));
+    }
+    return true;
+  }
   return false;
 }
 

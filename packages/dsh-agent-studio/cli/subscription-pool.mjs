@@ -289,13 +289,16 @@ export class SubscriptionPoolService {
     return { failed_over: false, from_slot: failedId, to_slot: null, cooldown_until: cooldownUntil, reason: 'no-healthy-standby', pool: this.describeBackend(backend) };
   }
 
-  /** Pre-dispatch check: if active slot is cooling down and a healthy standby exists, promote it immediately. */
+  /** Pre-dispatch check: if active slot is cooling down, expired, or empty and a healthy standby exists, promote it immediately. */
   async ensureHealthyActiveSlot(principal, backend) {
     if (!SUB_AUTH_BACKENDS.includes(backend)) return null;
     const desc = this.describeBackend(backend);
     const active = desc.slots.find(s => s.slot_id === desc.active_slot);
-    if (!active || active.status !== 'cooldown') return desc.active_slot;
-    const standby = desc.slots.find(s => s.slot_id !== active.slot_id && s.status === 'ready');
+    if (active && active.status !== 'cooldown' && active.status !== 'expired' && active.status !== 'empty') return desc.active_slot;
+    const readyStandbys = desc.slots
+      .filter(s => s.slot_id !== desc.active_slot && s.status === 'ready')
+      .sort((a, b) => (this.subAuthHub?.getMeta?.(backend, a.slot_id)?.last_used_at ?? 0) - (this.subAuthHub?.getMeta?.(backend, b.slot_id)?.last_used_at ?? 0));
+    const standby = readyStandbys[0];
     if (!standby) return desc.active_slot;
     await this.activateSlot(principal, { backend, slot_id: standby.slot_id, clear_cooldown: false });
     return standby.slot_id;
@@ -308,12 +311,12 @@ export class SubscriptionPoolService {
     const slotId = sanitizeInstance(text(input.slot_id, 'slot_id', 32));
     const manifest = this.#readManifest(backend);
     const slots = this.#effectiveSlots(backend, manifest).filter(s => s.slot_id !== slotId);
-    await this.subAuthHub?.revoke?.(backend, slotId);
     manifest.slots = slots;
     if (manifest.active_slot === slotId) {
       manifest.active_slot = slots[0]?.slot_id ?? 'default';
     }
     this.#writeManifest(backend, manifest);
+    await this.subAuthHub?.revoke?.(backend, slotId);
     this.store?.audit?.(principal, 'agent_auth.pool.remove_slot', `${backend}:${slotId}`, 'done', { next_active: manifest.active_slot });
     this.onPoolChanged(backend, manifest.active_slot);
     return { removed: true, slot_id: slotId, pool: this.describeBackend(backend) };

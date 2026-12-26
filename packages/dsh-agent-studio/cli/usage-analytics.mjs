@@ -71,7 +71,8 @@ function canonicalModelName(raw) {
 
 function collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter }) {
   const byId = new Map();
-  const live = (typeof coordinator?.list === 'function' ? coordinator.list(principal) : coordinator?.listAgentRuns?.(principal)) ?? [];
+  const rawLive = (typeof coordinator?.list === 'function' ? coordinator.list(principal) : coordinator?.listAgentRuns?.(principal)) ?? [];
+  const live = typeof runLineage?.decorateRuns === 'function' ? runLineage.decorateRuns(rawLive, { includeJournal: false }) : rawLive;
   if (runLineage?.journal?.hasTables?.()) {
     const activeIds = new Set(live.filter(r => r?.state === 'running').map(r => r.run_id));
     try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds); }
@@ -86,9 +87,17 @@ function collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter
   }
   for (const r of live) {
     if (!r?.run_id) continue;
-    if (envFilter && r.environment_id !== envFilter) continue;
-    if (hostFilter && r.host_id !== hostFilter) continue;
-    byId.set(r.run_id, { ...(byId.get(r.run_id) ?? {}), ...r });
+    const prev = byId.get(r.run_id);
+    const merged = {
+      ...(prev ?? {}),
+      ...r,
+      usage_summary: r.usage_summary ?? prev?.usage_summary ?? null,
+      host_id: r.host_id ?? prev?.host_id ?? null,
+      started_at: r.started_at ?? prev?.started_at ?? null,
+    };
+    if (envFilter && merged.environment_id !== envFilter) continue;
+    if (hostFilter && merged.host_id !== hostFilter) continue;
+    byId.set(r.run_id, merged);
   }
   return [...byId.values()];
 }

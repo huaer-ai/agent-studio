@@ -255,7 +255,12 @@ export async function refreshCodexOAuthToken(rec, { fetchImpl = globalThis.fetch
   const resp = await fetchImpl(req.url, {
     method: 'POST', headers: { 'content-type': req.contentType }, body: req.body, signal: AbortSignal.timeout(15000),
   });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} from OpenAI OAuth token endpoint`);
+  if (!resp.ok) {
+    const err = new Error(`HTTP ${resp.status} from OpenAI OAuth token endpoint`);
+    err.httpStatus = resp.status;
+    if (resp.status >= 400 && resp.status < 500) err.oauthRejected = true;
+    throw err;
+  }
   return parseOAuthRefreshResponse('codex', await resp.json(), rec, nowSec);
 }
 
@@ -265,6 +270,11 @@ export async function refreshClaudeOAuthToken(rec, { fetchImpl = globalThis.fetc
   const resp = await fetchImpl(req.url, {
     method: 'POST', headers: { 'content-type': req.contentType }, body: req.body, signal: AbortSignal.timeout(15000),
   });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} from Anthropic OAuth token endpoint`);
+  if (!resp.ok) {
+    const err = new Error(`HTTP ${resp.status} from Anthropic OAuth token endpoint`);
+    err.httpStatus = resp.status;
+    if (resp.status >= 400 && resp.status < 500) err.oauthRejected = true;
+    throw err;
+  }
   return parseOAuthRefreshResponse('claude-code', await resp.json(), rec, nowSec);
 }

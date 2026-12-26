@@ -198,6 +198,7 @@ export function createSandboxReviewLoopTool({
       const promptTitle = firstLine.length > 88 ? `${firstLine.slice(0, 87).trimEnd()}…` : firstLine;
       const missionTitle = (typeof args?.title === 'string' && args.title.trim())
         || (rawLabel && !genericLabels.has(rawLabel.toLowerCase()) ? rawLabel : promptTitle);
+      if (store) missionTracker.bindStore?.(store);
       const mission = missionTracker.start({
         principal, kind: 'review_loop',
         title: missionTitle,
@@ -344,9 +345,10 @@ export function createSandboxReviewLoopTool({
               workspace_id: activeWorkspaceId,
               ...(typeof args.verify_prompt === 'string' && args.verify_prompt.trim() ? { prompt: args.verify_prompt.trim() } : {}),
             }, signal);
+            const verifierRunId = vRes?.verifier_run_id ?? vRes?.run_id;
             verifier = {
               verdict: vRes?.verdict ?? (vRes?.passed ? 'pass' : 'fail'),
-              ...(vRes?.run_id ? { run_id: vRes.run_id } : {}),
+              ...(verifierRunId ? { run_id: verifierRunId } : {}),
               ...(vRes?.summary ? { summary: redactSubagentDiagnostic(vRes.summary, 1024) } : {}),
             };
           } catch (vErr) {
@@ -374,7 +376,7 @@ export function createSandboxReviewLoopTool({
             target_workspace_id: targetId, source_workspace_ids: [activeWorkspaceId], dry_run: true,
           }, signal);
           if (!pre?.can_apply_cleanly) {
-            integration = { applied: false, target_workspace_id: targetId, reason: 'overlap-or-conflict', preflight: pre };
+            integration = { applied: false, blocked: true, target_workspace_id: targetId, reason: 'overlap-or-conflict', preflight: pre };
           } else {
             const applied = await invoke('workspace.worktree.integrate', {
               target_workspace_id: targetId, source_workspace_ids: [activeWorkspaceId], dry_run: false,
@@ -390,24 +392,36 @@ export function createSandboxReviewLoopTool({
         } catch (intErr) {
           integration = { applied: false, blocked: true, target_workspace_id: targetId, error: redactSubagentDiagnostic(intErr?.message ?? String(intErr), 512) };
         }
+        if (integration?.blocked === true) {
+          finalStatus = 'integration_failed';
+          stopReasonDetail = integration.error || integration.reason || 'integration blocked';
+        }
+      }
+
+      let cleanedUp = false;
+      if (args?.cleanup_if_clean === true && derivedWorktree && activeWorkspaceId && typeof invoke === 'function' && !signal?.aborted) {
+        try {
+          const st = await invoke('workspace.worktree.status', { workspace_id: activeWorkspaceId }, signal);
+          if (st && !st.dirty && (st.ahead ?? 0) === 0) {
+            await invoke('workspace.remove', { workspace_id: activeWorkspaceId, force: false }, signal);
+            cleanedUp = true;
+          }
+        } catch (cleanErr) { console.warn('agent-studio: review loop cleanup skipped:', cleanErr?.message ?? cleanErr); }
       }
 
       return {
-        mission_id: mission.mission_id,
-        status: finalStatus,
-        rounds_completed: blackboard.length,
-        max_rounds: maxRounds,
+        mission_id: mission.mission_id, status: finalStatus, rounds_completed: blackboard.length, max_rounds: maxRounds,
         ...(activeWorkspaceId ? { workspace_id: activeWorkspaceId } : {}),
         ...(activeWorkspaceName ? { workspace_name: activeWorkspaceName } : {}),
         ...(activeBranch ? { branch: activeBranch } : {}),
         ...(derivedWorktree ? { derived_worktree: true } : {}),
+        ...(cleanedUp ? { cleaned_up: true } : {}),
         ...(finalVerdict ? { final_verdict: finalVerdict } : {}),
         ...(stopReasonDetail ? { diagnostic: stopReasonDetail } : {}),
         ...(lastDiffSummary ? { diff_summary: lastDiffSummary } : {}),
         ...(verifier ? { verifier } : {}),
         ...(integration ? { integration } : {}),
-        blackboard,
-        totals: aggregateBatchTotals(allRuns),
+        blackboard, totals: aggregateBatchTotals(allRuns),
       };
       } finally {
         missionTracker.complete(mission.mission_id, {

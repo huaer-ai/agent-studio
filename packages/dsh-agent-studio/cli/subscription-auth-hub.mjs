@@ -1,7 +1,7 @@
 // Central Single-Point Subscription OAuth Custody, Mutex Refresh & Multi-Host Short-Lived Projection Hub (v1.4/v1.5).
 // Full credentials (including refresh_token) live ONLY inside Central's encrypted CredentialStore.
 // SQLite stores ONLY non-secret metadata; worker hosts & sandboxes receive ONLY stripped short-lived access_tokens.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname, posix } from 'node:path';
 import { HostState, StudioError, requireThat } from '../store.mjs';
 import { credentialValue } from '../profiles/schema.mjs';
@@ -30,8 +30,7 @@ export class SubscriptionAuthHub {
       store, hosts, profiles, daemons, getCredentialProvider, logger, onTokensChanged, fetchImpl,
       nowSec: nowSecFn, activeRenewWindowSec, manualRefreshCooldownSec,
       projections: new Map(), refreshInFlight: new Map(), lastRefreshAt: new Map(), lastUsedWriteAt: new Map(),
-      activeSlotResolver: null, slotListResolver: null,
-      hydrated: false, disposed: false, timer: null,
+      slotGen: new Map(), activeSlotResolver: null, slotListResolver: null, hydrated: false, disposed: false, timer: null,
     });
     if (proactiveIntervalMs > 0) {
       this.timer = setInterval(() => { void this.proactiveRenewTick(); }, proactiveIntervalMs);
@@ -40,15 +39,10 @@ export class SubscriptionAuthHub {
   }
 
   dispose() { this.disposed = true; if (this.timer !== null) { clearInterval(this.timer); this.timer = null; } }
-  setPoolResolvers({ activeSlotResolver = null, slotListResolver = null } = {}) {
-    this.activeSlotResolver = activeSlotResolver;
-    this.slotListResolver = slotListResolver;
-  }
-  getActiveInstance(backend) {
-    const raw = typeof this.activeSlotResolver === 'function' ? this.activeSlotResolver(backend) : 'default';
-    return raw ? sanitizeInstance(raw) : 'default';
-  }
+  setPoolResolvers({ activeSlotResolver = null, slotListResolver = null } = {}) { this.activeSlotResolver = activeSlotResolver; this.slotListResolver = slotListResolver; }
+  getActiveInstance(backend) { const raw = typeof this.activeSlotResolver === 'function' ? this.activeSlotResolver(backend) : 'default'; return raw ? sanitizeInstance(raw) : 'default'; }
   #key(backend, instance = 'default') { return `${backend}:${sanitizeInstance(instance)}`; }
+  #bumpGen(key) { this.slotGen.set(key, (this.slotGen.get(key) ?? 0) + 1); }
 
   #readMeta(backend, instance = 'default') {
     if (!this.store?.db) return null;
@@ -158,6 +152,8 @@ export class SubscriptionAuthHub {
       ...(resolvedInstallId ? { installation_id: resolvedInstallId } : {}),
       updated_at: new Date().toISOString(),
     };
+    const key = this.#key(backend, inst);
+    this.#bumpGen(key);
     await this.#writeSecretRecord(backend, inst, rec);
     this.#writeMeta(backend, inst, {
       email: rec.email, account_id: rec.account_id, auth_method: rec.auth_method,
@@ -167,25 +163,25 @@ export class SubscriptionAuthHub {
       last_used_at: now, last_refresh_at: prevMeta?.last_refresh_at ?? 0,
       updated_at: rec.updated_at,
     });
-    this.lastUsedWriteAt.set(this.#key(backend, inst), now);
+    this.lastUsedWriteAt.set(key, now);
     const proj = toWireProjection(rec);
-    if (proj) this.projections.set(this.#key(backend, inst), proj);
+    if (proj) this.projections.set(key, proj);
     this.onTokensChanged(backend, inst);
     return this.getMeta(backend, inst);
   }
 
   /** Copy one CredentialStore subscription slot into another slot without exposing tokens outside CredentialStore. */
   async copyInstanceRecord(backend, fromInstance, toInstance) {
-    const fromInst = sanitizeInstance(fromInstance);
-    const toInst = sanitizeInstance(toInstance);
+    const fromInst = sanitizeInstance(fromInstance), toInst = sanitizeInstance(toInstance);
     requireThat(SUB_AUTH_BACKENDS.includes(backend), 'invalid-backend', `unsupported cluster subscription backend: ${backend}`);
     const rec = await this.#readSecretRecord(backend, fromInst);
     requireThat(Boolean(rec), 'subscription-auth-missing', `no ${backend} credential found in slot "${fromInst}"`);
     const prevMeta = this.#readMeta(backend, fromInst);
+    const toKey = this.#key(backend, toInst);
+    this.#bumpGen(toKey);
     await this.#writeSecretRecord(backend, toInst, { ...rec, updated_at: new Date().toISOString() });
     this.#writeMeta(backend, toInst, {
-      ...(prevMeta ?? {}),
-      email: rec.email, account_id: rec.account_id, auth_method: rec.auth_method,
+      ...(prevMeta ?? {}), email: rec.email, account_id: rec.account_id, auth_method: rec.auth_method,
       expires_at: rec.expires_at, has_refresh: Boolean(rec.refresh_token),
       origin_host_id: rec.origin_host_id ?? prevMeta?.origin_host_id ?? '',
       origin_proxy_hint: rec.origin_proxy_hint ?? prevMeta?.origin_proxy_hint ?? '',
@@ -193,7 +189,7 @@ export class SubscriptionAuthHub {
       updated_at: new Date().toISOString(),
     });
     const proj = toWireProjection(rec);
-    if (proj) this.projections.set(this.#key(backend, toInst), proj);
+    if (proj) this.projections.set(toKey, proj);
     return this.getMeta(backend, toInst);
   }
 
@@ -242,10 +238,9 @@ export class SubscriptionAuthHub {
       } catch (err) { void err; }
     }
     const key = this.#key(backend, inst);
+    this.#bumpGen(key);
     this.#deleteMeta(backend, inst);
-    this.projections.delete(key);
-    this.lastRefreshAt.delete(key);
-    this.lastUsedWriteAt.delete(key);
+    this.projections.delete(key); this.lastRefreshAt.delete(key); this.lastUsedWriteAt.delete(key);
     this.onTokensChanged(backend, inst);
     return { revoked: true, backend, instance: inst };
   }
@@ -348,55 +343,46 @@ export class SubscriptionAuthHub {
   }
 
   async #runSingleFlightRefresh(backend, inst, rec, { fromProactive = false } = {}) {
+    const key = this.#key(backend, inst);
+    const genAtStart = this.slotGen.get(key) ?? 0;
     const prevMeta = this.#readMeta(backend, inst);
     const originProxyHint = rec.origin_proxy_hint || prevMeta?.origin_proxy_hint || '';
-    const installId = backend === 'agy'
-      ? (normalizeInstallationId(rec.installation_id) || normalizeInstallationId(prevMeta?.installation_id) || randomUUID())
-      : '';
+    const installId = backend === 'agy' ? (normalizeInstallationId(rec.installation_id) || normalizeInstallationId(prevMeta?.installation_id) || randomUUID()) : '';
     try {
-      let updated;
-      let usedProxyHost = originProxyHint;
+      let updated, usedProxyHost = originProxyHint;
       if (backend === 'agy') {
         const target = this.#pickHostForRefresh('agy', rec.origin_host_id, originProxyHint, { requireCli: true });
         requireThat(Boolean(target), 'agy-refresh-host-unavailable', 'no online execution host with agy CLI is available to refresh Google OAuth token');
         usedProxyHost = target.proxyHost || usedProxyHost;
-        updated = await refreshAgyViaHostCli({
-          client: target.client, cliPath: target.cliPath, proxyEnv: target.proxyEnv,
-          rec, installationId: installId, nowSec: this.nowSec,
-        });
+        updated = await refreshAgyViaHostCli({ client: target.client, cliPath: target.cliPath, proxyEnv: target.proxyEnv, rec, installationId: installId, nowSec: this.nowSec });
       } else {
         const directFn = backend === 'codex' ? refreshCodexOAuthToken : refreshClaudeOAuthToken;
         try {
           updated = await directFn(rec, { fetchImpl: this.fetchImpl, nowSec: this.nowSec });
         } catch (directErr) {
+          if (directErr?.oauthRejected || (directErr?.httpStatus >= 400 && directErr?.httpStatus < 500)) throw directErr;
           const proxyHost = this.#pickHostForRefresh(backend, rec.origin_host_id, originProxyHint, { requireProxy: true });
           if (!proxyHost) throw directErr;
           usedProxyHost = proxyHost.proxyHost || usedProxyHost;
-          updated = await refreshOAuthViaHostProxy({
-            backend, client: proxyHost.client, proxyEnv: proxyHost.proxyEnv, rec, nowSec: this.nowSec,
-          });
+          updated = await refreshOAuthViaHostProxy({ backend, client: proxyHost.client, proxyEnv: proxyHost.proxyEnv, rec, nowSec: this.nowSec });
         }
       }
+      if ((this.slotGen.get(key) ?? 0) !== genAtStart) return null;
       const now = this.nowSec();
       const merged = {
-        ...rec,
-        ...updated,
-        refresh_token: updated.refresh_token || rec.refresh_token,
-        origin_proxy_hint: usedProxyHost,
-        ...(installId ? { installation_id: installId } : {}),
-        updated_at: new Date().toISOString(),
+        ...rec, ...updated, refresh_token: updated.refresh_token || rec.refresh_token,
+        origin_proxy_hint: usedProxyHost, ...(installId ? { installation_id: installId } : {}), updated_at: new Date().toISOString(),
       };
       await this.#writeSecretRecord(backend, inst, merged);
+      if ((this.slotGen.get(key) ?? 0) !== genAtStart) return null;
       const prevLastUsed = prevMeta?.last_used_at || Math.floor(Date.parse(prevMeta?.updated_at || '') / 1000 || 0);
-      const lastUsed = fromProactive ? prevLastUsed : now;
       this.#writeMeta(backend, inst, {
         email: merged.email, account_id: merged.account_id, auth_method: merged.auth_method,
         expires_at: merged.expires_at, has_refresh: Boolean(merged.refresh_token),
         origin_host_id: merged.origin_host_id ?? '', origin_proxy_hint: usedProxyHost,
         ...(installId ? { installation_id: installId } : {}),
-        last_used_at: lastUsed, last_refresh_at: now, updated_at: merged.updated_at,
+        last_used_at: fromProactive ? prevLastUsed : now, last_refresh_at: now, updated_at: merged.updated_at,
       });
-      const key = this.#key(backend, inst);
       this.lastRefreshAt.set(key, now);
       const proj = toWireProjection(merged);
       if (proj) this.projections.set(key, proj);
@@ -404,14 +390,16 @@ export class SubscriptionAuthHub {
       return proj;
     } catch (err) {
       const msg = err?.message ?? String(err);
-      this.#writeMeta(backend, inst, {
-        email: rec.email, account_id: rec.account_id, auth_method: rec.auth_method,
-        expires_at: rec.expires_at, has_refresh: Boolean(rec.refresh_token),
-        origin_host_id: rec.origin_host_id ?? '', origin_proxy_hint: originProxyHint,
-        ...(installId ? { installation_id: installId } : {}),
-        last_used_at: prevMeta?.last_used_at ?? 0, last_refresh_at: prevMeta?.last_refresh_at ?? 0,
-        updated_at: rec.updated_at, last_refresh_error: msg,
-      });
+      if ((this.slotGen.get(key) ?? 0) === genAtStart) {
+        this.#writeMeta(backend, inst, {
+          email: rec.email, account_id: rec.account_id, auth_method: rec.auth_method,
+          expires_at: rec.expires_at, has_refresh: Boolean(rec.refresh_token),
+          origin_host_id: rec.origin_host_id ?? '', origin_proxy_hint: originProxyHint,
+          ...(installId ? { installation_id: installId } : {}),
+          last_used_at: prevMeta?.last_used_at ?? 0, last_refresh_at: prevMeta?.last_refresh_at ?? 0,
+          updated_at: rec.updated_at, last_refresh_error: msg,
+        });
+      }
       this.logger?.warn?.('agent-studio: subscription refresh failed for %s:%s: %s', backend, inst, msg);
       throw err instanceof StudioError ? err : new StudioError('subscription-refresh-failed', `${backend} token refresh failed: ${msg}`);
     }
@@ -422,16 +410,22 @@ export class SubscriptionAuthHub {
     if (!this.hydrated) await this.hydrateAll().catch(err => { void err; });
     const now = this.nowSec();
     for (const backend of SUB_AUTH_BACKENDS) {
+      const seenRefreshHashes = new Set();
       const slotIds = typeof this.slotListResolver === 'function'
         ? [...new Set([this.getActiveInstance(backend), ...(this.slotListResolver(backend) ?? [])])]
         : [this.getActiveInstance(backend)];
       for (const inst of slotIds) {
         const meta = this.#readMeta(backend, inst);
         if (!meta || !meta.has_refresh || !meta.expires_at) continue;
-        // Active-window guard: never churn OAuth tokens 24x7 when idle; on-demand dispatch refreshes seamlessly!
         const lastUsed = meta.last_used_at || (Date.parse(meta.updated_at || '') / 1000 || 0);
         if (this.activeRenewWindowSec > 0 && (!lastUsed || now - lastUsed > this.activeRenewWindowSec)) continue;
         if (meta.expires_at - now <= PROACTIVE_RENEW_MARGIN_SEC) {
+          const rec = await this.#readSecretRecord(backend, inst);
+          if (rec?.refresh_token) {
+            const h = createHash('sha256').update(String(rec.refresh_token)).digest('hex');
+            if (seenRefreshHashes.has(h)) continue;
+            seenRefreshHashes.add(h);
+          }
           try { await this.ensureFreshProjection(backend, inst, { minTtlSec: PROACTIVE_RENEW_MARGIN_SEC, fromProactive: true }); }
           catch (err) { this.logger?.debug?.('agent-studio: proactive renew %s:%s skipped: %s', backend, inst, err?.message ?? err); }
         }

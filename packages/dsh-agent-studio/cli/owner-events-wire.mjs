@@ -18,7 +18,7 @@ export { MUTATING_RPC_TOPIC };
 
 export function createPrReactions(opts = {}) {
   const dispatchRun = opts.dispatchRun ?? (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
-    coordinator: opts.coordinator, runLineage: opts.runLineage, workspaces: opts.workspaces, profiles: opts.profiles, daemons: opts.daemons,
+    coordinator: opts.coordinator, runLineage: opts.runLineage, workspaces: opts.workspaces, profiles: opts.profiles, daemons: opts.daemons, ensureFreshSubscription: opts.ensureFreshSubscription,
   }));
   return new PrReactionService({ ...opts, dispatchRun });
 }
@@ -53,7 +53,7 @@ function extractApprovalPaths(detail) {
   return Array.isArray(raw) ? raw.filter(p => typeof p === 'string' && p.length > 0).slice(0, 20) : [];
 }
 
-export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
+export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, ensureFreshSubscription, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
   const commandHost = {
     getStatus: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage }).summary,
     listRuns: principal => ({
@@ -61,7 +61,7 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
       workspaces: typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [],
     }),
     dispatchRun: (principal, req) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
-      coordinator, runLineage, workspaces, profiles, daemons,
+      coordinator, runLineage, workspaces, profiles, daemons, ensureFreshSubscription,
     }),
     askRun: (principal, { op_id, run_id, text }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'input', text }),
     cancelRun: (principal, { op_id, run_id, reason }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'interrupt', reason }),
@@ -332,7 +332,7 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
 }
 
 /** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
-export function wireOwnerEvents({ principal, store, router, hosts, workspaces, coordinator, daemons, prReactions, previews, autopilot, hub, isDisposed = () => false }) {
+export function wireOwnerEvents({ principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, hub, isDisposed = () => false }) {
   const unsubs = [];
   if (store) sharedMissionTracker.bindStore(store);
   if (workspaces && router && store) unsubs.push(attachDirectTurnAutoCheck({ principal, workspaces, router, store, coordinator, daemons, hub, isDisposed }));
@@ -365,8 +365,8 @@ export function wireOwnerEvents({ principal, store, router, hosts, workspaces, c
   if (typeof workspaces?.onEvent === 'function') {
     unsubs.push(workspaces.onEvent(ev => {
       if (ev?.workspace_id && (ev.type === 'removed' || (ev.type === 'connection' && ev.state === ChannelState.suspended))) {
-        sharedTerminalManager.closeWorkspace(ev.workspace_id);
-        sharedScriptRunner.stopWorkspace(ev.workspace_id);
+        sharedTerminalManager.closeWorkspace(ev.workspace_id); sharedScriptRunner.stopWorkspace(ev.workspace_id);
+        if (ev.type === 'removed') { coordinator?.pruneWorkspace?.(ev.workspace_id); runLineage?.pruneWorkspace?.(ev.workspace_id); }
       }
       if (!isDisposed()) hub.publish({ topic: 'workspace', action: ev?.type ?? 'changed', resource_id: ev?.workspace_id ?? null, detail: ev });
     }));
@@ -432,8 +432,8 @@ export function publishMutatingRpcEvent(hub, method, input, value) {
   if (!hub || typeof hub.publish !== 'function') return;
   const topic = MUTATING_RPC_TOPIC.get(String(method));
   if (!topic || (method === 'agent.control' && input?.command === 'attach')) return;
-  const resourceId = value?.mission_id ?? value?.run_id ?? value?.run?.run_id ?? value?.ap_run_id ?? value?.rule_id ?? value?.verifier_env_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id
-    ?? input?.mission_id ?? input?.run_id ?? input?.ap_run_id ?? input?.rule_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? null;
+  const resourceId = value?.mission_id ?? value?.run_id ?? value?.run?.run_id ?? value?.ap_run_id ?? value?.rule_id ?? value?.verifier_env_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id ?? value?.backup_id ?? value?.backup?.backup_id ?? value?.channel_id ?? value?.channel?.channel_id ?? value?.sub_id ?? value?.subscription?.sub_id
+    ?? input?.mission_id ?? input?.run_id ?? input?.ap_run_id ?? input?.rule_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? input?.backup_id ?? input?.channel_id ?? input?.sub_id ?? null;
   try {
     hub.publish({
       topic,

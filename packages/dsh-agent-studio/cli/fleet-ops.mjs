@@ -136,8 +136,8 @@ export async function getFleetTelemetry(principal, input, { hosts, daemons }) {
       update_available: Boolean(centralSha && liveSha && liveSha !== centralSha),
       up_to_date: Boolean(centralSha && liveSha && liveSha === centralSha),
       persistence_mode: host.persistence_mode ?? null,
-      docker_ready: info?.docker_ready ?? Boolean(host.docker_ready),
-      docker_rootless: info?.docker_rootless ?? Boolean(host.docker_rootless),
+      docker_ready: info?.docker_ready ?? info?.docker?.available ?? Boolean(host.docker_ready),
+      docker_rootless: info?.docker_rootless ?? info?.docker?.rootless ?? Boolean(host.docker_rootless),
       running_sandboxes: runningCount, stopped_sandboxes: Math.max(0, sandboxes.length - runningCount),
       sandboxes,
     }];
@@ -194,11 +194,11 @@ const INSTALL_AND_RESTART_SH = [
   '  nohup sh -c \'sleep 0.4; systemctl restart agent-studio-daemon.service\' >/dev/null 2>&1 </dev/null &',
   '  echo "restarting:systemd-system"',
   'elif [ "$IS_USR" -eq 1 ]; then',
-  '  nohup sh -c "sleep 0.4; XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR systemctl --user restart agent-studio-daemon.service" >/dev/null 2>&1 </dev/null &',
+  '  nohup sh -c \'sleep 0.4; XDG_RUNTIME_DIR="$1" systemctl --user restart agent-studio-daemon.service\' _ "$XDG_RUNTIME_DIR" >/dev/null 2>&1 </dev/null &',
   '  echo "restarting:systemd-user"',
   'else',
   '  STATE_DIR="${HOME}/.agent-studio/daemon-state"',
-  '  nohup sh -c "sleep 0.4; kill $PPID 2>/dev/null || true; w=0; while [ \\$w -lt 50 ] && kill -0 $PPID 2>/dev/null; do w=\\$((w+1)); sleep 0.1; done; exec \\"$BIN\\" $ARGS >>\\"$STATE_DIR/daemon.log\\" 2>&1" >/dev/null 2>&1 </dev/null &',
+  '  nohup sh -c \'sleep 0.4; kill "$1" 2>/dev/null || true; w=0; while [ "$w" -lt 50 ] && kill -0 "$1" 2>/dev/null; do w=$((w+1)); sleep 0.1; done; mkdir -p "$3"; printf "%s\\n" "$$" > "$3/daemon.pid"; eval "set -- $4"; exec "$2" "$@" >>"$3/daemon.log" 2>&1\' _ "$PPID" "$BIN" "$STATE_DIR" "$ARGS" >/dev/null 2>&1 </dev/null &',
   '  echo "restarting:nohup"',
   'fi',
 ].join('\n');
@@ -293,8 +293,17 @@ function assertSandboxNotBusy(coordinator, principal, workspaceId, force) {
   requireThat(active.length === 0, 'sandbox-busy', `${active.length} active agent run(s) are executing in this sandbox; cancel them or confirm force restart`);
 }
 
-async function detectContainerImage(daemon, containerId) {
+async function detectContainerImage(daemon, containerId, inspected = null) {
+  const fromInspect = typeof inspected?.image === 'string' ? inspected.image.trim() : '';
+  if (fromInspect && DOCKER_IMAGE_RE.test(fromInspect)) return fromInspect;
   if (!daemon || daemon.closed || !containerId || !CONTAINER_ID_RE.test(containerId)) return null;
+  if (!inspected && typeof daemon.inspectSandbox === 'function') {
+    try {
+      const insp = await daemon.inspectSandbox(containerId);
+      const img = typeof insp?.image === 'string' ? insp.image.trim() : '';
+      if (img && DOCKER_IMAGE_RE.test(img)) return img;
+    } catch { /* fall through to legacy docker inspect */ }
+  }
   try {
     const res = await execDaemonCommand(daemon, ['docker', 'inspect', '--format', '{{.Config.Image}}', containerId], { timeoutMs: 8_000 });
     const img = res.exitCode === 0 ? res.stdout.trim().split(/\r?\n/)[0]?.trim() : '';
@@ -315,13 +324,13 @@ export async function inspectSandboxImage(principal, input, { workspaces, profil
   const ws = workspaces.get(principal, workspaceId);
   requireThat(ws.kind === EnvironmentKind.sandbox, 'not-a-sandbox', 'workspace is not a Docker sandbox');
   const daemon = daemons?.getClient?.(ws.host_id);
-  const currentImage = await detectContainerImage(daemon, ws.container_id);
+  let inspected = null, running = null;
+  if (daemon && !daemon.closed && ws.container_id && typeof daemon.inspectSandbox === 'function') {
+    try { inspected = await daemon.inspectSandbox(ws.container_id); running = Boolean(inspected?.running); } catch { running = null; }
+  }
+  const currentImage = await detectContainerImage(daemon, ws.container_id, inspected);
   const spec = resolveProfileSandboxSpec(profiles, principal, ws.host_id);
   const profileImage = typeof spec?.image === 'string' && spec.image.trim() ? spec.image.trim() : null;
-  let running = null;
-  if (daemon && !daemon.closed && ws.container_id) {
-    try { running = Boolean((await daemon.inspectSandbox(ws.container_id))?.running); } catch { running = null; }
-  }
   return {
     workspace_id: workspaceId, container_id: ws.container_id ?? null,
     current_image: currentImage, profile_image: profileImage,
@@ -393,7 +402,7 @@ export async function rebuildWorkspaceSandbox(principal, input, { workspaces, ho
   await workspaces.close(workspaceId, { preserveProcesses: false });
   try { await daemon.previewCloseEnv?.(workspaceId); } catch (pvErr) { console.warn('fleet-ops previewCloseEnv skipped:', pvErr?.message ?? pvErr); }
   if (oldContainerId) {
-    try { await daemon.removeSandbox(oldContainerId, true); }
+    try { await daemon.removeSandbox(oldContainerId, true, { env_id: workspaceId }); }
     catch (err) {
       if (!/not found|no such container/i.test(String(err?.message ?? ''))) throw err;
     }

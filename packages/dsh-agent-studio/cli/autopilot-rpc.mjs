@@ -11,7 +11,7 @@ const RULE_FIELDS = [
   'min_interval_sec', 'paused',
 ];
 
-export async function dispatchAutopilotRpc(method, input, _signal, principal, { autopilot, dshModelSync } = {}) {
+export async function dispatchAutopilotRpc(method, input, signal, principal, { autopilot, dshModelSync } = {}) {
   requireThat(Boolean(autopilot), 'autopilot-unavailable', 'autopilot runtime is not enabled');
   switch (method) {
     case 'autopilot.create':
@@ -60,7 +60,7 @@ export async function dispatchAutopilotRpc(method, input, _signal, principal, { 
       if (!input?.model && dshModelSync && dshModelSync.lastRefreshedAt === 0 && typeof dshModelSync.refresh === 'function') {
         await dshModelSync.refresh().catch(err => console.warn('verifier.run dshModelSync refresh skipped:', err?.message ?? err));
       }
-      return autopilot.runStandaloneVerifier(principal, input);
+      return autopilot.runStandaloneVerifier(principal, input, { signal });
     default:
       throw new StudioError('unknown-method', `unknown autopilot RPC method: ${method}`);
   }

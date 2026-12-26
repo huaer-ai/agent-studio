@@ -9,7 +9,7 @@ export { validateSandboxRoot } from './sandbox-root.mjs';
 
 export const WORKSPACE_NAME = /^[^\u0000-\u001f]{1,100}$/;
 export const REMOVE_PENDING_CODE = 'remove-result-unknown';
-export const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'container-stopped', 'unsafe-sandbox-root', 'sandbox-guard-unavailable', 'ssh-auth-failed', 'ssh-host-key-failed', REMOVE_PENDING_CODE]);
+export const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'container-stopped', 'daemon-offline', 'unsafe-sandbox-root', 'sandbox-guard-unavailable', 'ssh-auth-failed', 'ssh-host-key-failed', REMOVE_PENDING_CODE]);
 export const AMBIGUOUS_DAEMON_ERRORS = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-unreachable']);
 const DETERMINISTIC_REMOVE_CONFLICTS = new Set(['workspace-in-use', 'workspace-has-sessions', 'workspace-busy', 'conflict']);
 
@@ -283,7 +283,7 @@ export async function removeSandboxOnDaemon({ daemons, store, row, workspace_id,
         store.db.prepare('UPDATE workspaces SET container_id=?,updated_at=? WHERE workspace_id=?').run(containerId, nowFn(), workspace_id);
       }
     }
-    if (containerId) await daemon.removeSandbox(containerId, true);
+    if (containerId) await daemon.removeSandbox(containerId, true, { env_id: workspace_id });
     return containerId;
   });
 }

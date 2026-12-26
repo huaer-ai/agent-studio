@@ -40,7 +40,9 @@ RUN set -eux; \
     ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
     ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
     node --version; \
+    set -f; \
     set -- ${INSTALL_NPM_PKGS}; \
+    set +f; \
     [ "$#" -gt 0 ]; \
     for pkg in "$@"; do \
       printf '%s' "${pkg}" | grep -Eq '^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[0-9A-Za-z][0-9A-Za-z._-]*)?$' || { echo "Invalid npm package: ${pkg}" >&2; exit 2; }; \

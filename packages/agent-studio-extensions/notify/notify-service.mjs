@@ -32,16 +32,14 @@ export class NotifyService {
   }) {
     this.#store = store; this.#coordinator = coordinator; this.#credentials = credentials;
     this.#getCentralOrigin = getCentralOrigin; this.#getDesktopClientCount = getDesktopClientCount;
-    this.#fetchImpl = fetchImpl; this.#endpointValidator = endpointValidator;
-    this.#commandHost = commandHost; this.#logger = logger;
+    this.#fetchImpl = fetchImpl; this.#endpointValidator = endpointValidator; this.#commandHost = commandHost; this.#logger = logger;
   }
 
   start() {
     if (this.#disposed || this.#pruneTimer) return;
     const runPrune = () => {
       if (this.#disposed) return;
-      try { this.pruneExpiredNonces(); }
-      catch (err) { this.#logger?.warn?.('notify pruneExpiredNonces failed: %s', err?.message ?? err); }
+      try { this.pruneExpiredNonces(); } catch (err) { this.#logger?.warn?.('notify pruneExpiredNonces failed: %s', err?.message ?? err); }
       if (this.#sentKeys.size > 2000) this.#sentKeys.clear();
     };
     runPrune();
@@ -52,7 +50,7 @@ export class NotifyService {
   dispose() {
     this.#disposed = true;
     if (this.#pruneTimer) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
-    for (const timers of this.#pendingTimers.values()) { for (const t of timers) clearTimeout(t); }
+    for (const timers of this.#pendingTimers.values()) for (const t of timers) clearTimeout(t);
     this.#pendingTimers.clear();
   }
 
@@ -78,23 +76,19 @@ export class NotifyService {
   // ---- WebPush Subscriptions (I17, F14)
   async subscribePush(principal, { endpoint, p256dh, auth_secret, label = 'Mobile Device', user_agent = '' }) {
     const cleanEndpoint = await this.#endpointValidator(endpoint);
-    const cleanP256 = text(p256dh, 'p256dh', 256);
-    const cleanAuth = text(auth_secret, 'auth_secret', 128);
-    const cleanLabel = text(label, 'label', 100);
+    const cleanP256 = text(p256dh, 'p256dh', 256), cleanAuth = text(auth_secret, 'auth_secret', 128), cleanLabel = text(label, 'label', 100);
     const count = this.#store.db.prepare('SELECT COUNT(*) AS n FROM push_subscriptions WHERE principal_id=? AND state=?').get(principal, PushSubscriptionState.active).n;
     const existing = this.#store.db.prepare('SELECT * FROM push_subscriptions WHERE principal_id=? AND endpoint=?').get(principal, cleanEndpoint);
-    if (!existing) requireThat(count < NOTIFY_LIMITS.maxSubscriptionsPerOwner, 'notify-quota-exceeded', 'maximum active push subscriptions reached');
-    const ts = now();
-    const subId = existing?.sub_id ?? id('psub');
+    if (!existing || existing.state !== PushSubscriptionState.active) {
+      requireThat(count < NOTIFY_LIMITS.maxSubscriptionsPerOwner, 'notify-quota-exceeded', 'maximum active push subscriptions reached');
+    }
+    const ts = now(), subId = existing?.sub_id ?? id('psub'), ua = String(user_agent ?? '').slice(0, 200);
     if (existing) {
-      this.#store.db.prepare('UPDATE push_subscriptions SET label=?, p256dh=?, auth_secret=?, user_agent=?, state=?, last_error=NULL, updated_at=? WHERE sub_id=?').run(
-        cleanLabel, cleanP256, cleanAuth, String(user_agent ?? '').slice(0, 200), PushSubscriptionState.active, ts, subId,
-      );
+      this.#store.db.prepare('UPDATE push_subscriptions SET label=?, p256dh=?, auth_secret=?, user_agent=?, state=?, last_error=NULL, updated_at=? WHERE sub_id=?')
+        .run(cleanLabel, cleanP256, cleanAuth, ua, PushSubscriptionState.active, ts, subId);
     } else {
-      this.#store.db.prepare(`
-        INSERT INTO push_subscriptions(sub_id,principal_id,label,endpoint,p256dh,auth_secret,user_agent,state,last_ok_at,last_error,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,NULL,NULL,?,?)
-      `).run(subId, principal, cleanLabel, cleanEndpoint, cleanP256, cleanAuth, String(user_agent ?? '').slice(0, 200), PushSubscriptionState.active, ts, ts);
+      this.#store.db.prepare('INSERT INTO push_subscriptions(sub_id,principal_id,label,endpoint,p256dh,auth_secret,user_agent,state,last_ok_at,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,NULL,NULL,?,?)')
+        .run(subId, principal, cleanLabel, cleanEndpoint, cleanP256, cleanAuth, ua, PushSubscriptionState.active, ts, ts);
     }
     this.#store.audit(principal, 'notify.push.subscribe', subId, PushSubscriptionState.active, { label: cleanLabel });
     return formatSubRow(this.#store.db.prepare('SELECT * FROM push_subscriptions WHERE sub_id=?').get(subId));
@@ -150,18 +144,9 @@ export class NotifyService {
     const spec = normalizeChannelInput(input);
     const count = this.#store.db.prepare('SELECT COUNT(*) AS n FROM notification_channels WHERE principal_id=? AND state!=?').get(principal, NotificationChannelState.removed).n;
     requireThat(count < NOTIFY_LIMITS.maxChannelsPerOwner, 'notify-quota-exceeded', 'maximum notification channels reached');
-    const channelId = id('nch');
-    const ts = now();
-    const initialState = input.paused === true ? NotificationChannelState.paused : NotificationChannelState.enabled;
-    this.#store.db.prepare(`
-      INSERT INTO notification_channels(
-        channel_id,principal_id,kind,name,config_json,secret_ref,signing_secret_ref,
-        allowed_user_ids_json,callback_mode,high_risk_require_pwa,push_delay_sec,state,created_at,updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    `).run(
-      channelId, principal, spec.kind, spec.name, JSON.stringify(spec.config), spec.secret_ref, spec.signing_secret_ref,
-      JSON.stringify(spec.allowed_user_ids), spec.callback_mode, spec.high_risk_require_pwa ? 1 : 0, spec.push_delay_sec, initialState, ts, ts,
-    );
+    const channelId = id('nch'), ts = now(), initialState = input.paused === true ? NotificationChannelState.paused : NotificationChannelState.enabled;
+    this.#store.db.prepare('INSERT INTO notification_channels(channel_id,principal_id,kind,name,config_json,secret_ref,signing_secret_ref,allowed_user_ids_json,callback_mode,high_risk_require_pwa,push_delay_sec,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(channelId, principal, spec.kind, spec.name, JSON.stringify(spec.config), spec.secret_ref, spec.signing_secret_ref, JSON.stringify(spec.allowed_user_ids), spec.callback_mode, spec.high_risk_require_pwa ? 1 : 0, spec.push_delay_sec, initialState, ts, ts);
     this.#store.audit(principal, 'notify.channel.create', channelId, initialState, { kind: spec.kind, callback_mode: spec.callback_mode });
     return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
   }
@@ -169,16 +154,8 @@ export class NotifyService {
   updateChannel(principal, channelId, patch) {
     const prev = formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
     const spec = normalizeChannelInput(patch, prev);
-    this.#store.db.prepare(`
-      UPDATE notification_channels SET
-        kind=?, name=?, config_json=?, secret_ref=?, signing_secret_ref=?,
-        allowed_user_ids_json=?, callback_mode=?, high_risk_require_pwa=?, push_delay_sec=?, updated_at=?
-      WHERE channel_id=? AND principal_id=? AND state!=?
-    `).run(
-      spec.kind, spec.name, JSON.stringify(spec.config), spec.secret_ref, spec.signing_secret_ref,
-      JSON.stringify(spec.allowed_user_ids), spec.callback_mode, spec.high_risk_require_pwa ? 1 : 0, spec.push_delay_sec, now(),
-      channelId, principal, NotificationChannelState.removed,
-    );
+    this.#store.db.prepare('UPDATE notification_channels SET kind=?, name=?, config_json=?, secret_ref=?, signing_secret_ref=?, allowed_user_ids_json=?, callback_mode=?, high_risk_require_pwa=?, push_delay_sec=?, updated_at=? WHERE channel_id=? AND principal_id=? AND state!=?')
+      .run(spec.kind, spec.name, JSON.stringify(spec.config), spec.secret_ref, spec.signing_secret_ref, JSON.stringify(spec.allowed_user_ids), spec.callback_mode, spec.high_risk_require_pwa ? 1 : 0, spec.push_delay_sec, now(), channelId, principal, NotificationChannelState.removed);
     this.#store.audit(principal, 'notify.channel.update', channelId, prev.state, {});
     return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
   }
@@ -187,21 +164,18 @@ export class NotifyService {
     const origin = this.#getCentralOrigin();
     return this.#store.db.prepare('SELECT * FROM notification_channels WHERE principal_id=? AND state!=? ORDER BY created_at DESC').all(principal, NotificationChannelState.removed).map(r => formatChannelRow(r, origin));
   }
-
   pauseChannel(principal, channelId) {
     this.#rawChannel(principal, channelId);
     this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.paused, now(), channelId);
     this.#store.audit(principal, 'notify.channel.pause', channelId, NotificationChannelState.paused, {});
     return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
   }
-
   resumeChannel(principal, channelId) {
     this.#rawChannel(principal, channelId);
     this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.enabled, now(), channelId);
     this.#store.audit(principal, 'notify.channel.resume', channelId, NotificationChannelState.enabled, {});
     return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
   }
-
   removeChannel(principal, channelId) {
     this.#rawChannel(principal, channelId);
     this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.removed, now(), channelId);
@@ -253,25 +227,15 @@ export class NotifyService {
 
     const schedule = (delaySec, fn) => {
       if (!desktopActive || delaySec <= 0) {
-        return Promise.resolve().then(fn).catch(err => {
-          this.#logger?.warn?.('notify delivery failed: %s', err?.message ?? err);
-          return { ok: false };
-        });
+        return Promise.resolve().then(fn).catch(err => { this.#logger?.warn?.('notify delivery failed: %s', err?.message ?? err); return { ok: false }; });
       }
       return new Promise(resolve => {
         const timer = setTimeout(async () => {
           const set = this.#pendingTimers.get(approvalId);
-          if (set) {
-            set.delete(timer);
-            if (set.size === 0) this.#pendingTimers.delete(approvalId);
-          }
+          if (set) { set.delete(timer); if (set.size === 0) this.#pendingTimers.delete(approvalId); }
           if (this.#disposed) { resolve({ ok: false, skipped: 'disposed' }); return; }
-          try {
-            resolve(await fn());
-          } catch (err) {
-            if (!this.#disposed) this.#logger?.warn?.('delayed notify delivery failed: %s', err?.message ?? err);
-            resolve({ ok: false });
-          }
+          try { resolve(await fn()); }
+          catch (err) { if (!this.#disposed) this.#logger?.warn?.('delayed notify delivery failed: %s', err?.message ?? err); resolve({ ok: false }); }
         }, delaySec * 1000);
         timer.unref?.();
         if (!this.#pendingTimers.has(approvalId)) this.#pendingTimers.set(approvalId, new Set());
@@ -350,14 +314,20 @@ export class NotifyService {
       return { status: 410, body: { ok: false, error: 'nonce-expired-or-replayed' } };
     }
     const opId = `im:${nHash.slice(0, 16)}`;
-    const ctrlRes = await this.#coordinator.controlAgentRun(channel.principal_id, {
-      op_id: opId,
-      run_id: consumed.run_id,
-      command: 'approve',
-      approval_id: consumed.approval_id,
-      decision: consumed.decision,
-      reason: `mobile-im:${channel.kind}:${actorUserId}`,
-    });
+    let ctrlRes;
+    try {
+      ctrlRes = await this.#coordinator.controlAgentRun(channel.principal_id, {
+        op_id: opId, run_id: consumed.run_id, command: 'approve',
+        approval_id: consumed.approval_id, decision: consumed.decision, reason: `mobile-im:${channel.kind}:${actorUserId}`,
+      });
+    } catch (err) {
+      const code = typeof err?.code === 'string' ? err.code : 'approval-dispatch-failed';
+      const status = (code === 'run-not-found' || code === 'approval-not-found') ? 410
+        : ((code === 'invalid-state' || code === 'run-not-running' || code === 'environment-unavailable' || code === 'daemon-offline') ? 409 : 502);
+      this.cancelPendingApproval(consumed.approval_id);
+      this.#store.audit(channel.principal_id, 'im.callback.failed', consumed.run_id, code, { channel_id: channel.channel_id, approval_id: consumed.approval_id, actor_user_id: actorUserId });
+      return { status, body: { ok: false, error: code, message: String(err?.message ?? code).slice(0, 200) } };
+    }
     this.cancelPendingApproval(consumed.approval_id);
     this.#store.audit(channel.principal_id, 'im.callback.approved', consumed.run_id, consumed.decision, {
       channel_id: channel.channel_id, approval_id: consumed.approval_id, actor_user_id: actorUserId, op_id: opId,

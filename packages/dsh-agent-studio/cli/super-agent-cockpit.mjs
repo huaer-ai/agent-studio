@@ -127,7 +127,7 @@ export function resolveSubagentSessionFolder(principal, id, { coordinator, runLi
 export function buildSuperAgentResumeSummary(principal, {
   store, hosts, workspaces, coordinator, runLineage, prReactions, getSuperAgentStatus, limit = 30,
 }) {
-  const fleet = buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus });
+  const fleet = buildSuperAgentFleetOverview(principal, { store, hosts, workspaces, getSuperAgentStatus });
   const wsRows = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: false }) : [];
   const hostRows = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
   const hostNameById = new Map(hostRows.map(h => [h.host_id, h.name || h.host_id]));

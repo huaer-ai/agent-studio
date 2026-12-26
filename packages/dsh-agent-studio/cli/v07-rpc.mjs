@@ -230,7 +230,8 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       fields(input, ['environment_id', 'session_id', 'parent_session_id', 'parent_run_id', 'root_run_id', 'state', 'include_read', 'limit', 'tree']);
       requireThat(Boolean(journal?.hasTables()), 'journal-unavailable', 'run journal tables are not initialized');
       const liveRunningIds = new Set((coordinator?.list?.(principal) ?? []).filter(r => r?.state === RunState.running).map(r => r.run_id));
-      try { journal.reconcileStaleRunning?.(principal, liveRunningIds); }
+      const onlineHostIds = deps.daemons?.clients ? new Set([...deps.daemons.clients.entries()].filter(([, c]) => c && !c.closed).map(([hid]) => hid)) : undefined;
+      try { journal.reconcileStaleRunning?.(principal, liveRunningIds, { onlineHostIds }); }
       catch (err) { console.warn('agent.history reconcileStaleRunning skipped:', err?.message ?? err); }
       const opts = {
         ...(input.environment_id !== undefined ? { environment_id: text(input.environment_id, 'environment_id') } : {}),
@@ -432,7 +433,7 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
     case 'super_agent.resume': {
       fields(input, ['limit']);
       const limit = input.limit === undefined ? 30 : Math.max(1, Math.min(100, Math.round(Number(input.limit) || 30)));
-      return buildSuperAgentResumeSummary(principal, { hosts, workspaces, coordinator, runLineage, prReactions: deps.prReactions, getSuperAgentStatus: deps.getSuperAgentStatus, limit });
+      return buildSuperAgentResumeSummary(principal, { store, hosts, workspaces, coordinator, runLineage, prReactions: deps.prReactions, getSuperAgentStatus: deps.getSuperAgentStatus, limit });
     }
     case 'super_agent.ensure_workspace': {
       fields(input, []);

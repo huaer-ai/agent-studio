@@ -98,6 +98,7 @@ jobs:
           fi
 
           validated_pkgs=""
+          set -f
           for pkg in ${npm_pkgs}; do
             if ! printf '%s' "${pkg}" | grep -Eq '^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[0-9A-Za-z][0-9A-Za-z._-]*)?$'; then
               echo "Refusing invalid npm package specifier: '${pkg}'" >&2
@@ -105,6 +106,7 @@ jobs:
             fi
             validated_pkgs="${validated_pkgs:+${validated_pkgs} }${pkg}"
           done
+          set +f
           if [ -z "${validated_pkgs}" ]; then
             echo "Refusing empty npm_packages list" >&2
             exit 2

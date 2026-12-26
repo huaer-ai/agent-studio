@@ -1,6 +1,7 @@
 // Layer 2 Central Orchestrator `studio_*` tools (zero collision with ds-harness-remote's `remote_*`)
 // and T3 Code-style intra-backend live model switching (`switchSessionModel`).
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
+import { HARNESS_BACKEND_RE } from '../profiles/harness-presets.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
 import { isPlainObject, isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { PHASE_B_TOOL_SPECS } from './phase-b-tools.mjs';
@@ -31,7 +32,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
   const model = rawModel.trim();
   const reasoning_effort = typeof rawEffort === 'string' ? (rawEffort.trim() || undefined) : undefined;
   const normBackend = normalizeBackend(backend);
-  requireThat(VALID_BACKENDS.has(normBackend) || /^harness:[a-z0-9][a-z0-9_-]{0,31}$/.test(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+  requireThat(VALID_BACKENDS.has(normBackend) || HARNESS_BACKEND_RE.test(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
 
   let active = coordinator.activeForSession(principal, session_id);
   if (expected_run_id !== undefined) assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend: normBackend, model });

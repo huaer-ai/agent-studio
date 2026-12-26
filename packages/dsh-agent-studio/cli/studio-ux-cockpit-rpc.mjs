@@ -370,18 +370,10 @@ export async function handleSessionPolicySet(principal, input, {
     dsh_permission_synced: dshPermissionSynced,
   };
   store?.audit?.(principal, 'session.policy.set', sessionId, 'done', {
-    backend: policy.backend,
-    model: policy.model,
-    reasoning_effort: policy.reasoning_effort,
-    permission_mode: policy.permission_mode,
-    ...(modelSwitch?.mode ? { switch_mode: modelSwitch.mode } : {}),
+    backend: policy.backend, model: policy.model, reasoning_effort: policy.reasoning_effort,
+    permission_mode: policy.permission_mode, ...(modelSwitch?.mode ? { switch_mode: modelSwitch.mode } : {}),
   });
-  return {
-    session_id: sessionId,
-    policy,
-    ...(modelSwitch ? { model_switch: modelSwitch } : {}),
-    ...(dshSelectModel ? { dsh_select_model: dshSelectModel } : {}),
-  };
+  return { session_id: sessionId, policy, ...(modelSwitch ? { model_switch: modelSwitch } : {}), ...(dshSelectModel ? { dsh_select_model: dshSelectModel } : {}) };
 }
 
 export async function handleHostDiagnose(principal, input, { hosts, profiles, daemons, workspaces, dshModelSync = null }) {
@@ -422,13 +414,9 @@ export async function handleHostDiagnose(principal, input, { hosts, profiles, da
       id, executable: spec?.executable ?? id, protocol: spec?.protocol ?? 'ndjson',
     }));
     profileHealth = {
-      profile_id: prof.profile_id,
-      name: prof.name,
-      compatible: check.compatible !== false,
-      providers_count: totalProvidersCount,
-      dsh_synced_providers_count: dshSyncedCount,
-      missing_credentials: missingCreds,
-      has_sample_endpoint: hasSample,
+      profile_id: prof.profile_id, name: prof.name, compatible: check.compatible !== false,
+      providers_count: totalProvidersCount, dsh_synced_providers_count: dshSyncedCount,
+      missing_credentials: missingCreds, has_sample_endpoint: hasSample,
       sandbox_image: prof.content?.sandbox_spec?.image ?? null,
     };
     if (check.compatible === false) findings.push({ level: 'bad', code: 'profile_incompatible', action: 'edit_profile' });
@@ -441,31 +429,18 @@ export async function handleHostDiagnose(principal, input, { hosts, profiles, da
   const cliNames = ['claude', 'codex', 'opencode', 'agy', 'git', 'rg'];
   const clis = cliNames.map(name => ({ name, present: Boolean(toolsMap[name]), path: typeof toolsMap[name] === 'string' ? toolsMap[name] : null }));
   const harnesses = configuredHarnesses.map(h => ({ ...h, present: Boolean(toolsMap[h.executable]) }));
-  if (!clis.some(c => ['claude', 'codex', 'opencode', 'agy'].includes(c.name) && c.present)) {
-    findings.push({ level: 'warn', code: 'no_agent_cli' });
-  }
-  const dockerReady = Boolean(daemonInfo?.docker_ready ?? host.docker_ready);
-  const dockerRootless = Boolean(daemonInfo?.docker_rootless ?? host.docker_rootless);
+  if (!clis.some(c => ['claude', 'codex', 'opencode', 'agy'].includes(c.name) && c.present)) findings.push({ level: 'warn', code: 'no_agent_cli' });
+  const dockerReady = Boolean(daemonInfo?.docker_ready ?? daemonInfo?.docker?.available ?? host.docker_ready);
+  const dockerRootless = Boolean(daemonInfo?.docker_rootless ?? daemonInfo?.docker?.rootless ?? host.docker_rootless);
   if (!dockerReady) findings.push({ level: 'warn', code: 'docker_unavailable' });
   else if (!dockerRootless) findings.push({ level: 'ok', code: 'docker_rootful' });
   if (findings.every(f => f.level === 'ok')) findings.unshift({ level: 'ok', code: 'all_healthy' });
 
   const wsCount = workspaces?.list?.(principal, { host_id: hostId, include_failed: true })?.length ?? 0;
   return {
-    host_id: host.host_id,
-    name: host.name,
-    state: host.state,
-    arch: host.arch ?? null,
-    transport: host.transport ?? 'ssh',
-    daemon_online: Boolean(host.daemon_online || daemonReachable),
-    daemon_reachable: daemonReachable,
-    harness_support: Boolean(daemonInfo?.harness_support),
-    docker_ready: dockerReady,
-    docker_rootless: dockerRootless,
-    workspaces_count: wsCount,
-    profile: profileHealth,
-    clis,
-    harnesses,
-    findings,
+    host_id: host.host_id, name: host.name, state: host.state, arch: host.arch ?? null, transport: host.transport ?? 'ssh',
+    daemon_online: Boolean(host.daemon_online || daemonReachable), daemon_reachable: daemonReachable,
+    harness_support: Boolean(daemonInfo?.harness_support), docker_ready: dockerReady, docker_rootless: dockerRootless,
+    workspaces_count: wsCount, profile: profileHealth, clis, harnesses, findings,
   };
 }
