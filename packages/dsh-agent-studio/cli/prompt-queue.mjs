@@ -18,11 +18,16 @@ function queueKey(principal, sessionId) {
   return `${QUEUE_KV_PREFIX}${scope}:${sessionId}`;
 }
 
+function isDefaultOwner(store, principal) {
+  const def = store?.principal ?? 'owner';
+  return !principal || principal === def;
+}
+
 function readQueue(store, principal, sessionId) {
   if (!store?.db || !sessionId) return [];
   try {
     const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(queueKey(principal, sessionId))
-      ?? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(legacyQueueKey(sessionId));
+      ?? (isDefaultOwner(store, principal) ? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(legacyQueueKey(sessionId)) : null);
     if (!row?.value) return [];
     const parsed = JSON.parse(row.value);
     return Array.isArray(parsed)
@@ -38,13 +43,15 @@ function writeQueue(store, principal, sessionId, items) {
   requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
   const key = queueKey(principal, sessionId);
   const legacyKey = legacyQueueKey(sessionId);
+  const cleanLegacy = isDefaultOwner(store, principal);
   if (items.length === 0) {
-    store.db.prepare('DELETE FROM deployment WHERE key=? OR key=?').run(key, legacyKey);
+    if (cleanLegacy) store.db.prepare('DELETE FROM deployment WHERE key=? OR key=?').run(key, legacyKey);
+    else store.db.prepare('DELETE FROM deployment WHERE key=?').run(key);
     return;
   }
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(key, JSON.stringify(items));
-  store.db.prepare('DELETE FROM deployment WHERE key=?').run(legacyKey);
+  if (cleanLegacy) store.db.prepare('DELETE FROM deployment WHERE key=?').run(legacyKey);
 }
 
 export function listSessionPromptQueue(principal, input, { store }) {

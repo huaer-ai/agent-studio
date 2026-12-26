@@ -80,27 +80,17 @@ export class WorkspaceTerminalManager {
 
   #view(rec) {
     return {
-      term_id: rec.term_id,
-      workspace_id: rec.workspace_id,
-      workspace_name: rec.workspace_name,
-      workspace_kind: rec.workspace_kind,
-      name: rec.name,
-      state: rec.state,
-      pid: rec.pid,
-      cols: rec.cols,
-      rows: rec.rows,
-      last_seq: rec.last_seq,
-      detected_port: rec.detected_port,
-      exit_code: rec.exit_code,
-      signal: rec.signal,
-      started_at: rec.started_at,
-      ended_at: rec.ended_at,
+      term_id: rec.term_id, workspace_id: rec.workspace_id, workspace_name: rec.workspace_name,
+      workspace_kind: rec.workspace_kind, name: rec.name, state: rec.state, pid: rec.pid,
+      cols: rec.cols, rows: rec.rows, last_seq: rec.last_seq, detected_port: rec.detected_port,
+      exit_code: rec.exit_code, signal: rec.signal, started_at: rec.started_at, ended_at: rec.ended_at,
     };
   }
 
   #owned(principal, termId) {
     const rec = this.terms.get(termId);
-    requireThat(Boolean(rec && (!principal || rec.principal === principal)), 'terminal-not-found', `terminal ${termId} not found`);
+    const okPrincipal = typeof principal === 'string' && principal.length > 0;
+    requireThat(Boolean(rec && okPrincipal && rec.principal === principal), 'terminal-not-found', `terminal ${termId} not found`);
     return rec;
   }
 
@@ -112,15 +102,12 @@ export class WorkspaceTerminalManager {
     rec.chunks.push({ seq: rec.last_seq, data: chunkText, bytes });
     rec.buffered_bytes += bytes;
     while (rec.buffered_bytes > MAX_BUFFER_BYTES && rec.chunks.length > 1) {
-      const drop = rec.chunks.shift();
-      rec.buffered_bytes -= drop.bytes;
+      rec.buffered_bytes -= rec.chunks.shift().bytes;
     }
     if (!rec.detected_port) {
       const m = PORT_URL_RE.exec(chunkText);
-      if (m) {
-        const p = Number(m[1]);
-        if (Number.isInteger(p) && p >= 1024 && p <= 65535 && p !== 18080) rec.detected_port = p;
-      }
+      const p = m ? Number(m[1]) : 0;
+      if (Number.isInteger(p) && p >= 1024 && p <= 65535 && p !== 18080) rec.detected_port = p;
     }
     const frame = formatSse('chunk', {
       term_id: rec.term_id, seq: rec.last_seq, data: chunkText, detected_port: rec.detected_port,
@@ -136,9 +123,7 @@ export class WorkspaceTerminalManager {
   async #destroyRecord(termId, rec, reason = 'closed') {
     this.terms.delete(termId);
     if (rec.state === 'running') {
-      rec.state = 'exited';
-      rec.ended_at = new Date().toISOString();
-      rec.signal = rec.signal ?? reason;
+      rec.state = 'exited'; rec.ended_at = new Date().toISOString(); rec.signal = rec.signal ?? reason;
     }
     for (const c of [...rec.clients]) {
       c.write(formatSse('closed', { term_id: termId, reason }, rec.last_seq));
@@ -149,43 +134,40 @@ export class WorkspaceTerminalManager {
   }
 
   list(principal, workspaceId = '') {
+    if (typeof principal !== 'string' || !principal) return [];
     const out = [];
     for (const rec of this.terms.values()) {
-      if (principal && rec.principal !== principal) continue;
+      if (rec.principal !== principal) continue;
       if (workspaceId && rec.workspace_id !== workspaceId) continue;
       out.push(this.#view(rec));
     }
-    return out.sort((a, b) => {
-      if (a.state !== b.state) return a.state === 'running' ? -1 : 1;
-      return a.started_at.localeCompare(b.started_at);
-    });
+    return out.sort((a, b) => (a.state !== b.state ? (a.state === 'running' ? -1 : 1) : a.started_at.localeCompare(b.started_at)));
   }
 
   async open(principal, ws, entry, { cols = 96, rows = 28, name = '' } = {}) {
     requireThat(!this.disposed, 'terminal-unavailable', 'terminal manager is disposed');
+    requireThat(typeof principal === 'string' && principal.length > 0, 'unauthorized', 'principal is required');
     requireThat(Boolean(ws && ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected),
       'environment-unavailable', 'workspace must be connected before opening a terminal');
     requireThat(Boolean(entry?.subprocess && typeof entry.subprocess.spawnTerminal === 'function'),
       'terminal-unavailable', 'interactive PTY terminal is unavailable on this workspace');
 
-    // Reclaim exited shells for this workspace if at cap.
     const wsKey = `${principal}:${ws.workspace_id}`;
     const wsTerms = [...this.terms.values()].filter(r => r.workspace_id === ws.workspace_id && r.principal === principal);
     if (wsTerms.length + (this.pendingByWs.get(wsKey) ?? 0) >= this.maxPerWorkspace) {
       const stale = wsTerms.find(r => r.state !== 'running');
       if (stale) await this.#destroyRecord(stale.term_id, stale, 'evicted');
     }
-    const activeWsCount = [...this.terms.values()].filter(r => r.workspace_id === ws.workspace_id && r.principal === principal).length;
-    const pendingWs = this.pendingByWs.get(wsKey) ?? 0;
-    requireThat(activeWsCount + pendingWs < this.maxPerWorkspace, 'terminal-quota-exceeded', `at most ${this.maxPerWorkspace} terminals per workspace`);
     if (this.terms.size + this.pendingTotal >= this.maxTotal) {
       const oldestExited = [...this.terms.values()].find(r => r.state !== 'running');
       if (oldestExited) await this.#destroyRecord(oldestExited.term_id, oldestExited, 'evicted');
     }
+    const activeWsCount = [...this.terms.values()].filter(r => r.workspace_id === ws.workspace_id && r.principal === principal).length;
+    const pendingWs = this.pendingByWs.get(wsKey) ?? 0;
+    requireThat(activeWsCount + pendingWs < this.maxPerWorkspace, 'terminal-quota-exceeded', `at most ${this.maxPerWorkspace} terminals per workspace`);
     requireThat(this.terms.size + this.pendingTotal < this.maxTotal, 'terminal-quota-exceeded', `at most ${this.maxTotal} active terminals across fleet`);
 
-    const c = clampInt(cols, 96, 20, 300);
-    const r = clampInt(rows, 28, 6, 120);
+    const c = clampInt(cols, 96, 20, 300), r = clampInt(rows, 28, 6, 120);
     const openGen = this.wsGeneration.get(ws.workspace_id) ?? 0;
     this.pendingTotal += 1;
     this.pendingByWs.set(wsKey, pendingWs + 1);
@@ -193,10 +175,7 @@ export class WorkspaceTerminalManager {
     try {
       handle = await entry.subprocess.spawnTerminal({
         argv: ['/bin/sh', '-c', 'if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi'],
-        cwd: entry.root,
-        cols: c,
-        rows: r,
-        env: { TERM: 'xterm-256color', COLORTERM: 'truecolor' },
+        cwd: entry.root, cols: c, rows: r, env: { TERM: 'xterm-256color', COLORTERM: 'truecolor' },
       });
     } finally {
       this.pendingTotal = Math.max(0, this.pendingTotal - 1);
@@ -211,56 +190,26 @@ export class WorkspaceTerminalManager {
 
     this.seqCounter += 1;
     const termId = id('term');
-    const cleanName = String(name ?? '').trim().slice(0, 40) || `Shell ${activeWsCount + 1}`;
     const rec = {
-      term_id: termId,
-      principal,
-      workspace_id: ws.workspace_id,
-      workspace_name: ws.name ?? ws.workspace_id,
-      workspace_kind: ws.kind ?? 'host',
-      name: cleanName,
-      state: 'running',
-      pid: handle.pid ?? null,
-      cols: c,
-      rows: r,
-      last_seq: 0,
-      chunks: [],
-      buffered_bytes: 0,
-      detected_port: null,
-      exit_code: null,
-      signal: null,
-      started_at: new Date().toISOString(),
-      ended_at: null,
-      last_activity_ms: Date.now(),
-      handle,
-      clients: new Set(),
-      decoder: new StringDecoder('utf8'),
+      term_id: termId, principal, workspace_id: ws.workspace_id, workspace_name: ws.name ?? ws.workspace_id,
+      workspace_kind: ws.kind ?? 'host', name: String(name ?? '').trim().slice(0, 40) || `Shell ${activeWsCount + 1}`,
+      state: 'running', pid: handle.pid ?? null, cols: c, rows: r, last_seq: 0, chunks: [], buffered_bytes: 0,
+      detected_port: null, exit_code: null, signal: null, started_at: new Date().toISOString(), ended_at: null,
+      last_activity_ms: Date.now(), handle, clients: new Set(), decoder: new StringDecoder('utf8'),
     };
     this.terms.set(termId, rec);
 
-    handle.output?.on?.('data', buf => {
-      const decoded = Buffer.isBuffer(buf) ? rec.decoder.write(buf) : String(buf ?? '');
-      this.#pushChunk(rec, decoded);
-    });
-    handle.output?.on?.('end', () => {
-      const tail = rec.decoder.end();
-      if (tail) this.#pushChunk(rec, tail);
-    });
+    handle.output?.on?.('data', buf => { this.#pushChunk(rec, Buffer.isBuffer(buf) ? rec.decoder.write(buf) : String(buf ?? '')); });
+    handle.output?.on?.('end', () => { const tail = rec.decoder.end(); if (tail) this.#pushChunk(rec, tail); });
     void Promise.resolve(handle.done).then(res => {
       if (rec.state !== 'running') return;
-      rec.state = 'exited';
-      rec.exit_code = res?.exitCode ?? null;
-      rec.signal = res?.signal ?? null;
-      rec.ended_at = new Date().toISOString();
-      this.#broadcastState(rec, 'exit');
+      rec.state = 'exited'; rec.exit_code = res?.exitCode ?? null; rec.signal = res?.signal ?? null;
+      rec.ended_at = new Date().toISOString(); this.#broadcastState(rec, 'exit');
     }, err => {
       if (rec.state !== 'running') return;
-      rec.state = 'exited';
-      rec.signal = err?.code || 'disconnected';
-      rec.ended_at = new Date().toISOString();
-      this.#broadcastState(rec, 'exit');
+      rec.state = 'exited'; rec.signal = err?.code || 'disconnected';
+      rec.ended_at = new Date().toISOString(); this.#broadcastState(rec, 'exit');
     });
-
     return this.#view(rec);
   }
 
@@ -354,8 +303,9 @@ export class WorkspaceTerminalManager {
     }
     if (!isTrustedOrigin(req)) { res.writeHead(403, { 'cache-control': 'no-store' }); res.end('forbidden'); return; }
     const verdict = typeof admit === 'function' ? admit(req) : { rejection: 403 };
-    const rejected = !verdict || typeof verdict !== 'object' || 'rejection' in verdict
-      || (verdict.peer !== undefined && verdict.peer?.principal?.kind !== 'owner');
+    const hasOwnerPeer = verdict?.peer?.principal?.kind === 'owner';
+    const hasExplicitPrincipal = typeof verdict?.principal === 'string' && verdict.principal.length > 0;
+    const rejected = !verdict || typeof verdict !== 'object' || 'rejection' in verdict || (!hasOwnerPeer && !hasExplicitPrincipal);
     if (rejected) {
       const status = typeof verdict?.rejection === 'number' ? verdict.rejection : 403;
       res.writeHead(status, { 'cache-control': 'no-store' }); res.end(status === 401 ? 'unauthorized' : 'forbidden'); return;
@@ -368,7 +318,7 @@ export class WorkspaceTerminalManager {
     } catch { /* invalid URL */ }
     const rec = termId ? this.terms.get(termId) : null;
     const peerPrincipal = verdict.peer?.principal?.id ?? verdict.principal ?? null;
-    if (!rec || (peerPrincipal && rec.principal && rec.principal !== peerPrincipal)) {
+    if (!rec || !rec.principal || (peerPrincipal !== null && rec.principal !== peerPrincipal)) {
       res.writeHead(404, { 'cache-control': 'no-store' }); res.end('terminal not found'); return;
     }
     if (method === 'HEAD') { res.writeHead(204, { 'cache-control': 'no-store' }); res.end(); return; }

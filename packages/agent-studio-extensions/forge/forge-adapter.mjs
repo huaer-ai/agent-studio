@@ -15,31 +15,34 @@ async function readBoundedResponseBody(resp, maxBytes, keepTail) {
   if (resp.body && typeof resp.body.getReader === 'function') {
     const reader = resp.body.getReader();
     const chunks = [];
-    let total = 0;
+    let bufferedBytes = 0;
+    let totalRead = 0;
     let truncated = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         const buf = Buffer.from(value);
-        total += buf.length;
+        totalRead += buf.length;
         if (keepTail) {
           chunks.push(buf);
+          bufferedBytes += buf.length;
           // Keep bounded rolling tail window so huge CI logs cannot OOM central dsh.
-          while (total > Math.max(maxBytes * 2, 1024 * 1024) && chunks.length > 1) {
-            total -= chunks.shift().length;
+          while (bufferedBytes > Math.max(maxBytes * 2, 1024 * 1024) && chunks.length > 1) {
+            bufferedBytes -= chunks.shift().length;
             truncated = true;
           }
-          if (total > MAX_STREAM_READ_BYTES) {
+          if (totalRead > MAX_STREAM_READ_BYTES) {
             truncated = true;
             try { await reader.cancel(); } catch (err) { console.warn('forge stream cancel failed:', err?.message ?? err); }
             break;
           }
         } else {
-          if (total <= maxBytes) {
+          if (bufferedBytes + buf.length <= maxBytes) {
             chunks.push(buf);
+            bufferedBytes += buf.length;
           } else {
-            const take = Math.max(0, maxBytes - (total - buf.length));
+            const take = Math.max(0, maxBytes - bufferedBytes);
             if (take > 0) chunks.push(buf.subarray(0, take));
             truncated = true;
             try { await reader.cancel(); } catch (err) { console.warn('forge stream cancel failed:', err?.message ?? err); }
@@ -146,8 +149,9 @@ export function createForgeRequester({ daemons, profiles, credentials, fetchImpl
         let next;
         try { next = new URL(loc, cur); } catch { throw new StudioError('forge-redirect-blocked', 'invalid redirect URL'); }
         // Validate every redirect hop against the exact same HTTPS + DNS SSRF guard as hop 0.
+        // Cross-host redirects must NEVER allow private/RFC1918 targets even for self-hosted GitLab.
         await assertSafeCentralUrl(next.toString(), {
-          allowPrivate: provider !== ForgeProvider.github,
+          allowPrivate: next.host === baseUrl.host && provider !== ForgeProvider.github,
           allowHttp: false,
           skipDns,
           code: 'forge-redirect-blocked',

@@ -28,7 +28,7 @@ export const CODE_AGENT_RPC_METHODS = Object.freeze([
 ]);
 
 export function createModelSyncAndCodeAgents({
-  root, store, ctx, hosts, profiles, daemons, getCredentialProvider, syncBoundHosts, isDisposed,
+  root, store, ctx, hosts, profiles, daemons, getCredentialProvider, syncBoundHosts, isDisposed = () => false,
 }) {
   const emitStudioModelsUpdated = () => {
     if (isDisposed()) return;
@@ -179,13 +179,15 @@ export function createModelSyncAndCodeAgents({
         .catch(err => console.warn('agent-studio: auto 429 failover skipped:', err?.message ?? err));
     };
     if (typeof coordinator?.subscribeAll === 'function') {
-      const off = coordinator.subscribeAll(change => {
+      const off = coordinator.subscribeAll((change, view) => {
         if (isDisposed() || !change) return;
-        const run = change.run;
-        const errText = change.detail?.error ?? change.detail?.message ?? change.detail?.text ?? run?.error ?? '';
-        if ((change.kind === 'run_state' && run?.state === 'failed') || (change.kind === 'error' && errText) || (change.kind === 'exited' && run?.state === 'failed')) {
-          triggerFailover(run?.run_id ?? change.run_id, run?.backend ?? change.backend, errText);
-        }
+        const run = view ?? change.run;
+        const detail = change.data ?? change.detail;
+        const errText = detail?.error ?? detail?.message ?? detail?.text ?? run?.error ?? '';
+        const isFail = (change.kind === 'run_state' && run?.state === 'failed')
+          || ((change.kind === 'error' || change.kind === 'stderr') && Boolean(errText))
+          || (change.kind === 'exited' && (run?.state === 'failed' || Boolean(errText)));
+        if (isFail) triggerFailover(run?.run_id ?? change.run_id, run?.backend ?? change.backend, errText);
       });
       if (typeof off === 'function') unsubs.push(off);
       return;

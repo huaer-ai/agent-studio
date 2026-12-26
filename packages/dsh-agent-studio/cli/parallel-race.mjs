@@ -165,6 +165,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
 
   const record = {
     race_id: raceId,
+    principal_id: principal,
     workspace_id: ws.workspace_id,
     host_id: ws.host_id,
     prompt,
@@ -292,6 +293,7 @@ export async function getRaceCandidateDiff(principal, input, { workspaces, git, 
   const wsId = text(input.workspace_id, 'workspace_id');
   const raceId = text(input.race_id, 'race_id');
   const candId = text(input.candidate_id, 'candidate_id');
+  workspaces.get(principal, wsId);
   const { race } = findRace(store, wsId, raceId);
   const cand = (race.candidates ?? []).find(c => c.id === candId);
   requireThat(Boolean(cand && cand.workspace_id && !cand.removed), 'workspace-not-found', `candidate ${candId} worktree is unavailable`);
@@ -330,12 +332,11 @@ export async function adoptRaceCandidate(principal, input, { workspaces, router,
   const candId = text(input.candidate_id, 'candidate_id');
   const cleanupLosers = input.cleanup_losers !== false;
 
+  const srcWs = workspaces.get(principal, wsId);
+  requireThat(srcWs.state === EnvironmentState.ready && srcWs.connection?.state === ChannelState.connected, 'environment-unavailable', 'source workspace must be connected');
   const { races, idx, race } = findRace(store, wsId, raceId);
   const winner = (race.candidates ?? []).find(c => c.id === candId);
   requireThat(Boolean(winner && winner.workspace_id && !winner.removed), 'workspace-not-found', `winning candidate ${candId} worktree unavailable`);
-
-  const srcWs = workspaces.get(principal, wsId);
-  requireThat(srcWs.state === EnvironmentState.ready && srcWs.connection?.state === ChannelState.connected, 'environment-unavailable', 'source workspace must be connected');
   const winWs = workspaces.get(principal, winner.workspace_id);
   requireThat(winWs.state === EnvironmentState.ready && winWs.connection?.state === ChannelState.connected, 'environment-unavailable', 'winner worktree must be connected');
 
@@ -398,9 +399,13 @@ export async function adoptRaceCandidate(principal, input, { workspaces, router,
 export async function cleanupParallelRace(principal, input, { workspaces, git, transfers, coordinator, runLineage, store, signal }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const raceId = text(input.race_id, 'race_id');
-  const { races, idx, race } = findRace(store, wsId, raceId);
   let srcWs = null;
-  try { srcWs = workspaces.get(principal, wsId); } catch { srcWs = null; }
+  try { srcWs = workspaces.get(principal, wsId); } catch (err) {
+    if (err?.code !== 'workspace-not-found') throw err;
+  }
+  const { races, idx, race } = findRace(store, wsId, raceId);
+  const raceOwner = race.principal_id ?? (store?.principal ?? 'owner');
+  requireThat(Boolean(srcWs) || raceOwner === principal, 'workspace-not-found', `workspace ${wsId} not found`);
   const removed = [];
   for (const c of race.candidates ?? []) {
     if (c.run_id && coordinator?.controlAgentRun) {

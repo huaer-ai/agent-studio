@@ -30,7 +30,7 @@ async function forgeReadJson({ provider, host, hostSpec, path, token, fetchImpl 
   const apiBase = hostSpec?.api_base
     || (provider === 'github' ? (host === 'github.com' ? 'https://api.github.com' : `https://${host}/api/v3`) : `https://${host}`);
   await assertSafeCentralUrl(apiBase, {
-    allowPrivate: provider === 'gitlab',
+    allowPrivate: Boolean(hostSpec),
     allowHttp: false,
     skipDns: fetchImpl !== globalThis.fetch,
     code: 'forge-egress-denied',
@@ -167,6 +167,7 @@ export async function listWorkspaceIssues(principal, input, {
   }
 
   const { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy } = resolveProfileHostSpec(principal, ws.host_id, parsed.host, profiles);
+  requireThat(!hasConfiguredPolicy || hostAllowed, 'forge-egress-denied', `forge host ${parsed.host} is not allowed by host profile egress policy`);
   const cred = await resolveForgeToken({
     host: parsed.host, hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy,
     provider: parsed.provider, getCredentialProvider,
@@ -216,6 +217,7 @@ export async function getWorkspaceIssue(principal, input, {
   requireThat(Boolean(parsed), 'forge-unavailable', 'could not detect GitHub/GitLab origin remote for this workspace');
 
   const { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy } = resolveProfileHostSpec(principal, ws.host_id, parsed.host, profiles);
+  requireThat(!hasConfiguredPolicy || hostAllowed, 'forge-egress-denied', `forge host ${parsed.host} is not allowed by host profile egress policy`);
   const cred = await resolveForgeToken({
     host: parsed.host, hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy,
     provider: parsed.provider, getCredentialProvider,

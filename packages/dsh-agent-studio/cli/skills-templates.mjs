@@ -3,6 +3,7 @@
 // cleanly into bare hosts AND --network none Docker sandboxes over the workspace serving subprocess.
 import { randomUUID } from 'node:crypto';
 import { ChannelState, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
+import { writeSafeWorkspaceFileB64 } from './worktree-handoff.mjs';
 
 const LIBRARY_KV_KEY = 'studio_library_items';
 const SYNC_KV_PREFIX = 'workspace_skills_sync:';
@@ -96,11 +97,16 @@ function syncKvKey(principal, workspaceId) {
   return `${SYNC_KV_PREFIX}${scope}:${workspaceId}`;
 }
 
+function isDefaultOwner(store, principal) {
+  const def = store?.principal ?? 'owner';
+  return !principal || principal === def;
+}
+
 function readCustomItems(store, principal) {
   if (!store?.db) return [];
   try {
     const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(libraryKvKey(principal))
-      ?? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(LIBRARY_KV_KEY);
+      ?? (isDefaultOwner(store, principal) ? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(LIBRARY_KV_KEY) : null);
     if (!row?.value) return [];
     const parsed = JSON.parse(row.value);
     return Array.isArray(parsed) ? parsed.filter(it => it && typeof it.id === 'string' && SLUG_RE.test(String(it.slug ?? ''))) : [];
@@ -114,14 +120,14 @@ function writeCustomItems(store, principal, items) {
   requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(libraryKvKey(principal), JSON.stringify(items));
-  store.db.prepare('DELETE FROM deployment WHERE key=?').run(LIBRARY_KV_KEY);
+  if (isDefaultOwner(store, principal)) store.db.prepare('DELETE FROM deployment WHERE key=?').run(LIBRARY_KV_KEY);
 }
 
 function readSyncReceipt(store, principal, workspaceId) {
   if (!store?.db || !workspaceId) return null;
   try {
     const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(syncKvKey(principal, workspaceId))
-      ?? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`${SYNC_KV_PREFIX}${workspaceId}`);
+      ?? (isDefaultOwner(store, principal) ? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`${SYNC_KV_PREFIX}${workspaceId}`) : null);
     return row?.value ? JSON.parse(row.value) : null;
   } catch (err) {
     console.warn('agent-studio: skills sync receipt read skipped:', err?.message ?? err);
@@ -133,7 +139,7 @@ function writeSyncReceipt(store, principal, workspaceId, receipt) {
   if (!store?.db || !workspaceId) return;
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(syncKvKey(principal, workspaceId), JSON.stringify(receipt));
-  store.db.prepare('DELETE FROM deployment WHERE key=?').run(`${SYNC_KV_PREFIX}${workspaceId}`);
+  if (isDefaultOwner(store, principal)) store.db.prepare('DELETE FROM deployment WHERE key=?').run(`${SYNC_KV_PREFIX}${workspaceId}`);
 }
 
 export function listLibraryItems(principal, input, { store, workspaces } = {}) {
@@ -213,25 +219,12 @@ export function removeLibraryItem(principal, input, { store }) {
 }
 
 async function writeRemoteFile(subprocess, cwd, relPath, content, signal) {
-  requireThat(!relPath.startsWith('/') && !relPath.includes('..'), 'invalid-input', `unsafe relative sync path: ${relPath}`);
-  const limit = AbortSignal.timeout(10_000);
-  const combined = signal ? AbortSignal.any([signal, limit]) : limit;
-  const handle = subprocess.spawn({
-    argv: ['/bin/sh', '-c', 'mkdir -p "$(dirname "$1")" && base64 -d > "$1"', '--', relPath],
-    cwd,
-    stdio: { stdin: 'pipe', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 8192 } },
-    graceMs: 1500,
-    signal: combined,
-  });
-  if (handle.stdin) {
-    handle.stdin.on?.('error', err => console.warn('agent-studio: skills sync stdin closed:', err?.code ?? err?.message));
-    handle.stdin.write(Buffer.from(content, 'utf8').toString('base64'));
-    handle.stdin.end();
-  }
-  const outcome = await handle.done;
-  if ((outcome?.exitCode ?? -1) !== 0) {
-    const stderr = handle.collected?.stderr?.readFrom?.(0)?.text ?? '';
-    throw new StudioError('skills-sync-failed', (stderr || `failed syncing ${relPath}`).trim().slice(0, 300));
+  try {
+    const b64 = Buffer.from(content, 'utf8').toString('base64');
+    await writeSafeWorkspaceFileB64({ subprocess, root: cwd }, relPath, b64, { signal, timeoutMs: 10_000 });
+  } catch (err) {
+    if (err instanceof StudioError && err.code === 'invalid-input') throw err;
+    throw new StudioError('skills-sync-failed', (err?.message || `failed syncing ${relPath}`).trim().slice(0, 300));
   }
 }
 

@@ -23,12 +23,17 @@ function budgetKvKey(principal) {
   return `${BUDGET_KV_KEY}:${scope}`;
 }
 
+function isDefaultOwner(store, principal) {
+  const def = store?.principal ?? 'owner';
+  return !principal || principal === def;
+}
+
 export function readUsageBudget(store, principal = undefined) {
   const empty = { daily_usd: 0, monthly_usd: 0, updated_at: null };
   if (!store?.db) return empty;
   try {
     const row = (principal ? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(budgetKvKey(principal)) : null)
-      ?? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(BUDGET_KV_KEY);
+      ?? (isDefaultOwner(store, principal) ? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(BUDGET_KV_KEY) : null);
     if (!row?.value) return empty;
     const parsed = JSON.parse(row.value);
     return {
@@ -52,7 +57,7 @@ export function saveUsageBudget(principal, input, { store }) {
   const next = { daily_usd: roundUsd(daily), monthly_usd: roundUsd(monthly), updated_at: new Date().toISOString() };
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(budgetKvKey(principal), JSON.stringify(next));
-  store.db.prepare('DELETE FROM deployment WHERE key=?').run(BUDGET_KV_KEY);
+  if (isDefaultOwner(store, principal)) store.db.prepare('DELETE FROM deployment WHERE key=?').run(BUDGET_KV_KEY);
   store?.audit?.(principal, 'usage.budget.set', 'global', 'done', { daily_usd: next.daily_usd, monthly_usd: next.monthly_usd });
   return { budget: next };
 }

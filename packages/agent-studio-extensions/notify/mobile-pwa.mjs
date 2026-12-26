@@ -321,9 +321,10 @@ function readBoundedBody(req, maxBytes, timeoutMs) {
     req.on('data', c => {
       if (done) return;
       total += c.length;
-      if (total > maxBytes) { done = true; clearTimeout(timer); reject(Object.assign(new Error('callback payload too large'), { status: 413 })); return; }
+      if (total > maxBytes) { done = true; clearTimeout(timer); req.destroy(); reject(Object.assign(new Error('callback payload too large'), { status: 413 })); return; }
       chunks.push(c);
     });
+    req.on('aborted', () => { if (!done) { done = true; clearTimeout(timer); reject(Object.assign(new Error('callback request aborted'), { status: 400 })); } });
     req.on('end', () => { if (!done) { done = true; clearTimeout(timer); resolve(Buffer.concat(chunks)); } });
     req.on('error', err => { if (!done) { done = true; clearTimeout(timer); reject(Object.assign(err, { status: 400 })); } });
   });

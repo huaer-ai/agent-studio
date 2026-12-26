@@ -46,7 +46,7 @@ test('Wave 1 Extensions S-P1-3 & C-P1-9: Preview WS 101 strips Set-Cookie, Mode 
   });
   const req = {
     url: '/__agent-studio-preview/aaaaaaaaaaaaaaaaaaaa/ws',
-    headers: { host: 'dsh.local', upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-key': 'abc==' },
+    headers: { host: 'dsh.local', upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' },
     rawHeaders: ['Host', 'dsh.local'],
   };
   await proxy.handleUpgrade(req, clientSock, Buffer.alloc(0));

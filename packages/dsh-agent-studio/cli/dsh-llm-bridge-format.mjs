@@ -256,13 +256,19 @@ export function mergeAndSortEvents(replayedEvents = [], liveEvents = []) {
   const seen = new Set();
   for (const ev of [...replayedEvents, ...liveEvents]) {
     if (!ev) continue;
-    if (typeof ev.seq === 'number') {
+    const isSyntheticExit = ev.kind === 'exited' && ev.data?.synthetic === true;
+    if (!isSyntheticExit && typeof ev.seq === 'number') {
       if (seen.has(ev.seq)) continue;
       seen.add(ev.seq);
     }
     merged.push(ev);
   }
-  merged.sort((a, b) => (typeof a.seq === 'number' ? a.seq : 0) - (typeof b.seq === 'number' ? b.seq : 0));
+  merged.sort((a, b) => {
+    const seqA = typeof a.seq === 'number' ? a.seq : 0;
+    const seqB = typeof b.seq === 'number' ? b.seq : 0;
+    if (seqA !== seqB) return seqA - seqB;
+    return (a.kind === 'exited' && a.data?.synthetic === true ? 1 : 0) - (b.kind === 'exited' && b.data?.synthetic === true ? 1 : 0);
+  });
   return merged;
 }
 
