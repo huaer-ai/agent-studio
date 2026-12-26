@@ -115,9 +115,16 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const hostRoMismatch = Boolean(selectedWs && selectedWs.kind !== 'sandbox' && form.template_kind !== 'single_sandbox');
     const backendChoices = apBackendOptions(profiles, [form.coder_backend, form.verifier_backend]);
     const effWebhookRef = form.webhook_secret_ref.trim() || (webhookSecretValue.trim() ? 'AGENT_STUDIO_WEBHOOK_SECRET' : '');
+    const webhookRefOk = form.trigger_kind !== 'webhook' || SI_REF_RE.test(effWebhookRef);
+    const timeoutVal = Number(form.approval_timeout_sec);
+    const dailyCapVal = Number(form.daily_run_cap);
+    const maxConcVal = Number(form.max_concurrent_runs);
+    const boundsOk = Number.isInteger(timeoutVal) && timeoutVal >= 30 && timeoutVal <= 3600
+      && Number.isInteger(dailyCapVal) && dailyCapVal >= 1 && dailyCapVal <= 50
+      && Number.isInteger(maxConcVal) && maxConcVal >= 1 && maxConcVal <= 3;
     const canSave = Boolean(form.name.trim())
       && (form.trigger_kind !== 'cron' || Boolean(form.schedule_expr.trim()))
-      && (form.trigger_kind !== 'webhook' || Boolean(effWebhookRef));
+      && webhookRefOk && boundsOk;
 
     useEffect(() => {
       if (form.trigger_kind !== 'webhook') return undefined;
@@ -186,7 +193,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             t, compact: true, disabled: busy !== null,
             label: t.apWebhookSecretValue ?? 'Webhook secret value',
             refName: form.webhook_secret_ref, defaultRef: 'AGENT_STUDIO_WEBHOOK_SECRET',
-            onChangeRef: r => set('webhook_secret_ref', r),
+            onChangeRef: null,
             value: webhookSecretValue, onChangeValue: setWebhookSecretValue,
             configured: credMap[form.webhook_secret_ref.trim() || 'AGENT_STUDIO_WEBHOOK_SECRET']?.configured === true,
             onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
@@ -225,7 +232,8 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         !canSave ? h('div', { className: 'as-muted as-wide', style: { fontSize: '12px' }, role: 'status', 'data-testid': 'autopilot-form-missing' },
           !form.name.trim() ? (t.apMissingName ?? 'Enter a rule name to save.')
             : form.trigger_kind === 'cron' && !form.schedule_expr.trim() ? (t.apMissingSchedule ?? 'Enter a 5-field cron schedule.')
-            : (t.apMissingWebhookSecret ?? 'Webhook rules require a signing secret ref.')) : null,
+            : !webhookRefOk ? (effWebhookRef ? (t.secretRefRuleHint ?? 'Credential ref must match AGENT_STUDIO_*.') : (t.apMissingWebhookSecret ?? 'Webhook rules require a signing secret ref.'))
+            : (t.apInvalidNumbers ?? 'Check bounds: timeout 30–3600s, daily cap 1–50, concurrency 1–3.')) : null,
         h('div', { className: 'as-actions as-wide' },
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'autopilot-save' }))));
   }
@@ -295,7 +303,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             const body = d.text ?? d.delta ?? d.message ?? d.command ?? d.summary ?? (e.kind === 'exited' ? `exit=${d.exit_code ?? 0}` : '');
             return body ? `[${e.kind}] ${String(body).slice(0, 260)}` : '';
           }).filter(Boolean).join('\n');
-          return `=== ${rid} ===\n${txt || '(no events)'}`;
+          return `=== ${rid} ===\n${txt || (t.apLogNoEvents ?? '(no events)')}`;
         }));
         if (alive.current) setLogById(prev => ({ ...prev, [id]: { loading: false, text: blocks.join('\n\n') } }));
       } catch (err) {
@@ -325,6 +333,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     };
 
     const wsName = id => data.workspaces?.find(w => w.workspace_id === id)?.name ?? id;
+    const ruleName = id => rules.find(r => r.rule_id === id)?.name ?? '';
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'autopilot-tab' },
       h(SectionHead, { title: t.autopilot, count: rules.length },
@@ -332,8 +341,11 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         h(Button, { label: t.autopilotNewRule, small: true, variant: 'primary', disabled: busy !== null, onClick: () => setEditing('new'), testId: 'autopilot-new' })),
       h('div', { className: 'as-muted' }, t.autopilotHint),
       localError ? h(Problem, { t, error: localError, testId: 'autopilot-error', className: 'as-banner' }) : null,
-      notice ? h('div', { className: 'as-note', role: 'status', 'data-testid': 'autopilot-notice' }, notice) : null,
+      notice ? h('div', { className: 'as-note', role: 'status', style: { display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'autopilot-notice' },
+        h('span', { className: 'as-grow' }, notice),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setNotice(null), testId: 'autopilot-notice-dismiss' })) : null,
       editing ? h(AutopilotRuleForm, {
+        key: editing === 'new' ? 'new' : editing.rule_id,
         t, workspaces: data.workspaces, profiles: data.profiles, initial: editing === 'new' ? null : editing, busy,
         onCancel: () => setEditing(null),
         onSubmit: (payload, secrets = []) => run('autopilot-save', async () => {
@@ -360,6 +372,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             h('span', { className: 'as-grow' }),
             h(Button, {
               label: t.autopilotTriggerNow, small: true, variant: 'primary', disabled: busy !== null || isPaused,
+              title: isPaused ? (t.apPausedTriggerTip ?? 'Rule is paused — resume it before triggering.') : undefined,
               testId: `autopilot-trigger-${rule.rule_id}`,
               onClick: () => run(`autopilot-trigger:${rule.rule_id}`, async () => {
                 const res = await call('autopilot.trigger', { rule_id: rule.rule_id });
@@ -400,6 +413,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         return h('div', { key: item.ap_run_id, className: 'as-card', 'data-testid': 'autopilot-run-row', 'data-ap-run-id': item.ap_run_id },
           h('div', { className: 'as-row' },
             h('code', { className: 'as-mono' }, item.ap_run_id),
+            ruleName(item.rule_id) ? h('strong', { style: { fontSize: '12.5px' }, 'data-testid': `autopilot-run-rule-${item.ap_run_id}` }, ruleName(item.rule_id)) : null,
             h(Badge, { state: item.state, label: t.apStates?.[item.state] ?? item.state }),
             item.verdict ? h('span', { className: 'as-chip', 'data-tone': item.verdict === 'pass' ? 'ok' : item.verdict === 'fail' ? 'bad' : 'warn' }, t.verifierVerdicts?.[item.verdict] ?? item.verdict) : null,
             h('span', { className: 'as-muted' }, `${t.apTriggers?.[item.trigger_kind] ?? item.trigger_kind} · ${item.trigger_key}`),
