@@ -41,10 +41,8 @@ export class DshLlmBridgeAdapter {
   async listModels(provider) {
     const backend = PROVIDER_TO_BACKEND[provider];
     if (!backend) return [];
-    const items = await this.modelsForBackend(backend);
-    const seen = new Set();
-    const out = [];
-    for (const item of items) {
+    const seen = new Set(), out = [];
+    for (const item of await this.modelsForBackend(backend)) {
       if (!item?.id || seen.has(item.id)) continue;
       seen.add(item.id);
       out.push(normalizeModelMetadata(provider, item));
@@ -55,23 +53,17 @@ export class DshLlmBridgeAdapter {
   async resolveModel(provider, model) {
     const backend = PROVIDER_TO_BACKEND[provider];
     const items = backend ? await this.modelsForBackend(backend) : [];
-    const found = items.find(item => item?.id === model);
-    return normalizeModelMetadata(provider, found ?? { id: model, name: model });
+    return normalizeModelMetadata(provider, items.find(item => item?.id === model) ?? { id: model, name: model });
   }
 
   async prepareCall(provider, model, signal) {
-    return {
-      model: await this.resolveModel(provider, model, signal),
-      stream: options => this.stream({ ...options, provider, model }),
-    };
+    return { model: await this.resolveModel(provider, model, signal), stream: options => this.stream({ ...options, provider, model }) };
   }
 
   #putPendingTurn(turnKey, entry) {
     this.pendingTurns.set(turnKey, entry);
     if (this.pendingTurns.size <= MAX_PENDING_TURNS) return;
-    for (const [k, v] of this.pendingTurns) {
-      if (k !== turnKey && v.activeStreams === 0) { this.pendingTurns.delete(k); break; }
-    }
+    for (const [k, v] of this.pendingTurns) if (k !== turnKey && v.activeStreams === 0) { this.pendingTurns.delete(k); break; }
   }
 
   async *stream(options) {
@@ -91,7 +83,9 @@ export class DshLlmBridgeAdapter {
     const { rawModel, effectiveEffort } = resolveEffectiveTurnModel(this.sessionDefaults, sessionId, backend, options);
     const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(rawModel, backend, envTarget);
     if (typeof envTarget.assertBackendAvailable === 'function') await envTarget.assertBackendAvailable(backend);
-    if (isSubscription && typeof envTarget.ensureFreshSubscription === 'function') await envTarget.ensureFreshSubscription(backend);
+    const subBinding = isSubscription && typeof envTarget.ensureFreshSubscription === 'function'
+      ? (await envTarget.ensureFreshSubscription(backend)) ?? null
+      : null;
 
     const turnIdentity = resolveTurnIdentity({
       options, sessionId, backend, messages: options.messages, userIndex, userMessage,
@@ -116,11 +110,7 @@ export class DshLlmBridgeAdapter {
       ...(dispatchEnv ? { env: dispatchEnv } : {}),
     };
     if (prevPending) {
-      requireThat(
-        dispatchParamsMatch(prevPending.dispatchParams, currentDispatchParams),
-        'idempotency-key-conflict',
-        `turn ${opId} conflicts with prior dispatch parameters`,
-      );
+      requireThat(dispatchParamsMatch(prevPending.dispatchParams, currentDispatchParams), 'idempotency-key-conflict', `turn ${opId} conflicts with prior dispatch parameters`);
     }
     const pendingEntry = prevPending ?? {
       turnKey, dispatchParams: currentDispatchParams, handoffDigest, forkCarry, run_id: null, receiptRepaired: true,
@@ -130,9 +120,9 @@ export class DshLlmBridgeAdapter {
     const baseDispatchParams = pendingEntry.dispatchParams;
 
     let thisRunId = pendingEntry.run_id;
+    let boundSubRunId = null;
     const interrupt = createInterruptController({ coordinator: this.coordinator, principal: this.principal });
     const onAbortDuringDispatch = () => { if (thisRunId) interrupt.triggerBg(thisRunId); };
-
     const recordFinishOutcome = chunk => {
       if (isConfirmedTerminalFinish(chunk)) { pendingEntry.confirmedTerminal = true; pendingEntry.unknownState = false; }
       else pendingEntry.unknownState = true;
@@ -147,7 +137,7 @@ export class DshLlmBridgeAdapter {
         const autoCp = !prevPending ? await maybeAutoTurnCheckpoint(envTarget, { backend, prompt: rawPrompt, signal: options.signal }) : null;
         const dispatchRun = () => this.coordinator.dispatchAgentRun(this.principal, {
           ...baseDispatchParams,
-          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (autoCp?.id) envTarget.attachCheckpointRun?.(autoCp.id, id); envTarget.onRunRegistered?.(id); if (options.signal?.aborted) interrupt.triggerBg(id); },
+          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (subBinding?.recordRun) { boundSubRunId = id; subBinding.recordRun(id); } if (autoCp?.id) envTarget.attachCheckpointRun?.(autoCp.id, id); envTarget.onRunRegistered?.(id); if (options.signal?.aborted) interrupt.triggerBg(id); },
         });
         run = envTarget.permission_mode && this.withDispatchMeta
           ? await this.withDispatchMeta({ permission_mode: envTarget.permission_mode }, dispatchRun)
@@ -157,14 +147,10 @@ export class DshLlmBridgeAdapter {
           interrupt.state.confirmed = true;
           if (interrupt.state.inFlight) await interrupt.state.inFlight.catch(e => console.warn('dsh-llm-bridge startup cancel ack ignored', e));
           const fin = interrupt.decorateFinish(buildAbortedFinish(), thisRunId);
-          recordFinishOutcome(fin);
-          yield fin;
-          return;
+          recordFinishOutcome(fin); yield fin; return;
         }
         if (err?.code === 'dispatch-receipt-persist-failed' && err.remote_started === true && (err.run_id || thisRunId)) {
-          pendingEntry.receiptRepaired = false;
-          pendingEntry.run_id = err.run_id ?? thisRunId;
-          run = { run_id: pendingEntry.run_id };
+          pendingEntry.receiptRepaired = false; pendingEntry.run_id = err.run_id ?? thisRunId; run = { run_id: pendingEntry.run_id };
         } else if (options.signal?.aborted && err?.code === 'dispatch-result-unknown') {
           const targetId = thisRunId ?? err.run_id ?? pendingEntry.run_id;
           if (targetId) pendingEntry.run_id = targetId;
@@ -173,17 +159,16 @@ export class DshLlmBridgeAdapter {
           run = { run_id: targetId };
         } else if (err?.code === 'dispatch-result-unknown' || err?.code === 'dispatch-state-persist-failed') {
           if (thisRunId || err.run_id) pendingEntry.run_id = thisRunId ?? err.run_id;
-          pendingEntry.unknownState = true;
-          throw err;
+          pendingEntry.unknownState = true; throw err;
         } else {
           if (err?.unsent === true || (!thisRunId && !err?.run_id)) discardPreClaim = true;
           else if (!turnIdentity.stable) pendingEntry.confirmedTerminal = true;
           throw err;
         }
-      } finally {
-        options.signal?.removeEventListener('abort', onAbortDuringDispatch);
-      }
-      thisRunId = run.run_id; envTarget.onRunDispatched?.(run);
+      } finally { options.signal?.removeEventListener('abort', onAbortDuringDispatch); }
+      thisRunId = run.run_id;
+      if (run.run_id && run.run_id !== boundSubRunId) subBinding?.recordRun?.(run.run_id);
+      envTarget.onRunDispatched?.(run);
       pendingEntry.run_id = run.run_id;
       const fallbackOrder = this.runOrderByRunId.get(run.run_id) ?? pendingEntry.localOrderSeq;
       const runOrderSeq = resolveRunOrderSeq(this.coordinator?.store, this.coordinator, run.run_id, envTarget.environment_id, fallbackOrder);
@@ -250,6 +235,7 @@ export class DshLlmBridgeAdapter {
       const deliverInOrderEvent = ev => {
         if (!ev || finished) return;
         if (ev.kind === 'exited') {
+          if (ev.data?.error && !lastErrorMessage) lastErrorMessage = String(ev.data.error);
           const st = ev.data?.state, ec = ev.data?.exit_code;
           if (isNormalCompletion(st, ec) && gapDetected) {
             const at = incompleteAtSeq ?? deliveredSeq;
@@ -262,12 +248,8 @@ export class DshLlmBridgeAdapter {
         if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
         if (obs.stderrError) lastStderrLine = lastStderrLine ? `${lastStderrLine}\n${obs.stderrError}`.slice(0, 600) : obs.stderrError;
         if (obs.text) {
-          // Tool observations have one newline on each side. Markdown folds
-          // that newline into prose unless we separate the paragraphs (#99).
-          // Preserve all token boundaries within the assistant response.
           const tool = ev.kind === 'tool_call' || ev.kind === 'tool_result';
-          const separate = openTextIndex !== null && previousWasTool !== tool;
-          emitText(separate ? `\n${obs.text}` : obs.text);
+          emitText(openTextIndex !== null && previousWasTool !== tool ? `\n${obs.text}` : obs.text);
           previousWasTool = tool;
         }
       };
@@ -280,13 +262,11 @@ export class DshLlmBridgeAdapter {
           deliverInOrderEvent(nextEv);
         }
       };
-
       const flushBufferedNonExit = () => {
         const ordered = [...bufferedEvents.entries()].sort((a, b) => a[0] - b[0]).map(([, e]) => e);
         bufferedEvents.clear();
-        for (const ev of ordered) { if (ev.kind !== 'exited') deliverInOrderEvent(ev); }
+        for (const ev of ordered) if (ev.kind !== 'exited') deliverInOrderEvent(ev);
       };
-
       const finishWithIncompleteGap = detail => {
         if (finished) return;
         const lastContiguous = incompleteAtSeq ?? deliveredSeq;
@@ -298,8 +278,7 @@ export class DshLlmBridgeAdapter {
         if (finished) return null;
         const bufferedExit = [...bufferedEvents.values()].find(e => e.kind === 'exited');
         if (!truncated && runState === RunState.running && bufferedExit && bufferedEvents.size > 0 && !fallbackState) {
-          const ec = bufferedExit.data?.exit_code;
-          const st = bufferedExit.data?.state ?? (ec === 0 ? RunState.completed : RunState.failed);
+          const ec = bufferedExit.data?.exit_code, st = bufferedExit.data?.state ?? (ec === 0 ? RunState.completed : RunState.failed);
           if (st === RunState.interrupted) { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); return null; }
           return { replayTail: { finalState: st, finalExitCode: ec } };
         }
@@ -307,16 +286,13 @@ export class DshLlmBridgeAdapter {
         const effExit = bufferedExit?.data?.exit_code ?? (runExitCode ?? fallbackExitCode);
         const isTerminal = Boolean(effState && effState !== RunState.running);
         const batchGap = hasAttachGap({ truncated, seenSeqsSize: bufferedEvents.size, contiguousSeq: deliveredSeq, fromSeq, runLastSeq });
-        if ((truncated || isTerminal) && batchGap) {
-          lockIncompleteAt(deliveredSeq, `truncated replay missing event(s) after seq ${deliveredSeq}`);
-        }
+        if ((truncated || isTerminal) && batchGap) lockIncompleteAt(deliveredSeq, `truncated replay missing event(s) after seq ${deliveredSeq}`);
         if (isTerminal) {
           if (isNormalCompletion(effState, effExit) && gapDetected) finishWithIncompleteGap(gapDetail);
           else { flushBufferedNonExit(); finishStream(finishChunk(effState, effExit)); }
           return null;
         }
         if (truncated && gapDetected) {
-          // #59: Recover both initial-attach AND live-phase ringbuf truncation so subsequent output & approvals never deadlock.
           const prevSeq = deliveredSeq;
           if (bufferedEvents.size > 0) {
             const minSeq = Math.min(...bufferedEvents.keys());
@@ -336,8 +312,7 @@ export class DshLlmBridgeAdapter {
 
       const replayCompletedTail = async ({ finalState, finalExitCode } = {}) => {
         if (finished || !replayedDone || tailReplayRunning) return;
-        clearGapTimer();
-        tailReplayRunning = true;
+        clearGapTimer(); tailReplayRunning = true;
         const fromSeq = deliveredSeq;
         let shouldReschedule = false, followUpTail = null;
         try {
@@ -351,32 +326,34 @@ export class DshLlmBridgeAdapter {
             truncated: tail?.truncated === true, fromSeq, runState: tail?.run?.state, runExitCode: tail?.run?.exit_code,
             runLastSeq: typeof tail?.run?.last_seq === 'number' ? tail.run.last_seq : 0, fallbackState: finalState, fallbackExitCode: finalExitCode,
           });
-          if (!finished && outcome?.replayTail) {
-            followUpTail = outcome.replayTail;
-          } else if (!finished && bufferedEvents.size > 0) {
-            if (deliveredSeq > fromSeq) {
-              stalledGapReplays = 0;
-              shouldReschedule = true;
-            } else {
-              stalledGapReplays += 1;
-              if (stalledGapReplays >= this.gapPolicy.maxStalled) {
-                lockIncompleteAt(deliveredSeq, `unclosable event gap after seq ${deliveredSeq} (${stalledGapReplays} stalled replays)`);
-                finishWithIncompleteGap(gapDetail);
-              } else shouldReschedule = true;
-            }
+          if (!finished && outcome?.replayTail) followUpTail = outcome.replayTail;
+          else if (!finished && bufferedEvents.size > 0) {
+            if (deliveredSeq > fromSeq) { stalledGapReplays = 0; shouldReschedule = true; }
+            else if (++stalledGapReplays >= this.gapPolicy.maxStalled) {
+              lockIncompleteAt(deliveredSeq, `unclosable event gap after seq ${deliveredSeq} (${stalledGapReplays} stalled replays)`);
+              finishWithIncompleteGap(gapDetail);
+            } else shouldReschedule = true;
           }
         } catch (replayErr) {
           console.warn('dsh-llm-bridge completed-race replay attach failed', replayErr);
           finishWithIncompleteGap(replayErr);
-        } finally {
-          tailReplayRunning = false;
-        }
+        } finally { tailReplayRunning = false; }
         if (!finished && followUpTail) await replayCompletedTail(followUpTail);
         else if (!finished && shouldReschedule) scheduleGapReplay();
       };
 
       const ingestEvent = (ev, { deferGap = false } = {}) => {
         if (!ev || finished) return;
+        if (ev.kind === 'exited' && ev.data?.synthetic === true) {
+          const ec = ev.data?.exit_code, st = ev.data?.state ?? (ec === 0 ? RunState.completed : RunState.failed);
+          if (ev.data?.error && !lastErrorMessage) lastErrorMessage = String(ev.data.error);
+          if (tailReplayRunning) return;
+          const needsReplay = isNormalCompletion(st, ec) && (bufferedEvents.size > 0 || (typeof ev.seq === 'number' && ev.seq > deliveredSeq));
+          if (deferGap && isNormalCompletion(st, ec)) return;
+          if (needsReplay) { void replayCompletedTail({ finalState: st, finalExitCode: ec }); }
+          else { if (bufferedEvents.size > 0) flushBufferedNonExit(); deliverInOrderEvent(ev); }
+          wakeConsumer(); return;
+        }
         if (typeof ev.seq !== 'number') { deliverInOrderEvent(ev); wakeConsumer(); return; }
         if (ev.seq <= deliveredSeq || bufferedEvents.has(ev.seq)) return;
         bufferedEvents.set(ev.seq, ev);
@@ -386,14 +363,12 @@ export class DshLlmBridgeAdapter {
         if (bufferedEvents.size === 0) clearGapTimer();
         else if (!finished && bufferedEvents.size > this.gapPolicy.maxBuffered) {
           lockIncompleteAt(deliveredSeq, `buffered out-of-order events exceeded cap (${this.gapPolicy.maxBuffered}) after seq ${deliveredSeq}`);
-          finishWithIncompleteGap(gapDetail);
-          return;
+          finishWithIncompleteGap(gapDetail); return;
         }
         if (!finished && !deferGap && !tailReplayRunning && bufferedEvents.size > 0) {
           const exitEv = ev.kind === 'exited' ? ev : [...bufferedEvents.values()].find(e => e.kind === 'exited');
           if (exitEv) {
-            const ec = exitEv.data?.exit_code;
-            const st = exitEv.data?.state ?? (ec === 0 ? RunState.completed : RunState.failed);
+            const ec = exitEv.data?.exit_code, st = exitEv.data?.state ?? (ec === 0 ? RunState.completed : RunState.failed);
             if (st === RunState.interrupted) { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); }
             else void replayCompletedTail({ finalState: st, finalExitCode: ec });
           } else scheduleGapReplay();
@@ -415,10 +390,7 @@ export class DshLlmBridgeAdapter {
       if (!options.signal?.aborted) options.signal?.addEventListener('abort', onAbort, { once: true });
 
       const liveBuffer = [];
-      const unsub = this.coordinator.subscribe(run.run_id, ev => {
-        if (!replayedDone) liveBuffer.push(ev);
-        else ingestEvent(ev);
-      });
+      const unsub = this.coordinator.subscribe(run.run_id, ev => { if (!replayedDone) liveBuffer.push(ev); else ingestEvent(ev); });
 
       try {
         const replayed = await this.coordinator.controlAgentRun(this.principal, {
@@ -437,13 +409,9 @@ export class DshLlmBridgeAdapter {
           runExitCode: replayed.run.exit_code, runLastSeq: initLastSeq, isInitialAttach: true,
         });
         replayedDone = true;
-        if (!finished && initOutcome?.replayTail) {
-          await replayCompletedTail(initOutcome.replayTail);
-        } else if (!finished && interrupt.state.confirmed && interrupt.state.cancelState === RunState.completed) {
-          await replayCompletedTail();
-        } else if (!finished && bufferedEvents.size > 0) {
-          scheduleGapReplay();
-        }
+        if (!finished && initOutcome?.replayTail) await replayCompletedTail(initOutcome.replayTail);
+        else if (!finished && interrupt.state.confirmed && interrupt.state.cancelState === RunState.completed) await replayCompletedTail();
+        else if (!finished && bufferedEvents.size > 0) scheduleGapReplay();
 
         while (true) {
           while (queue.length > 0) {
@@ -455,16 +423,13 @@ export class DshLlmBridgeAdapter {
           await new Promise(resolve => { wake = resolve; });
         }
       } finally {
-        finished = true; clearGapTimer();
-        unsub();
-        options.signal?.removeEventListener('abort', onAbort);
+        finished = true; clearGapTimer(); unsub(); options.signal?.removeEventListener('abort', onAbort);
       }
     } finally {
       pendingEntry.activeStreams = Math.max(0, pendingEntry.activeStreams - 1);
-      if (this.pendingTurns.get(turnKey) === pendingEntry && pendingEntry.activeStreams === 0) {
-        if (pendingEntry.confirmedTerminal || (discardPreClaim && !pendingEntry.run_id && !pendingEntry.unknownState)) {
-          this.pendingTurns.delete(turnKey);
-        }
+      if (this.pendingTurns.get(turnKey) === pendingEntry && pendingEntry.activeStreams === 0
+        && (pendingEntry.confirmedTerminal || (discardPreClaim && !pendingEntry.run_id && !pendingEntry.unknownState))) {
+        this.pendingTurns.delete(turnKey);
       }
     }
   }

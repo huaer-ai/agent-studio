@@ -200,8 +200,9 @@ export function attachDirectTurnAutoCheck({ principal, workspaces, router, store
   };
 
   if (typeof coordinator?.subscribeAll === 'function') {
-    return coordinator.subscribeAll(change => {
-      if (change?.kind === 'exited' && change.run) maybeTrigger(change.run);
+    return coordinator.subscribeAll((change, view) => {
+      const run = view ?? change?.run;
+      if (change?.kind === 'exited' && run) maybeTrigger(run);
     });
   }
   if (daemons) {

@@ -265,11 +265,12 @@ export async function waitForAgentRuns(principal, input, { coordinator, runLinea
       if (settled) return;
       const cur = localSeqs.get(runId) ?? { approval_seq: 0, exit_seq: 0, last_seq: 0 };
       const seq = typeof ev?.seq === 'number' && Number.isSafeInteger(ev.seq) && ev.seq > 0 ? ev.seq : 0;
+      const isSynthetic = ev?.data?.synthetic === true;
       if (seq > cur.last_seq) cur.last_seq = seq;
       if (ev?.kind === 'approval_request') {
         const nextSeq = seq > 0 ? seq : cur.last_seq + 1;
         if (nextSeq > cur.approval_seq) cur.approval_seq = nextSeq;
-      } else if (ev?.kind === 'exited') {
+      } else if (ev?.kind === 'exited' && !isSynthetic) {
         const nextSeq = seq > 0 ? seq : cur.last_seq + 1;
         if (nextSeq > cur.exit_seq) cur.exit_seq = nextSeq;
       }
@@ -344,7 +345,10 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
         }
       }
       let subBinding = null;
-      if (typeof ensureFreshSubscription === 'function' && workspaces?.get && (['agy', 'claude-code', 'codex'].includes(input.backend) || String(effectiveModel ?? '').startsWith('subscription/'))) {
+      const modelStr = String(effectiveModel ?? '');
+      const usesSubscriptionRoute = modelStr.startsWith('subscription/') || modelStr.startsWith('subscription:')
+        || (['agy', 'claude-code', 'codex'].includes(input.backend) && (!modelStr || !modelStr.includes('/')));
+      if (typeof ensureFreshSubscription === 'function' && workspaces?.get && usesSubscriptionRoute) {
         const ws = workspaces.get(principal, input.environment_id);
         if (ws?.host_id) subBinding = (await ensureFreshSubscription(ws.host_id, input.backend)) ?? null;
       }

@@ -15,12 +15,13 @@ export const OPS_AUDIT_RPC_METHODS = Object.freeze([
   'state.backup.schedule.set',
 ]);
 
-const BACKUP_ID_RE = /^backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z(?:-[a-z0-9][a-z0-9-]{0,31})?$/;
+const BACKUP_ID_RE = /^backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z(?:-[a-z0-9][a-z0-9-]{0,35})?$/;
 const LABEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const DEFAULT_BACKUP_KEEP = 15;
 const MAX_BACKUP_KEEP = 50;
 const MAX_AUDIT_LIMIT = 500;
 const SENSITIVE_KEY_RE = /(?:token|secret|password|api[_-]?key|authorization|cookie|private[_-]?key)/i;
+const SENSITIVE_VALUE_RE = /(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|rk)[-_][A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|https?:\/\/[^/\s:@]+:[^/\s@]+@|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$))/gi;
 const BACKUP_SCHEDULE_KEY = 'studio_backup_schedule';
 const ALLOWED_INTERVAL_HOURS = new Set([6, 12, 24, 168]);
 const SCHEDULER_TICK_MS = 15 * 60 * 1000;
@@ -39,10 +40,17 @@ function escapeLike(str) {
   return String(str).replace(/[\\%_]/g, ch => `\\${ch}`);
 }
 
+function redactStringValue(str) {
+  if (typeof str !== 'string' || !str) return str;
+  return str.replace(SENSITIVE_VALUE_RE, '[redacted]');
+}
+
 function redactDetails(value, depth = 0) {
-  if (depth > 4 || value === null || value === undefined) return value;
-  if (Array.isArray(value)) return value.slice(0, 50).map(v => redactDetails(v, depth + 1));
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactStringValue(value);
   if (typeof value !== 'object') return value;
+  if (depth > 4) return '[truncated]';
+  if (Array.isArray(value)) return value.slice(0, 50).map(v => redactDetails(v, depth + 1));
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     if (SENSITIVE_KEY_RE.test(k) && typeof v === 'string' && v.length > 0 && !v.startsWith('AGENT_STUDIO_')) {
@@ -55,11 +63,7 @@ function redactDetails(value, depth = 0) {
 }
 
 function parseDetailsJson(raw) {
-  try {
-    return redactDetails(JSON.parse(raw || '{}'));
-  } catch {
-    return {};
-  }
+  try { return redactDetails(JSON.parse(raw || '{}')); } catch { return {}; }
 }
 
 export function listAuditEvents(principal, input, { store }) {
@@ -78,46 +82,38 @@ export function listAuditEvents(principal, input, { store }) {
   const where = ['principal_id = ?'];
   const params = [principal];
   if (action) {
-    if (action.endsWith('.*')) {
-      where.push("action LIKE ? ESCAPE '\\'");
-      params.push(`${escapeLike(action.slice(0, -1))}%`);
-    } else {
-      where.push('action = ?');
-      params.push(action);
-    }
+    if (action.endsWith('.*')) { where.push("action LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(action.slice(0, -1))}%`); }
+    else { where.push('action = ?'); params.push(action); }
   }
-  if (outcome) {
-    where.push('outcome = ?');
-    params.push(outcome);
-  }
-  if (query) {
-    where.push("(action LIKE ? ESCAPE '\\' OR resource_id LIKE ? ESCAPE '\\' OR outcome LIKE ? ESCAPE '\\' OR details_json LIKE ? ESCAPE '\\')");
-    const pat = `%${escapeLike(query)}%`;
-    params.push(pat, pat, pat, pat);
-  }
-  if (before) {
-    where.push('created_at < ?');
-    params.push(before);
-  }
+  if (outcome) { where.push('outcome = ?'); params.push(outcome); }
+  if (before) { where.push('created_at < ?'); params.push(before); }
 
-  const sql = `
-    SELECT event_id, action, resource_id, outcome, details_json, created_at
-    FROM audit_events
-    WHERE ${where.join(' AND ')}
-    ORDER BY created_at DESC, rowid DESC
-    LIMIT ?
-  `;
-  const rows = store.db.prepare(sql).all(...params, rawLimit + 1);
-  const hasMore = rows.length > rawLimit;
-  const slice = hasMore ? rows.slice(0, rawLimit) : rows;
-  const events = slice.map(row => ({
-    event_id: row.event_id,
-    action: row.action,
-    resource_id: row.resource_id,
-    outcome: row.outcome,
-    details: parseDetailsJson(row.details_json),
-    created_at: row.created_at,
-  }));
+  const sql = `SELECT event_id, action, resource_id, outcome, details_json, created_at FROM audit_events WHERE ${where.join(' AND ')} ORDER BY created_at DESC, rowid DESC LIMIT ?`;
+  const toEvent = row => ({
+    event_id: row.event_id, action: row.action, resource_id: row.resource_id, outcome: row.outcome,
+    details: parseDetailsJson(row.details_json), created_at: row.created_at,
+  });
+  let events, hasMore;
+  if (!query) {
+    const rows = store.db.prepare(sql).all(...params, rawLimit + 1);
+    hasMore = rows.length > rawLimit;
+    events = (hasMore ? rows.slice(0, rawLimit) : rows).map(toEvent);
+  } else {
+    // Filter post-redaction so `query` cannot act as a SQL oracle for redacted secret substrings.
+    const needle = query.toLowerCase();
+    const rows = store.db.prepare(sql).all(...params, Math.min(5000, Math.max(rawLimit * 10, 500)));
+    const matched = [];
+    for (const row of rows) {
+      const ev = toEvent(row);
+      const hay = `${ev.action}\n${ev.resource_id ?? ''}\n${ev.outcome}\n${JSON.stringify(ev.details)}`.toLowerCase();
+      if (hay.includes(needle)) {
+        matched.push(ev);
+        if (matched.length > rawLimit) break;
+      }
+    }
+    hasMore = matched.length > rawLimit;
+    events = hasMore ? matched.slice(0, rawLimit) : matched;
+  }
 
   const totalCount = store.db.prepare('SELECT COUNT(*) AS n FROM audit_events WHERE principal_id = ?').get(principal)?.n ?? 0;
   const actions = store.db.prepare('SELECT DISTINCT action FROM audit_events WHERE principal_id = ? ORDER BY action ASC LIMIT 100')

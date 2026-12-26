@@ -62,12 +62,38 @@ export function validatePreviewPort(rawPort) {
   return port;
 }
 
-function normalizePreviewDomain(raw) {
+const TWO_PART_TLD_RE = /^(?:co|com|org|net|gov|edu|ac)\.[a-z]{2}$/;
+
+function registrableRoot(host) {
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length < 2) return host;
+  const tail2 = parts.slice(-2).join('.');
+  if (parts.length >= 3 && TWO_PART_TLD_RE.test(tail2)) return parts.slice(-3).join('.');
+  return tail2;
+}
+
+function assertIsolatedPreviewDomain(previewDomain, centralOrigin) {
+  if (!previewDomain || !centralOrigin) return;
+  let centralHost = '';
+  try { centralHost = new URL(String(centralOrigin)).hostname.toLowerCase().replace(/\.+$/, ''); }
+  catch { return; }
+  if (!centralHost || centralHost === 'localhost' || /^\d+(?:\.\d+){3}$/.test(centralHost) || centralHost.includes(':')) return;
+  const sameOrNested = previewDomain === centralHost
+    || previewDomain.endsWith(`.${centralHost}`)
+    || centralHost.endsWith(`.${previewDomain}`);
+  const sharedParent = registrableRoot(previewDomain) === registrableRoot(centralHost);
+  if (sameOrNested || sharedParent) {
+    throw new StudioError('invalid-input', `previewDomain (${previewDomain}) must be a separate registrable domain from central origin (${centralHost})`);
+  }
+}
+
+function normalizePreviewDomain(raw, centralOrigin = '') {
   const clean = String(raw ?? '').trim().toLowerCase().replace(/^\*\.|^\.+|\.+$/g, '');
   if (!clean) return '';
   if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(clean)) {
     throw new StudioError('invalid-input', `invalid previewDomain: ${raw}`);
   }
+  assertIsolatedPreviewDomain(clean, centralOrigin);
   return clean;
 }
 
@@ -76,18 +102,11 @@ export class PreviewService {
     store, workspaces, daemons, daemonHub, wsHub,
     previewDomain = '', getCentralOrigin = () => '', nowFn = () => Date.now(),
   }) {
-    this.store = store;
-    this.workspaces = workspaces;
-    this.daemons = daemons;
-    this.daemonHub = daemonHub;
-    this.wsHub = wsHub;
-    this.previewDomain = normalizePreviewDomain(previewDomain);
-    this.getCentralOrigin = getCentralOrigin;
-    this.nowFn = nowFn;
-
+    Object.assign(this, { store, workspaces, daemons, daemonHub, wsHub, getCentralOrigin, nowFn });
+    this.previewDomain = normalizePreviewDomain(previewDomain, typeof getCentralOrigin === 'function' ? getCentralOrigin() : '');
     this.hmacSecret = randomBytes(32); // process-ephemeral; all preview cookies naturally die on central restart (K11)
-    this.sessions = new Map(); // preview_id -> session record
-    this.handoffs = new Map(); // code -> { preview_id, expires_at }
+    this.sessions = new Map();
+    this.handoffs = new Map();
     this.listeners = new Set();
     this.reapTimer = setInterval(() => this.#reapExpired(), 30_000);
     this.reapTimer.unref?.();
@@ -192,9 +211,11 @@ export class PreviewService {
     const previewId = randomPreviewId();
     const nowMs = this.nowFn();
     const mode = this.isolationMode;
+    const centralOrigin = typeof this.getCentralOrigin === 'function' ? String(this.getCentralOrigin() || '') : '';
+    if (mode === PreviewIsolationMode.isolatedDomain) assertIsolatedPreviewDomain(this.previewDomain, centralOrigin);
     const baseUrl = mode === PreviewIsolationMode.isolatedDomain
       ? `https://${previewId}.${this.previewDomain}/`
-      : `${String(this.getCentralOrigin() || '').replace(/\/+$/, '')}/__agent-studio-preview/${previewId}/`;
+      : `${centralOrigin.replace(/\/+$/, '')}/__agent-studio-preview/${previewId}/`;
 
     const session = {
       preview_id: previewId,

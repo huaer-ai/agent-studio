@@ -1,7 +1,12 @@
 // Central HTTP & WebSocket Preview Proxy implementing Mode 5A (isolated eTLD+1 domain) and
 // Mode 5B (forced response-header CSP sandbox with opaque null Origin, no <iframe sandbox> reliance) (M5-D2, I14).
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import { PREVIEW_LIMITS, PreviewIsolationMode, PreviewState } from './preview-service.mjs';
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const WS_KEY_RE = /^[A-Za-z0-9+/]{22}==$/;
+const UPGRADE_HANDSHAKE_TIMEOUT_MS = 10_000;
 
 export const PREVIEW_PREFIX = '/__agent-studio-preview';
 export const MODE_5A_COOKIE_NAME = '__Host-as_preview';
@@ -126,9 +131,25 @@ export function sanitizeDownstreamHeaders(respHeaders, { mode }) {
 }
 
 function writeMode5BSafeError(res, status, message, mode) {
+  if (res.destroyed || res.writableEnded) return;
   const headers = sanitizeDownstreamHeaders({ 'content-type': 'text/plain; charset=utf-8' }, { mode });
   res.writeHead(status, headers);
   res.end(message);
+}
+
+function isAllowedUpgradeOrigin(req, route, previewDomain) {
+  const rawOrigin = String(req.headers.origin ?? '').trim();
+  if (!rawOrigin) return true;
+  if (route.mode === PreviewIsolationMode.isolatedDomain) {
+    return rawOrigin.toLowerCase() === `https://${route.previewId}.${previewDomain}`;
+  }
+  if (rawOrigin === 'null') return true;
+  const host = String(req.headers.host ?? '').trim().toLowerCase();
+  if (!host) return false;
+  try {
+    const u = new URL(rawOrigin);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.host.toLowerCase() === host;
+  } catch { return false; }
 }
 
 /**
@@ -209,6 +230,8 @@ export function createPreviewProxy({ previewService, admit }) {
       headers: upstreamHeaders,
       timeout: PREVIEW_LIMITS.streamIdleMs,
     }, proxyRes => {
+      if (res.destroyed || res.writableEnded) { proxyRes.destroy(); return; }
+      proxyRes.on('error', () => { if (!res.destroyed) res.destroy(); });
       const cleanHeaders = sanitizeDownstreamHeaders(proxyRes.headers, { mode: route.mode });
       res.writeHead(proxyRes.statusCode ?? 502, cleanHeaders);
       proxyRes.pipe(res);
@@ -217,26 +240,27 @@ export function createPreviewProxy({ previewService, admit }) {
     proxyReq.on('timeout', () => { proxyReq.destroy(new Error('preview stream idle timeout')); });
     proxyReq.on('error', err => {
       if (!res.headersSent) writeMode5BSafeError(res, 502, `preview upstream error: ${err?.message ?? err}`, route.mode);
-      else res.destroy();
+      else if (!res.destroyed) res.destroy();
     });
     req.pipe(proxyReq);
   }
 
-  function sanitizeUpgradeResponseHeaders(rawHead, mode) {
+  function sanitizeUpgradeResponseHeaders(rawHead, mode, expectedAccept) {
     const text = rawHead.toString('latin1');
     const lines = text.split('\r\n');
     const statusLine = lines[0] ?? '';
     const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(statusLine);
     const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
-    if (statusCode !== 101) {
+    const rejectResp = code => {
       const cleanErr = sanitizeDownstreamHeaders({ 'content-type': 'text/plain; charset=utf-8' }, { mode });
-      const code = statusCode >= 400 && statusCode <= 599 ? statusCode : 502;
       let resp = `HTTP/1.1 ${code} Upgrade Rejected\r\n`;
       for (const [k, v] of Object.entries(cleanErr)) resp += `${k}: ${v}\r\n`;
       resp += 'connection: close\r\n\r\n';
       return { ok: false, raw: resp };
-    }
+    };
+    if (statusCode !== 101) return rejectResp(statusCode >= 400 && statusCode <= 599 ? statusCode : 502);
     let out = 'HTTP/1.1 101 Switching Protocols\r\n';
+    let hasUpgradeWs = false, hasConnUpgrade = false, acceptVal = '';
     for (let i = 1; i < lines.length; i += 1) {
       const line = lines[i];
       const idx = line.indexOf(':');
@@ -244,7 +268,13 @@ export function createPreviewProxy({ previewService, admit }) {
       const k = line.slice(0, idx).trim().toLowerCase();
       if (!ALLOWED_WS_101_HEADERS.has(k)) continue;
       const v = line.slice(idx + 1).trim().replace(/[\r\n]+/g, ' ');
+      if (k === 'upgrade' && v.toLowerCase() === 'websocket') hasUpgradeWs = true;
+      if (k === 'connection' && /\bupgrade\b/i.test(v)) hasConnUpgrade = true;
+      if (k === 'sec-websocket-accept') acceptVal = v;
       out += `${k}: ${v}\r\n`;
+    }
+    if (!hasUpgradeWs || !hasConnUpgrade || (expectedAccept && acceptVal !== expectedAccept)) {
+      return rejectResp(502);
     }
     out += '\r\n';
     return { ok: true, raw: out };
@@ -256,6 +286,14 @@ export function createPreviewProxy({ previewService, admit }) {
     if (/[\r\n]/.test(route.upstreamPath) || measureHeadersBytes(req.rawHeaders) > PREVIEW_LIMITS.maxHeaderBytes) {
       socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); socket.destroy(); return;
     }
+    const wsKey = String(req.headers['sec-websocket-key'] ?? '').trim();
+    if (String(req.headers.upgrade ?? '').trim().toLowerCase() !== 'websocket' || !WS_KEY_RE.test(wsKey)) {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); socket.destroy(); return;
+    }
+    if (!isAllowedUpgradeOrigin(req, route, previewService.previewDomain)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+    }
+    const expectedAccept = createHash('sha1').update(`${wsKey}${WS_GUID}`).digest('base64');
     if (route.mode === PreviewIsolationMode.isolatedDomain) {
       const cookies = parseCookies(req.headers.cookie);
       if (!previewService.verifyCookie(route.previewId, cookies.get(MODE_5A_COOKIE_NAME))) {
@@ -303,49 +341,48 @@ export function createPreviewProxy({ previewService, admit }) {
     muxStream.write(rawReq);
     if (head && head.length > 0) muxStream.write(head);
 
-    // S-P1-3: Parse & strictly allowlist upstream 101 handshake headers BEFORE piping raw WebSocket frames
-    // so a sandboxed server can NEVER inject Set-Cookie or CSP overrides onto central dsh's origin.
     let headerBuf = Buffer.alloc(0);
     let handshakeDone = false;
+    const clearHandshakeTimer = () => { if (hsTimer !== null) { clearTimeout(hsTimer); hsTimer = null; } };
+    let hsTimer = setTimeout(() => {
+      if (handshakeDone) return;
+      handshakeDone = true;
+      muxStream.off('data', onUpstreamData);
+      if (!socket.destroyed) socket.end('HTTP/1.1 504 Gateway Timeout\r\nconnection: close\r\n\r\n');
+      socket.destroy();
+      muxStream.destroy();
+    }, UPGRADE_HANDSHAKE_TIMEOUT_MS);
+    hsTimer.unref?.();
     const onUpstreamData = chunk => {
       if (handshakeDone) return;
       headerBuf = Buffer.concat([headerBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
       const sepIdx = headerBuf.indexOf('\r\n\r\n');
       if (sepIdx < 0) {
         if (headerBuf.length > PREVIEW_LIMITS.maxHeaderBytes) {
-          handshakeDone = true;
-          muxStream.off('data', onUpstreamData);
+          handshakeDone = true; clearHandshakeTimer(); muxStream.off('data', onUpstreamData);
           if (!socket.destroyed) socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n');
-          socket.destroy();
-          muxStream.destroy();
+          socket.destroy(); muxStream.destroy();
         }
         return;
       }
-      handshakeDone = true;
-      muxStream.off('data', onUpstreamData);
-      const rawHead = headerBuf.subarray(0, sepIdx);
+      handshakeDone = true; clearHandshakeTimer(); muxStream.off('data', onUpstreamData);
+      const clean = sanitizeUpgradeResponseHeaders(headerBuf.subarray(0, sepIdx), route.mode, expectedAccept);
       const rest = headerBuf.subarray(sepIdx + 4);
-      const clean = sanitizeUpgradeResponseHeaders(rawHead, route.mode);
       if (!clean.ok) {
         if (!socket.destroyed) socket.end(clean.raw);
-        socket.destroy();
-        muxStream.destroy();
-        return;
+        socket.destroy(); muxStream.destroy(); return;
       }
       if (!socket.destroyed) {
         socket.write(clean.raw);
         if (rest.length > 0) socket.write(rest);
-        socket.pipe(muxStream);
-        muxStream.pipe(socket);
-      } else {
-        muxStream.destroy();
-      }
+        socket.pipe(muxStream); muxStream.pipe(socket);
+      } else muxStream.destroy();
     };
     muxStream.on('data', onUpstreamData);
-    socket.on('error', () => muxStream.destroy());
-    muxStream.on('error', () => socket.destroy());
-    muxStream.once('close', () => { if (!handshakeDone && !socket.destroyed) socket.destroy(); });
-    socket.once('close', () => { if (!handshakeDone) muxStream.destroy(); });
+    socket.on('error', () => { clearHandshakeTimer(); muxStream.destroy(); });
+    muxStream.on('error', () => { clearHandshakeTimer(); socket.destroy(); });
+    muxStream.once('close', () => { clearHandshakeTimer(); if (!handshakeDone && !socket.destroyed) socket.destroy(); });
+    socket.once('close', () => { clearHandshakeTimer(); if (!handshakeDone) muxStream.destroy(); });
   }
 
   function mount(webServer, { listen = process.env.AGENT_STUDIO_PREVIEW_LISTEN } = {}) {

@@ -24,7 +24,7 @@ const SAFE_READ_B64_SH = [
 ].join('; ');
 
 const SAFE_WRITE_B64_SH = [
-  'set -eu',
+  'set -efu',
   'p="$1"; root="$(pwd -P)"',
   'dir="$(dirname -- "$p")"',
   'if [ "$dir" != "." ]; then cur=""; oldifs="$IFS"; IFS="/"; for seg in $dir; do [ -n "$seg" ] || continue; cur="${cur:+$cur/}$seg"; if [ -L "$cur" ]; then exit 3; fi; if [ ! -d "$cur" ]; then mkdir -- "$cur"; fi; done; IFS="$oldifs"; fi',
@@ -48,14 +48,27 @@ export function assertSafeRelativeRepoPath(rawPath) {
   return rawPath;
 }
 
+const PATCH_PATH_HEADER_RE = /^(?:diff --git |--- |\+\+\+ |rename from |rename to |copy from |copy to )/;
+const PATCH_SYMLINK_MODE_RE = /^(?:(?:new file mode|old mode|new mode|deleted file mode)\s+120000\b|index\s+[0-9a-f]+\.\.[0-9a-f]+\s+120000\b)/;
+
 export function assertSafePatchContent(patch) {
   if (typeof patch !== 'string' || !patch) return;
-  if (/^(?:new file mode|old mode|new mode|deleted file mode)\s+120000\b/m.test(patch)
-    || /^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+120000\b/m.test(patch)) {
-    throw new StudioError('unsafe-patch', 'symlink entries (mode 120000) in worktree patches are forbidden');
-  }
+  let inHeader = true;
   for (const line of patch.split('\n')) {
-    if (!line.startsWith('diff --git ') && !line.startsWith('--- ') && !line.startsWith('+++ ')) continue;
+    if (line.startsWith('diff --git ')) {
+      inHeader = true;
+    } else if (line.startsWith('@@ ') || line === 'GIT binary patch') {
+      inHeader = false;
+      continue;
+    }
+    if (!inHeader) continue;
+    if (PATCH_SYMLINK_MODE_RE.test(line)) {
+      throw new StudioError('unsafe-patch', 'symlink entries (mode 120000) in worktree patches are forbidden');
+    }
+    if (!PATCH_PATH_HEADER_RE.test(line)) continue;
+    if (/"[^"]*\\[^"]*"/.test(line)) {
+      throw new StudioError('unsafe-patch', 'escaped quoted paths in worktree patches are forbidden');
+    }
     if (/(?:^|[\s"/])(?:\.\.|\\.git|\.git)(?:\/|$|")/.test(line)) {
       throw new StudioError('unsafe-patch', 'patch targets forbidden path (.git or parent traversal)');
     }
@@ -195,15 +208,16 @@ export async function writeSafeWorkspaceFileB64({ subprocess, root }, relPath, b
 export async function captureWorkspacePatch(gitSvc, { baseRef = 'HEAD', subprocess = null, signal } = {}) {
   if (typeof gitSvc?.guard === 'function') await gitSvc.guard(signal, { fresh: true });
   const ref = baseRef || 'HEAD';
-  const diffRes = await runGit(gitSvc, ['diff', '--no-ext-diff', '--no-textconv', '--binary', ref], { maxBytes: MAX_PATCH_BYTES, signal });
+  const diffRes = await runGit(gitSvc, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--binary', ref], { maxBytes: MAX_PATCH_BYTES, signal });
   requireThat(diffRes.exitCode === 0, 'git-failed', diffRes.stderr?.trim() || 'failed to capture git diff');
+  requireThat(diffRes.truncated !== true, 'patch-too-large', `captured git diff exceeds ${MAX_PATCH_BYTES} byte transfer limit`);
   const patch = diffRes.stdout ?? '';
   assertSafePatchContent(patch);
 
-  const nameRes = await runGit(gitSvc, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', ref], { maxBytes: 64 * 1024, signal });
+  const nameRes = await runGit(gitSvc, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--name-only', ref], { maxBytes: 64 * 1024, signal });
   const trackedFiles = nameRes.exitCode === 0 ? nameRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : [];
 
-  const untrackedRes = await runGit(gitSvc, ['ls-files', '--others', '--exclude-standard', '-z'], { maxBytes: 64 * 1024, signal });
+  const untrackedRes = await runGit(gitSvc, ['-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z'], { maxBytes: 64 * 1024, signal });
   const rawUntracked = untrackedRes.exitCode === 0
     ? untrackedRes.stdout.split('\0').map(s => s.trim()).filter(p => p && !SKIP_UNTRACKED_RE.test(p) && !p.startsWith('/') && !p.includes('..') && !p.split('/').includes('.git'))
     : [];

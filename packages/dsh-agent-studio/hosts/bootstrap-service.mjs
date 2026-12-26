@@ -279,18 +279,27 @@ export class BootstrapService {
   }
 }
 
-function readJsonBody(req, limit = MAX_CALLBACK_BYTES) {
+const CALLBACK_READ_TIMEOUT_MS = 10_000;
+
+function readJsonBody(req, limit = MAX_CALLBACK_BYTES, timeoutMs = CALLBACK_READ_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    let size = 0; const chunks = [];
+    let size = 0, done = false;
+    const chunks = [];
+    const finish = (fn, val) => { if (done) return; done = true; clearTimeout(timer); fn(val); };
+    const timer = setTimeout(() => { req.destroy(); finish(reject, new StudioError('bad-request', 'request body read timeout')); }, timeoutMs);
+    timer.unref?.();
     req.on('data', chunk => {
+      if (done) return;
       size += chunk.length;
-      if (size > limit) { req.destroy(); reject(new StudioError('payload-too-large', `body exceeds ${limit} bytes`)); return; }
+      if (size > limit) { req.destroy(); finish(reject, new StudioError('payload-too-large', `body exceeds ${limit} bytes`)); return; }
       chunks.push(chunk);
     });
-    req.on('error', err => reject(new StudioError('bad-request', err.message)));
+    req.on('aborted', () => finish(reject, new StudioError('bad-request', 'request aborted')));
+    req.on('error', err => finish(reject, new StudioError('bad-request', err.message)));
     req.on('end', () => {
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-      catch { reject(new StudioError('invalid-json', 'body must be valid JSON')); }
+      if (done) return;
+      try { finish(resolve, JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch { finish(reject, new StudioError('invalid-json', 'body must be valid JSON')); }
     });
   });
 }

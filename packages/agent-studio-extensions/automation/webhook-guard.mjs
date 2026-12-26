@@ -208,10 +208,17 @@ function readBoundedBody(req, maxBytes, timeoutMs) {
       if (total > maxBytes) {
         done = true;
         clearTimeout(timer);
+        req.destroy();
         reject(Object.assign(new Error('webhook payload exceeds 256 KiB limit'), { status: 413 }));
         return;
       }
       chunks.push(chunk);
+    });
+    req.on('aborted', () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(Object.assign(new Error('webhook request aborted'), { status: 400 }));
     });
     req.on('end', () => {
       if (done) return;

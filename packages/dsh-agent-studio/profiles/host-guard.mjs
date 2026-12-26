@@ -2,7 +2,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { StudioError } from '../store.mjs';
 
-const LOOPBACK_HOSTNAME = /^(?:localhost|.*\.localhost|metadata\.google\.internal|.*\.metadata\.google\.internal|metadata\.goog|instance-data|instance-data\..*)$/i;
+const LOOPBACK_HOSTNAME = /^(?:localhost|.*\.localhost|metadata|metadata\.google\.internal|.*\.metadata\.google\.internal|metadata\.goog|metadata\.azure\.internal|metadata\.tencentyun\.com|metadata\.packet\.net|metadata\.platformequinix\.com|instance-data|instance-data\..*)$/i;
 
 function parseStrictIPv4(raw) {
   const parts = raw.split('.');
@@ -117,7 +117,9 @@ function stripPortNormalized(hostPort) {
 function isIPv4LoopbackOrMeta(ip) {
   const a = (ip >>> 24) & 0xff;
   const b = (ip >>> 16) & 0xff;
-  return a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224;
+  const c = (ip >>> 8) & 0xff;
+  const d = ip & 0xff;
+  return a === 0 || a === 127 || (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200) || a >= 224;
 }
 
 function isIPv4NonPublic(ip) {
@@ -146,8 +148,12 @@ function isIPv6Nat64(g) {
   return g[0] === 0x0064 && g[1] === 0xff9b && ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 0x0001);
 }
 
+function isIPv6AwsImds(g) {
+  return g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254;
+}
+
 function isIPv6LoopbackOrMeta(g) {
-  if (isIPv6UnspecifiedOrLoopback(g) || isIPv6LinkLocal(g) || isIPv6Multicast(g) || isIPv6Discard(g)) return true;
+  if (isIPv6UnspecifiedOrLoopback(g) || isIPv6LinkLocal(g) || isIPv6AwsImds(g) || isIPv6Multicast(g) || isIPv6Discard(g)) return true;
   if (isIPv6MappedV4(g)) return isIPv4LoopbackOrMeta(((g[6] << 16) | g[7]) >>> 0);
   return isIPv6CompatV4(g) || isIPv6Nat64(g);
 }

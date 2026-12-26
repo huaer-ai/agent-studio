@@ -49,15 +49,11 @@ export class RunLineageStore {
   #hookedClientSet = new Set();
 
   constructor({ coordinator, workspaces, store, verifySessionOwner } = {}) {
-    this.coordinator = coordinator ?? null;
-    this.workspaces = workspaces ?? null;
-    this.store = store ?? null;
-    this.verifySessionOwner = typeof verifySessionOwner === 'function' ? verifySessionOwner : null;
-    this.dispatchStorage = new AsyncLocalStorage();
-    this.entries = new Map();
-    this.order = [];
-    this.runUnsubs = new Map();
-    this.clientHooks = new WeakSet();
+    Object.assign(this, {
+      coordinator: coordinator ?? null, workspaces: workspaces ?? null, store: store ?? null,
+      verifySessionOwner: typeof verifySessionOwner === 'function' ? verifySessionOwner : null,
+      dispatchStorage: new AsyncLocalStorage(), entries: new Map(), order: [], runUnsubs: new Map(), clientHooks: new WeakSet(),
+    });
     this.journal = new RunJournal({ store: this.store });
   }
 
@@ -67,22 +63,14 @@ export class RunLineageStore {
     const parent_run_id = sanitizeLineageField(input?.parent_run_id, 'parent_run_id');
     const label = sanitizeLineageField(input?.label, 'label');
     if (parent_session_id && this.verifySessionOwner) {
-      const owned = await this.verifySessionOwner(principal, parent_session_id);
-      requireThat(owned === true, 'forbidden-parent-session', `parent_session_id ${parent_session_id} does not exist or is not owned by principal`);
+      requireThat(await this.verifySessionOwner(principal, parent_session_id) === true, 'forbidden-parent-session', `parent_session_id ${parent_session_id} does not exist or is not owned by principal`);
     }
     if (parent_run_id && this.coordinator && typeof this.coordinator.get === 'function') {
-      try {
-        this.coordinator.get(principal, parent_run_id);
-      } catch (err) {
-        if (!this.journal?.getRun?.(principal, parent_run_id)) throw err;
-      }
+      try { this.coordinator.get(principal, parent_run_id); }
+      catch (err) { if (!this.journal?.getRun?.(principal, parent_run_id)) throw err; }
     }
     if (!parent_session_id && !parent_run_id && !label) return null;
-    return {
-      ...(parent_session_id ? { parent_session_id } : {}),
-      ...(parent_run_id ? { parent_run_id } : {}),
-      ...(label ? { label } : {}),
-    };
+    return { ...(parent_session_id ? { parent_session_id } : {}), ...(parent_run_id ? { parent_run_id } : {}), ...(label ? { label } : {}) };
   }
 
   withDispatchMeta(meta, fn) {
@@ -90,30 +78,18 @@ export class RunLineageStore {
     const cur = this.dispatchStorage.getStore();
     return this.dispatchStorage.run(cur ? { ...cur, ...meta } : meta, fn);
   }
-
-  currentDispatchMeta() {
-    return this.dispatchStorage.getStore() ?? null;
-  }
+  currentDispatchMeta() { return this.dispatchStorage.getStore() ?? null; }
 
   #ensureEntry(runId, principal, environmentId) {
     let rec = this.entries.get(runId);
     if (!rec) {
       rec = {
-        principal: principal ?? null,
-        environment_id: environmentId ?? null,
-        parent_session_id: undefined,
-        parent_run_id: undefined,
-        label: undefined,
-        approval_seq: 0,
-        exit_seq: 0,
-        last_seq: 0,
-        contiguous_seq: 0,
-        seen_seqs: new Set(),
-        usage: createUsageAccumulator(),
+        principal: principal ?? null, environment_id: environmentId ?? null,
+        parent_session_id: undefined, parent_run_id: undefined, label: undefined,
+        approval_seq: 0, exit_seq: 0, last_seq: 0, contiguous_seq: 0, seen_seqs: new Set(), usage: createUsageAccumulator(),
       };
       this.entries.set(runId, rec);
       this.order.push(runId);
-      // Prefer evicting non-running runs first so long-lived active runs are never unsubscribed.
       while (this.order.length > MAX_TRACKED_RUNS) {
         let dropIdx = this.order.findIndex(id => id !== runId && this.coordinator?.runs?.get?.(id)?.state !== RunState.running);
         if (dropIdx === -1) dropIdx = this.order.findIndex(id => id !== runId);
@@ -157,8 +133,28 @@ export class RunLineageStore {
     if (this.#disposed || !runId || !ev) return;
     const rec = this.#ensureEntry(runId);
     const seq = typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq) && ev.seq > 0 ? ev.seq : 0;
-    const isFresh = this.#markSeqSeen(rec, seq);
+    const isSyntheticExit = ev.kind === 'exited' && ev.data?.synthetic === true;
     if (seq > rec.last_seq) rec.last_seq = seq;
+    if (isSyntheticExit) {
+      rec.pending_approval = null;
+      const p = rec.principal ?? this.store?.principal;
+      if (p) {
+        try {
+          const v = this.coordinator?.runs?.get?.(runId)?.view?.();
+          this.journal?.upsertRun(p, {
+            run_id: runId, environment_id: rec.environment_id ?? v?.environment_id ?? '', session_id: v?.session_id ?? '',
+            backend: v?.backend ?? 'dsh', model: v?.model ?? '', state: ev.data?.state ?? v?.state ?? RunState.failed,
+            exit_code: ev.data?.exit_code ?? v?.exit_code ?? null, error: ev.data?.error ?? v?.error ?? null, last_seq: rec.last_seq,
+          });
+        } catch (err) { console.warn('run_journal synthetic exit upsert failed:', err?.message ?? err); }
+      }
+      if (!this.coordinator?.runs?.get?.(runId)?.replayPending) {
+        const unsub = this.runUnsubs.get(runId);
+        if (unsub) { unsub(); this.runUnsubs.delete(runId); }
+      }
+      return;
+    }
+    const isFresh = this.#markSeqSeen(rec, seq);
     if (ev.kind === 'approval_request') {
       const nextSeq = seq > 0 ? seq : Math.max(rec.last_seq, 1);
       if (nextSeq > rec.approval_seq) rec.approval_seq = nextSeq;
@@ -421,18 +417,15 @@ export class RunLineageStore {
     };
   }
 
-  decorateRuns(list, opts) {
-    return Array.isArray(list) ? list.map(r => this.decorateRun(r, opts)) : [];
-  }
+  decorateRuns(list, opts) { return Array.isArray(list) ? list.map(r => this.decorateRun(r, opts)) : []; }
 
   pruneWorkspace(environmentId) {
     if (!environmentId) return;
     for (const [runId, rec] of this.entries) {
-      if (rec.environment_id === environmentId) {
-        this.entries.delete(runId);
-        const unsub = this.runUnsubs.get(runId);
-        if (unsub) { unsub(); this.runUnsubs.delete(runId); }
-      }
+      if (rec.environment_id !== environmentId) continue;
+      this.entries.delete(runId);
+      const unsub = this.runUnsubs.get(runId);
+      if (unsub) { unsub(); this.runUnsubs.delete(runId); }
     }
     this.order = this.order.filter(id => this.entries.has(id));
     try { this.journal?.archiveWorkspace?.(environmentId); }
@@ -444,10 +437,7 @@ export class RunLineageStore {
     this.journal?.dispose?.();
     for (const unsub of this.runUnsubs.values()) { try { unsub(); } catch { /* ignore */ } }
     this.runUnsubs.clear();
-    for (const client of this.#hookedClientSet) {
-      client.getStartMeta = undefined;
-      client.onAttachedRun = undefined;
-    }
+    for (const client of this.#hookedClientSet) { client.getStartMeta = undefined; client.onAttachedRun = undefined; }
     this.#hookedClientSet.clear();
     this.entries.clear();
     this.order.length = 0;

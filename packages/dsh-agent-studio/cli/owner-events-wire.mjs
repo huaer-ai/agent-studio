@@ -73,7 +73,7 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
 
   const dispatchApprovalNotice = ({ runId, envId, approvalId, detail }) => {
     if (!approvalId) return;
-    if (runId) pendingApprovalByRun.set(runId, approvalId);
+    if (runId) pendingApprovalByRun.set(runId, String(approvalId));
     const ws = envId ? workspaces?.list?.(store.principal, { include_failed: true })?.find(w => w.workspace_id === envId) : null;
     const host = ws ? hosts?.list?.(store.principal)?.find(h => h.host_id === ws.host_id) : null;
     void service.notifyApproval(store.principal, {
@@ -92,17 +92,25 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
   };
 
   if (typeof coordinator?.subscribeAll === 'function') {
-    unsubs.push(coordinator.subscribeAll(change => {
+    unsubs.push(coordinator.subscribeAll((change, view) => {
       if (!change) return;
-      if (change.kind === 'approval_request' && change.approval_id) {
+      const run = view ?? change.run;
+      const detail = change.data ?? change.detail ?? {};
+      const approvalId = detail.approval_id ?? detail.id ?? change.approval_id;
+      const runId = run?.run_id ?? change.run_id;
+      if (change.kind === 'approval_request' && approvalId) {
         dispatchApprovalNotice({
-          runId: change.run?.run_id ?? change.run_id,
-          envId: change.run?.environment_id ?? change.environment_id,
-          approvalId: change.approval_id,
-          detail: change.detail ?? {},
+          runId,
+          envId: run?.environment_id ?? change.environment_id,
+          approvalId,
+          detail,
         });
-      } else if (change.kind === 'approval_resolved' && change.approval_id) {
-        service.cancelPendingApproval(change.approval_id);
+      } else if (change.kind === 'approval_resolved' && approvalId) {
+        if (runId && pendingApprovalByRun.get(runId) === String(approvalId)) pendingApprovalByRun.delete(runId);
+        service.cancelPendingApproval(approvalId);
+      } else if (change.kind === 'exited' && runId) {
+        const pendingId = pendingApprovalByRun.get(runId);
+        if (pendingId) { pendingApprovalByRun.delete(runId); service.cancelPendingApproval(pendingId); }
       }
     }));
   } else if (daemons) {
@@ -378,11 +386,12 @@ export function wireOwnerEvents({ principal, store, router, hosts, workspaces, c
     return true;
   };
   if (typeof coordinator?.subscribeAll === 'function') {
-    unsubs.push(coordinator.subscribeAll(change => {
-      if (isDisposed()) return;
-      const runId = change?.run?.run_id ?? change?.environment_id ?? null;
-      if (change?.type === 'event' && !allowRunKind(change.kind, runId)) return;
-      hub.publish({ topic: 'run', action: change?.kind ?? 'updated', resource_id: runId, detail: change?.run });
+    unsubs.push(coordinator.subscribeAll((change, view) => {
+      if (isDisposed() || !change) return;
+      const run = view ?? change.run;
+      const runId = run?.run_id ?? change.run_id ?? change.environment_id ?? null;
+      if ((!change.type || change.type === 'event') && !allowRunKind(change.kind, runId)) return;
+      hub.publish({ topic: 'run', action: change.kind ?? 'updated', resource_id: runId, detail: run });
     }));
   } else if (daemons) {
     const hookedClients = new WeakSet();
