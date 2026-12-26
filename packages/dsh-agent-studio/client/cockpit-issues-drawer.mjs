@@ -17,7 +17,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitIssuesDrawer({ t, workspace, onSendPrompt, onSpawnedSession, onChanged }) {
+  return function CockpitIssuesDrawer({ t, workspace, refreshTick = 0, onSendPrompt, onSpawnedSession, onChanged }) {
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
     const [stateFilter, setStateFilter] = useState('open');
@@ -57,6 +57,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
       void loadIssues(stateFilter, query);
       return () => { aliveRef.current = false; };
     }, [workspace?.workspace_id]);
+    useEffect(() => { if (refreshTick) void loadIssues(stateFilter, query); }, [refreshTick]);
 
     const toggleLink = async issue => {
       if (busy || !workspace?.workspace_id) return;

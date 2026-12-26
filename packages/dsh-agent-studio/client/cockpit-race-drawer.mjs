@@ -102,7 +102,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitRaceDrawer({ t, workspace, sessionId, rich, onChanged, onOpenRuns, onInspectRun, onOpenWorktree, onClose }) {
+  return function CockpitRaceDrawer({ t, workspace, sessionId, rich, refreshTick = 0, onChanged, onOpenRuns, onInspectRun, onOpenWorktree, onClose }) {
     const pool = praceBuildCandidatePool(rich);
     const poolSig = pool.map(c => `${c.key}:${c.disabledReason}`).join('|');
     const defaultKeys = () => {
@@ -160,6 +160,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
       void loadRaces(false);
       return () => { alive.current = false; };
     }, [workspace?.workspace_id]);
+    useEffect(() => { if (refreshTick) void loadRaces(false); }, [refreshTick]);
 
     const hasRunning = races.some(r => r.status === 'running');
     useEffect(() => {

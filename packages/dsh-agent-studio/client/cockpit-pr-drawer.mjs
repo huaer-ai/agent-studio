@@ -44,7 +44,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
   const CockpitIssuesDrawer = createCockpitIssuesDrawer({ React, call, Button, Problem });
   const PrThreadsPanel = createPrThreadsPanel({ React, call, Button, Problem });
 
-  return function CockpitPrDrawer({ t, workspace, initialBinding = null, initialSubTab = 'pr', onSendPrompt, onSpawnedSession, onChanged, onClose }) {
+  return function CockpitPrDrawer({ t, workspace, initialBinding = null, initialSubTab = 'pr', refreshTick = 0, onSendPrompt, onSpawnedSession, onChanged, onClose }) {
     const [subTab, setSubTab] = useState(initialSubTab === 'issues' ? 'issues' : 'pr');
     const [binding, setBinding] = useState(initialBinding);
     const [events, setEvents] = useState([]);
@@ -94,6 +94,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
       void loadPr();
       return () => { aliveRef.current = false; };
     }, [workspace?.workspace_id]);
+    useEffect(() => { if (refreshTick) void loadPr(); }, [refreshTick]);
 
     const runAction = async (key, method, payload, okMsg) => {
       if (busy) return;
@@ -229,7 +230,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
         h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-pr-close' })),
 
       subTab === 'issues'
-        ? h(CockpitIssuesDrawer, { t, workspace, onSendPrompt, onSpawnedSession, onChanged })
+        ? h(CockpitIssuesDrawer, { t, workspace, refreshTick, onSendPrompt, onSpawnedSession, onChanged })
         : h(React.Fragment, null,
       error ? h(Problem, { t, error, testId: 'cockpit-pr-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-pr-feedback' }, feedback) : null,

@@ -16,7 +16,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
   const DiffReviewBar = createDiffReviewBar({ React, Button });
   const InlineCommentBox = createInlineCommentBox({ React, Button });
 
-  return function CockpitDiffDrawer({ t, workspaceId, initialDiff, diffSource, onSendPrompt, onOpenPrTab, onChanged, onClose }) {
+  return function CockpitDiffDrawer({ t, workspaceId, initialDiff, diffSource, refreshTick = 0, onSendPrompt, onOpenPrTab, onChanged, onClose }) {
     const [tab, setTab] = useState('changes');
     const [status, setStatus] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -134,10 +134,10 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       aliveRef.current = true;
       setReviewComments(cdrLoadReviewDraft(workspaceId));
-      void loadStatus(false);
-      void loadCheckpoints();
+      void loadStatus(false); void loadCheckpoints();
       return () => { aliveRef.current = false; };
     }, [workspaceId]);
+    useEffect(() => { if (refreshTick) { void loadStatus(false); void loadCheckpoints(); } }, [refreshTick]);
 
     useEffect(() => { cdrSaveReviewDraft(workspaceId, reviewComments); }, [workspaceId, reviewComments]);
 

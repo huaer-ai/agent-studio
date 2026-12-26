@@ -19,7 +19,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
   const { useState, useEffect, useRef } = React;
   const PreviewFeedbackPanel = createPreviewFeedbackPanel({ React, call, Button, Problem });
 
-  return function PreviewDrawer({ t, workspace, initialPort = null, onSendPrompt, onClose }) {
+  return function PreviewDrawer({ t, workspace, initialPort = null, refreshTick = 0, onSendPrompt, onClose }) {
     const [items, setItems] = useState([]);
     const [detectedPorts, setDetectedPorts] = useState([]);
     const [showAllPorts, setShowAllPorts] = useState(false);
@@ -79,6 +79,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
       });
       return () => { alive.current = false; };
     }, [workspace.workspace_id, initialPort]);
+    useEffect(() => { if (refreshTick) void loadList(); }, [refreshTick]);
 
     useEffect(() => {
       if (!embedId || typeof globalThis.addEventListener !== 'function') return undefined;

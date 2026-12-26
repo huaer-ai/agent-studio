@@ -4,7 +4,7 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function WorktreeSettleDrawer({ t, workspace, onDone, onClose }) {
+  return function WorktreeSettleDrawer({ t, workspace, refreshTick = 0, onDone, onClose }) {
     const [status, setStatus] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -44,6 +44,7 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
       void loadStatus();
       return () => { alive.current = false; ctrlRef.current?.abort(); };
     }, [workspace.workspace_id]);
+    useEffect(() => { if (refreshTick) void loadStatus(); }, [refreshTick]);
 
     const runSettle = async (action, extra = {}) => {
       if (busyAction) return;
