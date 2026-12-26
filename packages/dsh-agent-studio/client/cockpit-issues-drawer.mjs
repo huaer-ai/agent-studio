@@ -3,14 +3,15 @@
 // Inlined into workspaces-tab.mjs via assets.mjs (`cid` / `CID_` prefix).
 import { cdrDeliverPrompt, cdrFormatIssuePrompt } from './cockpit-diff-review.mjs';
 
-function cidRelTime(iso) {
+function cidRelTime(iso, t) {
   const ts = iso ? Date.parse(iso) : 0;
   if (!ts || !Number.isFinite(ts)) return '';
   const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-  return `${Math.floor(sec / 86400)}d`;
+  if (sec < 60) return t?.relTimeSec ? t.relTimeSec(sec) : `${sec}s`;
+  if (sec < 3600) { const m = Math.floor(sec / 60); return t?.relTimeMin ? t.relTimeMin(m) : `${m}m`; }
+  if (sec < 86400) { const hr = Math.floor(sec / 3600); return t?.relTimeHour ? t.relTimeHour(hr) : `${hr}h`; }
+  const d = Math.floor(sec / 86400);
+  return t?.relTimeDay ? t.relTimeDay(d) : `${d}d`;
 }
 
 export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
@@ -52,6 +53,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       aliveRef.current = true;
+      setExpandedNum(null);
       setCreatedResult(null);
       setFeedback(null);
       void loadIssues(stateFilter, query);
@@ -175,11 +177,12 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
       error ? h(Problem, { t, error, testId: 'cockpit-issues-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-issues-feedback' },
         h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px' } },
-          h('span', null, feedback),
+          h('span', { className: 'as-grow' }, feedback),
           createdResult?.workspace && onSpawnedSession ? h(Button, {
             label: `${t.openSession ?? 'Open session'} →`, small: true, variant: 'primary',
             onClick: () => onSpawnedSession(createdResult.workspace), testId: 'cockpit-issue-open-worktree',
-          }) : null)) : null,
+          }) : null,
+          h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setFeedback(null), testId: 'cockpit-issues-feedback-dismiss' }))) : null,
 
       !noRemote ? h('form', {
         className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' },
@@ -199,7 +202,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
           h('option', { value: 'open' }, t.issuesStateOpen ?? 'Open'),
           h('option', { value: 'closed' }, t.issuesStateClosed ?? 'Closed'),
           h('option', { value: 'all' }, t.issuesStateAll ?? 'All')),
-        h(Button, { label: loading ? '…' : '↻', small: true, variant: 'ghost', submit: true, disabled: loading, testId: 'cockpit-issues-refresh' })) : null,
+        h(Button, { label: loading ? '…' : '↻', small: true, variant: 'ghost', submit: true, disabled: loading, title: t.refresh ?? 'Refresh', ariaLabel: t.refresh ?? 'Refresh', testId: 'cockpit-issues-refresh' })) : null,
 
       data?.repo ? h('div', { className: 'as-row', style: { fontSize: '11.5px', gap: '6px' } },
         h('span', { className: 'as-chip as-mono' }, `${data.provider}: ${data.repo}`),
@@ -220,7 +223,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
           }),
           h(Button, {
             label: busy === 'manual-link' ? '…' : `🔗 ${t.issuesLinkBtn ?? 'Link'}`, small: true, variant: 'primary',
-            submit: true, disabled: Boolean(busy) || !/^#?\d+$/.test(manualNum.trim()), testId: 'cockpit-issue-manual-submit',
+            submit: true, disabled: Boolean(busy) || !/^#?[1-9]\d*$/.test(manualNum.trim()), testId: 'cockpit-issue-manual-submit',
           })))
         : loading && issues.length === 0 ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
         : issues.length === 0 ? h('div', { className: 'as-muted', 'data-testid': 'cockpit-issues-empty' }, t.issuesEmpty ?? 'No matching issues found.')
@@ -243,7 +246,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
                     h('div', { className: 'as-chips', style: { marginTop: '3px' } },
                       ...(it.labels ?? []).slice(0, 4).map(l => h('span', { key: l, className: 'as-chip', style: { fontSize: '10px', padding: '0 6px' } }, l)),
                       it.author ? h('span', { className: 'as-muted', style: { fontSize: '11px' } }, `@${it.author}`) : null,
-                      it.updated_at ? h('span', { className: 'as-muted as-mono', style: { fontSize: '10.5px' } }, cidRelTime(it.updated_at)) : null))),
+                      it.updated_at ? h('span', { className: 'as-muted as-mono', style: { fontSize: '10.5px' }, 'data-testid': `issue-reltime-${it.number}` }, cidRelTime(it.updated_at, t)) : null))),
                 expanded && (it.body || it.body_excerpt)
                   ? h('div', { className: 'as-ri-prose', style: { fontSize: '11.5px', maxHeight: '110px', overflow: 'auto' } }, it.body || it.body_excerpt)
                   : null,

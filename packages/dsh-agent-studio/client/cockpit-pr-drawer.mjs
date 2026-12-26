@@ -91,6 +91,14 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       aliveRef.current = true;
+      setCreateOpen(false);
+      setCiLogs(null);
+      setThreadsOpen(false);
+      setConfirmMerge(false);
+      setConfirmUnbind(false);
+      setFeedback(null);
+      setFallbackUrl(null);
+      setDraftMeta(null);
       void loadPr();
       return () => { aliveRef.current = false; };
     }, [workspace?.workspace_id]);
@@ -233,7 +241,9 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
         ? h(CockpitIssuesDrawer, { t, workspace, refreshTick, onSendPrompt, onSpawnedSession, onChanged })
         : h(React.Fragment, null,
       error ? h(Problem, { t, error, testId: 'cockpit-pr-error' }) : null,
-      feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-pr-feedback' }, feedback) : null,
+      feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'cockpit-pr-feedback' },
+        h('span', { className: 'as-grow' }, feedback),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setFeedback(null), testId: 'cockpit-pr-feedback-dismiss' })) : null,
 
       !binding
         ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
@@ -290,10 +300,10 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
             h('div', { className: 'as-chips' },
               h('span', { className: 'as-chip as-mono' }, `${binding.repo} · ${binding.branch}`),
               h('span', { className: 'as-chip', 'data-tone': binding.state === 'ready_to_merge' ? 'ok' : (binding.state === 'awaiting_human' ? 'bad' : 'warn') }, t.cockpitPrStates?.[binding.state] ?? binding.state),
-              h('span', { className: 'as-chip', 'data-tone': cprToneForCi(binding.ci_state), 'data-testid': 'cockpit-pr-ci' }, `CI: ${t.cockpitPrCiStates?.[binding.ci_state] ?? binding.ci_state ?? 'unknown'}`),
+              h('span', { className: 'as-chip', 'data-tone': cprToneForCi(binding.ci_state), 'data-testid': 'cockpit-pr-ci' }, `CI: ${t.cockpitPrCiStates?.[binding.ci_state] ?? binding.ci_state ?? (t.state?.unknown ?? 'Unknown')}`),
               binding.review_state && binding.review_state !== 'none'
-                ? h('span', { className: 'as-chip', 'data-tone': binding.review_state === 'approved' ? 'ok' : 'warn' }, `Review: ${binding.review_state}`) : null,
-              h('span', { className: 'as-chip as-mono' }, `Auto ${usedRounds}/${maxRounds}`)),
+                ? h('span', { className: 'as-chip', 'data-tone': binding.review_state === 'approved' ? 'ok' : 'warn', 'data-testid': 'cockpit-pr-review-state' }, `${t.prReviewPrefix ?? 'Review'}: ${t.prReviewStates?.[binding.review_state] ?? binding.review_state}`) : null,
+              h('span', { className: 'as-chip as-mono', 'data-testid': 'cockpit-pr-auto-rounds' }, t.prAutoRounds ? t.prAutoRounds(usedRounds, maxRounds) : `Auto ${usedRounds}/${maxRounds}`)),
 
             h('div', { className: 'as-actions' },
               h(Button, {
@@ -325,7 +335,10 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 h('select', {
                   className: 'as-input', style: { width: 'auto', padding: '2px 6px', fontSize: '11.5px' },
                   value: mergeMethod, onChange: e => setMergeMethod(e.target.value), 'data-testid': 'cockpit-pr-merge-method',
-                }, h('option', { value: 'squash' }, 'Squash'), h('option', { value: 'merge' }, 'Merge'), h('option', { value: 'rebase' }, 'Rebase')),
+                },
+                  h('option', { value: 'squash' }, t.prMergeMethods?.squash ?? 'Squash'),
+                  h('option', { value: 'merge' }, t.prMergeMethods?.merge ?? 'Merge'),
+                  h('option', { value: 'rebase' }, t.prMergeMethods?.rebase ?? 'Rebase')),
                 h(Button, { label: t.cockpitPrMergeConfirm ?? 'Confirm Merge?', small: true, variant: 'primary', disabled: Boolean(busy), onClick: () => void submitMerge(), testId: 'cockpit-pr-merge-confirm' }),
                 h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmMerge(false) })) : null,
               !confirmUnbind
@@ -340,8 +353,8 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
 
             ciLogs ? h('div', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'cockpit-pr-logs-panel' },
               h('div', { className: 'as-row', style: { justifyContent: 'space-between' } },
-                h('strong', { style: { fontSize: '12px' } }, `${t.cockpitPrLogsBtn ?? 'CI Logs'} · ${ciLogs.ci_state}`),
-                h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => setCiLogs(null) })),
+                h('strong', { style: { fontSize: '12px' } }, `${t.cockpitPrLogsBtn ?? 'CI Logs'} · ${t.cockpitPrCiStates?.[ciLogs.ci_state] ?? ciLogs.ci_state ?? (t.state?.unknown ?? 'Unknown')}`),
+                h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Close', ariaLabel: t.close ?? 'Close', onClick: () => setCiLogs(null) })),
               ciLogs.failed_checks?.length > 0
                 ? ciLogs.failed_checks.map(chk => h('details', { key: chk.source_id, open: true, className: 'as-ri-tool', 'data-tone': 'bad' },
                     h('summary', { className: 'as-ri-tool-head' },
@@ -364,8 +377,8 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
 
             events.length > 0 ? h('div', { className: 'as-scroll', style: { maxHeight: '160px' }, 'data-testid': 'cockpit-pr-events' },
               ...events.map(ev => h('div', { key: ev.event_id ?? `${ev.event_kind}-${ev.source_id}`, className: 'as-list-row', style: { fontSize: '12px' } },
-                h('span', { className: 'as-chip', 'data-tone': ev.disposition === 'dispatched' ? 'ok' : (ev.disposition === 'held_for_human' || ev.disposition === 'failed' ? 'bad' : undefined), style: { fontSize: '10.5px', padding: '0 6px' } }, ev.disposition),
-                h('strong', { className: 'as-mono' }, ev.event_kind),
+                h('span', { className: 'as-chip', 'data-tone': ev.disposition === 'dispatched' ? 'ok' : (ev.disposition === 'held_for_human' || ev.disposition === 'failed' ? 'bad' : undefined), style: { fontSize: '10.5px', padding: '0 6px' }, title: ev.disposition }, t.prEventDispositions?.[ev.disposition] ?? ev.disposition),
+                h('strong', { title: ev.event_kind }, t.prEventKinds?.[ev.event_kind] ?? ev.event_kind),
                 ev.actor_login ? h('span', { className: 'as-muted' }, `@${ev.actor_login}`) : null,
                 h('span', { className: 'as-name as-muted' }, ev.summary?.title || ev.summary?.check_name || ev.summary?.preview || ev.source_id))))
               : h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.cockpitPrNoEvents ?? 'No CI or review events recorded yet.'))));
