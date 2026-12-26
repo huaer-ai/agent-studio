@@ -119,23 +119,45 @@ test('v2.8 Git hunk stage, unstage, and confirmed revert on real multi-hunk repo
   }
 });
 
-test('v2.8 PR Review Threads read, reply, resolve/reopen across GitHub GraphQL & GitLab REST + SSRF guard', async () => {
-  const ghBinding = { binding_id: 'b-gh', provider: 'github', host: 'github.com', repo: 'acme/app', pr_number: 42 };
-  const glBinding = { binding_id: 'b-gl', provider: 'gitlab', host: 'gitlab.example.com', repo: 'grp/sub/app', pr_number: 7 };
-  const ssrfBinding = { binding_id: 'b-bad', provider: 'github', host: '127.0.0.1', repo: 'acme/app', pr_number: 1 };
+test('v2.8 PR Review Threads read, reply, resolve/reopen across GitHub GraphQL & GitLab REST + SSRF & host-scoping guard', async () => {
+  const ghBinding = { binding_id: 'b-gh', environment_id: 'ws-gh', provider: 'github', host: 'github.com', repo: 'acme/app', pr_number: 42 };
+  const glBinding = { binding_id: 'b-gl', environment_id: 'ws-gl', provider: 'gitlab', host: 'gitlab.example.com', repo: 'grp/sub/app', pr_number: 7 };
+  const ssrfBinding = { binding_id: 'b-bad', environment_id: 'ws-gh', provider: 'github', host: '127.0.0.1', repo: 'acme/app', pr_number: 1 };
+  const evilBinding = { binding_id: 'b-evil', environment_id: 'ws-gh', provider: 'github', host: 'attacker.example', repo: 'evil/repo', pr_number: 9 };
   const prReactions = {
-    get: (_p, id) => (id === 'b-gh' ? ghBinding : id === 'b-gl' ? glBinding : ssrfBinding),
+    get: (_p, id) => (id === 'b-gh' ? ghBinding : id === 'b-gl' ? glBinding : id === 'b-evil' ? evilBinding : ssrfBinding),
   };
-  const creds = { resolve: async ref => (ref === 'AGENT_STUDIO_GIT_TOKEN' ? 'tok-secret-123' : '') };
+  const workspaces = {
+    get: (_p, id) => (id === 'ws-gl' ? { workspace_id: 'ws-gl', host_id: 'h-gl' } : { workspace_id: 'ws-gh', host_id: 'h-gh' }),
+  };
+  const profiles = {
+    assignedForExecution: (_p, hostId) => (hostId === 'h-gl'
+      ? { content: { forge: { hosts: { 'gitlab.example.com': { token_ref: 'AGENT_STUDIO_GITLAB_CORP' } } } } }
+      : null),
+  };
+  const creds = {
+    resolve: async ref => (ref === 'AGENT_STUDIO_GIT_TOKEN'
+      ? { value: 'tok-secret-123' }
+      : ref === 'AGENT_STUDIO_GITLAB_CORP'
+        ? { value: 'gl-corp-tok-999' }
+        : null),
+  };
 
   // Missing token -> graceful needs_token
-  const noTok = await listPrReviewThreads('owner', { binding_id: 'b-gh' }, { prReactions, getCredentialProvider: () => null });
+  const noTok = await listPrReviewThreads('owner', { binding_id: 'b-gh' }, { prReactions, workspaces, profiles, getCredentialProvider: () => null });
   assert.equal(noTok.needs_token, true);
   assert.deepEqual(noTok.threads, []);
 
+  // Unallowlisted attacker host MUST NEVER receive central AGENT_STUDIO_GIT_TOKEN (I10 P0-1)
+  const evilRes = await listPrReviewThreads('owner', { binding_id: 'b-evil' }, {
+    prReactions, workspaces, profiles, getCredentialProvider: () => creds,
+    fetchImpl: () => { throw new Error('must never fetch unallowlisted host with central token'); },
+  });
+  assert.equal(evilRes.needs_token, true);
+
   // SSRF loopback blocked before fetch
   await assert.rejects(() => listPrReviewThreads('owner', { binding_id: 'b-bad' }, {
-    prReactions, getCredentialProvider: () => creds, fetchImpl: () => { throw new Error('must not fetch'); },
+    prReactions, workspaces, profiles, getCredentialProvider: () => creds, fetchImpl: () => { throw new Error('must not fetch'); },
   }), { code: 'ssrf-blocked' });
 
   // GitHub GraphQL list -> reply -> resolve
@@ -193,11 +215,11 @@ test('v2.8 PR Review Threads read, reply, resolve/reopen across GitHub GraphQL &
     if (init.method === 'POST') return { ok: true, status: 201, text: async () => JSON.stringify({ id: 11, author: { username: 'me' }, body: 'Done' }) };
     return { ok: true, status: 200, text: async () => JSON.stringify({ id: 'disc-1', resolved: true }) };
   };
-  const glList = await listPrReviewThreads('owner', { binding_id: 'b-gl' }, { prReactions, getCredentialProvider: () => creds, fetchImpl: glFetch });
+  const glList = await listPrReviewThreads('owner', { binding_id: 'b-gl' }, { prReactions, workspaces, profiles, getCredentialProvider: () => creds, fetchImpl: glFetch });
   assert.equal(glList.threads[0].path, 'lib/x.go');
   assert.equal(glList.threads[0].line, 33);
-  await replyToPrReviewThread('owner', { binding_id: 'b-gl', thread_id: 'disc-1', body: 'Done' }, { prReactions, getCredentialProvider: () => creds, fetchImpl: glFetch });
-  await setPrReviewThreadResolved('owner', { binding_id: 'b-gl', thread_id: 'disc-1', resolved: true }, { prReactions, getCredentialProvider: () => creds, fetchImpl: glFetch });
+  await replyToPrReviewThread('owner', { binding_id: 'b-gl', thread_id: 'disc-1', body: 'Done' }, { prReactions, workspaces, profiles, getCredentialProvider: () => creds, fetchImpl: glFetch });
+  await setPrReviewThreadResolved('owner', { binding_id: 'b-gl', thread_id: 'disc-1', resolved: true }, { prReactions, workspaces, profiles, getCredentialProvider: () => creds, fetchImpl: glFetch });
 });
 
 test('v2.8 hunk indexing, EN/ZH copy symmetry & ESM asset compilation', () => {

@@ -289,3 +289,45 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
 
   return { ok: false, status: 200, command: 'unknown', auditOutcome: 'unknown', reply: reply('Unsupported command.') };
 }
+
+/** Durable SQLite-backed replay guard for IM command IDs and Feishu nonces across restarts. */
+export function claimDurableReplayKey({ store, cache, scope, channelId, rawKey, ttlMs, nowMs, logger }) {
+  if (!rawKey) return true;
+  const dedupKey = `${scope}:${channelId}:${rawKey}`;
+  const memExp = cache.get(dedupKey);
+  if (memExp && memExp > nowMs) return false;
+  const hash = createHash('sha256').update(dedupKey, 'utf8').digest('hex').slice(0, 32);
+  const dbKey = `im_replay:${hash}`;
+  const expMs = nowMs + ttlMs;
+  if (store?.db) {
+    try {
+      const existing = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(dbKey);
+      if (existing?.value && Number(existing.value) > nowMs) {
+        cache.set(dedupKey, Number(existing.value));
+        return false;
+      }
+      store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(dbKey, String(expMs));
+    } catch (err) {
+      logger?.warn?.('durable replay key persist skipped: %s', err?.message ?? err);
+    }
+  }
+  if (cache.size >= IM_COMMAND_LIMITS.dedupMaxEntries) {
+    for (const [k, v] of cache) { if (v <= nowMs) cache.delete(k); }
+    while (cache.size >= IM_COMMAND_LIMITS.dedupMaxEntries) cache.delete(cache.keys().next().value);
+  }
+  cache.set(dedupKey, expMs);
+  return true;
+}
+
+export function pruneDurableReplayKeys(store, nowMs, logger) {
+  if (!store?.db) return;
+  try {
+    const replayRows = store.db.prepare("SELECT key, value FROM deployment WHERE key LIKE 'im_replay:%'").all();
+    const del = store.db.prepare('DELETE FROM deployment WHERE key=?');
+    for (const r of replayRows) {
+      if (!Number.isFinite(Number(r.value)) || Number(r.value) <= nowMs) del.run(r.key);
+    }
+  } catch (err) {
+    logger?.warn?.('prune im_replay keys skipped: %s', err?.message ?? err);
+  }
+}

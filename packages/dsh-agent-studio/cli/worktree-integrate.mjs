@@ -2,8 +2,12 @@
 // Captures tracked + untracked patches from 1..16 managed worktrees, detects cross-worktree file overlaps,
 // runs `git apply --check` preflight, and on dry_run=false creates an undoable checkpoint with automatic rollback on failure.
 import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
+import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { createWorkspaceCheckpoint, restoreWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
-import { applyWorkspacePatch, captureWorkspacePatch, checkWorkspacePatch } from './worktree-handoff.mjs';
+import {
+  applyWorkspacePatch, assertSafeRelativeRepoPath, captureWorkspacePatch, checkWorkspacePatch,
+  readSafeWorkspaceFileB64, writeSafeWorkspaceFileB64,
+} from './worktree-handoff.mjs';
 
 const MAX_INTEGRATE_SOURCES = 16;
 const MAX_PREVIEW_FILES_PER_WT = 24;
@@ -172,21 +176,39 @@ function normalizeFileResolutions(raw, sourceIds) {
   return out;
 }
 
+const SAFE_OVERRIDE_READ_SH = [
+  'p="$1"; root="$(pwd -P)"',
+  'if [ -L "$p" ]; then exit 3; fi',
+  'if [ -f "$p" ]; then real="$(readlink -f -- "$p" 2>/dev/null)" || exit 3; case "$real" in "$root"/*) ;; *) exit 3 ;; esac; printf "F:"; base64 < "$p" | tr -d "\\n"; elif [ ! -e "$p" ]; then printf "D"; else exit 3; fi',
+].join('\n');
+
+const SAFE_OVERRIDE_RM_SH = [
+  'set -eu',
+  'p="$1"; root="$(pwd -P)"',
+  'dir="$(dirname -- "$p")"',
+  '[ -d "$dir" ] || exit 0',
+  'realdir="$(cd -- "$dir" && pwd -P)"',
+  'case "$realdir" in "$root"|"$root"/*) ;; *) exit 3 ;; esac',
+  'if [ -L "$p" ]; then exit 3; fi',
+  'rm -f -- "$p"',
+].join('\n');
+
 async function applyDirectFileOverride(srcEntry, targetEntry, relPath, signal) {
+  assertSafeRelativeRepoPath(relPath);
   const limit = AbortSignal.timeout(10_000);
   const combined = signal ? AbortSignal.any([signal, limit]) : limit;
   const readHandle = srcEntry.subprocess.spawn({
-    argv: ['/bin/sh', '-c', 'if [ -f "$1" ]; then printf "F:"; base64 "$1" | tr -d "\\n"; else printf "D"; fi', '--', relPath],
+    argv: ['/bin/sh', '-c', SAFE_OVERRIDE_READ_SH, '--', relPath],
     cwd: srcEntry.root,
     stdio: { stdin: 'ignore', stdout: { maxBytes: 4 * 1024 * 1024 }, stderr: { maxBytes: 16 * 1024 } },
     graceMs: 1500, signal: combined,
   });
   const readRes = await readHandle.done;
-  requireThat((readRes?.exitCode ?? -1) === 0, 'patch-apply-failed', `failed reading resolved file ${relPath}`);
+  requireThat((readRes?.exitCode ?? -1) === 0, 'patch-apply-failed', `failed reading resolved file ${relPath} (symlink or root escape blocked)`);
   const out = readHandle.collected?.stdout?.readFrom?.(0)?.text ?? '';
   if (out === 'D') {
     const rmHandle = targetEntry.subprocess.spawn({
-      argv: ['/bin/sh', '-c', 'rm -f -- "$1"', '--', relPath],
+      argv: ['/bin/sh', '-c', SAFE_OVERRIDE_RM_SH, '--', relPath],
       cwd: targetEntry.root,
       stdio: { stdin: 'ignore', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 8192 } },
       graceMs: 1500, signal: combined,
@@ -197,19 +219,7 @@ async function applyDirectFileOverride(srcEntry, targetEntry, relPath, signal) {
   }
   requireThat(out.startsWith('F:'), 'patch-apply-failed', `unexpected read payload for ${relPath}`);
   const b64 = out.slice(2);
-  const writeHandle = targetEntry.subprocess.spawn({
-    argv: ['/bin/sh', '-c', 'mkdir -p "$(dirname "$1")" && base64 -d > "$1"', '--', relPath],
-    cwd: targetEntry.root,
-    stdio: { stdin: 'pipe', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 16 * 1024 } },
-    graceMs: 1500, signal: combined,
-  });
-  if (writeHandle.stdin) {
-    writeHandle.stdin.on?.('error', err => console.warn('agent-studio: resolve override stdin error:', err?.code ?? err?.message));
-    writeHandle.stdin.write(Buffer.from(b64, 'utf8'));
-    writeHandle.stdin.end();
-  }
-  const writeRes = await writeHandle.done;
-  requireThat((writeRes?.exitCode ?? -1) === 0, 'patch-apply-failed', `failed writing resolved file ${relPath}`);
+  await writeSafeWorkspaceFileB64(targetEntry, relPath, b64, { signal: combined, timeoutMs: 10_000 });
 }
 
 /**
@@ -359,6 +369,21 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
   const cpLabel = customLabel || `Before integrating ${touchedCount} worktree(s)`;
   const backup = await createWorkspaceCheckpoint(targetGit, store, targetId, { label: cpLabel, auto: true, signal });
 
+  // P0-10: Snapshot any existing target untracked files that would be overwritten during apply so rollback never destroys them.
+  const targetUntrackedSet = new Set(Array.isArray(backup.untracked_files) ? backup.untracked_files : []);
+  const candidateTargets = new Set([
+    ...nonEmpty.flatMap(item => item.pack.all_files ?? []),
+    ...directOverrides.map(ov => ov.path),
+  ]);
+  const savedUntracked = [];
+  for (const rel of candidateTargets) {
+    if (!targetUntrackedSet.has(rel)) continue;
+    try {
+      const b64 = await readSafeWorkspaceFileB64(targetEntry, rel, { signal });
+      if (b64 !== null) savedUntracked.push({ path: rel, b64 });
+    } catch { /* best-effort snapshot */ }
+  }
+
   const appliedFiles = new Set();
   const mergedCounts = new Map();
   try {
@@ -374,12 +399,17 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
     }
   } catch (applyErr) {
     let rolledBack = false;
+    // P0-10: Always use a fresh bounded rollback signal — NEVER pass caller's possibly-aborted signal into rollback!
+    const rbSignal = AbortSignal.timeout(25_000);
     try {
       // Clear any unmerged index entries (`U`) that a failed `git apply --3way` may have staged before restoring checkpoint.
-      await targetGit.run([targetGit.git, '-c', 'core.hooksPath=/dev/null', 'reset', '--hard', 'HEAD'], {
-        cwd: targetGit.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, signal,
+      await targetGit.run([targetGit.git, ...BASE_CONFIG, 'reset', '--hard', 'HEAD'], {
+        cwd: targetGit.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, signal: rbSignal,
       });
-      await restoreWorkspaceCheckpoint(targetGit, store, targetId, { checkpoint_id: backup.id, confirm: true, signal });
+      await restoreWorkspaceCheckpoint(targetGit, store, targetId, { checkpoint_id: backup.id, confirm: true, signal: rbSignal });
+      for (const prev of savedUntracked) {
+        await writeSafeWorkspaceFileB64(targetEntry, prev.path, prev.b64, { signal: rbSignal });
+      }
       rolledBack = true;
     } catch (rbErr) {
       console.warn('agent-studio: worktree integrate rollback failed:', rbErr?.message ?? rbErr);

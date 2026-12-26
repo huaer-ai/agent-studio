@@ -347,33 +347,44 @@ export class PreviewService {
   /** Open one muxed stream to the preview target via /agent-studio/preview-ws while enforcing per-preview stream quota. */
   async openTargetStream(session, { signal } = {}) {
     if (session.state !== PreviewState.active) throw new StudioError('preview-closed', 'preview lease is closed');
-    if (session.activeSockets.size >= PREVIEW_LIMITS.maxStreamsPerPreview) {
+    const pending = session.pendingStreams ?? 0;
+    if (session.activeSockets.size + pending >= PREVIEW_LIMITS.maxStreamsPerPreview) {
       throw new StudioError('preview-quota-exceeded', 'too many concurrent preview streams');
     }
-    const meta = { env_id: session.environment_id, kind: session.kind, port: session.target_port };
-    const reopenChannel = async () => {
-      const client = this.daemons?.getClient?.(session.host_id);
-      if (!client || typeof client.previewChannelOpen !== 'function') {
-        throw new StudioError('preview-unavailable', 'host daemon offline');
-      }
-      return this.wsHub.ensureHostChannel(session.host_id, client, { signal });
-    };
-    let mux = this.wsHub.getSession(session.host_id);
-    const reused = Boolean(mux);
-    if (!mux) mux = await reopenChannel();
+    session.pendingStreams = pending + 1;
     let stream;
     try {
-      stream = await mux.openStream(meta, { signal });
-    } catch (err) {
-      if (!reused || !mux.closed || session.state !== PreviewState.active || signal?.aborted) throw err;
-      const fresh = await reopenChannel();
-      stream = await fresh.openStream(meta, { signal });
+      const meta = { env_id: session.environment_id, kind: session.kind, port: session.target_port };
+      const reopenChannel = async () => {
+        const client = this.daemons?.getClient?.(session.host_id);
+        if (!client || typeof client.previewChannelOpen !== 'function') {
+          throw new StudioError('preview-unavailable', 'host daemon offline');
+        }
+        return this.wsHub.ensureHostChannel(session.host_id, client, { signal });
+      };
+      let mux = this.wsHub.getSession(session.host_id);
+      const reused = Boolean(mux);
+      if (!mux) mux = await reopenChannel();
+      try {
+        stream = await mux.openStream(meta, { signal });
+      } catch (err) {
+        if (!reused || !mux.closed || session.state !== PreviewState.active || signal?.aborted) throw err;
+        const fresh = await reopenChannel();
+        stream = await fresh.openStream(meta, { signal });
+      }
+      // I14 fail-closed revocation check: if lease closed or caller aborted while opening, destroy immediately.
+      if (session.state !== PreviewState.active || signal?.aborted) {
+        try { stream.destroy(); } catch { /* ignore */ }
+        throw new StudioError('preview-closed', 'preview lease closed while opening stream');
+      }
+      session.activeSockets.add(stream);
+      const untrack = () => session.activeSockets.delete(stream);
+      stream.once('close', untrack);
+      stream.once('error', untrack);
+      return stream;
+    } finally {
+      session.pendingStreams = Math.max(0, (session.pendingStreams ?? 1) - 1);
     }
-    session.activeSockets.add(stream);
-    const untrack = () => session.activeSockets.delete(stream);
-    stream.once('close', untrack);
-    stream.once('error', untrack);
-    return stream;
   }
 
   #closeSession(s, reason) {

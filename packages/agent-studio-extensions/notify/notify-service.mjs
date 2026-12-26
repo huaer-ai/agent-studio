@@ -12,7 +12,7 @@ import {
 import {
   assessApprovalRisk, formatImCardPayload, sendImCard, sendImTextReply, verifyImCallbackRequest,
 } from './im-adapters.mjs';
-import { IM_COMMAND_LIMITS, executeImCommand, parseImCommand } from './im-commands.mjs';
+import { IM_COMMAND_LIMITS, claimDurableReplayKey, executeImCommand, parseImCommand, pruneDurableReplayKeys } from './im-commands.mjs';
 
 const hashNonce = raw => createHash('sha256').update(String(raw ?? ''), 'utf8').digest('hex');
 
@@ -119,16 +119,22 @@ export class NotifyService {
   }
 
   async #deliverWebPush(subRow, minimalPayload) {
+    if (this.#disposed) return { ok: false, status: 0 };
     const vapid = this.#ensureVapid();
     const res = await sendWebPush({ subscription: subRow, payload: minimalPayload, vapid, fetchImpl: this.#fetchImpl });
+    if (this.#disposed) return res;
     const ts = now();
-    if (res.gone) {
-      this.#store.db.prepare('UPDATE push_subscriptions SET state=?, last_error=?, updated_at=? WHERE sub_id=?').run(PushSubscriptionState.revoked, `HTTP ${res.status}`, ts, subRow.sub_id);
-      this.#store.audit(subRow.principal_id, 'notify.push.revoked', subRow.sub_id, PushSubscriptionState.revoked, { status: res.status });
-    } else if (res.ok) {
-      this.#store.db.prepare('UPDATE push_subscriptions SET last_ok_at=?, last_error=NULL, updated_at=? WHERE sub_id=?').run(ts, ts, subRow.sub_id);
-    } else {
-      this.#store.db.prepare('UPDATE push_subscriptions SET last_error=?, updated_at=? WHERE sub_id=?').run(`HTTP ${res.status}`, ts, subRow.sub_id);
+    try {
+      if (res.gone) {
+        this.#store.db.prepare('UPDATE push_subscriptions SET state=?, last_error=?, updated_at=? WHERE sub_id=?').run(PushSubscriptionState.revoked, `HTTP ${res.status}`, ts, subRow.sub_id);
+        this.#store.audit(subRow.principal_id, 'notify.push.revoked', subRow.sub_id, PushSubscriptionState.revoked, { status: res.status });
+      } else if (res.ok) {
+        this.#store.db.prepare('UPDATE push_subscriptions SET last_ok_at=?, last_error=NULL, updated_at=? WHERE sub_id=?').run(ts, ts, subRow.sub_id);
+      } else {
+        this.#store.db.prepare('UPDATE push_subscriptions SET last_error=?, updated_at=? WHERE sub_id=?').run(`HTTP ${res.status}`, ts, subRow.sub_id);
+      }
+    } catch (err) {
+      if (!this.#disposed) this.#logger?.warn?.('webpush status update failed: %s', err?.message ?? err);
     }
     return res;
   }
@@ -246,11 +252,26 @@ export class NotifyService {
     const desktopActive = !bypassDelay && this.#getDesktopClientCount() > 0;
 
     const schedule = (delaySec, fn) => {
-      if (!desktopActive || delaySec <= 0) return fn();
+      if (!desktopActive || delaySec <= 0) {
+        return Promise.resolve().then(fn).catch(err => {
+          this.#logger?.warn?.('notify delivery failed: %s', err?.message ?? err);
+          return { ok: false };
+        });
+      }
       return new Promise(resolve => {
         const timer = setTimeout(async () => {
-          this.#pendingTimers.get(approvalId)?.delete(timer);
-          resolve(await fn());
+          const set = this.#pendingTimers.get(approvalId);
+          if (set) {
+            set.delete(timer);
+            if (set.size === 0) this.#pendingTimers.delete(approvalId);
+          }
+          if (this.#disposed) { resolve({ ok: false, skipped: 'disposed' }); return; }
+          try {
+            resolve(await fn());
+          } catch (err) {
+            if (!this.#disposed) this.#logger?.warn?.('delayed notify delivery failed: %s', err?.message ?? err);
+            resolve({ ok: false });
+          }
         }, delaySec * 1000);
         timer.unref?.();
         if (!this.#pendingTimers.has(approvalId)) this.#pendingTimers.set(approvalId, new Set());
@@ -273,7 +294,9 @@ export class NotifyService {
       if (this.#sentKeys.has(dedupKey)) continue;
       this.#sentKeys.add(dedupKey);
       promises.push(schedule(ch.push_delay_sec, async () => {
+        if (this.#disposed) return { ok: false, skipped: 'disposed' };
         const secret = await this.#resolveSecret(ch.secret_ref);
+        if (this.#disposed) return { ok: false, skipped: 'disposed' };
         const allowEnabled = !(risk.highRisk && ch.high_risk_require_pwa !== false);
         const nonces = (ch.callback_mode === ApprovalCallbackMode.interactiveCallback && event.run_id && event.approval_id)
           ? this.#mintApprovalNonces({ channelId: ch.channel_id, principal, runId: event.run_id, approvalId: event.approval_id, payloadSha256, allowEnabled })
@@ -342,6 +365,10 @@ export class NotifyService {
     return { status: 200, body: { ok: true, decision: consumed.decision, approval_id: consumed.approval_id, applied: ctrlRes?.applied !== false } };
   }
 
+  #claimReplay(scope, channelId, rawKey, ttlMs, nowMs) {
+    return claimDurableReplayKey({ store: this.#store, cache: this.#seenCmdIds, scope, channelId, rawKey, ttlMs, nowMs, logger: this.#logger });
+  }
+
   async #handleImCommand({ channel, actorUserId, messageText, messageId = '', chatId = '', isBotMessage = false, signingSecret = '', nowMs = Date.now() }) {
     if (isBotMessage) return { status: 200, body: { ok: true, ignored: 'bot-message' } };
     if (channel.config?.commands_enabled !== true) {
@@ -354,16 +381,8 @@ export class NotifyService {
       this.#store.audit(channel.principal_id, 'im.command.denied', channel.channel_id, 'denied', { reason: 'operator-not-allowed', actor_user_id: actorUserId || 'empty', command: parsed.command });
       return { status: 403, body: { ok: false, error: 'forbidden', reason: 'operator-not-allowed' } };
     }
-    const replayKey = messageId || '';
-    if (replayKey) {
-      const dedupKey = `${channel.channel_id}:${replayKey}`;
-      const exp = this.#seenCmdIds.get(dedupKey);
-      if (exp && exp > nowMs) return { status: 200, body: { ok: true, deduplicated: true, command: parsed.command } };
-      if (this.#seenCmdIds.size >= IM_COMMAND_LIMITS.dedupMaxEntries) {
-        for (const [k, v] of this.#seenCmdIds) { if (v <= nowMs) this.#seenCmdIds.delete(k); }
-        while (this.#seenCmdIds.size >= IM_COMMAND_LIMITS.dedupMaxEntries) this.#seenCmdIds.delete(this.#seenCmdIds.keys().next().value);
-      }
-      this.#seenCmdIds.set(dedupKey, nowMs + IM_COMMAND_LIMITS.dedupTtlMs);
+    if (messageId && !this.#claimReplay('cmd', channel.channel_id, messageId, IM_COMMAND_LIMITS.dedupTtlMs, nowMs)) {
+      return { status: 200, body: { ok: true, deduplicated: true, command: parsed.command } };
     }
     const secret = await this.#resolveSecret(channel.secret_ref);
     const res = await executeImCommand({
@@ -401,7 +420,15 @@ export class NotifyService {
     }
     if (verified.challenge) return { status: 200, body: { challenge: verified.challenge } };
     if (!verified.actionNonce && (verified.messageText || verified.isBotMessage)) {
+      if (!verified.messageId && verified.replayNonce && !this.#claimReplay('feishu_nonce', channel.channel_id, verified.replayNonce, NOTIFY_LIMITS.callbackSkewSec * 2 * 1000, nowMs)) {
+        this.#store.audit(channel.principal_id, 'im.callback.denied', channel.channel_id, 'denied', { reason: 'replay-nonce-reused' });
+        return { status: 401, body: { ok: false, error: 'unauthorized', reason: 'replay-nonce-reused' } };
+      }
       return this.#handleImCommand({ channel, actorUserId: verified.actorUserId, messageText: verified.messageText, messageId: verified.messageId, chatId: verified.chatId, isBotMessage: verified.isBotMessage, signingSecret, nowMs });
+    }
+    if (verified.replayNonce && !this.#claimReplay('feishu_nonce', channel.channel_id, verified.replayNonce, NOTIFY_LIMITS.callbackSkewSec * 2 * 1000, nowMs)) {
+      this.#store.audit(channel.principal_id, 'im.callback.denied', channel.channel_id, 'denied', { reason: 'replay-nonce-reused' });
+      return { status: 401, body: { ok: false, error: 'unauthorized', reason: 'replay-nonce-reused' } };
     }
     return this.#consumeNonceAndApprove({ channel, actorUserId: verified.actorUserId, actionNonce: verified.actionNonce });
   }
@@ -439,6 +466,8 @@ export class NotifyService {
   pruneExpiredNonces(hours = NOTIFY_LIMITS.nonceRetentionHours, nowMs = Date.now()) {
     const retentionHours = Number.isFinite(hours) && hours > 0 ? hours : NOTIFY_LIMITS.nonceRetentionHours;
     const cutoff = new Date(nowMs - retentionHours * 3_600_000).toISOString();
-    return this.#store.db.prepare('DELETE FROM approval_nonces WHERE created_at < ?').run(cutoff).changes;
+    const deleted = this.#store.db.prepare('DELETE FROM approval_nonces WHERE created_at < ?').run(cutoff).changes;
+    pruneDurableReplayKeys(this.#store, nowMs, this.#logger);
+    return deleted;
   }
 }

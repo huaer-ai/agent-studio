@@ -4,6 +4,7 @@
 // with an automatic undoable Git Checkpoint + optional loser cleanup.
 import { ChannelState, EnvironmentState, id, requireThat, text } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { createWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
@@ -234,18 +235,26 @@ export async function listParallelRaces(principal, input, { workspaces, coordina
   return { workspace_id: wsId, races: enriched };
 }
 
+const SAFE_HEAD_READ_SH = [
+  'p="$1"; n="$2"; root="$(pwd -P)"',
+  '[ ! -L "$p" ] && [ -f "$p" ] || exit 2',
+  'real="$(readlink -f -- "$p" 2>/dev/null)" || exit 2',
+  'case "$real" in "$root"/*) ;; *) exit 3 ;; esac',
+  'head -c "$n" < "$p" 2>/dev/null',
+].join('; ');
+
 async function buildUntrackedDiffs(gitSvc, statusLines, budgetBytes, signal) {
   const untracked = statusLines
     .filter(l => l.startsWith('?? '))
     .map(l => l.slice(3).trim().replace(/^"(.*)"$/, '$1'))
-    .filter(p => p && !p.startsWith('/') && !p.includes('..') && !p.endsWith('/'))
+    .filter(p => p && !p.startsWith('/') && !p.includes('..') && !p.split('/').includes('.git') && !p.endsWith('/'))
     .slice(0, 6);
   const blocks = [];
   let used = 0;
   for (const relPath of untracked) {
     if (used >= budgetBytes) break;
     const maxChunk = Math.min(8192, budgetBytes - used);
-    const res = await gitSvc.run(['/bin/sh', '-c', 'head -c "$2" "$1" 2>/dev/null', '--', relPath, String(maxChunk)], {
+    const res = await gitSvc.run(['/bin/sh', '-c', SAFE_HEAD_READ_SH, '--', relPath, String(maxChunk)], {
       cwd: gitSvc.root, env: {}, maxBytes: maxChunk + 256, signal,
     });
     if (res.exitCode !== 0) continue;
@@ -269,8 +278,9 @@ async function pruneRaceBranch(git, srcWs, branch, signal) {
   if (!git || !srcWs?.anchor_path || !branch || !String(branch).startsWith('race/')) return;
   try {
     const srcGit = git.for(srcWs.anchor_path);
-    await srcGit.run([srcGit.git, '-c', 'core.hooksPath=/dev/null', 'branch', '-D', branch], {
-      cwd: srcGit.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 4096, signal,
+    if (typeof srcGit.guard === 'function') await srcGit.guard(signal, { fresh: true });
+    await srcGit.run([srcGit.git, ...BASE_CONFIG, 'branch', '-D', branch], {
+      cwd: srcGit.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 4096, signal,
     });
   } catch (err) {
     console.warn('race branch prune skipped:', err?.message ?? err);
@@ -287,12 +297,13 @@ export async function getRaceCandidateDiff(principal, input, { workspaces, git, 
   requireThat(Boolean(cand && cand.workspace_id && !cand.removed), 'workspace-not-found', `candidate ${candId} worktree is unavailable`);
   const cws = workspaces.get(principal, cand.workspace_id);
   const gitSvc = git.for(cws.anchor_path);
+  if (typeof gitSvc.guard === 'function') await gitSvc.guard(signal, { fresh: true });
   const baseRef = cand.base_commit || 'HEAD';
-  const diffRes = await gitSvc.run([gitSvc.git, '-c', 'core.hooksPath=/dev/null', 'diff', baseRef], {
-    cwd: gitSvc.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes: MAX_DIFF_PREVIEW_BYTES, signal,
+  const diffRes = await gitSvc.run([gitSvc.git, ...BASE_CONFIG, 'diff', '--no-ext-diff', '--no-textconv', baseRef], {
+    cwd: gitSvc.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: MAX_DIFF_PREVIEW_BYTES, signal,
   });
-  const statRes = await gitSvc.run([gitSvc.git, '-c', 'core.hooksPath=/dev/null', 'status', '--porcelain'], {
-    cwd: gitSvc.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 16 * 1024, signal,
+  const statRes = await gitSvc.run([gitSvc.git, ...BASE_CONFIG, 'status', '--porcelain'], {
+    cwd: gitSvc.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 16 * 1024, signal,
   });
   const statusLines = statRes.exitCode === 0 ? statRes.stdout.split('\n').filter(Boolean) : [];
   let diff = diffRes.exitCode === 0 ? diffRes.stdout : '';
@@ -337,9 +348,11 @@ export async function adoptRaceCandidate(principal, input, { workspaces, router,
   const backup = await createWorkspaceCheckpoint(srcGit, store, srcWs.workspace_id, {
     label: `Before adopting race winner (${winner.label})`, auto: true, signal,
   });
-  const applied = patchPack.all_files.length > 0
-    ? await applyWorkspacePatch(srcEntry ?? { subprocess: winEntry?.subprocess, root: srcWs.remote_root }, patchPack, { signal })
-    : { applied_files: [] };
+  let applied = { applied_files: [] };
+  if (patchPack.all_files.length > 0) {
+    requireThat(Boolean(srcEntry?.subprocess && srcEntry?.root), 'environment-unavailable', 'source workspace execution channel is unavailable');
+    applied = await applyWorkspacePatch(srcEntry, patchPack, { signal });
+  }
 
   const cleanedLosers = [];
   if (cleanupLosers) {

@@ -110,15 +110,20 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
       }
     };
 
-    // Keyboard Y/N quick approval when a single reviewable approval is waiting and no input is focused.
+    // Keyboard Y/N quick approval when a single reviewable approval is waiting and no input/terminal/modal is focused.
     useEffect(() => {
       if (pendingRuns.length !== 1 || busy) return undefined;
       const pr = pendingRuns[0];
       if (!crCanInlineAllow(pr)) return undefined;
       const onKey = ev => {
-        if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-        const tag = String(ev.target?.tagName ?? '').toLowerCase();
-        if (tag === 'input' || tag === 'textarea' || tag === 'select' || ev.target?.isContentEditable) return;
+        if (ev.defaultPrevented || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+        const target = ev.target;
+        const tag = String(target?.tagName ?? '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
+        const role = String(target?.getAttribute?.('role') ?? '').toLowerCase();
+        if (role === 'textbox' || role === 'combobox' || role === 'searchbox') return;
+        if (typeof target?.closest === 'function' && target.closest('.as-term-screen, [role="textbox"], [role="dialog"], [aria-modal="true"]')) return;
+        if (typeof globalThis.document?.querySelector === 'function' && globalThis.document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
         if (ev.key === 'y' || ev.key === 'Y') {
           ev.preventDefault();
           void sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' });

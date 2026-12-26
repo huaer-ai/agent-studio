@@ -443,6 +443,8 @@ export function createMobileApprovalHttp({ notifyService, admit }) {
     }
     res.statusCode = 200;
     res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.setHeader('x-frame-options', 'DENY');
+    res.setHeader('content-security-policy', "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'");
     res.end(req.method === 'HEAD' ? undefined : MOBILE_HTML);
   }
 

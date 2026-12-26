@@ -2,7 +2,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
 import { ApprovalCallbackMode, NOTIFY_LIMITS, NotificationChannelKind } from './constants.mjs';
-import { validatePushEndpoint } from './webpush-crypto.mjs';
+import { pinnedHttpsPost, resolvePinnedPushEndpoint } from './webpush-crypto.mjs';
 
 const HIGH_RISK_CMD_PATTERNS = [
   /\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b/,
@@ -310,17 +310,21 @@ export async function sendImCard({ channel, secret, cardPayload, fetchImpl = glo
   }
   const webhookUrl = String(channel.config?.webhook_url ?? '').trim();
   if (!webhookUrl) return { status: 0, ok: false, error: 'missing-webhook-url' };
-  const safeWebhookUrl = await validatePushEndpoint(webhookUrl, { skipDnsForTest: fetchImpl !== globalThis.fetch });
+  const { url: safeWebhookUrl, pinnedIp, family } = await resolvePinnedPushEndpoint(webhookUrl, { skipDnsForTest: fetchImpl !== globalThis.fetch });
   const headers = { 'content-type': 'application/json' };
   if (channel.kind === NotificationChannelKind.feishu && secret && channel.config?.use_bearer === true) {
     headers.authorization = `Bearer ${secret}`;
   } else if (channel.kind === NotificationChannelKind.slack && secret && channel.config?.use_bearer === true) {
     headers.authorization = `Bearer ${secret}`;
   }
+  const bodyStr = JSON.stringify(cardPayload);
+  if (fetchImpl === globalThis.fetch && pinnedIp) {
+    return pinnedHttpsPost({ url: safeWebhookUrl, pinnedIp, family, headers, body: bodyStr });
+  }
   const res = await fetchImpl(safeWebhookUrl, {
     method: 'POST',
     headers,
-    body: JSON.stringify(cardPayload),
+    body: bodyStr,
     redirect: 'error',
   });
   return { status: res.status, ok: res.ok };

@@ -1,7 +1,10 @@
 // Super Agent session detection, live fleet telemetry, durable resume summary,
 // and remote studio-sandbox subagent folder lookup (for Better Sidebar 0.36+ agentCardBadges).
-import { ChannelState, EnvironmentKind, EnvironmentState, HostState } from '../store.mjs';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { ChannelState, EnvironmentKind, EnvironmentState, HostState, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
 
@@ -141,7 +144,7 @@ export function buildSuperAgentResumeSummary(principal, {
     for (const row of persisted) {
       if (!row?.run_id) continue;
       if (!seenIds.has(row.run_id)) recentHistory.push(row);
-      if (row.state !== RunState.running && !row.acknowledged_at) unreadTerminal.push(row);
+      if (row.state !== RunState.running && !row.read_at && !row.acknowledged_at) unreadTerminal.push(row);
     }
   }
 
@@ -221,4 +224,24 @@ export function buildSuperAgentResumeSummary(principal, {
     missions: sharedMissionTracker.list(principal, { includeFinished: true, limit: 6 }),
     recommended_next_steps: nextSteps,
   };
+}
+
+export async function ensureSuperAgentWorkspace(principal, { ctx, workspaces, store }) {
+  const registry = ctx?.workspaceRegistry;
+  requireThat(Boolean(registry && typeof registry.list === 'function'), 'workspace-registry-unavailable', 'dsh workspaceRegistry is not mounted');
+  const studioRows = workspaces?.list?.(principal, { include_failed: true }) ?? [];
+  const studioDshIds = new Set(studioRows.map(w => w?.dsh_workspace_id).filter(Boolean));
+  const anchorsRoot = workspaces?.anchorsRoot ?? '';
+  const existing = (registry.list() ?? []).find(item => {
+    const id = item?.id ?? item?.workspaceId;
+    const cwd = item?.cwd ?? item?.root ?? item?.path ?? '';
+    return Boolean(id) && !studioDshIds.has(id) && (!cwd || !isUnderAnchorsRoot(anchorsRoot, cwd));
+  });
+  if (existing) return { dsh_workspace_id: existing.id ?? existing.workspaceId, created: false };
+  const rootDir = typeof store?.path === 'string' && store.path.length > 0 ? dirname(store.path) : (typeof store?.root === 'string' ? store.root : '');
+  requireThat(typeof registry.create === 'function' && rootDir.length > 0, 'workspace-create-unavailable', 'cannot create Super Agent central workspace');
+  const superDir = join(rootDir, 'super-agent');
+  mkdirSync(superDir, { recursive: true, mode: 0o700 });
+  const created = await registry.create(superDir, 'Super Agent');
+  return { dsh_workspace_id: created?.id ?? created?.workspaceId, created: true };
 }

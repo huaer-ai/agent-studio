@@ -1,5 +1,5 @@
 // Pure Git, event formatting, and M2 settle push helpers for PrReactionService (zero PrBindingState writes).
-import { EnvironmentKind } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { EnvironmentKind, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { BASE_CONFIG, BASE_ENV, LIMITS } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { worktreeSettlePush, worktreeStatusOnTarget } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { isProtectedDefaultBranch } from './forge-policy.mjs';
@@ -113,6 +113,24 @@ export async function diffFilesSinceBase(targetGit, baseSha) {
  * Evaluate post-run diff against protected paths (I12) and optionally auto-push under strict M4-D3 invariants.
  * Returns { outcome: 'protected_blocked' | 'pushed' | 'ready_to_push' | 'push_failed', files?, head?, code? }.
  */
+export function assertCentralDirectHostAllowed({ profiles, principal, hostId, hostSpec, target }) {
+  const assigned = profiles?.assignedForExecution?.(principal, hostId)
+    ?? (profiles?.assigned?.(hostId) ? profiles.get(principal, profiles.assigned(hostId)) : null);
+  const gitHosts = Array.isArray(assigned?.content?.git?.hosts)
+    ? assigned.content.git.hosts.map(h => String(h).trim().toLowerCase())
+    : [];
+  const forgeHosts = assigned?.content?.forge?.hosts ?? null;
+  const hasPolicy = Boolean((forgeHosts && Object.keys(forgeHosts).length > 0) || gitHosts.length > 0);
+  const allowedByProfile = Boolean(hostSpec) || gitHosts.includes(target.host);
+  const canonicalPublic = (target.provider === 'github' && target.host === 'github.com')
+    || (target.provider === 'gitlab' && target.host === 'gitlab.com');
+  requireThat(
+    allowedByProfile || (!hasPolicy && canonicalPublic),
+    'forge-egress-denied',
+    `central_direct PR binding requires "${target.host}" to be declared in the host profile (forge.hosts or git.hosts)`,
+  );
+}
+
 export async function settleCompletedReactionRun({ ws, row, policy, targetGit, profiles }) {
   const changedFiles = await diffFilesSinceBase(targetGit, row.last_head_sha);
   const protectedHits = findProtectedPathChanges(changedFiles, policy.protected_paths);

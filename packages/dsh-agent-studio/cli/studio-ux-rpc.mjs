@@ -4,6 +4,7 @@ import { HostState, StudioError, fields, requireThat, text } from '../store.mjs'
 import {
   BACKENDS, BACKEND_PROTOCOLS, MODEL_PROTOCOLS, credentialRef, credentialValue, normalizeContent,
 } from '../profiles/profile-service.mjs';
+import { assertSafeCentralUrl } from '../profiles/host-guard.mjs';
 import { HARNESS_PRESETS, toWireHarnessSpec } from '../profiles/harness-presets.mjs';
 import { emptyHostSyncReport } from './plugin-helpers.mjs';
 import {
@@ -117,6 +118,12 @@ async function handleTestProvider(principal, input, signal, { profiles, getCrede
   if (input.allow_private_gateway !== true) {
     requireThat(parsed.protocol === 'https:' && !isPrivateIpLiteral(parsed.hostname), 'egress-ssrf-blocked', 'public provider probe requires HTTPS and non-private host (enable allow_private_gateway for trusted LAN gateways)');
   }
+  await assertSafeCentralUrl(parsed.href, {
+    allowPrivate: input.allow_private_gateway === true,
+    allowHttp: input.allow_private_gateway === true,
+    skipDns: fetchImpl !== globalThis.fetch,
+    code: 'egress-ssrf-blocked',
+  });
   requireThat(!/^https?:\/\/models\.example\.com(?:\/|$)/i.test(parsed.href), 'invalid-input', 'replace sample endpoint models.example.com with a real provider URL');
 
   let secret = '';

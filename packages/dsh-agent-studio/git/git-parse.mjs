@@ -241,7 +241,7 @@ export function parseConfigList(text) {
   return entries;
 }
 
-const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$|^submodule\.recurse$|^submodule\..+\.update$/;
+const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand|hookspath|fsmonitor|pager|editor)$|^merge\..+\.driver$|^diff\..+\.driver$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg(?:\.(?:openpgp|x509|ssh))?\.program$|^gpg\.ssh\.defaultkeycommand$|^submodule\.recurse$|^submodule\..+\.update$|^alias\..+$/;
 const NETWORK_KEYS = /^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs|proxy)$|^credential\.(?:.+\.)?helper$|^protocol\..+\.allow$|^http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects)$|^url\..+\.(?:push)?insteadof$/;
 
 export function unsafeConfigKeys(entries, { network = false } = {}) {

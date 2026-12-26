@@ -1,7 +1,5 @@
 // Phase C · M7 Mobile Approval (WebPush PWA & IM Interactive Cards) constants, enums & input normalizers (I17, F14).
-import net from 'node:net';
-import { StudioError, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { credentialRef } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { StudioError, credentialRef, isPrivateOrLoopbackPluginHost, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 
 export const NotificationChannelKind = Object.freeze({
   feishu: 'feishu',
@@ -104,14 +102,8 @@ export function normalizeChannelInput(input, existing = null) {
     requireThat(u.protocol === 'https:', 'notify-endpoint-forbidden', 'IM webhook_url must use https://');
     requireThat(!u.username && !u.password, 'notify-endpoint-forbidden', 'IM webhook_url must not contain embedded credentials');
     requireThat(!u.port || u.port === '443', 'notify-endpoint-forbidden', 'IM webhook_url must use standard port 443');
-    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    requireThat(Boolean(host) && host !== 'localhost' && !host.endsWith('.local') && !host.endsWith('.internal'), 'notify-endpoint-forbidden', 'private/local IM webhook_url forbidden');
-    if (net.isIP(host)) {
-      const m = /^(\d+)\.(\d+)\./.exec(host);
-      const priv4 = m && ([0, 10, 127].includes(+m[1]) || (+m[1] === 169 && +m[2] === 254) || (+m[1] === 172 && +m[2] >= 16 && +m[2] <= 31) || (+m[1] === 192 && +m[2] === 168) || (+m[1] === 100 && +m[2] >= 64 && +m[2] <= 127) || +m[1] >= 224);
-      const priv6 = net.isIPv6(host) && (/^(::|::1|fc|fd|fe80:|ff)/i.test(host) || host.toLowerCase().startsWith('::ffff:'));
-      requireThat(!priv4 && !priv6, 'notify-endpoint-forbidden', `forbidden private/loopback IP in IM webhook_url: ${host}`);
-    }
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    requireThat(Boolean(host) && !host.endsWith('.local') && !host.endsWith('.internal') && !isPrivateOrLoopbackPluginHost(host), 'notify-endpoint-forbidden', `private/local IM webhook_url forbidden: ${host}`);
   }
   if (kind === NotificationChannelKind.dingtalk && config.commands_enabled === true) {
     throw new StudioError('invalid-input', 'DingTalk webhooks do not sign request bodies; commands_enabled is forbidden on DingTalk');
@@ -120,6 +112,9 @@ export function normalizeChannelInput(input, existing = null) {
   const signingRef = input.signing_secret_ref !== undefined ? (input.signing_secret_ref ? credentialRef(input.signing_secret_ref) : null) : (existing?.signing_secret_ref ?? null);
   const callbackMode = input.callback_mode !== undefined ? text(input.callback_mode, 'callback_mode', 32) : (existing?.callback_mode ?? ApprovalCallbackMode.pwaLinkOnly);
   requireThat(VALID_MODES.has(callbackMode), 'invalid-input', 'callback_mode');
+  if (kind === NotificationChannelKind.dingtalk && callbackMode === ApprovalCallbackMode.interactiveCallback) {
+    throw new StudioError('invalid-input', 'DingTalk webhooks do not sign request bodies; interactive_callback is forbidden on DingTalk (use pwa_link_only)');
+  }
   const rawUsers = input.allowed_user_ids !== undefined ? input.allowed_user_ids : (existing?.allowed_user_ids ?? []);
   requireThat(Array.isArray(rawUsers) && rawUsers.length <= 50, 'invalid-input', 'allowed_user_ids');
   const allowedUserIds = [...new Set(rawUsers.map(u => text(String(u), 'allowed_user_ids', 128)))];
