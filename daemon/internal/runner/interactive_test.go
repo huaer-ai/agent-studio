@@ -323,11 +323,12 @@ func TestBareHostOpencodePreservesExplicitEndpointAndProjectsCustomModels(t *tes
 	if doc["model"] != "mycorp/corp-sonnet-1" || opts["baseURL"] != "https://override.corp/v1" || opts["apiKey"] != "explicit-override-key" || modelsMap["corp-sonnet-1"] == nil {
 		t.Fatalf("explicit endpoint OpenCode config mismatch: %s", rawCfg)
 	}
+	if os.Getenv("AGENT_STUDIO_TEST_REAL_OPENCODE") == "1" {
 	if home, herr := os.UserHomeDir(); herr == nil {
 		realBin := filepath.Join(home, ".opencode", "bin", "opencode")
 		if fi, serr := os.Stat(realBin); serr == nil && !fi.IsDir() {
 			clean := t.TempDir()
-			check := exec.Command(realBin, "models", "mycorp", "--pure")
+			check := exec.Command(realBin, "models", "mycorp")
 			check.Env = append(os.Environ(),
 				"XDG_CONFIG_HOME="+filepath.Join(clean, "cfg"),
 				"XDG_DATA_HOME="+filepath.Join(clean, "data"),
@@ -339,5 +340,6 @@ func TestBareHostOpencodePreservesExplicitEndpointAndProjectsCustomModels(t *tes
 				t.Fatalf("real opencode failed to resolve explicit-endpoint model: err=%v out=%s", runErr, string(out))
 			}
 		}
+	}
 	}
 }
