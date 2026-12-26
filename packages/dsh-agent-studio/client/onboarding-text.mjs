@@ -213,6 +213,8 @@ export const ONBOARDING = {
     prThreadOutdated: 'Outdated',
     profileClone: 'Clone as new', egressProxyInvalidHint: 'Use http:// or https:// host:port (no embedded username/password).',
     secretRefRuleHint: 'Credential ref must match AGENT_STUDIO_* (A–Z, 0–9, _).',
+    apInvalidNumbers: 'Check bounds: timeout 30–3600s, daily cap 1–50, concurrency 1–3.',
+    apPausedTriggerTip: 'Rule is paused — resume it before triggering.', apLogNoEvents: '(no events)',
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -427,5 +429,7 @@ export const ONBOARDING = {
     prThreadOutdated: '已过时',
     profileClone: '复制为新档案', egressProxyInvalidHint: '请填写 http:// 或 https:// 主机:端口（勿在地址内嵌账号密码）。',
     secretRefRuleHint: '凭据引用名须以 AGENT_STUDIO_ 开头（仅含大写字母、数字与下划线）。',
+    apInvalidNumbers: '请检查数值范围：超时 30–3600 秒、每日上限 1–50、单规则并发 1–3。',
+    apPausedTriggerTip: '规则已暂停，请先恢复后再触发。', apLogNoEvents: '（暂无日志事件）',
   },
 };
