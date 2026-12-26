@@ -256,7 +256,10 @@ describe('M7 IM Adapters, High-Risk Guard (#162), Nonce Replay & Desktop Grace D
     };
     assert.equal(hitPwa('/agent-studio-mobile/manifest.json').status, 200);
     assert.equal(hitPwa('/agent-studio-mobile/').status, 401);
-    assert.equal(hitPwa('/agent-studio-mobile/', { cookie: 'ok=1' }).status, 200);
+    const pwaHtml = hitPwa('/agent-studio-mobile/', { cookie: 'ok=1' });
+    assert.equal(pwaHtml.status, 200);
+    assert.match(pwaHtml.body, /@media \(prefers-color-scheme: light\)/);
+    assert.match(pwaHtml.body, /data-testid="mobile-sse-status"/);
     assert.equal(hitPwa('/agent-studio-mobile/sw.js', { cookie: 'ok=1' }).status, 200);
     const pwaApp = hitPwa('/agent-studio-mobile/app.mjs', { cookie: 'ok=1' });
     assert.equal(pwaApp.status, 200);
@@ -266,6 +269,10 @@ describe('M7 IM Adapters, High-Risk Guard (#162), Nonce Replay & Desktop Grace D
     assert.match(pwaApp.body, /分钟前/);
     assert.match(pwaApp.body, /class="run-err"/);
     assert.match(pwaApp.body, /上方「桌面端」/);
+    assert.match(pwaApp.body, /rpc\('workspace\.list'/);
+    assert.match(pwaApp.body, /ssePolling:\s*'重连中 · 轮询'/);
+    assert.match(pwaApp.body, /es\.onerror\s*=\s*\(\)\s*=>/);
+    assert.match(pwaApp.body, /无法加载完整预览：/);
 
     // 5) K11 startup retention pruning removes expired approval_nonces while preserving fresh ones.
     store.db.prepare(`
