@@ -26,6 +26,8 @@ export function createHostDiagnoseDrawer({ React, call, Button }) {
 
     useEffect(() => {
       alive.current = true;
+      setReport(null);
+      setError(null);
       void runDiagnose();
       return () => { alive.current = false; };
     }, [host.host_id]);
@@ -37,13 +39,18 @@ export function createHostDiagnoseDrawer({ React, call, Button }) {
       return `${base}${refs}${detail}`;
     };
 
-    return h('div', { className: 'as-note as-diag-box', 'data-testid': 'host-diagnose-drawer' },
+    return h('div', {
+      className: 'as-note as-diag-box', 'data-testid': 'host-diagnose-drawer',
+      onKeyDown: e => { if (e.key === 'Escape') { e.stopPropagation(); onClose?.(); } },
+    },
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-grow' }, `🩺 ${t.hostDiagnoseTitle ?? 'Host diagnostics'} · ${host.name}`),
         h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: loading, onClick: runDiagnose, testId: 'host-diagnose-refresh' }),
-        h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'host-diagnose-close' })),
+        h(Button, { label: t.close ?? '✕', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'host-diagnose-close' })),
       loading && !report ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…') : null,
-      error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'host-diagnose-error' }, error) : null,
+      error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', style: { display: 'flex', alignItems: 'center', gap: '8px' }, 'data-testid': 'host-diagnose-error' },
+        h('span', { className: 'as-grow' }, error),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setError(null), testId: 'host-diagnose-error-dismiss' })) : null,
       report ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' } },
         h('div', { className: 'as-chips' },
           h('span', { className: 'as-muted' }, `${t.hostDiagClis ?? 'CLIs'}:`),

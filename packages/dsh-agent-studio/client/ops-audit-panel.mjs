@@ -274,8 +274,12 @@ export function createOpsAuditPanel({ React, call, Button }) {
             small: true, pressed: openTab === 'backups', onClick: () => openSection('backups'), testId: 'ops-tab-backups',
           }))),
 
-      error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'ops-error' }, error) : null,
-      notice ? h('div', { className: 'as-note', 'data-tone': notice.tone || 'ok', role: 'status', 'data-testid': 'ops-notice' }, notice.text) : null,
+      error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', style: { display: 'flex', alignItems: 'center', gap: '8px' }, 'data-testid': 'ops-error' },
+        h('span', { className: 'as-grow' }, error),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setError(null), testId: 'ops-error-dismiss' })) : null,
+      notice ? h('div', { className: 'as-note', 'data-tone': notice.tone || 'ok', role: 'status', style: { display: 'flex', alignItems: 'center', gap: '8px' }, 'data-testid': 'ops-notice' },
+        h('span', { className: 'as-grow' }, notice.text),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setNotice(null), testId: 'ops-notice-dismiss' })) : null,
 
       openTab === 'audit' ? h('div', { className: 'as-section', style: { gap: '8px', marginTop: '6px' }, 'data-testid': 'ops-audit-view' },
         h('form', {
@@ -296,8 +300,11 @@ export function createOpsAuditPanel({ React, call, Button }) {
             ...outcomes.map(o => h('option', { key: o, value: o }, o))),
           h('input', {
             className: 'as-input as-grow', style: { minWidth: '160px' }, value: queryText,
+            'aria-label': t.opsAuditSearchPlaceholder ?? 'Search audit log',
             placeholder: t.opsAuditSearchPlaceholder ?? 'Search resource, action, details…',
-            onChange: ev => setQueryText(ev.target.value), 'data-testid': 'ops-audit-query',
+            onChange: ev => setQueryText(ev.target.value),
+            onKeyDown: ev => { if (ev.key === 'Escape' && queryText) { ev.preventDefault(); setQueryText(''); void loadAudit({ query: '' }); } },
+            'data-testid': 'ops-audit-query',
           }),
           h(Button, { label: auditLoading ? '…' : (t.refresh ?? 'Refresh'), small: true, submit: true, disabled: auditLoading, testId: 'ops-audit-refresh' }),
           hasAuditFilter ? h(Button, { label: t.opsAuditClearFilters ?? 'Clear', small: true, variant: 'ghost', disabled: auditLoading, onClick: clearAuditFilters, testId: 'ops-audit-clear' }) : null,
@@ -358,6 +365,7 @@ export function createOpsAuditPanel({ React, call, Button }) {
         h('form', { className: 'as-actions', onSubmit: runBackupNow },
           h('input', {
             className: 'as-input as-mono', style: { maxWidth: '220px' }, value: backupLabel, disabled: Boolean(busy),
+            'aria-label': t.opsBackupLabelPlaceholder ?? 'Backup label',
             placeholder: t.opsBackupLabelPlaceholder ?? 'Optional tag (e.g. pre-upgrade)',
             onChange: ev => setBackupLabel(ev.target.value), 'data-testid': 'ops-backup-label',
           }),

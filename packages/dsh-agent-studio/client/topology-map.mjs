@@ -85,10 +85,10 @@ export function createTopologySection({ React, call, Button, hostAvailability })
         setResourcesByHost(next);
         if (res?.chosen) {
           const winner = hosts.find(x => x.host_id === res.chosen)?.name ?? res.chosen;
-          setProbeNote(t.autoBalancePicked ? t.autoBalancePicked(winner, 'CPU / RAM') : `Best host: ${winner}`);
+          setProbeNote({ tone: 'ok', text: t.autoBalancePicked ? t.autoBalancePicked(winner, 'CPU / RAM') : `Best host: ${winner}` });
         }
       } catch (err) {
-        setProbeNote(err?.message ?? String(err));
+        setProbeNote({ tone: 'bad', text: err?.message ?? String(err) });
       } finally {
         setProbing(false);
       }
@@ -104,13 +104,16 @@ export function createTopologySection({ React, call, Button, hostAvailability })
 
     return h('div', { className: 'as-topo-wrap', 'data-testid': 'studio-topology-section' },
       h('div', { className: 'as-head as-topo-toolbar' },
-        h('div', { className: 'as-seg', role: 'group', 'aria-label': 'View mode' },
+        h('div', { className: 'as-seg', role: 'group', 'aria-label': t.topoViewModeAria ?? 'View mode' },
           ...[['split', t.topoViewSplit ?? 'Map + List'], ['map', t.topoViewMap ?? 'Map'], ['list', t.topoViewList ?? 'List']].map(([id, label]) =>
             h(Button, { key: id, label, small: true, pressed: viewMode === id, onClick: () => setViewMode(id), testId: `topo-view-${id}` }))),
         viewMode !== 'list' ? h('input', {
           className: 'as-input as-topo-search', value: query,
+          'aria-label': t.topoSearchPlaceholder ?? 'Search machines, arch, or workspaces',
           placeholder: t.topoSearchPlaceholder ?? 'Search machines, arch, or workspaces…',
-          onChange: e => setQuery(e.target.value), 'data-testid': 'topo-search',
+          onChange: e => setQuery(e.target.value),
+          onKeyDown: e => { if (e.key === 'Escape' && query) { e.preventDefault(); setQuery(''); } },
+          'data-testid': 'topo-search',
         }) : null,
         h('span', { className: 'as-grow' }),
         viewMode !== 'list' && hosts.length > 0 ? h(Button, {
@@ -118,7 +121,13 @@ export function createTopologySection({ React, call, Button, hostAvailability })
           small: true, disabled: probing, onClick: probeResources, testId: 'topo-probe-btn',
         }) : null),
 
-      probeNote && viewMode !== 'list' ? h('div', { className: 'as-muted', 'data-testid': 'topo-probe-note' }, probeNote) : null,
+      probeNote && viewMode !== 'list' ? h('div', {
+        className: 'as-note', 'data-tone': probeNote.tone === 'bad' ? 'bad' : 'ok',
+        role: probeNote.tone === 'bad' ? 'alert' : 'status',
+        style: { display: 'flex', alignItems: 'center', gap: '8px' }, 'data-testid': 'topo-probe-note',
+      },
+        h('span', { className: 'as-grow' }, probeNote.text),
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setProbeNote(null), testId: 'topo-probe-dismiss' })) : null,
 
       viewMode !== 'list' ? h('div', { className: 'as-topo-canvas', 'data-testid': 'studio-topology-map' },
         h('div', { className: 'as-topo-stage', style: zoom === 100 ? undefined : { transform: `scale(${zoom / 100})`, transformOrigin: 'top left' } },
@@ -210,10 +219,10 @@ export function createTopologySection({ React, call, Button, hostAvailability })
             h('span', { className: 'as-topo-legend' }, h('i', { 'data-wire': 'offline' }), t.topoLegendOffline ?? 'Offline'),
             h('span', { className: 'as-topo-legend' }, '🔒 ', t.topoLegendSandbox ?? 'Sandbox (--network none)')),
           h('div', { className: 'as-actions' },
-            h(Button, { label: '−', small: true, variant: 'ghost', disabled: zoom <= 75, onClick: () => setZoom(z => Math.max(75, z - 15)) }),
+            h(Button, { label: '−', title: t.topoZoomOut ?? 'Zoom out', ariaLabel: t.topoZoomOut ?? 'Zoom out', small: true, variant: 'ghost', disabled: zoom <= 75, onClick: () => setZoom(z => Math.max(75, z - 15)), testId: 'topo-zoom-out' }),
             h('span', { className: 'as-muted as-mono' }, `${zoom}%`),
-            h(Button, { label: '+', small: true, variant: 'ghost', disabled: zoom >= 115, onClick: () => setZoom(z => Math.min(115, z + 15)) }),
-            zoom !== 100 ? h(Button, { label: '100%', small: true, variant: 'ghost', onClick: () => setZoom(100) }) : null))) : null,
+            h(Button, { label: '+', title: t.topoZoomIn ?? 'Zoom in', ariaLabel: t.topoZoomIn ?? 'Zoom in', small: true, variant: 'ghost', disabled: zoom >= 115, onClick: () => setZoom(z => Math.min(115, z + 15)), testId: 'topo-zoom-in' }),
+            zoom !== 100 ? h(Button, { label: '100%', title: t.topoZoomReset ?? 'Reset zoom', ariaLabel: t.topoZoomReset ?? 'Reset zoom', small: true, variant: 'ghost', onClick: () => setZoom(100), testId: 'topo-zoom-reset' }) : null))) : null,
 
       h('div', { className: 'as-card as-policy-card', 'data-testid': 'topo-load-balance-card' },
         h('div', { className: 'as-head' },

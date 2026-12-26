@@ -326,10 +326,18 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
         : h(React.Fragment, null,
           h('div', { className: 'as-chips' },
             ...(editing ? [
-              h('div', { key: 'edit', className: 'as-actions', style: { flex: '1 1 260px' } },
+              h('form', {
+                key: 'edit', className: 'as-actions', style: { flex: '1 1 260px' },
+                onSubmit: ev => {
+                  ev.preventDefault();
+                  if (busy !== null) return;
+                  void run(key('tags'), async () => { await call('host.tags', { host_id: host.host_id, tags: parseTags(tags) }); setEditing(false); await onDone(); });
+                },
+                onKeyDown: ev => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); setTags(host.tags.join(', ')); setEditing(false); } },
+              },
                 h(TextInput, { value: tags, onChange: setTags, testId: 'tags-input', ariaLabel: t.tags, placeholder: 'linux, gpu', autoFocus: true }),
-                h(Button, { label: t.saveTags, variant: 'primary', small: true, disabled: busy !== null, testId: 'tags-save', onClick: () => run(key('tags'), async () => { await call('host.tags', { host_id: host.host_id, tags: parseTags(tags) }); setEditing(false); await onDone(); }) }),
-                h(Button, { label: t.cancel, small: true, onClick: () => { setTags(host.tags.join(', ')); setEditing(false); } })),
+                h(Button, { label: t.saveTags, variant: 'primary', small: true, submit: true, disabled: busy !== null, testId: 'tags-save' }),
+                h(Button, { label: t.cancel, small: true, testId: 'tags-cancel', onClick: () => { setTags(host.tags.join(', ')); setEditing(false); } })),
             ] : [
               ...host.tags.map(tag => h('span', { key: tag, className: 'as-chip', 'data-testid': 'tag' }, tag)),
               host.tags.length === 0 ? h('span', { key: 'none', className: 'as-muted' }, t.noTags) : null,
@@ -350,7 +358,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             !host.profile_id && onQuickSetup ? h(Button, { label: `⚡ ${t.hostQuickSetupBtn ?? 'Quick setup models'}`, small: true, variant: 'primary', onClick: () => onQuickSetup({ hostId: host.host_id }), testId: 'host-quick-setup' }) : null,
             h('span', { className: 'as-grow' }),
             profileControl),
-          h(HostTelemetryBar, { t, host, telemetry, loading: telemetryLoading, upgrading, upgradeNote, onUpgrade: runDaemonUpgrade })),
+          h(HostTelemetryBar, { t, host, telemetry, loading: telemetryLoading, upgrading, upgradeNote, onUpgrade: runDaemonUpgrade, onDismissUpgradeNote: () => setUpgradeNote(null) })),
       diagOpen ? h(HostDiagnoseDrawer, { t, host, onClose: () => setDiagOpen(false), onQuickSetup, go }) : null);
   }
 
