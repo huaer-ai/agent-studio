@@ -39,11 +39,12 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   resolve-meta:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       image_repo: ${{ steps.meta.outputs.image_repo }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -96,6 +97,20 @@ jobs:
             fi
           fi
 
+          validated_pkgs=""
+          for pkg in ${npm_pkgs}; do
+            if ! printf '%s' "${pkg}" | grep -Eq '^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[0-9A-Za-z][0-9A-Za-z._-]*)?$'; then
+              echo "Refusing invalid npm package specifier: '${pkg}'" >&2
+              exit 2
+            fi
+            validated_pkgs="${validated_pkgs:+${validated_pkgs} }${pkg}"
+          done
+          if [ -z "${validated_pkgs}" ]; then
+            echo "Refusing empty npm_packages list" >&2
+            exit 2
+          fi
+          npm_pkgs="${validated_pkgs}"
+
           {
             echo "image_repo=${image_repo}"
             echo "tag=${tag}"
@@ -107,6 +122,9 @@ jobs:
 
   build-and-smoke:
     needs: resolve-meta
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -201,7 +219,9 @@ jobs:
             printf "%s" "${node_ver}" | grep -Eq "^v22\."
             for cli in claude codex opencode; do
               bin="$(command -v "$cli")"
-              ver="$("$bin" --version 2>&1 | head -n 1 || true)"
+              ver_out="$("$bin" --version 2>&1)"
+              ver="$(printf '%s\n' "${ver_out}" | head -n 1)"
+              [ -n "${ver}" ]
               echo "OK ${cli} -> ${bin} (${ver})"
             done
           '
@@ -238,6 +258,9 @@ jobs:
   merge-manifest:
     needs: [resolve-meta, build-and-smoke]
     if: needs.resolve-meta.outputs.publish == 'true'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

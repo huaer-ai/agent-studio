@@ -58,3 +58,26 @@ jobs:
         run: node daemon/sandbox/verify-zero-ssh.mjs
       - name: Workspace latency benchmark (round-trip ceilings enforced)
         run: node scripts/bench/workspace-latency.mjs --rtt 0,100 --iterations 10 --check-round-trips --json bench.json
+
+  sandbox-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build hardened base sandbox image (real Docker)
+        run: DOCKER_BUILDKIT=1 docker build -f daemon/sandbox/Dockerfile -t agent-studio-sandbox:ci-smoke daemon
+      - name: Verify --network none isolation, non-root agent UID, zero sshd & uds-bridge readiness
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh agent-studio-sandbox:ci-smoke -c '
+            set -eu
+            [ "$(id -u)" = "10001" ]
+            [ "$(whoami)" = "agent" ]
+            ! command -v sshd >/dev/null 2>&1
+            [ -x /usr/local/bin/agent-studio-daemon ]
+            git --version
+            rg --version | head -n 1
+            python3 --version
+            ! python3 -c "import socket; socket.create_connection((\"1.1.1.1\", 443), timeout=2)" 2>/dev/null
+          '
