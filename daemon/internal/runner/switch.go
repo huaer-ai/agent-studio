@@ -225,9 +225,7 @@ func (r *ManagedProcess) sendSwitchAndWait(reqID string, payload []byte, meta *p
 	}
 	r.pendingSwitches[reqID] = meta
 	r.mu.Unlock()
-	r.stdinWriteMu.Lock()
-	_, werr := w.Write(append(payload, '\n'))
-	r.stdinWriteMu.Unlock()
+	werr := writeStdinBounded(&r.stdinWriteMu, w, append(payload, '\n'), wait)
 	if werr != nil {
 		r.mu.Lock()
 		if r.pendingSwitches[reqID] == meta {
@@ -380,18 +378,10 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	}
 	ctrl := formatSwitchModelPayload(backend, reqID, sessionID, upstreamModel, appliedEffort)
 	meta := &pendingSwitch{
-		ch:             make(chan switchAck, 1),
-		kind:           "model",
-		modelChanged:   modelChanged,
-		opGen:          modelGen,
-		modelGen:       modelGen,
-		effortGen:      effortGen,
-		prevModel:      prevModel,
-		effectiveModel: effectiveModel,
-		newRoute:       newRoute,
-		prevEffort:     prevEffort,
-		nextEffort:     appliedEffort,
-		unapplied:      unappliedEffort,
+		ch: make(chan switchAck, 1), kind: "model", modelChanged: modelChanged,
+		opGen: modelGen, modelGen: modelGen, effortGen: effortGen,
+		prevModel: prevModel, effectiveModel: effectiveModel, newRoute: newRoute,
+		prevEffort: prevEffort, nextEffort: appliedEffort, unapplied: unappliedEffort,
 	}
 	ack, timedOut, sendErr := run.sendSwitchAndWait(reqID, ctrl, meta, wait)
 	if sendErr != nil {
@@ -447,11 +437,7 @@ func commitModelSwitch(run *ManagedProcess, runID, reqID string, backend proto.B
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-superseded: switch %s superseded by active %s", reqID, activeVal)
 	}
 	return proto.AgentSwitchModelResult{
-		RunID:                    runID,
-		Backend:                  backend,
-		Model:                    curModel,
-		ReasoningEffort:          curEffort,
-		UnappliedReasoningEffort: curUnapplied,
-		Seq:                      ev.Seq,
+		RunID: runID, Backend: backend, Model: curModel,
+		ReasoningEffort: curEffort, UnappliedReasoningEffort: curUnapplied, Seq: ev.Seq,
 	}, nil
 }

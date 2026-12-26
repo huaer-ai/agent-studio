@@ -68,8 +68,8 @@ func verifierLabelArgs(p proto.SandboxCreateParams) []string {
 	return args
 }
 
-// inspectFormatWithReadOnly appends read-only and verify_source_env_id labels before mounts JSON.
-const inspectFormatWithReadOnly = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}|{{index .Config.Labels "agent-studio.read_only"}}|{{index .Config.Labels "agent-studio.verify_source_env_id"}}|{{json .Mounts}}`
+// inspectFormatWithReadOnly appends read-only, verify_source_env_id labels and Config.Image before mounts JSON.
+const inspectFormatWithReadOnly = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}|{{index .Config.Labels "agent-studio.read_only"}}|{{index .Config.Labels "agent-studio.verify_source_env_id"}}|{{.Config.Image}}|{{json .Mounts}}`
 
 type parsedInspectLine struct {
 	running           bool
@@ -78,6 +78,7 @@ type parsedInspectLine struct {
 	containerEnvID    string
 	labelReadOnly     bool
 	labelVerifySource string
+	image             string
 	mountsJSON        string
 }
 
@@ -113,6 +114,9 @@ func parseInspectOutput(out string) (parsedInspectLine, bool) {
 	}
 	if mountIdx > 5 {
 		res.labelVerifySource = strings.TrimSpace(parts[5])
+	}
+	if mountIdx > 6 {
+		res.image = strings.TrimSpace(parts[6])
 	}
 	return res, true
 }

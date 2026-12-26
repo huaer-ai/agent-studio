@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 )
 
 const maxAgentInputQueueBytes = 16 * 1024 * 1024
@@ -113,5 +114,27 @@ func (r *ManagedProcess) startInputWriter(w io.WriteCloser) {
 func (r *ManagedProcess) closeInputQueue() {
 	if r.inputQ != nil {
 		r.inputQ.close()
+	}
+}
+
+// writeStdinBounded writes a control frame to process stdin without blocking the RPC worker forever (P0-4).
+func writeStdinBounded(mu *sync.Mutex, w io.Writer, data []byte, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		mu.Lock()
+		defer mu.Unlock()
+		_, err := w.Write(data)
+		errCh <- err
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-errCh:
+		return err
+	case <-timer.C:
+		return errors.New("stdin-write-timeout")
 	}
 }

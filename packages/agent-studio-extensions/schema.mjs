@@ -1,4 +1,4 @@
-// Extension system SQLite Schema 17-19 additive migrations & domain state enums (zero imports from control_plane).
+// Extension system SQLite Schema 16-18 additive migrations & domain state enums (zero imports from control_plane).
 
 export const ForgeProvider = Object.freeze({ github: 'github', gitlab: 'gitlab' });
 
@@ -55,6 +55,34 @@ export const push_subscriptions = EXTENSION_TABLES.push_subscriptions;
 export const notification_channels = EXTENSION_TABLES.notification_channels;
 
 export function applyPhaseBMigrations(store, version, now) {
+  if (version < 16) store.transaction(() => {
+    store.db.exec(`
+      CREATE TABLE IF NOT EXISTS pr_bindings(
+        binding_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL,
+        environment_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+        provider TEXT NOT NULL CHECK(provider IN ('github','gitlab')),
+        host TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL, branch TEXT NOT NULL,
+        last_head_sha TEXT,
+        state TEXT NOT NULL CHECK(state IN ('watching','reacting','awaiting_human','ready_to_merge','paused','closed')),
+        ci_state TEXT NOT NULL DEFAULT 'unknown', review_state TEXT NOT NULL DEFAULT 'none',
+        mergeable_state TEXT NOT NULL DEFAULT 'unknown', auto_policy_json TEXT NOT NULL,
+        auto_rounds_used INTEGER NOT NULL DEFAULT 0, active_run_id TEXT, etag TEXT,
+        next_poll_at INTEGER, last_polled_at TEXT, error_code TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS pr_bindings_live_env ON pr_bindings(principal_id,environment_id) WHERE state!='closed';
+      CREATE UNIQUE INDEX IF NOT EXISTS pr_bindings_live_pr ON pr_bindings(principal_id,provider,host,repo,pr_number) WHERE state!='closed';
+      CREATE TABLE IF NOT EXISTS pr_reaction_events(
+        event_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL REFERENCES pr_bindings(binding_id),
+        event_kind TEXT NOT NULL, head_sha TEXT NOT NULL, source_id TEXT NOT NULL,
+        actor_login TEXT, trusted INTEGER NOT NULL DEFAULT 0,
+        disposition TEXT NOT NULL CHECK(disposition IN ('queued','dispatched','held_for_human','ignored','failed')),
+        run_id TEXT, summary_json TEXT NOT NULL, created_at TEXT NOT NULL,
+        UNIQUE(binding_id,event_kind,head_sha,source_id));
+    `);
+    store.db.exec('PRAGMA user_version=16;');
+    store.db.prepare('INSERT INTO schema_migrations VALUES(16,?)').run(now());
+  });
+
   if (version < 17) store.transaction(() => {
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS autopilot_rules(
@@ -122,28 +150,5 @@ export function applyPhaseBMigrations(store, version, now) {
     `);
     store.db.exec('PRAGMA user_version=18;');
     store.db.prepare('INSERT INTO schema_migrations VALUES(18,?)').run(now());
-  });
-
-  if (version < 19) store.transaction(() => {
-    store.db.exec(`
-      CREATE TABLE IF NOT EXISTS run_history(
-        run_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, environment_id TEXT NOT NULL,
-        host_id TEXT, session_id TEXT NOT NULL, parent_session_id TEXT, parent_run_id TEXT,
-        root_run_id TEXT, label TEXT, backend TEXT NOT NULL, model TEXT,
-        state TEXT NOT NULL CHECK(state IN ('running','completed','interrupted','failed')),
-        exit_code INTEGER, error_code TEXT, last_seq INTEGER NOT NULL DEFAULT 0,
-        diff_summary_json TEXT, read_at TEXT, started_at TEXT NOT NULL,
-        finished_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS run_history_principal_updated ON run_history(principal_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS run_history_env_updated ON run_history(environment_id, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS run_history_parent_run ON run_history(parent_run_id);
-      CREATE INDEX IF NOT EXISTS run_history_parent_session ON run_history(parent_session_id);
-      CREATE TABLE IF NOT EXISTS run_events(
-        run_id TEXT NOT NULL REFERENCES run_history(run_id) ON DELETE CASCADE,
-        seq INTEGER NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL,
-        PRIMARY KEY(run_id, seq));
-    `);
-    store.db.exec('PRAGMA user_version=19;');
-    store.db.prepare('INSERT INTO schema_migrations VALUES(19,?)').run(now());
   });
 }

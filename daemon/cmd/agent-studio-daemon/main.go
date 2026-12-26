@@ -151,8 +151,9 @@ func run(args []string) int {
 		Worktree:   wt,
 		Preview:    prevMgr,
 		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithSandboxCodexSetup(sb.EnsureCodexConfig).WithSandboxAgySetup(sb.EnsureAgyTokenProjection).WithSubTokenCheck(gw.HasSubscriptionToken),
-		Exec:       hostexec.NewManager().WithDockerHost(sb.DockerHost),
-		Uploads:    hostfs.NewUploadManager(),
+		Exec:         hostexec.NewManager().WithDockerHost(sb.DockerHost),
+		Uploads:      hostfs.NewUploadManager(),
+		BinarySHA256: selfSHA256(),
 	}
 
 	if listenUDS != "" || connectURL != "" {

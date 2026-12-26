@@ -401,9 +401,7 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 	run.approvals[p.ApprovalID] = "resolving"
 	run.mu.Unlock()
 
-	run.stdinWriteMu.Lock()
-	_, werr := w.Write(append(payload, '\n'))
-	run.stdinWriteMu.Unlock()
+	werr := writeStdinBounded(&run.stdinWriteMu, w, append(payload, '\n'), 5*time.Second)
 
 	run.mu.Lock()
 	if werr != nil {

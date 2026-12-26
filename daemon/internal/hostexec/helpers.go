@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -179,4 +180,61 @@ func signalExecContainerTree(dockerHost, containerID, pgidFile, sigName string, 
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdin = nil
 	_ = cmd.Run()
+}
+
+func (m *Manager) killEntry(entry *procEntry, graceMs int) {
+	if entry == nil || entry.cmd == nil || entry.pid <= 0 || entry.reaped.Load() {
+		return
+	}
+	pid := entry.pid
+	fgPgidFn := getPTYForegroundPgidFn
+	readFGPgid := func() int {
+		if entry.inContainer || fgPgidFn == nil {
+			return 0
+		}
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		if entry.ptyMaster != nil && !entry.exited.Load() {
+			if g, err := fgPgidFn(entry.ptyMaster); err == nil && g > 0 && g != pid {
+				return g
+			}
+		}
+		return 0
+	}
+	fgPgid := readFGPgid()
+	useContainerTree := entry.inContainer && entry.containerPGIDFile != ""
+	signalFn := signalExecContainerTreeFn
+	if useContainerTree {
+		// Send SIGTERM only inside the container so host `docker exec` stays alive until the
+		// container process exits (or until graceMs elapses and escalates to SIGKILL).
+		go signalFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "TERM", false)
+	} else {
+		if fgPgid > 0 && !entry.reaped.Load() {
+			_ = syscall.Kill(-fgPgid, syscall.SIGTERM)
+		}
+		if !entry.reaped.Load() {
+			_ = syscall.Kill(-pid, syscall.SIGTERM)
+		}
+	}
+	if graceMs <= 0 {
+		graceMs = 1500
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(graceMs)*time.Millisecond)
+		defer cancel()
+		<-ctx.Done()
+		if !entry.reaped.Load() {
+			if useContainerTree {
+				signalFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)
+			}
+			// Re-query the current PTY foreground pgid at SIGKILL time instead of signaling a stale t=0 pgid (#226).
+			curFGPgid := readFGPgid()
+			if curFGPgid > 0 && !entry.reaped.Load() {
+				_ = syscall.Kill(-curFGPgid, syscall.SIGKILL)
+			}
+			if !entry.reaped.Load() {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+		}
+	}()
 }

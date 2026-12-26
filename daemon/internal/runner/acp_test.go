@@ -198,6 +198,9 @@ done`
 }
 
 func TestRealOpenCodeMappedVariantSendsReasoningParamOnHTTPRequest(t *testing.T) {
+	if os.Getenv("AGENT_STUDIO_TEST_REAL_OPENCODE") != "1" {
+		return
+	}
 	home, herr := os.UserHomeDir()
 	if herr != nil {
 		return

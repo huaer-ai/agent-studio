@@ -39,6 +39,7 @@ type Server struct {
 	Supervisor    *runner.Supervisor
 	Exec          *hostexec.Manager
 	Uploads       *hostfs.UploadManager
+	BinarySHA256  string
 	WriteTimeout  time.Duration
 	initMu        sync.Mutex
 	profileSyncMu sync.Mutex
@@ -49,7 +50,6 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	var idBytes [8]byte
 	_, _ = rand.Read(idBytes[:])
 	connID := hex.EncodeToString(idBytes[:])
-	defer s.uploadManager().AbortOwner(connID)
 
 	// #196: per-connection ctx cancels immediately on reader/writer I/O error (or parent ctx cancel)
 	// while still letting clean EOF batch/stdio callers drain queued requests before returning.
@@ -80,45 +80,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		}
 	}
 
-	var subMu sync.Mutex
-	runUnsubs := make(map[string]func())
-	execUnsubs := make(map[string]func())
-	cleanupSubs := func() {
-		subMu.Lock()
-		for _, fn := range runUnsubs {
-			fn()
-		}
-		for _, fn := range execUnsubs {
-			fn()
-		}
-		runUnsubs, execUnsubs = nil, nil
-		subMu.Unlock()
-	}
-	hasRunSub := func(runID string) bool {
-		subMu.Lock()
-		defer subMu.Unlock()
-		_, ok := runUnsubs[runID]
-		return ok
-	}
-	setSub := func(m *map[string]func(), id string, fn func()) {
-		if fn == nil {
-			return
-		}
-		subMu.Lock()
-		if *m == nil {
-			subMu.Unlock()
-			fn()
-			return
-		}
-		prev := (*m)[id]
-		(*m)[id] = fn
-		subMu.Unlock()
-		if prev != nil {
-			prev()
-		}
-	}
-	setRunSub := func(runID string, fn func()) { setSub(&runUnsubs, runID, fn) }
-	setExecSub := func(execID string, fn func()) { setSub(&execUnsubs, execID, fn) }
+	subs := newConnSubs()
 
 	sendResp := func(id json.RawMessage, result any, rpcErr *proto.RPCError) {
 		if len(id) == 0 {
@@ -137,17 +99,27 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	}
 	emitAgent := func(ev proto.AgentEvent) {
 		send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
+		if ev.Kind == "exited" && ev.RunID != "" {
+			subs.delRun(ev.RunID)
+		}
 	}
 	emitExec := func(ev hostexec.Event) {
 		send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
+		if ev.Kind == "exit" && ev.ID != "" {
+			subs.delExec(ev.ID)
+		}
 	}
 	handleReq := func(req proto.Request) {
-		result, rpcErr := s.dispatch(connCtx, connID, req, emitAgent, emitExec, hasRunSub, setRunSub, setExecSub)
+		result, rpcErr := s.dispatch(connCtx, connID, req, emitAgent, emitExec, subs.hasRun, subs.setRun, subs.setExec)
 		sendResp(req.ID, result, rpcErr)
 	}
 
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	defer func() {
+		subs.cleanup()
+		s.uploadManager().AbortOwner(connID)
+		waitGroupBounded(&wg, 5*time.Second)
+	}()
 	asyncSem := make(chan struct{}, 32)
 	dataPlaneSem := make(chan struct{}, 64)
 	profileSyncCh := make(chan proto.Request, 16)
@@ -162,7 +134,6 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		}
 	}()
 	defer close(profileSyncCh)
-	defer cleanupSubs()
 
 	stopClose := context.AfterFunc(connCtx, func() {
 		if rc, ok := r.(io.Closer); ok {
@@ -225,7 +196,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			continue
 		}
 		if req.Method == "exec.start" {
-			s.startExecAsync(req, dataPlaneSem, &wg, emitExec, setExecSub, sendResp, sendBusy)
+			s.startExecAsync(connCtx, req, dataPlaneSem, &wg, emitExec, subs.setExec, sendResp, sendBusy)
 			continue
 		}
 		if isAsyncRPCMethod(req.Method) {
@@ -311,7 +282,7 @@ func (s *Server) handleProfileSync(ctx context.Context, rawParams json.RawMessag
 }
 
 func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), hasRunSub func(string) bool, setRunSub func(string, func()), setExecSub func(string, func())) (any, *proto.RPCError) {
-	if handled, res, rpcErr := s.dispatchDataPlane(connID, req, emitExec, setExecSub); handled {
+	if handled, res, rpcErr := s.dispatchDataPlane(ctx, connID, req, emitExec, setExecSub); handled {
 		return res, rpcErr
 	}
 	if handled, res, rpcErr := s.dispatchWorktree(ctx, req); handled {
@@ -323,16 +294,20 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 	case "daemon.info":
 		arch := runtime.GOOS + "/" + runtime.GOARCH
 		identity, shortHost := hostfs.MachineIdentity()
+		dk := s.Sandbox.Probe(ctx)
 		return proto.DaemonInfoResult{
 			Version:          proto.DaemonVersion,
 			ProtocolVersion:  proto.ProtocolVersion,
+			SHA256:           s.BinarySHA256,
 			OS:               runtime.GOOS,
 			Arch:             arch,
 			PID:              os.Getpid(),
 			Identity:         identity,
 			Hostname:         shortHost,
 			Tools:            hostfs.ProbeTools(),
-			Docker:           s.Sandbox.Probe(ctx),
+			Docker:           dk,
+			DockerReady:      dk.Available,
+			DockerRootless:   dk.Rootless,
 			ManagedConfigDir:       s.Syncer.ManagedDir(),
 			SandboxRootGuard:       true, SandboxReadOnlySupport: true, HarnessSupport: true, SubscriptionProxySupport: true, AgySandboxTokenSupport: true, PermissionModeSupport: true,
 			EgressSocket:           s.Gateway.Status().SocketPath,
@@ -377,7 +352,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		return wrapRPC(s.Sandbox.Remove(ctx, p.ContainerID, p.Force))
+		return wrapRPC(s.Sandbox.RemoveEnv(ctx, p.ContainerID, p.EnvID, p.Force))
 
 	case "agent.start":
 		var p proto.AgentStartParams

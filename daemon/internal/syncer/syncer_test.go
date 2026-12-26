@@ -296,12 +296,13 @@ func TestSyncerOpencodeProjectionWithCustomModelAndStdioRemoteMCP(t *testing.T) 
 		t.Fatalf("unmapped provider API must NOT emit empty variants: %+v", u1)
 	}
 
-	// Verify real OpenCode binary accepts the exact projected opencode.json containing custom model + stdio & remote MCP!
+	// Opt-in real OpenCode binary smoke verification (hermetic by default; Q-P1-1).
+	if os.Getenv("AGENT_STUDIO_TEST_REAL_OPENCODE") == "1" {
 	if home, herr := os.UserHomeDir(); herr == nil {
 		realBin := filepath.Join(home, ".opencode", "bin", "opencode")
 		if fi, serr := os.Stat(realBin); serr == nil && !fi.IsDir() {
 			clean := t.TempDir()
-			cmd := exec.Command(realBin, "models", "mycorp", "--pure")
+			cmd := exec.Command(realBin, "models", "mycorp")
 			cmd.Env = append(os.Environ(),
 				"XDG_CONFIG_HOME="+filepath.Join(clean, "cfg"),
 				"XDG_DATA_HOME="+filepath.Join(clean, "data"),
@@ -313,5 +314,6 @@ func TestSyncerOpencodeProjectionWithCustomModelAndStdioRemoteMCP(t *testing.T) 
 				t.Fatalf("real opencode rejected projected opencode.json with stdio+remote MCP: err=%v out=%s\nconfig=%s", runErr, string(out), string(raw))
 			}
 		}
+	}
 	}
 }

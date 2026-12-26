@@ -87,6 +87,8 @@ func buildPreviewManager(ctx context.Context, stateDir string, gw *egress.Gatewa
 			return rws.Config{
 				URL:           connectURL,
 				HostID:        hostID,
+				PingPeriod:    20 * time.Second,
+				ReadTimeout:   75 * time.Second,
 				Token:         connectToken,
 				Arch:          runtime.GOOS + "/" + runtime.GOARCH,
 				DaemonSHA:     selfSHA256(),

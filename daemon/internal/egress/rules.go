@@ -3,6 +3,7 @@
 package egress
 
 import (
+	"context"
 	"encoding/base64"
 	"net"
 	"net/netip"
@@ -373,6 +374,10 @@ func (p *Policy) isIPExplicitlyDenied(ip net.IP) bool {
 // Private/special IP literals, legacy inet_aton IPv4 literals, trailing-dot IPs, IPv6 zone IDs, and localhost/*.localhost
 // are blocked unless explicitly allowed by a narrow rule.
 func (p *Policy) checkUpstreamProxyTarget(targetHostPort string) error {
+	return p.checkUpstreamProxyTargetContext(context.Background(), targetHostPort)
+}
+
+func (p *Policy) checkUpstreamProxyTargetContext(ctx context.Context, targetHostPort string) error {
 	rawHost := extractRawHost(targetHostPort)
 	if rawHost == "" {
 		return nil
@@ -407,8 +412,9 @@ func (p *Policy) checkUpstreamProxyTarget(targetHostPort string) error {
 		if !explicitLocalhost || p.isIPExplicitlyDenied(net.ParseIP("127.0.0.1")) || p.isIPExplicitlyDenied(net.ParseIP("::1")) {
 			return ErrSSRFBlocked
 		}
+		return nil
 	}
-	return nil
+	return checkUpstreamProxyHostnameDNS(ctx, p, normHost, targetRule)
 }
 
 // allowPrivateIP returns a per-IP SSRF allow predicate for direct dials to targetHostPort (#51).

@@ -42,7 +42,7 @@ func (g *Gateway) dialRule(ctx context.Context, pol *Policy, rule *CompiledRule,
 		if rule.UpstreamURL == nil {
 			return nil, errors.New("upstream_proxy rule missing valid upstream url")
 		}
-		if err := pol.checkUpstreamProxyTarget(targetHostPort); err != nil {
+		if err := pol.checkUpstreamProxyTargetContext(ctx, targetHostPort); err != nil {
 			return nil, err
 		}
 		proxyAddr := rule.UpstreamURL.Host

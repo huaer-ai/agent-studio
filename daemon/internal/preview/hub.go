@@ -75,6 +75,7 @@ type Manager struct {
 	cancel context.CancelFunc
 
 	mu          sync.Mutex
+	envOpMu     map[string]*sync.Mutex
 	envs        map[string]*envEndpoint
 	envStreams  map[string]map[io.Closer]struct{}
 	channel     *MuxSession
@@ -92,9 +93,21 @@ func NewManager(parent context.Context, cfg ManagerConfig) *Manager {
 		cfg:        cfg,
 		ctx:        ctx,
 		cancel:     cancel,
+		envOpMu:    make(map[string]*sync.Mutex),
 		envs:       make(map[string]*envEndpoint),
 		envStreams: make(map[string]map[io.Closer]struct{}),
 	}
+}
+
+func (m *Manager) envLock(envID string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	el := m.envOpMu[envID]
+	if el == nil {
+		el = &sync.Mutex{}
+		m.envOpMu[envID] = el
+	}
+	return el
 }
 
 // EnsureEnvListener creates and starts the per-env preview.sock listener (auto-shortening if >100 bytes for Linux sockaddr_un).
@@ -106,6 +119,9 @@ func (m *Manager) EnsureEnvListener(envID string) (string, error) {
 	if m.cfg.StateRoot == "" {
 		return "", errors.New("preview state root not configured")
 	}
+	el := m.envLock(envID)
+	el.Lock()
+	defer el.Unlock()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -145,7 +161,9 @@ func (m *Manager) EnsureEnvListener(envID string) (string, error) {
 	ownInfo, _ := os.Lstat(sockPath)
 	if err := os.Chmod(sockPath, sockMode); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
+		if cur, lerr := os.Lstat(sockPath); lerr == nil && ownInfo != nil && os.SameFile(ownInfo, cur) {
+			_ = os.Remove(sockPath)
+		}
 		return "", err
 	}
 	if os.Geteuid() == 0 {
@@ -157,13 +175,17 @@ func (m *Manager) EnsureEnvListener(envID string) (string, error) {
 	if m.closed {
 		m.mu.Unlock()
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
+		if cur, lerr := os.Lstat(sockPath); lerr == nil && ownInfo != nil && os.SameFile(ownInfo, cur) {
+			_ = os.Remove(sockPath)
+		}
 		return "", errors.New("preview manager closed")
 	}
 	if prev, ok := m.envs[envID]; ok {
 		m.mu.Unlock()
 		_ = ln.Close()
-		_ = os.Remove(sockPath)
+		if cur, lerr := os.Lstat(sockPath); lerr == nil && ownInfo != nil && os.SameFile(ownInfo, cur) {
+			_ = os.Remove(sockPath)
+		}
 		return prev.dirPath, nil
 	}
 	m.envs[envID] = ep
@@ -215,6 +237,9 @@ func (m *Manager) CloseEnv(envID string) {
 }
 
 func (m *Manager) closeEnv(envID string, removeTempDir bool) {
+	el := m.envLock(envID)
+	el.Lock()
+	defer el.Unlock()
 	m.mu.Lock()
 	ep := m.envs[envID]
 	delete(m.envs, envID)

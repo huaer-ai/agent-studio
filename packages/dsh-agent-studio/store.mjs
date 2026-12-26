@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyPhaseBMigrations } from './store-migrations.mjs';
+import { applyPhaseBMigrations, applyControlPlaneMigrations } from './store-migrations.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
 export const CURRENT_SCHEMA_VERSION = 19;
@@ -204,7 +204,7 @@ export function migrateLegacyOpFingerprintsDb(db) {
     db.exec('COMMIT');
     return migrated;
   } catch (error) {
-    db.exec('ROLLBACK');
+    try { db.exec('ROLLBACK'); } catch (rbErr) { void rbErr; }
     throw error;
   }
 }
@@ -225,7 +225,7 @@ export class Store {
 
   #init() {
     chmodSync(this.path, 0o600);
-    this.db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
     const version = this.db.prepare('PRAGMA user_version').get().user_version;
     requireThat(version <= CURRENT_SCHEMA_VERSION, 'newer-database');
 
@@ -365,36 +365,8 @@ export class Store {
       this.db.prepare('INSERT INTO schema_migrations VALUES(15,?)').run(now());
     });
 
-    if (version < 16) this.transaction(() => {
-      // Phase B M4: persist PR/MR reaction bindings & bounded deduplication event log (I12, I13, K11).
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS pr_bindings(
-          binding_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL,
-          environment_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
-          provider TEXT NOT NULL CHECK(provider IN ('github','gitlab')),
-          host TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL, branch TEXT NOT NULL,
-          last_head_sha TEXT,
-          state TEXT NOT NULL CHECK(state IN ('watching','reacting','awaiting_human','ready_to_merge','paused','closed')),
-          ci_state TEXT NOT NULL DEFAULT 'unknown', review_state TEXT NOT NULL DEFAULT 'none',
-          mergeable_state TEXT NOT NULL DEFAULT 'unknown', auto_policy_json TEXT NOT NULL,
-          auto_rounds_used INTEGER NOT NULL DEFAULT 0, active_run_id TEXT, etag TEXT,
-          next_poll_at INTEGER, last_polled_at TEXT, error_code TEXT,
-          created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-        CREATE UNIQUE INDEX IF NOT EXISTS pr_bindings_live_env ON pr_bindings(principal_id,environment_id) WHERE state!='closed';
-        CREATE UNIQUE INDEX IF NOT EXISTS pr_bindings_live_pr ON pr_bindings(principal_id,provider,host,repo,pr_number) WHERE state!='closed';
-        CREATE TABLE IF NOT EXISTS pr_reaction_events(
-          event_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL REFERENCES pr_bindings(binding_id),
-          event_kind TEXT NOT NULL, head_sha TEXT NOT NULL, source_id TEXT NOT NULL,
-          actor_login TEXT, trusted INTEGER NOT NULL DEFAULT 0,
-          disposition TEXT NOT NULL CHECK(disposition IN ('queued','dispatched','held_for_human','ignored','failed')),
-          run_id TEXT, summary_json TEXT NOT NULL, created_at TEXT NOT NULL,
-          UNIQUE(binding_id,event_kind,head_sha,source_id));
-      `);
-      this.db.exec('PRAGMA user_version=16;');
-      this.db.prepare('INSERT INTO schema_migrations VALUES(16,?)').run(now());
-    });
-
     applyPhaseBMigrations(this, version, now);
+    applyControlPlaneMigrations(this, version, now);
 
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;
@@ -406,7 +378,7 @@ export class Store {
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); this.db.exec('COMMIT'); return result; }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    catch (error) { try { this.db.exec('ROLLBACK'); } catch (rbErr) { void rbErr; } throw error; }
   }
 
   audit(principal, action, resource, outcome, details = {}) {

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // ErrSSRFBlocked is returned when a direct egress dial resolves to a private,
@@ -177,4 +178,46 @@ func safeDialContextChecked(ctx context.Context, dialer *net.Dialer, allowPrivat
 		lastErr = dialErr
 	}
 	return nil, lastErr
+}
+
+var blockedMetadataHosts = map[string]struct{}{
+	"metadata.google.internal": {},
+	"metadata.goog":            {},
+	"metadata":                 {},
+	"instance-data":            {},
+}
+
+// checkUpstreamProxyHostnameDNS guards upstream_proxy hostnames against cloud metadata
+// aliases and DNS-rebound/private IP targets (S-P1-4).
+func checkUpstreamProxyHostnameDNS(ctx context.Context, p *Policy, normHost string, targetRule *CompiledRule) error {
+	if _, blocked := blockedMetadataHosts[normHost]; blocked || (strings.HasSuffix(normHost, ".internal") && strings.Contains(normHost, "metadata")) {
+		return ErrSSRFBlocked
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, normHost)
+	if err != nil {
+		if targetRule == nil || targetRule.MatchLower == "*" {
+			return ErrSSRFBlocked
+		}
+		return nil
+	}
+	for _, a := range addrs {
+		ip := a.IP
+		if p.isIPExplicitlyDenied(ip) {
+			if isPrivateOrSpecialIP(ip) {
+				return ErrSSRFBlocked
+			}
+			return ErrPolicyDenied
+		}
+		if isPrivateOrSpecialIP(ip) {
+			if targetRule == nil || targetRule.Raw.Action != "upstream_proxy" || !targetRule.AllowPrivate {
+				return ErrSSRFBlocked
+			}
+		}
+	}
+	return nil
 }

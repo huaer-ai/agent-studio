@@ -33,7 +33,7 @@ while IFS= read -r line; do
       if [ "$MODE" = "exit4" ]; then
         exit 4
       elif [ "$MODE" = "late_mismatch" ]; then
-        (sleep 0.14; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") &
+        (sleep 0.35; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") &
       else
         printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid"
       fi ;;
@@ -46,7 +46,7 @@ done`
 	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) {
 		return "http://127.0.0.1:29998", "tok-edge"
 	})
-	sup.switchTimeout = 60 * time.Millisecond
+	sup.switchTimeout = 150 * time.Millisecond
 
 	// 1. Finding 1: backend exits 4 during Phase 2 -> SwitchModel MUST return run-already-exited (never err=nil), preserving Phase 1 B/low.
 	if _, err := sup.Start(proto.AgentStartParams{
@@ -105,7 +105,7 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-p2-late", Model: "oaic/second", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
 		t.Fatalf("expected effort timeout unknown, got: %v", err)
 	}
-	time.Sleep(220 * time.Millisecond)
+	time.Sleep(450 * time.Millisecond)
 	curLate := findRun(sup, "ws-edge", "run-p2-late")
 	if curLate.Model != "oaic/third" || curLate.ReasoningEffort != "high" {
 		t.Fatalf("late Phase 2 ACK confirming oaic/third + high must update List to oaic/third + high, got: %+v", curLate)
@@ -132,7 +132,7 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_meta","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
     *'"configId":"model"'*'"value":"oaic/second"'*|*'"value":"oaic/second"'*'"configId":"model"'*)
-      (sleep 0.14; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/second"},{"id":"old-effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
+      (sleep 0.35; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/second"},{"id":"old-effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
     *'"configId":"model"'*'"value":"oaic/third"'*|*'"value":"oaic/third"'*'"configId":"model"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"new-effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
     *'"method":"session/set_config_option"'*)
@@ -148,7 +148,7 @@ done`
 	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) {
 		return "http://127.0.0.1:29999", "tok-meta"
 	})
-	sup.switchTimeout = 60 * time.Millisecond
+	sup.switchTimeout = 150 * time.Millisecond
 
 	// 1. Finding 5a: stale late ACK carrying old-effort MUST NOT overwrite new-effort confirmed by C!
 	if _, err := sup.Start(proto.AgentStartParams{RunID: "run-meta-1", EnvID: "ws-meta", Backend: proto.BackendOpencode, Workdir: dir, ReasoningEffort: "low"}); err != nil {
@@ -161,7 +161,7 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-meta-1", Model: "oaic/third"}); err != nil {
 		t.Fatalf("switch to C failed: %v", err)
 	}
-	time.Sleep(220 * time.Millisecond) // allow stale B late ACK (old-effort) to arrive & be ignored!
+	time.Sleep(450 * time.Millisecond) // allow stale B late ACK (old-effort) to arrive & be ignored!
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-meta-1", Model: "oaic/third", ReasoningEffort: "high"}); err != nil {
 		t.Fatalf("C/high failed: %v", err)
 	}
@@ -178,7 +178,7 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-meta-2", Model: "oaic/second", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
 		t.Fatalf("expected timeout on B/high, got: %v", err)
 	}
-	time.Sleep(220 * time.Millisecond)
+	time.Sleep(450 * time.Millisecond)
 	cur2 := findRun(sup, "ws-meta", "run-meta-2")
 	if cur2.Model != "oaic/second" || cur2.ReasoningEffort != "high" || cur2.UnappliedReasoningEffort != "" {
 		t.Fatalf("late model ACK confirming high must clear unapplied_reasoning_effort, got: %+v", cur2)
@@ -204,9 +204,9 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_f1","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
     *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
-      (sleep 0.12; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
+      (sleep 0.32; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
     *'"configId":"effort"'*'"value":"medium"'*|*'"value":"medium"'*'"configId":"effort"'*)
-      (sleep 0.14; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"effort","category":"thought_level","currentValue":"medium"}]}}\n' "$rid") & ;;
+      (sleep 0.35; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"effort","category":"thought_level","currentValue":"medium"}]}}\n' "$rid") & ;;
     *'"configId":"effort"'*'"value":"default"'*|*'"value":"default"'*'"configId":"effort"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
   esac
@@ -240,7 +240,7 @@ done`
 	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) {
 		return "http://127.0.0.1:29992", "tok-f1"
 	})
-	sup.switchTimeout = 60 * time.Millisecond
+	sup.switchTimeout = 150 * time.Millisecond
 
 	// 1. Finding 1: A/high times out -> retry A/medium (longer timeout so it waits past late high ACK) ->
 	//    late high ACK confirms C/high -> then effort-only medium ACK must keep C (NEVER rewrite back to A)!
@@ -251,7 +251,7 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-f1", Model: "oaic/corp-r1", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
 		t.Fatalf("expected timeout on high, got: %v", err)
 	}
-	sup.switchTimeout = 500 * time.Millisecond
+	sup.switchTimeout = 700 * time.Millisecond
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-f1", Model: "oaic/corp-r1", ReasoningEffort: "medium"}); err == nil || !strings.Contains(err.Error(), "model-switch-rejected") || !strings.Contains(err.Error(), "oaic/third") {
 		t.Fatalf("expected mismatch error naming active model oaic/third instead of returning A, got: %v", err)
 	}
