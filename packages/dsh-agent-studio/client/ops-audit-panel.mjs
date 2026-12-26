@@ -1,6 +1,10 @@
 // v3.5 Control Plane Operations Panel: Principal-Scoped Audit Log Query/Export & Managed SQLite Backups.
 // Inlined into hosts-tab.mjs via assets.mjs (`ops` / `OPS_` prefix).
-const OPS_OK_OUTCOMES = new Set(['done', 'ok', 'verified', 'connected', 'rebuilt', 'started', 'synced', 'created', 'updated', 'removed']);
+const OPS_OK_OUTCOMES = new Set([
+  'done', 'ok', 'verified', 'connected', 'rebuilt', 'started', 'synced', 'created', 'updated', 'removed',
+  'chosen', 'integrated', 'active', 'cloned', 'closed', 'configured', 'dispatched', 'enabled', 'pass',
+  'pulled', 'ready', 'saved', 'stage', 'steered', 'orchestrator', 'running', 'creating',
+]);
 const OPS_BAD_OUTCOMES = new Set(['failed', 'error', 'denied', 'rejected', 'blocked', 'corrupt']);
 
 function opsCsvCell(raw) {
@@ -55,7 +59,7 @@ function opsFormatTime(iso) {
   return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
 }
 
-function opsOutcomeTone(outcome) {
+export function opsOutcomeTone(outcome) {
   const k = String(outcome ?? '').toLowerCase();
   if (OPS_BAD_OUTCOMES.has(k)) return 'bad';
   if (OPS_OK_OUTCOMES.has(k)) return 'ok';
@@ -80,6 +84,7 @@ export function createOpsAuditPanel({ React, call, Button }) {
     const [schedHours, setSchedHours] = useState(24);
     const [schedKeep, setSchedKeep] = useState(15);
     const [busy, setBusy] = useState(null);
+    const [confirmRemoveId, setConfirmRemoveId] = useState(null);
     const [notice, setNotice] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
@@ -217,7 +222,7 @@ export function createOpsAuditPanel({ React, call, Button }) {
 
     const removeOne = async backupId => {
       if (busy) return;
-      if (!globalThis.confirm(t.opsBackupConfirmRemove ? t.opsBackupConfirmRemove(backupId) : `Delete managed backup ${backupId}?`)) return;
+      setConfirmRemoveId(null);
       setBusy(`remove:${backupId}`);
       setNotice(null);
       setError(null);
@@ -241,6 +246,14 @@ export function createOpsAuditPanel({ React, call, Button }) {
         opsTriggerDownload(`agent-studio-audit-${stamp}.json`, `${JSON.stringify(auditData.events, null, 2)}\n`, 'application/json;charset=utf-8');
       }
       setNotice({ tone: 'ok', text: t.opsAuditExported ? t.opsAuditExported(auditData.events.length, format.toUpperCase()) : `Exported ${auditData.events.length} audit events as ${format.toUpperCase()}.` });
+    };
+
+    const hasAuditFilter = Boolean(actionFilter || outcomeFilter || queryText.trim());
+    const clearAuditFilters = () => {
+      setActionFilter('');
+      setOutcomeFilter('');
+      setQueryText('');
+      void loadAudit({ action: '', outcome: '', query: '' });
     };
 
     const backups = backupsData?.backups ?? [];
@@ -287,22 +300,23 @@ export function createOpsAuditPanel({ React, call, Button }) {
             onChange: ev => setQueryText(ev.target.value), 'data-testid': 'ops-audit-query',
           }),
           h(Button, { label: auditLoading ? '…' : (t.refresh ?? 'Refresh'), small: true, submit: true, disabled: auditLoading, testId: 'ops-audit-refresh' }),
+          hasAuditFilter ? h(Button, { label: t.opsAuditClearFilters ?? 'Clear', small: true, variant: 'ghost', disabled: auditLoading, onClick: clearAuditFilters, testId: 'ops-audit-clear' }) : null,
           h(Button, { label: '⬇ JSON', small: true, variant: 'ghost', disabled: auditData.events.length === 0, onClick: () => exportAudit('json'), testId: 'ops-audit-export-json' }),
           h(Button, { label: '⬇ CSV', small: true, variant: 'ghost', disabled: auditData.events.length === 0, onClick: () => exportAudit('csv'), testId: 'ops-audit-export-csv' })),
 
         auditData.events.length === 0 && !auditLoading
           ? h('div', { className: 'as-muted', 'data-testid': 'ops-audit-empty' }, t.opsAuditEmpty ?? 'No matching audit events.')
-          : h('div', { className: 'as-scroll', style: { maxHeight: '340px', display: 'flex', flexDirection: 'column', gap: '4px' }, 'data-testid': 'ops-audit-list' },
+          : h('div', { className: 'as-scroll', style: { maxHeight: '340px' }, 'data-testid': 'ops-audit-list' },
               ...auditData.events.map(ev => {
                 const hasDetails = ev.details && Object.keys(ev.details).length > 0;
-                return h('div', { key: ev.event_id, className: 'as-list-row', style: { alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' }, 'data-testid': 'ops-audit-row' },
+                return h('div', { key: ev.event_id, className: 'as-list-row', style: { alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap', padding: '6px 10px', flex: 'none' }, 'data-testid': 'ops-audit-row' },
                   h('span', { className: 'as-muted as-mono', style: { fontSize: '11px', flex: 'none' } }, opsFormatTime(ev.created_at)),
                   h('span', { className: 'as-chip as-mono' }, ev.action),
                   h('span', { className: 'as-chip', 'data-tone': opsOutcomeTone(ev.outcome) }, ev.outcome),
-                  h('span', { className: 'as-mono as-grow', style: { fontSize: '11.5px', wordBreak: 'break-all' } }, ev.resource_id),
+                  h('span', { className: 'as-mono as-grow', style: { fontSize: '11.5px', wordBreak: 'break-all', minWidth: '140px' } }, ev.resource_id),
                   hasDetails ? h('details', { style: { width: '100%' } },
                     h('summary', { className: 'as-muted', style: { fontSize: '11px', cursor: 'pointer' } }, t.details ?? 'Details'),
-                    h('pre', { className: 'as-mono', style: { fontSize: '11px', margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, JSON.stringify(ev.details, null, 2))) : null);
+                    h('pre', { className: 'as-mono', style: { fontSize: '11px', margin: '6px 0 2px', padding: '6px 8px', borderRadius: '6px', background: 'var(--as-layer)', border: '1px solid var(--as-soft)', maxHeight: '220px', overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, JSON.stringify(ev.details, null, 2))) : null);
               })),
 
         auditData.has_more ? h('div', { className: 'as-actions' },
@@ -359,20 +373,36 @@ export function createOpsAuditPanel({ React, call, Button }) {
         backups.length === 0 && !backupsLoading
           ? h('div', { className: 'as-muted', 'data-testid': 'ops-backup-empty' }, t.opsBackupEmpty ?? 'No managed SQLite backups yet. Click Backup & Verify Now to take an online WAL-safe snapshot.')
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'ops-backup-list' },
-              ...backups.map(b => h('div', { key: b.backup_id, className: 'as-list-row', style: { flexWrap: 'wrap', gap: '6px' }, 'data-testid': 'ops-backup-row' },
-                h('span', { className: 'as-mono', style: { fontWeight: 600, fontSize: '12px' } }, b.backup_id),
-                h('span', { className: 'as-chip as-mono', 'data-tone': 'ok' }, `v${b.schema_version} · ${opsFormatBytes(b.size_bytes)}`),
-                b.sha256_short ? h('span', { className: 'as-chip as-mono', title: 'SHA-256' }, b.sha256_short) : null,
-                h('span', { className: 'as-muted as-grow', style: { fontSize: '11.5px' } },
-                  `${opsFormatTime(b.created_at)} · H:${b.rows?.hosts ?? 0} W:${b.rows?.workspaces ?? 0} P:${b.rows?.environment_profiles ?? 0} A:${b.rows?.audit_events ?? 0}`),
-                h('div', { className: 'as-actions' },
-                  h(Button, {
-                    label: busy === `verify:${b.backup_id}` ? '…' : `✓ ${t.opsBackupVerifyBtn ?? 'Verify'}`,
-                    small: true, disabled: Boolean(busy), onClick: () => void verifyOne(b.backup_id), testId: `ops-backup-verify-${b.backup_id}`,
-                  }),
-                  h(Button, {
-                    label: t.remove ?? 'Remove', small: true, danger: true, disabled: Boolean(busy),
-                    onClick: () => void removeOne(b.backup_id), testId: `ops-backup-remove-${b.backup_id}`,
-                  })))))) : null);
+              ...backups.map(b => {
+                const counts = t.opsBackupRowCounts
+                  ? t.opsBackupRowCounts(b.rows?.hosts ?? 0, b.rows?.workspaces ?? 0, b.rows?.environment_profiles ?? 0, b.rows?.audit_events ?? 0)
+                  : `${b.rows?.hosts ?? 0} hosts · ${b.rows?.workspaces ?? 0} workspaces · ${b.rows?.environment_profiles ?? 0} profiles · ${b.rows?.audit_events ?? 0} audit`;
+                const confirming = confirmRemoveId === b.backup_id;
+                return h('div', { key: b.backup_id, className: 'as-list-row', style: { flexWrap: 'wrap', gap: '6px' }, 'data-testid': 'ops-backup-row' },
+                  h('span', { className: 'as-mono', style: { fontWeight: 600, fontSize: '12px' } }, b.backup_id),
+                  h('span', { className: 'as-chip as-mono', 'data-tone': 'ok' }, `v${b.schema_version} · ${opsFormatBytes(b.size_bytes)}`),
+                  b.sha256_short ? h('span', { className: 'as-chip as-mono', title: 'SHA-256' }, b.sha256_short) : null,
+                  h('span', { className: 'as-muted as-grow', style: { fontSize: '11.5px' }, 'data-testid': `ops-backup-counts-${b.backup_id}` },
+                    `${opsFormatTime(b.created_at)} · ${counts}`),
+                  h('div', { className: 'as-actions' },
+                    h(Button, {
+                      label: busy === `verify:${b.backup_id}` ? '…' : `✓ ${t.opsBackupVerifyBtn ?? 'Verify'}`,
+                      small: true, disabled: Boolean(busy), onClick: () => void verifyOne(b.backup_id), testId: `ops-backup-verify-${b.backup_id}`,
+                    }),
+                    !confirming
+                      ? h(Button, {
+                          label: t.remove ?? 'Remove', small: true, danger: true, disabled: Boolean(busy),
+                          onClick: () => setConfirmRemoveId(b.backup_id), testId: `ops-backup-remove-${b.backup_id}`,
+                        })
+                      : h(React.Fragment, null,
+                          h(Button, {
+                            label: t.opsBackupConfirmBtn ?? 'Confirm remove', small: true, danger: true, disabled: Boolean(busy),
+                            onClick: () => void removeOne(b.backup_id), testId: `ops-backup-remove-confirm-${b.backup_id}`,
+                          }),
+                          h(Button, {
+                            label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', disabled: Boolean(busy),
+                            onClick: () => setConfirmRemoveId(null), testId: `ops-backup-remove-cancel-${b.backup_id}`,
+                          }))));
+              }))) : null);
   };
 }

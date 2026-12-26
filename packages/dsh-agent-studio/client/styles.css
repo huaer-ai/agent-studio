@@ -88,7 +88,7 @@ button.as-chip[data-tone=bad]{background:color-mix(in srgb,var(--as-danger) 14%,
 .as-menu-item{font:inherit;font-size:13px;text-align:left;border:0;background:none;color:inherit;padding:7px 10px;border-radius:6px;cursor:pointer}
 .as-menu-item:hover:not(:disabled){background:var(--as-hover)}.as-menu-item.as-danger{color:var(--as-danger)}
 .as-scroll{max-height:340px;overflow:auto;border:1px solid var(--as-soft);border-radius:6px}
-.as-list-row{display:flex;align-items:center;gap:8px;padding:3px 8px;min-height:34px;min-width:0}
+.as-list-row{display:flex;align-items:center;gap:8px;padding:3px 8px;min-height:34px;min-width:0;flex-shrink:0}
 .as-list-row+.as-list-row{border-top:1px solid var(--as-soft)}.as-list-row:hover{background:var(--as-hover)}
 .as-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .as-linkbtn{font:inherit;color:var(--as-accent);background:none;border:0;padding:0;cursor:pointer;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -329,7 +329,7 @@ button.as-chip[data-tone=bad]{background:color-mix(in srgb,var(--as-danger) 14%,
 .as-model-tag{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:12px;background:var(--as-hover);border:1px solid var(--as-soft)}
 .as-model-tag button{border:0;background:transparent;color:var(--as-muted);cursor:pointer;padding:0 2px;font-size:13px;line-height:1}
 .as-model-tag button:hover{color:var(--as-danger)}
-.as-agent-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,310px),1fr));gap:12px;min-width:0}
+.as-agent-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,310px),1fr));align-items:start;gap:12px;min-width:0}
 .as-agent-card{border:1px solid var(--as-border);border-radius:10px;background:var(--as-layer);padding:14px 16px;display:flex;flex-direction:column;gap:10px;min-width:0}
 .as-agent-card[data-ready=true]{border-color:color-mix(in srgb,var(--as-ok) 35%,var(--as-border))}
 .as-agent-icon{width:30px;height:30px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;font-size:15px;background:var(--as-hover);border:1px solid var(--as-soft);flex:none}

@@ -1,13 +1,14 @@
 // v2.2 Multi-Account Subscription Pool & Automatic 429 Failover UI Strip for AgentsTab (P1-5).
 // Inlined into profiles-tab.mjs via assets.mjs (`apool` / `APOOL_` prefix).
 
-function apoolFmtRemaining(sec) {
+export function apoolFmtRemaining(sec, t = null) {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
-  if (s < 60) return `${s}s`;
+  if (s < 60) return t?.agentPoolFmtSec ? t.agentPoolFmtSec(s) : `${s}s`;
   const m = Math.ceil(s / 60);
-  if (m < 60) return `${m}m`;
+  if (m < 60) return t?.agentPoolFmtMin ? t.agentPoolFmtMin(m) : `${m}m`;
   const h = Math.floor(m / 60);
   const rm = m % 60;
+  if (t?.agentPoolFmtHr) return t.agentPoolFmtHr(h, rm);
   return rm > 0 ? `${h}h${rm}m` : `${h}h`;
 }
 
@@ -93,11 +94,11 @@ export function createSubscriptionPoolPanel({ React, call, Button, Problem }) {
                 h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, slot.slot_id),
                 h('span', { className: 'as-chip', 'data-tone': tone, style: { fontSize: '10.5px', padding: '0 6px' } },
                   slot.status === 'active' ? (t.agentPoolActive ?? 'Active')
-                    : slot.status === 'cooldown' ? `${t.agentPoolCooldown ?? 'Cooldown'} ${apoolFmtRemaining(slot.cooldown_remaining_sec)}`
+                    : slot.status === 'cooldown' ? `${t.agentPoolCooldown ?? 'Cooldown'} ${apoolFmtRemaining(slot.cooldown_remaining_sec, t)}`
                     : slot.status === 'expired' ? (t.agentPoolExpired ?? 'Expired')
                     : (t.agentPoolReady ?? 'Ready')),
                 slot.ttl_sec != null && slot.status !== 'expired'
-                  ? h('span', { className: 'as-muted as-mono', style: { fontSize: '10.5px' } }, apoolFmtRemaining(slot.ttl_sec))
+                  ? h('span', { className: 'as-muted as-mono', style: { fontSize: '10.5px' } }, apoolFmtRemaining(slot.ttl_sec, t))
                   : null,
                 h('div', { className: 'as-actions', style: { flex: 'none' } },
                   !slot.active ? h(Button, {
