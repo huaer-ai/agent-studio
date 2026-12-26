@@ -56,8 +56,10 @@ export function createHostDiagnoseDrawer({ React, call, Button }) {
           }, `${item.present ? '✓' : '!'} harness:${item.id}`))),
         h('div', { className: 'as-chips' },
           h('span', { className: 'as-muted' }, `${t.hostDiagDocker ?? 'Docker'}:`),
-          h('span', { className: 'as-chip', 'data-tone': report.docker_ready ? (report.docker_rootless ? 'ok' : 'warn') : 'bad' },
-            report.docker_ready ? (report.docker_rootless ? 'Docker Rootless ✓' : 'Docker Rootful') : 'Docker unavailable'),
+          h('span', { className: 'as-chip', 'data-tone': report.docker_ready ? (report.docker_rootless ? 'ok' : 'warn') : 'bad', 'data-testid': 'host-diag-docker' },
+            report.docker_ready
+              ? (report.docker_rootless ? (t.dockerRootless ?? 'Docker Rootless ✓') : (t.dockerRootful ?? 'Docker Rootful'))
+              : (t.hostDiagDockerUnavailable ?? 'Docker unavailable')),
           report.harness_support ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, 'M8 Harness ✓') : null,
           h('span', { className: 'as-muted' }, `${t.hostDiagProfile ?? 'Profile'}:`),
           h('span', { className: 'as-chip', 'data-tone': report.profile && report.profile.missing_credentials?.length === 0 ? 'ok' : 'warn' },

@@ -285,7 +285,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
           : h('div', { className: 'as-scroll', style: { maxHeight: '220px' } },
             ...visibleDshProviders.map(p => h('div', { key: p.route, className: 'as-list-row', 'data-testid': `dsh-provider-row-${p.route}` },
               h('span', { className: 'as-dot', 'data-tone': p.configured ? 'ok' : 'warn' }),
-              h('strong', { className: 'as-mono' }, p.displayName || p.route),
+              h('strong', { className: 'as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, p.displayName || p.route),
               h('span', { className: 'as-chip' }, p.api),
               !p.configured ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.agentsKeyMissing ?? 'API Key unset') : null,
               h('span', { className: 'as-muted as-name', title: p.baseURL || 'builtin' }, `${p.models.length} ${t.qsModelsCount ?? 'models'} · ${p.baseURL || 'builtin'}`),
@@ -332,7 +332,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                 h('span', { className: 'as-agent-icon', 'aria-hidden': true }, agent.icon || '⚙'),
                 h('div', { className: 'as-grow', style: { minWidth: 0 } },
                   h('div', { className: 'as-title' }, label),
-                  h('div', { className: 'as-sub as-mono' }, agent.dsh_provider ?? (agent.id === 'dsh' ? 'central loop + remote router' : agent.id))),
+                  h('div', { className: 'as-sub as-mono' }, agent.dsh_provider ?? (agent.id === 'dsh' ? (t.agentsDshSubtitle ?? 'central loop + remote router') : agent.id))),
                 h('span', {
                   className: 'as-chip',
                   'data-tone': subOnlyExpired ? 'bad' : (agent.ready ? 'ok' : (agent.cli_installed ? 'warn' : 'bad')),
@@ -351,7 +351,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                 },
                   hostInfo?.subscription_authenticated
                     ? (hostInfo.subscription_source === 'cluster'
-                      ? `${t.agentsSubCluster ?? '🌐 Cluster-shared'}${subExpired ? ` · ${t.agentPoolExpired ?? 'Expired'}` : (agent.cluster_auth?.ttl_sec != null ? ` · ${Math.ceil(agent.cluster_auth.ttl_sec / 60)}m` : '')}`
+                      ? `${t.agentsSubCluster ?? '🌐 Cluster-shared'}${subExpired ? ` · ${t.agentPoolExpired ?? 'Expired'}` : (agent.cluster_auth?.ttl_sec != null ? ` · ${t.agentPoolFmtMin ? t.agentPoolFmtMin(Math.ceil(agent.cluster_auth.ttl_sec / 60)) : `${Math.ceil(agent.cluster_auth.ttl_sec / 60)}m`}` : '')}`
                       : hostInfo.subscription_source === 'managed' ? (t.agentsSubManaged ?? '✓ Signed in') : (t.agentsSubAmbient ?? '✓ Host signed in'))
                     : (t.agentsSubUnset ?? 'Not signed in')) : null,
                 hostInfo?.sandbox_proxy_ready ? h('span', {
