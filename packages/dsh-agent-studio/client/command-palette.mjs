@@ -123,7 +123,7 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
     const score = r => (r.pending_approval_id ? 4 : r.state === 'running' ? 3 : r.state === 'failed' ? 2 : (!r.read_at && r.state === 'completed' ? 1 : 0));
     return score(b) - score(a);
   });
-  const runStateZh = { running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中止', queued: '排队中' };
+  const runStateZh = { running: '运行中', starting: '启动中', awaiting_approval: '待审批', completed: '已完成', failed: '失败', interrupted: '已中止', queued: '排队中' };
   for (const r of sortedRuns.slice(0, 15)) {
     const ws = wsById.get(r.environment_id);
     const host = ws ? hostById.get(ws.host_id) : null;
@@ -346,14 +346,15 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
             ref: inputRef, className: 'as-palette-input', type: 'search', value: query,
             role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'as-palette-listbox',
             'aria-activedescendant': activeOptionId,
+            'aria-label': zh ? '搜索命令、对话、主机、工作区或运行' : 'Search commands, sessions, hosts, workspaces, or runs',
             placeholder: zh ? '搜索命令、对话、主机、工作区或运行…' : 'Jump to command, session, host, workspace, or run…',
             'data-testid': 'studio-command-palette-input',
             onChange: ev => { setQuery(ev.target.value); setSelectedIdx(0); },
             onKeyDown: onInputKeyDown,
           }),
-          h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: closePalette, 'aria-label': 'Close' }, 'Esc')),
+          h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: closePalette, 'aria-label': zh ? '关闭' : 'Close', 'data-testid': 'studio-command-palette-close' }, 'Esc')),
         loading ? h('div', { className: 'as-muted as-palette-empty' }, zh ? '正在加载主机与任务…' : 'Loading hosts & runs…') : null,
-        fetchError ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { margin: '6px 10px 0' } }, zh ? '部分实时状态拉取失败，仍可执行快捷导航命令。' : 'Failed to refresh live fleet state; navigation commands remain available.') : null,
+        fetchError ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', style: { margin: '6px 10px 0' }, 'data-testid': 'studio-command-palette-fetch-error' }, zh ? '部分实时状态拉取失败，仍可执行快捷导航命令。' : 'Failed to refresh live fleet state; navigation commands remain available.') : null,
         filtered.length === 0
           ? h('div', { className: 'as-muted as-palette-empty', 'data-testid': 'studio-command-palette-empty' }, zh ? '未找到匹配命令。' : 'No matching commands.')
           : h('div', { ref: listRef, id: 'as-palette-listbox', className: 'as-palette-list', role: 'listbox' },
