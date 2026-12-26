@@ -176,6 +176,10 @@ export const ONBOARDING = {
     saIntegrateForceCleanupBtn: n => `Force discard ${n} merged`, saIntegrateForceCleanupConfirm: n => `Confirm force discard (${n})?`,
     wtStatusClean: 'clean', wtStatusDirty: (s, m, u) => `dirty (${s} staged, ${m} modified, ${u} untracked)`,
     wtAhead: n => `${n} ahead`, wtBehind: n => `${n} behind`,
+    runRawEvents: n => `Raw events (${n})`,
+    runHistoryFilterPh: 'Filter history by run, label, or backend…',
+    runHistoryFilterAll: 'All', runHistoryFilterFailed: 'Failed', runHistoryFilterUnread: 'Unread',
+    analyticsUnpricedLegend: '— indicates provider or subscription did not report USD billing.',
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -353,5 +357,9 @@ export const ONBOARDING = {
     saIntegrateForceCleanupBtn: n => `强制清理已跳过 (${n})`, saIntegrateForceCleanupConfirm: n => `确认强制丢弃 (${n})？`,
     wtStatusClean: '工作区干净', wtStatusDirty: (s, m, u) => `有未提交改动（${s} 已暂存 · ${m} 已修改 · ${u} 未跟踪）`,
     wtAhead: n => `领先 ${n} 次提交`, wtBehind: n => `落后 ${n} 次提交`,
+    runRawEvents: n => `原始事件 (${n})`,
+    runHistoryFilterPh: '按运行 ID、标签或后端筛选历史…',
+    runHistoryFilterAll: '全部', runHistoryFilterFailed: '仅失败', runHistoryFilterUnread: '仅未阅',
+    analyticsUnpricedLegend: '— 表示该提供商或订阅未上报美元计费明细。',
   },
 };
