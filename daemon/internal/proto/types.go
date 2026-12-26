@@ -8,7 +8,7 @@ import (
 	contract "github.com/deepseek-ai/agent-studio-daemon/proto"
 )
 
-const DaemonVersion = "0.5.0"
+var DaemonVersion = "0.5.0"
 
 // ProtocolVersion comes directly from the embedded daemon/proto/daemon-rpc.v1.json contract.
 var ProtocolVersion = contract.Loaded.ProtocolVersion
@@ -28,13 +28,9 @@ func (s WireRunStatus) IsTerminal() bool {
 
 // BackendName enumerates supported backend names validated against contract.Loaded.Enums.AgentBackend.
 type BackendName string
-
 const (
-	BackendDsh        BackendName = "dsh"
-	BackendClaudeCode BackendName = "claude-code"
-	BackendCodex      BackendName = "codex"
-	BackendAgy        BackendName = "agy"
-	BackendOpencode   BackendName = "opencode"
+	BackendDsh BackendName = "dsh"; BackendClaudeCode BackendName = "claude-code"
+	BackendCodex BackendName = "codex"; BackendAgy BackendName = "agy"; BackendOpencode BackendName = "opencode"
 )
 
 // ValidBackend reports whether b is listed in daemon-rpc.v1.json AgentBackend (or legacy alias "claude").
@@ -94,6 +90,7 @@ type DockerInfo struct {
 type DaemonInfoResult struct {
 	Version          string            `json:"version"`
 	ProtocolVersion  string            `json:"protocol_version"`
+	SHA256           string            `json:"sha256,omitempty"`
 	OS               string            `json:"os"`
 	Arch             string            `json:"arch"`
 	PID              int               `json:"pid"`
@@ -101,6 +98,8 @@ type DaemonInfoResult struct {
 	Hostname         string            `json:"hostname,omitempty"`
 	Tools            map[string]string `json:"tools,omitempty"`
 	Docker           DockerInfo        `json:"docker"`
+	DockerReady      bool              `json:"docker_ready,omitempty"`
+	DockerRootless   bool              `json:"docker_rootless,omitempty"`
 	ManagedConfigDir       string            `json:"managed_config_dir"`
 	SandboxRootGuard       bool              `json:"sandbox_root_guard,omitempty"`
 	SandboxReadOnlySupport bool              `json:"sandbox_read_only_support,omitempty"`
@@ -240,7 +239,6 @@ type RegistryAuth struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
-
 // SandboxCreateParams is the request of sandbox.create.
 type SandboxCreateParams struct {
 	EnvID           string        `json:"env_id"`
@@ -284,6 +282,7 @@ type SandboxInspectResult struct {
 	Running           bool   `json:"running"`
 	Status            string `json:"status"`
 	ContainerID       string `json:"container_id"`
+	Image             string `json:"image,omitempty"`
 	WorkspaceReadOnly bool   `json:"workspace_read_only,omitempty"`
 }
 
@@ -303,6 +302,7 @@ type SandboxListResult struct {
 // SandboxRemoveParams / SandboxRemoveResult remove a sandbox container.
 type SandboxRemoveParams struct {
 	ContainerID string `json:"container_id"`
+	EnvID       string `json:"env_id,omitempty"`
 	Force       bool   `json:"force,omitempty"`
 }
 type SandboxRemoveResult struct {

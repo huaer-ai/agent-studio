@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"syscall"
 	"time"
@@ -297,12 +298,17 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 	s.mu.Unlock()
 	sigFn := signalContainerProcessTreeFn
 	grace := cancelGracePeriod
+	var stdinToClose io.WriteCloser
 	run.mu.Lock()
 	if !run.status.IsTerminal() {
 		run.status = proto.RunStatusAt(2)
 		run.pendingApprovalID = ""
 		run.pendingApprovalQueue = nil
 		run.failPendingSwitchesLocked("run canceled")
+		if run.stdin != nil && !run.stdinClosed {
+			run.stdinClosed, stdinToClose = true, run.stdin
+			run.closeInputQueue()
+		}
 		if run.cmd != nil && run.cmd.Process != nil && !run.processWaitDone.Load() {
 			if p.Force {
 				run.dispatchForceKillLocked(sigFn)
@@ -335,6 +341,7 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 	}
 	status := run.status
 	run.mu.Unlock()
+	if stdinToClose != nil { _ = stdinToClose.Close() }
 	return proto.AgentCancelResult{RunID: p.RunID, State: status}, nil
 }
 

@@ -378,20 +378,35 @@ func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInsp
 		Running:           meta.running,
 		Status:            meta.status,
 		ContainerID:       id,
+		Image:             meta.image,
 		WorkspaceReadOnly: meta.labelReadOnly,
 	}, nil
 }
 
 // Remove stops and deletes a managed sandbox container and reclaims its host <stateRoot>/sandboxes/<env_id> dir (#58, #198).
 func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (proto.SandboxRemoveResult, error) {
-	id, err := validateContainerID(containerID)
-	if err != nil {
-		return proto.SandboxRemoveResult{}, err
+	return m.RemoveEnv(ctx, containerID, "", force)
+}
+
+func (m *Manager) cleanupEnvState(envID string) {
+	envID = strings.TrimSpace(envID)
+	if !safeIDRe.MatchString(envID) { return }
+	if m.previewRemove != nil { m.previewRemove(envID) }
+	if m.stateRoot != "" {
+		base := filepath.Clean(filepath.Join(m.stateRoot, "sandboxes"))
+		target := filepath.Clean(filepath.Join(base, envID))
+		if strings.HasPrefix(target, base+string(filepath.Separator)) { removeSandboxStateDir(target) }
 	}
+}
+
+func (m *Manager) RemoveEnv(ctx context.Context, containerID, fallbackEnvID string, force bool) (proto.SandboxRemoveResult, error) {
+	id, err := validateContainerID(containerID)
+	if err != nil { return proto.SandboxRemoveResult{}, err }
 	host, _ := m.resolveDockerHost(ctx)
 	labelOut, labelErr, lerr := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", `{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}`, "--", id)...)
 	if lerr != nil {
 		if strings.Contains(strings.ToLower(labelErr), "no such") {
+			m.cleanupEnvState(fallbackEnvID)
 			return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil
 		}
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker inspect failed before remove: %s (%w)", strings.TrimSpace(labelErr), lerr)
@@ -401,21 +416,13 @@ func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (p
 		return proto.SandboxRemoveResult{}, fmt.Errorf("container-not-managed: refusing to remove container %s without agent-studio.managed=true label", id)
 	}
 	args := []string{"rm"}
-	if force {
-		args = append(args, "-f")
-	}
+	if force { args = append(args, "-f") }
 	if _, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", append(args, "--", id)...)...); err != nil && !strings.Contains(strings.ToLower(stderr), "no such container") {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker rm failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	if len(parts) == 2 && safeIDRe.MatchString(strings.TrimSpace(parts[1])) {
-		envID := strings.TrimSpace(parts[1])
-		if m.previewRemove != nil { m.previewRemove(envID) }
-		if m.stateRoot != "" {
-			sandboxesBase := filepath.Clean(filepath.Join(m.stateRoot, "sandboxes"))
-			target := filepath.Clean(filepath.Join(sandboxesBase, envID))
-			if strings.HasPrefix(target, sandboxesBase+string(filepath.Separator)) { removeSandboxStateDir(target) }
-		}
-	}
+	envID := fallbackEnvID
+	if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" { envID = parts[1] }
+	m.cleanupEnvState(envID)
 	return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil
 }
 

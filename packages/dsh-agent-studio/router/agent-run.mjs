@@ -18,7 +18,7 @@ import {
   buildAttachSnapshotView, buildRunPropsFromBinding, buildStartPayload, compareRunOrder,
   controlFingerprint, createDiscoveryStager, dispatchFingerprint, enterPendingDispatchGate,
   formatDispatchFailure, isExecutionEvidenceAttach, isExecutionEvidenceEvent, isRangeTruncated, isRunNotFoundRpcError, isUncertainPostSendError,
-  makeRunTargetMismatchError, mergeAttachMetadata, normalizeBackend, probeCandidateAttach,
+  makeRunTargetMismatchError, mergeAttachMetadata, normalizeBackend, notifySyntheticExit, probeCandidateAttach,
   reconcilePersistedBindings, resolveEffectiveAttachState, safeAudit, sortEventsBySeq,
   startLeaseTimer, trackInFlightOp, validateControlInput, validateDispatchInput,
 } from './agent-run-helpers.mjs';
@@ -91,7 +91,7 @@ export class AgentRunCoordinator {
     this.pendingUnsentCleanups = new Map(); this.pendingDispatchTransitions = new Map();
     this.controlOps = new Map(); this.inFlightControls = new Map(); this.uncertainControls = new Map();
     this.pendingUnsentControlCleanups = new Map(); this.pendingRetryableTransitions = new Map();
-    this.listeners = new Map(); this.daemonHooked = new WeakSet();
+    this.listeners = new Map(); this.globalListeners = new Set(); this.daemonHooked = new WeakSet();
     this.pendingDispatches = new Map(); this.inFlightProbes = new Map();
     migrateLegacyOpFingerprints(store);
   }
@@ -103,14 +103,17 @@ export class AgentRunCoordinator {
     this.listeners.get(run_id).add(listener);
     return () => { const s = this.listeners.get(run_id); if (s) { s.delete(listener); if (s.size === 0) this.listeners.delete(run_id); } };
   }
+  subscribeAll(listener) { this.globalListeners.add(listener); return () => { this.globalListeners.delete(listener); }; }
   #deliverEvent(ev) {
     const run = this.runs.get(ev?.run_id);
     if (!run || !run.markSeen(ev?.seq)) return;
     if (run.startUncertain) { run.startUncertain = false; run.error = null; } if (isExecutionEvidenceEvent(ev)) confirmUncertainDispatchOp({ store: this.store, principal: this.owners.get(run.id), run, dispatchOps: this.dispatchOps, allowPending: !this.startingRuns.has(run.id) });
     run.applyEvent(ev);
-    const subs = this.listeners.get(ev.run_id);
-    if (!subs) return;
-    for (const fn of subs) { try { fn(ev, run.view()); } catch (err) { console.warn('agent run listener error', err); } }
+    const view = run.view();
+    for (const bucket of [this.listeners.get(ev.run_id), this.globalListeners]) {
+      if (!bucket) continue;
+      for (const fn of [...bucket]) { try { fn(ev, view); } catch (err) { console.warn('agent run listener error', err); } }
+    }
   }
   #hookDaemon(daemon) {
     if (!daemon || typeof daemon.onEvent !== 'function' || this.daemonHooked.has(daemon)) return;
@@ -122,7 +125,7 @@ export class AgentRunCoordinator {
     if (run.state === RunState.running) run.error = null;
     const terminal = resolveEffectiveAttachState(attached, TERMINAL_RUN_STATES);
     mergeAttachMetadata(run, attached, TERMINAL_RUN_STATES.has(run.state) || terminal !== null);
-    if (terminal && !TERMINAL_RUN_STATES.has(run.state)) run.transition(terminal);
+    if (terminal && !TERMINAL_RUN_STATES.has(run.state)) { run.transition(terminal); if (this.runs.get(run.id) === run) notifySyntheticExit(this.listeners.get(run.id), this.globalListeners, run); }
   }
   #snapshotView(run, attached) { return buildAttachSnapshotView(AgentRun, run, attached, (r, a) => this.#applyAttachMeta(r, a)); }
   #buildRunFromBinding(binding, environment_id) {
@@ -154,7 +157,7 @@ export class AgentRunCoordinator {
   }
   #markRunNotFound(run) {
     run.startUncertain = false; run.replayPending = false;
-    if (!TERMINAL_RUN_STATES.has(run.state)) { run.error = run.error || 'run-not-found'; run.transition(RunState.failed); }
+    if (!TERMINAL_RUN_STATES.has(run.state)) { run.error = run.error || 'run-not-found'; run.transition(RunState.failed); notifySyntheticExit(this.listeners.get(run.id), this.globalListeners, run); }
   }
   #isStartPending(run) {
     if (TERMINAL_RUN_STATES.has(run.state) || run.startUncertain) return false;
@@ -188,7 +191,7 @@ export class AgentRunCoordinator {
       loadBinding: id => loadVerifiedRunBinding(this.store, id, environment_id),
       buildRun: b => this.#buildRunFromBinding(b, environment_id),
       publishRun: (p, r) => this.#publishRun(p, r),
-      onExistingSummary: (existing, summary) => applyExistingDiscoverySummary(existing, summary, TERMINAL_RUN_STATES),
+      onExistingSummary: (existing, summary) => { if (applyExistingDiscoverySummary(existing, summary, TERMINAL_RUN_STATES)) notifySyntheticExit(this.listeners.get(existing.id), this.globalListeners, existing); },
     });
     const onAttached = (runId, att, ord) => ensurePublished(runId)?.resetContiguousBaseline(att, ord?.length ? ord : att?.events);
     const onFlushed = (runId, att) => { const r = ensurePublished(runId); if (r) this.#applyAttachMeta(r, att); };

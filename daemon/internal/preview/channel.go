@@ -48,11 +48,27 @@ func (m *Manager) ChannelOpen(ctx context.Context, overrideURL string, idleTimeo
 		m.mu.Unlock()
 		return ChannelStatus{}, errors.New("preview manager closed")
 	}
-	if m.channel != nil && !m.channel.IsClosed() {
-		m.mu.Unlock()
-		return m.Status(), nil
-	}
+	existing := m.channel
 	m.mu.Unlock()
+	if existing != nil && !existing.IsClosed() {
+		pingErrCh := make(chan error, 1)
+		go func() { pingErrCh <- existing.Ping() }()
+		select {
+		case perr := <-pingErrCh:
+			if perr == nil && !existing.IsClosed() {
+				return m.Status(), nil
+			}
+		case <-time.After(3 * time.Second):
+		case <-ctx.Done():
+			return ChannelStatus{}, ctx.Err()
+		}
+		_ = existing.Close()
+		m.mu.Lock()
+		if m.channel == existing {
+			m.channel = nil
+		}
+		m.mu.Unlock()
+	}
 
 	if m.cfg.RWSConfig == nil {
 		return ChannelStatus{}, ErrRequiresReverseWS

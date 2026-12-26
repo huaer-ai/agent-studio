@@ -119,11 +119,14 @@ func (m *Manager) WithDockerHost(fn func(context.Context) (string, error)) *Mana
 
 // BuildCommand builds the exec.Cmd for a host or sandbox container process (exported for cross-package engine tests).
 func (m *Manager) BuildCommand(p StartParams) (*exec.Cmd, error) {
-	cmd, _, err := m.buildCommandInternal(p, "")
+	cmd, _, err := m.buildCommandInternal(context.Background(), p, "")
 	return cmd, err
 }
 
-func (m *Manager) buildCommandInternal(p StartParams, pgidFile string) (*exec.Cmd, string, error) {
+func (m *Manager) buildCommandInternal(ctx context.Context, p StartParams, pgidFile string) (*exec.Cmd, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if p.ID == "" || len(p.Argv) == 0 {
 		return nil, "", errors.New("id and argv are required")
 	}
@@ -135,7 +138,7 @@ func (m *Manager) buildCommandInternal(p StartParams, pgidFile string) (*exec.Cm
 		args := make([]string, 0, 12+len(p.Argv))
 		resolvedHost := ""
 		if m.dockerHost != nil {
-			host, err := m.dockerHost(context.Background())
+			host, err := m.dockerHost(ctx)
 			if err != nil {
 				return nil, "", err
 			}
@@ -205,15 +208,23 @@ func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
 
 // StartWithUnsub spawns a process and returns an optional unsubscribe hook for persistent PTY streams (#57.3).
 func (m *Manager) StartWithUnsub(p StartParams, emit func(Event)) (int, func(), error) {
+	return m.StartWithUnsubContext(context.Background(), p, emit)
+}
+
+func (m *Manager) StartWithUnsubContext(ctx context.Context, p StartParams, emit func(Event)) (int, func(), error) {
 	res, err := m.ReserveStart(p)
 	if err != nil {
 		return 0, nil, err
 	}
-	return m.RunReserved(res, emit)
+	return m.RunReservedContext(ctx, res, emit)
 }
 
 // RunReserved completes slow exec setup and launches a process previously claimed via ReserveStart (B1, B2).
 func (m *Manager) RunReserved(res *StartReservation, emit func(Event)) (int, func(), error) {
+	return m.RunReservedContext(context.Background(), res, emit)
+}
+
+func (m *Manager) RunReservedContext(ctx context.Context, res *StartReservation, emit func(Event)) (int, func(), error) {
 	p := res.params
 	entry := res.entry
 	releaseEntry := func() {
@@ -243,7 +254,7 @@ func (m *Manager) RunReserved(res *StartReservation, emit func(Event)) (int, fun
 	if p.ContainerID != "" {
 		pgidFile = execContainerPGIDFile(p.ID)
 	}
-	cmd, resolvedHost, err := m.buildCommandInternal(p, pgidFile)
+	cmd, resolvedHost, err := m.buildCommandInternal(ctx, p, pgidFile)
 	if err != nil {
 		releaseEntry()
 		return 0, nil, err
@@ -405,59 +416,3 @@ func (m *Manager) Kill(id string, graceMs int) error {
 	return nil
 }
 
-func (m *Manager) killEntry(entry *procEntry, graceMs int) {
-	if entry == nil || entry.cmd == nil || entry.pid <= 0 || entry.reaped.Load() {
-		return
-	}
-	pid := entry.pid
-	fgPgidFn := getPTYForegroundPgidFn
-	readFGPgid := func() int {
-		if entry.inContainer || fgPgidFn == nil {
-			return 0
-		}
-		entry.mu.Lock()
-		defer entry.mu.Unlock()
-		if entry.ptyMaster != nil && !entry.exited.Load() {
-			if g, err := fgPgidFn(entry.ptyMaster); err == nil && g > 0 && g != pid {
-				return g
-			}
-		}
-		return 0
-	}
-	fgPgid := readFGPgid()
-	useContainerTree := entry.inContainer && entry.containerPGIDFile != ""
-	signalFn := signalExecContainerTreeFn
-	if useContainerTree {
-		// Send SIGTERM only inside the container so host `docker exec` stays alive until the
-		// container process exits (or until graceMs elapses and escalates to SIGKILL).
-		go signalFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "TERM", false)
-	} else {
-		if fgPgid > 0 && !entry.reaped.Load() {
-			_ = syscall.Kill(-fgPgid, syscall.SIGTERM)
-		}
-		if !entry.reaped.Load() {
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
-		}
-	}
-	if graceMs <= 0 {
-		graceMs = 1500
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(graceMs)*time.Millisecond)
-		defer cancel()
-		<-ctx.Done()
-		if !entry.reaped.Load() {
-			if useContainerTree {
-				signalFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)
-			}
-			// Re-query the current PTY foreground pgid at SIGKILL time instead of signaling a stale t=0 pgid (#226).
-			curFGPgid := readFGPgid()
-			if curFGPgid > 0 && !entry.reaped.Load() {
-				_ = syscall.Kill(-curFGPgid, syscall.SIGKILL)
-			}
-			if !entry.reaped.Load() {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-			}
-		}
-	}()
-}

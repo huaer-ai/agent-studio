@@ -37,6 +37,12 @@ const (
 type OpenHandler func(ctx context.Context, stream *Stream, meta []byte) error
 
 // MuxSession multiplexes full-duplex flow-controlled byte streams over a single ordered byte transport.
+type muxCtrlFrame struct {
+	typ      byte
+	streamID uint32
+	payload  []byte
+}
+
 type MuxSession struct {
 	rw          io.ReadWriteCloser
 	isClient    bool
@@ -45,6 +51,7 @@ type MuxSession struct {
 	onIdleDelta func(active int)
 
 	writeMu sync.Mutex
+	ctrlCh  chan muxCtrlFrame
 	mu      sync.Mutex
 	streams map[uint32]*Stream
 	nextID  uint32
@@ -73,11 +80,13 @@ func NewMuxSession(parent context.Context, rw io.ReadWriteCloser, isClient bool,
 		onOpen:     onOpen,
 		streams:    make(map[uint32]*Stream),
 		nextID:     startID,
+		ctrlCh:     make(chan muxCtrlFrame, 64),
 		closeCh:    make(chan struct{}),
 		ctx:        ctx,
 		cancel:     cancel,
 	}
 	s.touch()
+	go s.ctrlWriteLoop()
 	go s.readLoop()
 	return s
 }
@@ -209,6 +218,29 @@ func (s *MuxSession) Open(ctx context.Context, meta []byte) (*Stream, error) {
 // Ping sends a keepalive FramePing.
 func (s *MuxSession) Ping() error { return s.writeFrame(FramePing, 0, nil) }
 
+func (s *MuxSession) ctrlWriteLoop() {
+	for {
+		select {
+		case <-s.closeCh:
+			return
+		case f := <-s.ctrlCh:
+			if err := s.writeFrame(f.typ, f.streamID, f.payload); err != nil {
+				_ = s.Close()
+				return
+			}
+		}
+	}
+}
+
+func (s *MuxSession) enqueueControl(typ byte, streamID uint32, payload []byte) {
+	select {
+	case s.ctrlCh <- muxCtrlFrame{typ: typ, streamID: streamID, payload: payload}:
+	case <-s.closeCh:
+	default:
+		_ = s.Close()
+	}
+}
+
 func (s *MuxSession) removeStream(id uint32) {
 	s.mu.Lock()
 	_, existed := s.streams[id]
@@ -244,7 +276,7 @@ func (s *MuxSession) readLoop() {
 		}
 		switch typ {
 		case FramePing:
-			_ = s.writeFrame(FramePong, 0, payload)
+			s.enqueueControl(FramePong, 0, payload)
 		case FramePong:
 		case FrameOpen:
 			s.handleIncomingOpen(id, payload)
@@ -263,7 +295,7 @@ func (s *MuxSession) readLoop() {
 		case FrameData:
 			if st := s.lookup(id); st != nil {
 				if err := st.pushRecv(payload); err != nil {
-					_ = s.writeFrame(FrameReset, id, []byte("flow-control-violation"))
+					s.enqueueControl(FrameReset, id, []byte("flow-control-violation"))
 					s.removeStream(id)
 					st.forceClose(err)
 				}
@@ -298,7 +330,7 @@ func (s *MuxSession) lookup(id uint32) *Stream {
 
 func (s *MuxSession) handleIncomingOpen(id uint32, meta []byte) {
 	if s.onOpen == nil {
-		_ = s.writeFrame(FrameOpenErr, id, []byte("preview-unsupported"))
+		s.enqueueControl(FrameOpenErr, id, []byte("preview-unsupported"))
 		return
 	}
 	s.mu.Lock()
@@ -308,12 +340,12 @@ func (s *MuxSession) handleIncomingOpen(id uint32, meta []byte) {
 	}
 	if _, dup := s.streams[id]; dup {
 		s.mu.Unlock()
-		_ = s.writeFrame(FrameOpenErr, id, []byte("duplicate-stream-id"))
+		s.enqueueControl(FrameOpenErr, id, []byte("duplicate-stream-id"))
 		return
 	}
 	if len(s.streams) >= s.maxStreams {
 		s.mu.Unlock()
-		_ = s.writeFrame(FrameOpenErr, id, []byte(ErrQuotaExceeded.Error()))
+		s.enqueueControl(FrameOpenErr, id, []byte(ErrQuotaExceeded.Error()))
 		return
 	}
 	st := newStream(s, id)

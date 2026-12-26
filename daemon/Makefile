@@ -1,6 +1,6 @@
 GO ?= $(shell which go 2>/dev/null || echo $(HOME)/.local/go/bin/go)
 DIST ?= dist
-LDFLAGS := -s -w
+LDFLAGS := -s -w $(if $(VERSION),-X github.com/deepseek-ai/agent-studio-daemon/internal/proto.DaemonVersion=$(VERSION),)
 
 .PHONY: test build-amd64 build-arm64 build-all verify-static clean
 

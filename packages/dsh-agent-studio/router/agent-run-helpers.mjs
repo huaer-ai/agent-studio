@@ -364,11 +364,26 @@ export function createDiscoveryStager({ environment_id, runs, fromSeqByRun, load
 export function applyExistingDiscoverySummary(existing, summary, terminalStates) {
   if (existing.startUncertain) { existing.startUncertain = false; existing.error = null; }
   const terminal = resolveEffectiveAttachState(summary, terminalStates);
-  if (!terminal || terminalStates.has(existing.state)) return;
+  if (!terminal || terminalStates.has(existing.state)) return false;
   if (typeof summary.exit_code === 'number' && existing.exit_code === null) existing.exit_code = summary.exit_code;
   if (typeof summary.error === 'string' && summary.error && !existing.error) existing.error = summary.error;
   existing.replayPending = true;
   existing.transition(terminal);
+  return true;
+}
+
+export function notifySyntheticExit(listeners, globalListeners, run) {
+  const ev = {
+    run_id: run.id, seq: run.last_seq ?? 0, kind: 'exited',
+    data: { state: run.state, exit_code: run.exit_code ?? null, error: run.error ?? null, synthetic: true },
+  };
+  const view = run.view();
+  for (const bucket of [listeners, globalListeners]) {
+    if (!bucket) continue;
+    for (const fn of [...bucket]) {
+      try { fn(ev, view); } catch (err) { console.warn('agent run synthetic exit listener error', err); }
+    }
+  }
 }
 
 export async function reconcilePersistedBindings({ unattached, statusByRunId, probe, markEvictedBatch, replayed }) {

@@ -313,7 +313,10 @@ done`
 	}
 	_, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-acp-unapp", Force: true})
 
-	// Part 2: Real OpenCode 1.18.35 end-to-end ACP handshake + confirmed model/effort switch + invalid model rejection!
+	// Part 2: Opt-in real OpenCode end-to-end ACP handshake (hermetic by default; Q-P1-1).
+	if os.Getenv("AGENT_STUDIO_TEST_REAL_OPENCODE") != "1" {
+		return
+	}
 	home, herr := os.UserHomeDir()
 	realDir := filepath.Join(home, ".opencode", "bin")
 	if herr != nil {

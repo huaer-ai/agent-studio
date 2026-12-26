@@ -83,6 +83,15 @@
           "protocol_version": {
             "type": "string"
           },
+          "sha256": {
+            "type": "string"
+          },
+          "docker_ready": {
+            "type": "boolean"
+          },
+          "docker_rootless": {
+            "type": "boolean"
+          },
           "os": {
             "type": "string"
           },
@@ -359,7 +368,27 @@
           "running",
           "status",
           "container_id"
-        ]
+        ],
+        "properties": {
+          "exists": {
+            "type": "boolean"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          },
+          "container_id": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "workspace_read_only": {
+            "type": "boolean"
+          }
+        }
       }
     },
     "sandbox.start": {

@@ -137,12 +137,13 @@ func TestBareHostOpencodeProjectsCustomProviderAndModelsCatalog(t *testing.T) {
 		t.Fatalf("expected custom model corp-sonnet-1 projected in provider.models, got: %s", rawCfg)
 	}
 
-	// If real opencode binary is installed in this environment, verify with clean XDG dirs that it resolves the custom alias!
+	// Opt-in real opencode smoke test (hermetic by default so local host CLI versions never break go test; Q-P1-1).
+	if os.Getenv("AGENT_STUDIO_TEST_REAL_OPENCODE") == "1" {
 	if home, herr := os.UserHomeDir(); herr == nil {
 		realBin := filepath.Join(home, ".opencode", "bin", "opencode")
 		if fi, serr := os.Stat(realBin); serr == nil && !fi.IsDir() {
 			clean := t.TempDir()
-			cmd := exec.Command(realBin, "models", "mycorp", "--pure")
+			cmd := exec.Command(realBin, "models", "mycorp")
 			cmd.Env = append(os.Environ(),
 				"XDG_CONFIG_HOME="+filepath.Join(clean, "cfg"),
 				"XDG_DATA_HOME="+filepath.Join(clean, "data"),
@@ -154,6 +155,7 @@ func TestBareHostOpencodeProjectsCustomProviderAndModelsCatalog(t *testing.T) {
 				t.Fatalf("real opencode failed to resolve custom provider/model: err=%v out=%s", err, string(out))
 			}
 		}
+	}
 	}
 }
 
