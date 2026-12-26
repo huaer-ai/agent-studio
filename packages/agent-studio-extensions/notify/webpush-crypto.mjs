@@ -4,8 +4,9 @@ import {
   generateKeyPairSync, randomBytes, sign as cryptoSign,
 } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
+import https from 'node:https';
 import net from 'node:net';
-import { StudioError, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { StudioError, isPrivateOrLoopbackPluginHost, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
 import { MOBILE_PWA_PREFIX, NOTIFY_LIMITS } from './constants.mjs';
 
@@ -112,49 +113,80 @@ export function decryptWebPushPayload({ body, uaPrivateKeyBuf, uaPublicKeyBuf, a
 }
 
 function isForbiddenIp(rawIp) {
-  const ip = String(rawIp ?? '').replace(/^::ffff:/i, '');
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split('.').map(Number);
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true; // link-local & cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // multicast / reserved
-    return false;
-  }
-  if (net.isIPv6(ip)) {
-    const low = ip.toLowerCase();
-    if (low === '::' || low === '::1' || low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe80:') || low.startsWith('ff')) return true;
-    return false;
-  }
-  return true;
+  const ip = String(rawIp ?? '').trim();
+  if (!ip) return true;
+  if (!net.isIP(ip)) return true;
+  return isPrivateOrLoopbackPluginHost(ip);
 }
 
-/** Validate a WebPush endpoint URL against SSRF (HTTPS-only, public non-private IP only; F14, I17). */
-export async function validatePushEndpoint(rawUrl, { lookup = dnsLookup, skipDnsForTest = false } = {}) {
+/** Resolve and validate a WebPush/IM webhook endpoint URL against SSRF, returning pinned IP(s) to defeat DNS rebinding. */
+export async function resolvePinnedPushEndpoint(rawUrl, { lookup = dnsLookup, skipDnsForTest = false } = {}) {
   let u;
   try { u = new URL(String(rawUrl ?? '').trim()); }
   catch { throw new StudioError('notify-endpoint-forbidden', 'invalid push endpoint URL'); }
   requireThat(u.protocol === 'https:', 'notify-endpoint-forbidden', 'push endpoint must use https://');
   requireThat(!u.username && !u.password, 'notify-endpoint-forbidden', 'push endpoint must not include credentials');
   requireThat(!u.port || u.port === '443', 'notify-endpoint-forbidden', 'push endpoint must use standard port 443');
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  requireThat(Boolean(host) && host !== 'localhost' && !host.endsWith('.local') && !host.endsWith('.internal'), 'notify-endpoint-forbidden', 'private/local push endpoint forbidden');
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  requireThat(Boolean(host) && !host.endsWith('.local') && !host.endsWith('.internal') && !isPrivateOrLoopbackPluginHost(host), 'notify-endpoint-forbidden', 'private/local push endpoint forbidden');
   if (net.isIP(host)) {
     requireThat(!isForbiddenIp(host), 'notify-endpoint-forbidden', `forbidden IP push endpoint: ${host}`);
-    return u.toString();
+    return { url: u.toString(), pinnedIp: host, family: net.isIPv6(host) ? 6 : 4 };
   }
   if (!skipDnsForTest) {
     let addrs;
-    try { addrs = await lookup(host, { all: true }); }
+    try { addrs = await lookup(host, { all: true, verbatim: true }); }
     catch { throw new StudioError('notify-endpoint-forbidden', `unable to resolve push endpoint host ${host}`); }
     requireThat(Array.isArray(addrs) && addrs.length > 0, 'notify-endpoint-forbidden', 'push endpoint resolved no addresses');
     for (const entry of addrs) {
       requireThat(!isForbiddenIp(entry.address), 'notify-endpoint-forbidden', `push endpoint resolved to private/forbidden IP ${entry.address}`);
     }
+    const first = addrs[0];
+    return { url: u.toString(), pinnedIp: first.address, family: net.isIPv6(first.address) ? 6 : 4 };
   }
-  return u.toString();
+  return { url: u.toString(), pinnedIp: null, family: 0 };
+}
+
+/** Validate a WebPush endpoint URL against SSRF (HTTPS-only, public non-private IP only; F14, I17). */
+export async function validatePushEndpoint(rawUrl, opts = {}) {
+  const { url } = await resolvePinnedPushEndpoint(rawUrl, opts);
+  return url;
+}
+
+/** Execute an HTTPS POST pinning the TCP connection directly to the validated IP (preserves TLS SNI & Host header, eliminates DNS rebinding TOCTOU). */
+export function pinnedHttpsPost({ url, pinnedIp, family, headers, body, timeoutMs = 10_000 }) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''), 'utf8');
+    const req = https.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port ? Number(u.port) : 443,
+      path: `${u.pathname}${u.search}`,
+      method: 'POST',
+      servername: u.hostname,
+      headers: { ...headers, 'content-length': String(bodyBuf.length) },
+      timeout: timeoutMs,
+      ...(pinnedIp ? { lookup: (_host, opts, cb) => {
+        const fn = typeof opts === 'function' ? opts : cb;
+        const all = typeof opts === 'object' && opts?.all === true;
+        if (all) fn(null, [{ address: pinnedIp, family: family || (net.isIPv6(pinnedIp) ? 6 : 4) }]);
+        else fn(null, pinnedIp, family || (net.isIPv6(pinnedIp) ? 6 : 4));
+      } } : {}),
+    }, res => {
+      // Drain bounded response body so socket closes cleanly; reject redirects.
+      const status = res.statusCode ?? 0;
+      res.resume();
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        reject(new StudioError('notify-endpoint-forbidden', `redirect blocked (${status})`));
+        return;
+      }
+      resolve({ status, ok: status >= 200 && status < 300 });
+    });
+    req.on('timeout', () => { req.destroy(new Error('outbound notify request timed out')); });
+    req.on('error', reject);
+    req.end(bodyBuf);
+  });
 }
 
 /**
@@ -183,11 +215,10 @@ export function buildMinimalPushPayload(event = {}) {
   return payload;
 }
 
-/** Send an encrypted RFC 8291/8292 WebPush notification via Node native fetch (re-validates endpoint against DNS rebinding). */
+/** Send an encrypted RFC 8291/8292 WebPush notification via IP-pinned HTTPS (eliminates DNS rebinding TOCTOU). */
 export async function sendWebPush({ subscription, payload, vapid, fetchImpl = globalThis.fetch, ttlSec = 300, skipDnsForTest }) {
-  const safeEndpoint = await validatePushEndpoint(subscription.endpoint, {
-    skipDnsForTest: skipDnsForTest ?? (fetchImpl !== globalThis.fetch),
-  });
+  const skip = skipDnsForTest ?? (fetchImpl !== globalThis.fetch);
+  const { url: safeEndpoint, pinnedIp, family } = await resolvePinnedPushEndpoint(subscription.endpoint, { skipDnsForTest: skip });
   const u = new URL(safeEndpoint);
   const authHeader = buildVapidAuthHeader({
     audience: `${u.protocol}//${u.host}`,
@@ -199,15 +230,20 @@ export async function sendWebPush({ subscription, payload, vapid, fetchImpl = gl
     p256dhBase64Url: subscription.p256dh,
     authSecretBase64Url: subscription.auth_secret,
   });
-  const res = await fetchImpl(subscription.endpoint, {
+  const headers = {
+    Authorization: authHeader,
+    TTL: String(ttlSec),
+    'Content-Encoding': 'aes128gcm',
+    'Content-Type': 'application/octet-stream',
+    Urgency: 'high',
+  };
+  if (fetchImpl === globalThis.fetch && pinnedIp) {
+    const res = await pinnedHttpsPost({ url: safeEndpoint, pinnedIp, family, headers, body: encrypted });
+    return { status: res.status, ok: res.ok, gone: res.status === 404 || res.status === 410 };
+  }
+  const res = await fetchImpl(safeEndpoint, {
     method: 'POST',
-    headers: {
-      Authorization: authHeader,
-      TTL: String(ttlSec),
-      'Content-Encoding': 'aes128gcm',
-      'Content-Type': 'application/octet-stream',
-      Urgency: 'high',
-    },
+    headers,
     body: encrypted,
     redirect: 'error',
   });

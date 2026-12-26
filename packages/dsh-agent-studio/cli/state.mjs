@@ -32,7 +32,11 @@ const sha256=path=>createHash('sha256').update(readFileSync(path)).digest('hex')
 const pluginVersion=()=>JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
 
 function open(path,{readOnly=false}={}) {
-  try {return new DatabaseSync(path,{readOnly});}
+  try {
+    const db=new DatabaseSync(path,{readOnly});
+    if(!readOnly) {try {db.exec('PRAGMA busy_timeout=5000');} catch {/* ignore */}}
+    return db;
+  }
   catch(error) {fail('database-unreadable',`cannot open ${path}: ${error.message}`);}
 }
 function counts(db) {
@@ -54,7 +58,7 @@ function running(state) {
 
 const MIN_STUDIO_SCHEMA_VERSION=10;
 const TOKEN_HASH_RE=/^[a-f0-9]{64}$/;
-const PROFILE_TOP_KEYS=new Set(['backends','git','forge','env','secrets','egress_rules','model_config','skills','mcp_servers','plugins','sandbox_spec']);
+const PROFILE_TOP_KEYS=new Set(['backends','git','forge','env','secrets','egress_rules','model_config','skills','mcp_servers','plugins','sandbox_spec','harnesses']);
 const VALID_PROFILE_BACKENDS=new Set(BACKENDS);
 const PROFILE_MIGRATION_HINT='Update this profile via `profile.apply` or `profile.update` to migrate it to the current runtime schema before activating it on a host.';
 const isPlainObj=v=>v!==null && typeof v==='object' && !Array.isArray(v);
@@ -107,6 +111,12 @@ function validateStoredProfileShape(parsed,descriptor) {
   }
   if(parsed.plugins!==undefined && (!Array.isArray(parsed.plugins) || parsed.plugins.some(p=>!isPlainObj(p)))) fail('backup-corrupt',`${descriptor} plugins must be an array of objects`);
   if(parsed.sandbox_spec!==undefined && !isPlainObj(parsed.sandbox_spec)) fail('backup-corrupt',`${descriptor} sandbox_spec must be an object`);
+  if(parsed.harnesses!==undefined) {
+    if(!isPlainObj(parsed.harnesses)) fail('backup-corrupt',`${descriptor} harnesses must be an object`);
+    for(const [hid,spec] of Object.entries(parsed.harnesses)) {
+      if(!isPlainObj(spec)) fail('backup-corrupt',`${descriptor} harnesses.${hid} must be an object`);
+    }
+  }
   validateStoredForgeShape(parsed,descriptor,fail);
 }
 
@@ -184,6 +194,9 @@ function validateStudioSnapshotSchema(db,version) {
   if(version>=12) required.push('workspaces');
   if(version>=13) required.push('environment_profiles','host_profiles');
   if(version>=16) required.push('pr_bindings','pr_reaction_events');
+  if(version>=17) required.push('autopilot_rules','autopilot_runs');
+  if(version>=18) required.push('push_subscriptions','notification_channels','approval_nonces');
+  if(version>=19) required.push('run_history','run_events');
   const missing=required.filter(name=>!present.has(name));
   if(missing.length>0) fail('backup-corrupt',`the snapshot is missing required Agent Studio tables: ${missing.join(', ')}`);
   let principal;

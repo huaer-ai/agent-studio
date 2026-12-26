@@ -1,6 +1,8 @@
-// IP-literal & hostname SSRF guard for Profile plugin sources (aligned with daemon/internal/syncer/net_guard.go).
+// IP-literal & hostname SSRF guard for Profile plugin sources and central outbound fetches (aligned with daemon/internal/syncer/net_guard.go).
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { StudioError } from '../store.mjs';
 
-const LOOPBACK_HOSTNAME = /^(?:localhost|.*\.localhost)$/i;
+const LOOPBACK_HOSTNAME = /^(?:localhost|.*\.localhost|metadata\.google\.internal|.*\.metadata\.google\.internal|metadata\.goog|instance-data|instance-data\..*)$/i;
 
 function parseStrictIPv4(raw) {
   const parts = raw.split('.');
@@ -178,4 +180,60 @@ export function isLoopbackOrMetadataPluginHost(hostPort) {
   const parsed = parseIPv4OrLegacy(h);
   if (!parsed) return false;
   return parsed.legacy || isIPv4LoopbackOrMeta(parsed.ip);
+}
+
+function isIpLiteralHost(rawHost) {
+  const h = stripPortNormalized(rawHost);
+  if (!h) return false;
+  if (/[:[\]]/.test(h)) return parseIPv6(h) !== null;
+  return parseIPv4OrLegacy(h) !== null;
+}
+
+/**
+ * Validate a central control-plane outbound HTTP(S) URL against SSRF, including DNS resolution checks.
+ * Rejects loopback, link-local/IMDS, multicast, legacy/compat IPv6, and (unless allowPrivate) RFC1918/ULA.
+ */
+export async function assertSafeCentralUrl(rawUrl, {
+  allowPrivate = false,
+  allowHttp = false,
+  skipDns = false,
+  code = 'forge-egress-denied',
+  lookupFn = dnsLookup,
+} = {}) {
+  let parsed;
+  try { parsed = new URL(String(rawUrl ?? '').trim()); }
+  catch { throw new StudioError(code, 'invalid target URL'); }
+  const protoOk = parsed.protocol === 'https:' || (allowHttp && parsed.protocol === 'http:');
+  if (!protoOk) throw new StudioError(code, allowHttp ? 'HTTP(S) URL required' : 'HTTPS required');
+  if (parsed.username || parsed.password) throw new StudioError('secret-in-plain-value', 'target URL must not embed credentials');
+  const host = parsed.hostname;
+  if (isLoopbackOrMetadataPluginHost(host)) {
+    throw new StudioError(code, `loopback or cloud metadata host forbidden: ${host}`);
+  }
+  if (!allowPrivate && isPrivateOrLoopbackPluginHost(host)) {
+    throw new StudioError(code, `private or loopback host forbidden: ${host}`);
+  }
+  let resolvedIps = [];
+  if (!skipDns && !isIpLiteralHost(host)) {
+    let records;
+    try {
+      records = await lookupFn(host, { all: true, verbatim: true });
+    } catch {
+      throw new StudioError(code, `DNS resolution failed for host: ${host}`);
+    }
+    if (!Array.isArray(records) || records.length === 0) {
+      throw new StudioError(code, `DNS returned no addresses for host: ${host}`);
+    }
+    resolvedIps = records.map(r => String(r?.address ?? '').trim()).filter(Boolean);
+    if (resolvedIps.length === 0) throw new StudioError(code, `DNS returned no valid addresses for host: ${host}`);
+    for (const ip of resolvedIps) {
+      if (isLoopbackOrMetadataPluginHost(ip)) {
+        throw new StudioError(code, `host ${host} resolves to forbidden loopback/metadata IP`);
+      }
+      if (!allowPrivate && isPrivateOrLoopbackPluginHost(ip)) {
+        throw new StudioError(code, `host ${host} resolves to forbidden private IP`);
+      }
+    }
+  }
+  return { url: parsed, resolvedIps };
 }

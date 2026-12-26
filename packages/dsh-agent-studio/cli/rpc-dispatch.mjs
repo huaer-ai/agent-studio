@@ -246,7 +246,7 @@ export function createRpcDispatcher({
         const ref = credentialRef(input.ref);
         if (method === 'credential.set') await provider.set(ref, credentialValue(input.value)); else await provider.unset(ref);
         store.audit(principal, method, ref, 'done', {});
-        const bound = store.db.prepare('SELECT host_id FROM host_profiles').all().map(row => row.host_id);
+        const bound = store.db.prepare('SELECT hp.host_id FROM host_profiles hp JOIN hosts h ON h.host_id = hp.host_id WHERE h.principal_id = ?').all(principal).map(row => row.host_id);
         const host_sync = await syncHosts(bound, { reconnect: true, principal });
         return { ref, configured: method === 'credential.set', ...(host_sync.all_synced ? {} : { host_sync }) };
       }

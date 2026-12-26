@@ -7,7 +7,7 @@ import { createForgeRequester, getForgeAdapter } from './forge-adapter.mjs';
 import { classifyForgeEvents, formatBindingView, normalizeAutoPolicy, parsePrTarget } from './forge-policy.mjs';
 import { wrapUntrustedFeedback } from './forge-sanitize.mjs';
 import {
-  buildDispatchFeedback, eventSummaryFor, formatEventRow, readLocalHead, settleCompletedReactionRun,
+  assertCentralDirectHostAllowed, buildDispatchFeedback, eventSummaryFor, formatEventRow, readLocalHead, settleCompletedReactionRun,
 } from './pr-helpers.mjs';
 
 const F11_DEGRADE_CODES = new Set([
@@ -101,6 +101,16 @@ export class PrReactionService {
       .all(bindingId, cap).map(formatEventRow);
   }
 
+  /** Public snapshot fetcher for PR CI logs (avoids reaching into private adapterFactory/requester fields). */
+  async fetchBindingSnapshot(principal, bindingId, { fetchLogs = true, signal } = {}) {
+    const binding = this.get(principal, bindingId), ws = this.workspaces.get(principal, binding.environment_id);
+    const hostSpec = this.#profileHostSpec(principal, ws.host_id, binding.host);
+    const api_route = binding.policy?.api_route ?? binding.auto_policy?.api_route ?? 'host_egress';
+    return this.adapterFactory(binding.provider, this.requester).fetchPullRequestSnapshot({
+      host_id: ws.host_id, host: binding.host, repo: binding.repo, prNumber: binding.pr_number, api_route, hostSpec, fetchLogs, signal,
+    });
+  }
+
   /** Bind a ready Environment (preferring M2 managed worktree) to a GitHub PR or GitLab MR (bindPullRequest). */
   async bind(principal, input = {}, { signal } = {}) {
     requireThat(Boolean(input.environment_id), 'missing-field', 'environment_id');
@@ -109,6 +119,9 @@ export class PrReactionService {
     const target = parsePrTarget(input, ws);
     const hostSpec = this.#profileHostSpec(principal, ws.host_id, target.host);
     const policy = normalizeAutoPolicy(input.policy, hostSpec);
+    if (policy.api_route === 'central_direct') {
+      assertCentralDirectHostAllowed({ profiles: this.profiles, principal, hostId: ws.host_id, hostSpec, target });
+    }
     const adapter = this.adapterFactory(target.provider, this.requester);
     const reqCtx = { host_id: ws.host_id, host: target.host, repo: target.repo, api_route: policy.api_route, hostSpec, signal };
 

@@ -37,12 +37,17 @@ function formatSse(event, payload, eventId) {
 }
 
 function isTrustedOrigin(req) {
-  const origin = req?.headers?.origin;
+  const headers = req?.headers ?? {};
+  const fetchSite = String(headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site') return false;
+  const origin = headers.origin;
   if (!origin) return true;
-  const host = req?.headers?.host;
+  const host = headers.host;
   if (!host) return false;
   try {
-    return new URL(origin).host.toLowerCase() === String(host).toLowerCase();
+    const u = new URL(origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    return u.host.toLowerCase() === String(host).toLowerCase();
   } catch {
     return false;
   }
@@ -54,6 +59,10 @@ export class WorkspaceTerminalManager {
     this.maxTotal = maxTotal;
     this.idleReapMs = idleReapMs;
     this.terms = new Map();
+    this.pendingTotal = 0;
+    this.pendingByWs = new Map();
+    this.wsGeneration = new Map();
+    this.disposed = false;
     this.seqCounter = 0;
     this.reapTimer = setInterval(() => this.#reapIdle(), 5 * 60 * 1000);
     this.reapTimer.unref?.();
@@ -153,34 +162,52 @@ export class WorkspaceTerminalManager {
   }
 
   async open(principal, ws, entry, { cols = 96, rows = 28, name = '' } = {}) {
+    requireThat(!this.disposed, 'terminal-unavailable', 'terminal manager is disposed');
     requireThat(Boolean(ws && ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected),
       'environment-unavailable', 'workspace must be connected before opening a terminal');
     requireThat(Boolean(entry?.subprocess && typeof entry.subprocess.spawnTerminal === 'function'),
       'terminal-unavailable', 'interactive PTY terminal is unavailable on this workspace');
 
     // Reclaim exited shells for this workspace if at cap.
+    const wsKey = `${principal}:${ws.workspace_id}`;
     const wsTerms = [...this.terms.values()].filter(r => r.workspace_id === ws.workspace_id && r.principal === principal);
-    if (wsTerms.length >= this.maxPerWorkspace) {
+    if (wsTerms.length + (this.pendingByWs.get(wsKey) ?? 0) >= this.maxPerWorkspace) {
       const stale = wsTerms.find(r => r.state !== 'running');
       if (stale) await this.#destroyRecord(stale.term_id, stale, 'evicted');
     }
     const activeWsCount = [...this.terms.values()].filter(r => r.workspace_id === ws.workspace_id && r.principal === principal).length;
-    requireThat(activeWsCount < this.maxPerWorkspace, 'terminal-quota-exceeded', `at most ${this.maxPerWorkspace} terminals per workspace`);
-    if (this.terms.size >= this.maxTotal) {
+    const pendingWs = this.pendingByWs.get(wsKey) ?? 0;
+    requireThat(activeWsCount + pendingWs < this.maxPerWorkspace, 'terminal-quota-exceeded', `at most ${this.maxPerWorkspace} terminals per workspace`);
+    if (this.terms.size + this.pendingTotal >= this.maxTotal) {
       const oldestExited = [...this.terms.values()].find(r => r.state !== 'running');
       if (oldestExited) await this.#destroyRecord(oldestExited.term_id, oldestExited, 'evicted');
     }
-    requireThat(this.terms.size < this.maxTotal, 'terminal-quota-exceeded', `at most ${this.maxTotal} active terminals across fleet`);
+    requireThat(this.terms.size + this.pendingTotal < this.maxTotal, 'terminal-quota-exceeded', `at most ${this.maxTotal} active terminals across fleet`);
 
     const c = clampInt(cols, 96, 20, 300);
     const r = clampInt(rows, 28, 6, 120);
-    const handle = await entry.subprocess.spawnTerminal({
-      argv: ['/bin/sh', '-c', 'if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi'],
-      cwd: entry.root,
-      cols: c,
-      rows: r,
-      env: { TERM: 'xterm-256color', COLORTERM: 'truecolor' },
-    });
+    const openGen = this.wsGeneration.get(ws.workspace_id) ?? 0;
+    this.pendingTotal += 1;
+    this.pendingByWs.set(wsKey, pendingWs + 1);
+    let handle;
+    try {
+      handle = await entry.subprocess.spawnTerminal({
+        argv: ['/bin/sh', '-c', 'if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi'],
+        cwd: entry.root,
+        cols: c,
+        rows: r,
+        env: { TERM: 'xterm-256color', COLORTERM: 'truecolor' },
+      });
+    } finally {
+      this.pendingTotal = Math.max(0, this.pendingTotal - 1);
+      const nextP = (this.pendingByWs.get(wsKey) ?? 1) - 1;
+      if (nextP <= 0) this.pendingByWs.delete(wsKey);
+      else this.pendingByWs.set(wsKey, nextP);
+    }
+    if (this.disposed || (this.wsGeneration.get(ws.workspace_id) ?? 0) !== openGen) {
+      try { await handle?.terminate?.(); } catch { /* ignore */ }
+      throw new StudioError('terminal-unavailable', 'workspace closed while opening terminal');
+    }
 
     this.seqCounter += 1;
     const termId = id('term');
@@ -301,6 +328,7 @@ export class WorkspaceTerminalManager {
 
   closeWorkspace(workspaceId) {
     if (!workspaceId) return 0;
+    this.wsGeneration.set(workspaceId, (this.wsGeneration.get(workspaceId) ?? 0) + 1);
     let count = 0;
     for (const [termId, rec] of [...this.terms]) {
       if (rec.workspace_id === workspaceId) {
@@ -312,6 +340,7 @@ export class WorkspaceTerminalManager {
   }
 
   dispose() {
+    this.disposed = true;
     clearInterval(this.reapTimer);
     for (const [termId, rec] of [...this.terms]) {
       void this.#destroyRecord(termId, rec, 'disposed');
@@ -338,10 +367,17 @@ export class WorkspaceTerminalManager {
       afterSeq = Math.max(0, Math.floor(Number(u.searchParams.get('after_seq') ?? req.headers?.['last-event-id'] ?? 0) || 0));
     } catch { /* invalid URL */ }
     const rec = termId ? this.terms.get(termId) : null;
-    if (!rec) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end('terminal not found'); return; }
+    const peerPrincipal = verdict.peer?.principal?.id ?? verdict.principal ?? null;
+    if (!rec || (peerPrincipal && rec.principal && rec.principal !== peerPrincipal)) {
+      res.writeHead(404, { 'cache-control': 'no-store' }); res.end('terminal not found'); return;
+    }
     if (method === 'HEAD') { res.writeHead(204, { 'cache-control': 'no-store' }); res.end(); return; }
     if (rec.clients.size >= MAX_SSE_CLIENTS_PER_TERM) {
       res.writeHead(429, { 'cache-control': 'no-store' }); res.end('too many terminal stream clients'); return;
+    }
+    const peerSignal = verdict.peer?.signal;
+    if (peerSignal?.aborted) {
+      res.writeHead(401, { 'cache-control': 'no-store' }); res.end('session revoked'); return;
     }
 
     res.writeHead(200, {
@@ -354,12 +390,14 @@ export class WorkspaceTerminalManager {
 
     let closed = false;
     let hb = null;
+    const onPeerAbort = () => client.close();
     const cleanup = () => {
       if (closed) return;
       closed = true;
       if (hb !== null) { clearInterval(hb); hb = null; }
       rec.clients.delete(client);
       req?.off?.('close', cleanup); res?.off?.('close', cleanup); res?.off?.('error', cleanup);
+      peerSignal?.removeEventListener?.('abort', onPeerAbort);
     };
     const client = {
       write(chunk) {
@@ -373,10 +411,11 @@ export class WorkspaceTerminalManager {
     };
     rec.clients.add(client);
     req?.on?.('close', cleanup); res?.on?.('close', cleanup); res?.on?.('error', cleanup);
+    peerSignal?.addEventListener?.('abort', onPeerAbort, { once: true });
 
     const missed = rec.chunks.filter(c => c.seq > afterSeq).map(c => ({ seq: c.seq, data: c.data }));
     client.write(formatSse('init', { terminal: this.#view(rec), chunks: missed }, rec.last_seq));
-    if (rec.state !== 'running') { client.close(); return; }
+    if (closed || rec.state !== 'running') { client.close(); return; }
     hb = setInterval(() => { client.write(': ping\n\n'); }, HEARTBEAT_MS);
     hb.unref?.();
   }

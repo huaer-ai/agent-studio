@@ -2,6 +2,7 @@
 // Transfers uncommitted tracked diffs + bounded untracked files + recent session context into a fresh
 // isolated managed Worktree / Sandbox Clone, with automatic undoable Git Checkpoint on source reset.
 import { ChannelState, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
+import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { createWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 
@@ -13,6 +14,53 @@ const MAX_UNTRACKED_TOTAL_BYTES = 512 * 1024;
 const MAX_SINGLE_UNTRACKED_BYTES = 128 * 1024;
 const MAX_PATCH_BYTES = 2 * 1024 * 1024;
 const SKIP_UNTRACKED_RE = /^(?:\.git\/|node_modules\/|\.agent-studio-attachments\/)/;
+
+const SAFE_READ_B64_SH = [
+  'p="$1"; root="$(pwd -P)"',
+  '[ ! -L "$p" ] && [ -f "$p" ] || exit 2',
+  'real="$(readlink -f -- "$p" 2>/dev/null)" || exit 2',
+  'case "$real" in "$root"/*) ;; *) exit 3 ;; esac',
+  'base64 < "$p" 2>/dev/null | tr -d "\\n"',
+].join('; ');
+
+const SAFE_WRITE_B64_SH = [
+  'set -eu',
+  'p="$1"; root="$(pwd -P)"',
+  'dir="$(dirname -- "$p")"',
+  'if [ "$dir" != "." ]; then cur=""; oldifs="$IFS"; IFS="/"; for seg in $dir; do [ -n "$seg" ] || continue; cur="${cur:+$cur/}$seg"; if [ -L "$cur" ]; then exit 3; fi; if [ ! -d "$cur" ]; then mkdir -- "$cur"; fi; done; IFS="$oldifs"; fi',
+  'realdir="$(cd -- "$dir" && pwd -P)"',
+  'case "$realdir" in "$root"|"$root"/*) ;; *) exit 3 ;; esac',
+  'if [ -L "$p" ]; then exit 3; fi',
+  'tmp="$dir/.as-patch-$$.tmp"',
+  'trap \'rm -f -- "$tmp"\' EXIT',
+  'base64 -d > "$tmp"',
+  'mv -f -- "$tmp" "$p"',
+  'trap - EXIT',
+].join('\n');
+
+export function assertSafeRelativeRepoPath(rawPath) {
+  requireThat(typeof rawPath === 'string' && rawPath.length > 0 && rawPath.length <= 1024, 'invalid-input', 'invalid relative path');
+  requireThat(!rawPath.includes('\0') && !rawPath.includes('\\') && !/[\r\n]/.test(rawPath) && !rawPath.startsWith('/'), 'invalid-input', `unsafe relative path: ${rawPath}`);
+  const segs = rawPath.split('/');
+  for (const s of segs) {
+    requireThat(Boolean(s) && s !== '.' && s !== '..' && s !== '.git', 'invalid-input', `unsafe relative path: ${rawPath}`);
+  }
+  return rawPath;
+}
+
+export function assertSafePatchContent(patch) {
+  if (typeof patch !== 'string' || !patch) return;
+  if (/^(?:new file mode|old mode|new mode|deleted file mode)\s+120000\b/m.test(patch)
+    || /^index\s+[0-9a-f]+\.\.[0-9a-f]+\s+120000\b/m.test(patch)) {
+    throw new StudioError('unsafe-patch', 'symlink entries (mode 120000) in worktree patches are forbidden');
+  }
+  for (const line of patch.split('\n')) {
+    if (!line.startsWith('diff --git ') && !line.startsWith('--- ') && !line.startsWith('+++ ')) continue;
+    if (/(?:^|[\s"/])(?:\.\.|\\.git|\.git)(?:\/|$|")/.test(line)) {
+      throw new StudioError('unsafe-patch', 'patch targets forbidden path (.git or parent traversal)');
+    }
+  }
+}
 
 export function markSessionForkCarry(store, sessionId) {
   if (!store?.db || !sessionId) return false;
@@ -98,17 +146,18 @@ export function getWorkspaceLinkedIssue(store, workspaceId) {
 }
 
 async function runGit(gitSvc, args, { maxBytes = MAX_PATCH_BYTES, signal } = {}) {
-  return gitSvc.run([gitSvc.git, '-c', 'core.hooksPath=/dev/null', ...args], {
-    cwd: gitSvc.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes, signal,
+  return gitSvc.run([gitSvc.git, ...BASE_CONFIG, ...args], {
+    cwd: gitSvc.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes, signal,
   });
 }
 
-async function spawnPiped(subprocess, { argv, cwd, stdinBuf, timeoutMs = 20_000, signal }) {
+async function spawnPiped(subprocess, { argv, cwd, env, stdinBuf, timeoutMs = 20_000, signal }) {
   const limit = AbortSignal.timeout(timeoutMs);
   const combined = signal ? AbortSignal.any([signal, limit]) : limit;
   const hasStdin = stdinBuf && stdinBuf.length > 0;
   const handle = subprocess.spawn({
     argv, cwd,
+    ...(env ? { env } : {}),
     stdio: { stdin: hasStdin ? 'pipe' : 'ignore', stdout: { maxBytes: 256 * 1024 }, stderr: { maxBytes: 32 * 1024 } },
     graceMs: 1500, signal: combined,
   });
@@ -123,19 +172,40 @@ async function spawnPiped(subprocess, { argv, cwd, stdinBuf, timeoutMs = 20_000,
   return { exitCode: outcome?.exitCode ?? -1, stdout, stderr };
 }
 
+export async function readSafeWorkspaceFileB64({ subprocess, root }, relPath, { signal, timeoutMs = 4000 } = {}) {
+  assertSafeRelativeRepoPath(relPath);
+  const res = await spawnPiped(subprocess, {
+    argv: ['/bin/sh', '-c', SAFE_READ_B64_SH, '--', relPath],
+    cwd: root, stdinBuf: Buffer.alloc(0), timeoutMs, signal,
+  });
+  if (res.exitCode !== 0) return null;
+  return String(res.stdout ?? '').trim();
+}
+
+export async function writeSafeWorkspaceFileB64({ subprocess, root }, relPath, b64, { signal, timeoutMs = 8000 } = {}) {
+  assertSafeRelativeRepoPath(relPath);
+  const res = await spawnPiped(subprocess, {
+    argv: ['/bin/sh', '-c', SAFE_WRITE_B64_SH, '--', relPath],
+    cwd: root, stdinBuf: Buffer.from(b64, 'utf8'), timeoutMs, signal,
+  });
+  requireThat(res.exitCode === 0, 'patch-apply-failed', (res.stderr || `failed writing ${relPath} (symlink or root escape blocked)`).trim().slice(0, 300));
+}
+
 /** Capture tracked diff (relative to baseRef or HEAD) and bounded untracked non-ignored files from a workspace. */
 export async function captureWorkspacePatch(gitSvc, { baseRef = 'HEAD', subprocess = null, signal } = {}) {
+  if (typeof gitSvc?.guard === 'function') await gitSvc.guard(signal, { fresh: true });
   const ref = baseRef || 'HEAD';
-  const diffRes = await runGit(gitSvc, ['diff', '--binary', ref], { maxBytes: MAX_PATCH_BYTES, signal });
+  const diffRes = await runGit(gitSvc, ['diff', '--no-ext-diff', '--no-textconv', '--binary', ref], { maxBytes: MAX_PATCH_BYTES, signal });
   requireThat(diffRes.exitCode === 0, 'git-failed', diffRes.stderr?.trim() || 'failed to capture git diff');
   const patch = diffRes.stdout ?? '';
+  assertSafePatchContent(patch);
 
-  const nameRes = await runGit(gitSvc, ['diff', '--name-only', ref], { maxBytes: 64 * 1024, signal });
+  const nameRes = await runGit(gitSvc, ['diff', '--no-ext-diff', '--no-textconv', '--name-only', ref], { maxBytes: 64 * 1024, signal });
   const trackedFiles = nameRes.exitCode === 0 ? nameRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : [];
 
   const untrackedRes = await runGit(gitSvc, ['ls-files', '--others', '--exclude-standard', '-z'], { maxBytes: 64 * 1024, signal });
   const rawUntracked = untrackedRes.exitCode === 0
-    ? untrackedRes.stdout.split('\0').map(s => s.trim()).filter(p => p && !SKIP_UNTRACKED_RE.test(p) && !p.startsWith('/') && !p.includes('..'))
+    ? untrackedRes.stdout.split('\0').map(s => s.trim()).filter(p => p && !SKIP_UNTRACKED_RE.test(p) && !p.startsWith('/') && !p.includes('..') && !p.split('/').includes('.git'))
     : [];
 
   const untracked = [];
@@ -143,10 +213,10 @@ export async function captureWorkspacePatch(gitSvc, { baseRef = 'HEAD', subproce
   for (const relPath of rawUntracked.slice(0, MAX_UNTRACKED_FILES)) {
     const readRes = subprocess
       ? await spawnPiped(subprocess, {
-          argv: ['/bin/sh', '-c', 'base64 "$1" 2>/dev/null | tr -d "\\n"', '--', relPath],
+          argv: ['/bin/sh', '-c', SAFE_READ_B64_SH, '--', relPath],
           cwd: gitSvc.root, stdinBuf: Buffer.alloc(0), timeoutMs: 4000, signal,
         })
-      : await gitSvc.run(['/bin/sh', '-c', 'base64 "$1" 2>/dev/null | tr -d "\\n"', '--', relPath], { cwd: gitSvc.root, env: {}, maxBytes: MAX_SINGLE_UNTRACKED_BYTES * 2, signal });
+      : await gitSvc.run(['/bin/sh', '-c', SAFE_READ_B64_SH, '--', relPath], { cwd: gitSvc.root, env: {}, maxBytes: MAX_SINGLE_UNTRACKED_BYTES * 2, signal });
     if (readRes.exitCode !== 0) continue;
     const bytes = Buffer.from(String(readRes.stdout ?? '').trim(), 'base64');
     if (bytes.length > MAX_SINGLE_UNTRACKED_BYTES || totalBytes + bytes.length > MAX_UNTRACKED_TOTAL_BYTES) continue;
@@ -165,9 +235,10 @@ export async function captureWorkspacePatch(gitSvc, { baseRef = 'HEAD', subproce
 export async function checkWorkspacePatch({ subprocess, root }, patchPack, { signal } = {}) {
   requireThat(Boolean(subprocess && root), 'environment-unavailable', 'target workspace subprocess is unavailable');
   if (!patchPack?.patch || patchPack.patch.trim().length === 0) return { ok: true };
+  assertSafePatchContent(patchPack.patch);
   const res = await spawnPiped(subprocess, {
-    argv: ['git', '-c', 'core.hooksPath=/dev/null', 'apply', '--check', '--whitespace=nowarn', '-'],
-    cwd: root, stdinBuf: Buffer.from(patchPack.patch, 'utf8'), timeoutMs: 20_000, signal,
+    argv: ['git', ...BASE_CONFIG, 'apply', '--check', '--whitespace=nowarn', '-'],
+    cwd: root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, stdinBuf: Buffer.from(patchPack.patch, 'utf8'), timeoutMs: 20_000, signal,
   });
   if (res.exitCode === 0) return { ok: true };
   return { ok: false, error: (res.stderr || res.stdout || 'git apply --check failed').trim().slice(0, 400) };
@@ -177,19 +248,15 @@ export async function checkWorkspacePatch({ subprocess, root }, patchPack, { sig
 export async function applyWorkspacePatch({ subprocess, root }, patchPack, { threeWay = false, signal } = {}) {
   requireThat(Boolean(subprocess && root), 'environment-unavailable', 'target workspace subprocess is unavailable');
   if (patchPack.patch && patchPack.patch.trim().length > 0) {
-    const argv = ['git', '-c', 'core.hooksPath=/dev/null', 'apply', ...(threeWay ? ['--3way'] : []), '--whitespace=nowarn', '-'];
+    assertSafePatchContent(patchPack.patch);
+    const argv = ['git', ...BASE_CONFIG, 'apply', ...(threeWay ? ['--3way'] : []), '--whitespace=nowarn', '-'];
     const res = await spawnPiped(subprocess, {
-      argv, cwd: root, stdinBuf: Buffer.from(patchPack.patch, 'utf8'), timeoutMs: 25_000, signal,
+      argv, cwd: root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, stdinBuf: Buffer.from(patchPack.patch, 'utf8'), timeoutMs: 25_000, signal,
     });
     requireThat(res.exitCode === 0, 'patch-apply-failed', (res.stderr || res.stdout || 'git apply failed').trim().slice(0, 400));
   }
   for (const file of patchPack.untracked ?? []) {
-    requireThat(!file.path.startsWith('/') && !file.path.includes('..'), 'invalid-input', `unsafe relative path: ${file.path}`);
-    const res = await spawnPiped(subprocess, {
-      argv: ['/bin/sh', '-c', 'mkdir -p "$(dirname "$1")" && base64 -d > "$1"', '--', file.path],
-      cwd: root, stdinBuf: Buffer.from(file.b64, 'utf8'), timeoutMs: 8000, signal,
-    });
-    requireThat(res.exitCode === 0, 'patch-apply-failed', (res.stderr || `failed writing ${file.path}`).trim().slice(0, 300));
+    await writeSafeWorkspaceFileB64({ subprocess, root }, file.path, file.b64, { signal });
   }
   return { applied_files: patchPack.all_files ?? [] };
 }
@@ -219,6 +286,7 @@ export async function handoffToWorktree(principal, input, { workspaces, router, 
   const ws = workspaces.get(principal, wsId);
   requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'source workspace must be connected');
   const gitSvc = git.for(ws.anchor_path);
+  if (typeof gitSvc?.guard === 'function') await gitSvc.guard(signal, { fresh: true });
   const srcEntry = router?.serving?.(ws.anchor_path) ?? null;
 
   const branchRes = await runGit(gitSvc, ['rev-parse', '--abbrev-ref', 'HEAD'], { maxBytes: 1024, signal });

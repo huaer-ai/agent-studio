@@ -1,13 +1,19 @@
 // v1.8 Full PR Delivery Closure: offline-capable PR Draft, HTTPS SSRF-guarded PR Create + Auto-Bind,
 // Live Failing CI Job Log Tail viewer (`pr.ci_logs`), and SHA-pinned Confirmed PR Merge (`pr.merge`).
 import { EnvironmentKind, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
-import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from '../profiles/host-guard.mjs';
+import { assertSafeCentralUrl } from '../profiles/host-guard.mjs';
+import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { suggestCommitMessage } from '../git/commit-suggest.mjs';
 import { getWorkspaceLinkedIssue } from './worktree-handoff.mjs';
 
 const MERGE_METHODS = new Set(['squash', 'merge', 'rebase']);
 const LOG_TAIL_LINES = 80;
 const MAX_FAILED_CHECKS = 5;
+const FORGE_WRITE_TIMEOUT_MS = 15_000;
+const CANONICAL_PUBLIC_FORGE_HOSTS = Object.freeze({
+  github: 'github.com',
+  gitlab: 'gitlab.com',
+});
 
 export function parseForgeRemote(rawUrl) {
   const raw = String(rawUrl ?? '').trim();
@@ -40,14 +46,15 @@ export function buildCompareUrl(parsed, branch, base = '') {
 }
 
 async function runGitSafe(gitSvc, args, { signal } = {}) {
-  const res = await gitSvc.run([gitSvc.git, '-c', 'core.hooksPath=/dev/null', ...args], {
-    cwd: gitSvc.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 128 * 1024, signal,
+  const res = await gitSvc.run([gitSvc.git, ...BASE_CONFIG, ...args], {
+    cwd: gitSvc.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 128 * 1024, signal,
   });
   return res;
 }
 
 /** Generate an offline-capable PR title, Markdown body, base branch & compare URL from live workspace git history. */
 export async function draftPullRequest(gitSvc, { ws = null, store = null, signal } = {}) {
+  if (typeof gitSvc?.guard === 'function') await gitSvc.guard(signal, { fresh: true });
   const linkedIssue = getWorkspaceLinkedIssue(store, ws?.workspace_id);
   const branchRes = await runGitSafe(gitSvc, ['rev-parse', '--abbrev-ref', 'HEAD'], { signal });
   const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : (ws?.worktree?.branch ?? '');
@@ -93,8 +100,8 @@ export async function draftPullRequest(gitSvc, { ws = null, store = null, signal
 
   let diffStat = '';
   if (branch && branch !== base) {
-    let statRes = await runGitSafe(gitSvc, ['diff', '--stat', `origin/${base}...HEAD`], { signal });
-    if (statRes.exitCode !== 0) statRes = await runGitSafe(gitSvc, ['diff', '--stat', `${base}...HEAD`], { signal });
+    let statRes = await runGitSafe(gitSvc, ['diff', '--no-ext-diff', '--no-textconv', '--stat', `origin/${base}...HEAD`], { signal });
+    if (statRes.exitCode !== 0) statRes = await runGitSafe(gitSvc, ['diff', '--no-ext-diff', '--no-textconv', '--stat', `${base}...HEAD`], { signal });
     if (statRes.exitCode === 0) diffStat = statRes.stdout.trim().split('\n').slice(0, 15).join('\n');
   }
 
@@ -125,32 +132,58 @@ export async function draftPullRequest(gitSvc, { ws = null, store = null, signal
 }
 
 export function resolveProfileHostSpec(principal, hostId, host, profiles) {
+  const normHost = String(host ?? '').trim().toLowerCase();
   try {
     const assigned = profiles?.assignedForExecution?.(principal, hostId)
       ?? (profiles?.assigned?.(hostId) ? profiles.get(principal, profiles.assigned(hostId)) : null);
-    return {
-      hostSpec: assigned?.content?.forge?.hosts?.[host] ?? null,
-      gitTokenRef: assigned?.content?.git?.token_ref ?? null,
-    };
+    const forgeHosts = assigned?.content?.forge?.hosts ?? null;
+    const gitHosts = Array.isArray(assigned?.content?.git?.hosts)
+      ? assigned.content.git.hosts.map(h => String(h).trim().toLowerCase())
+      : [];
+    const hostSpec = (forgeHosts && normHost && Object.hasOwn(forgeHosts, normHost)) ? forgeHosts[normHost] : null;
+    const inGitHosts = Boolean(normHost) && gitHosts.includes(normHost);
+    const gitTokenRef = inGitHosts ? (assigned?.content?.git?.credentials?.token ?? null) : null;
+    const hasConfiguredPolicy = Boolean(
+      (forgeHosts && Object.keys(forgeHosts).length > 0) || gitHosts.length > 0,
+    );
+    const hostAllowed = Boolean(hostSpec) || inGitHosts;
+    return { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy };
   } catch (err) {
     console.warn('agent-studio: resolveProfileHostSpec failed:', err?.message ?? err);
-    return { hostSpec: null, gitTokenRef: null };
+    return { hostSpec: null, gitTokenRef: null, hostAllowed: false, hasConfiguredPolicy: false };
   }
 }
 
-export async function resolveForgeToken({ hostSpec, gitTokenRef, provider, getCredentialProvider }) {
+export function isHostEligibleForCentralToken({ host, provider, hostSpec, hostAllowed = false, hasConfiguredPolicy = false }) {
+  if (hostSpec || hostAllowed) return true;
+  if (hasConfiguredPolicy) return false;
+  const normHost = String(host ?? '').trim().toLowerCase();
+  return Boolean(normHost) && CANONICAL_PUBLIC_FORGE_HOSTS[provider] === normHost;
+}
+
+export async function resolveForgeToken({
+  host = '', hostSpec = null, gitTokenRef = null, hostAllowed = false, hasConfiguredPolicy = false, provider, getCredentialProvider,
+}) {
   const providerObj = typeof getCredentialProvider === 'function' ? getCredentialProvider() : getCredentialProvider;
   if (!providerObj || typeof providerObj.resolve !== 'function') return null;
-  const refs = [
-    hostSpec?.token_ref,
-    gitTokenRef,
-    'AGENT_STUDIO_GIT_TOKEN',
-    provider === 'gitlab' ? 'AGENT_STUDIO_GITLAB_TOKEN' : 'AGENT_STUDIO_GITHUB_TOKEN',
-  ].filter(Boolean);
-  for (const ref of new Set(refs)) {
+  // I10: never send central Forge/Git tokens to arbitrary sandbox-controlled remote origins.
+  if (!isHostEligibleForCentralToken({ host, provider, hostSpec, hostAllowed, hasConfiguredPolicy })) {
+    return null;
+  }
+  const refs = [];
+  if (hostSpec?.token_ref) refs.push(hostSpec.token_ref);
+  if (gitTokenRef) refs.push(gitTokenRef);
+  if (refs.length === 0) {
+    refs.push(
+      'AGENT_STUDIO_GIT_TOKEN',
+      provider === 'gitlab' ? 'AGENT_STUDIO_GITLAB_TOKEN' : 'AGENT_STUDIO_GITHUB_TOKEN',
+    );
+  }
+  for (const ref of new Set(refs.filter(Boolean))) {
     try {
       const hit = await providerObj.resolve(ref);
-      if (hit?.value) return { ref, token: hit.value };
+      const val = typeof hit === 'string' ? hit : (hit && typeof hit.value === 'string' ? hit.value : '');
+      if (val.trim()) return { ref, token: val.trim() };
     } catch (err) {
       console.warn(`agent-studio: resolveForgeToken(${ref}) skipped:`, err?.message ?? err);
     }
@@ -162,10 +195,12 @@ async function forgeWriteJson({ provider, host, hostSpec, path, method, payload,
   requireThat(typeof fetchImpl === 'function', 'forge-unavailable', 'fetch API unavailable');
   const apiBase = hostSpec?.api_base
     || (provider === 'github' ? (host === 'github.com' ? 'https://api.github.com' : `https://${host}/api/v3`) : `https://${host}`);
-  const baseUrl = new URL(apiBase);
-  requireThat(baseUrl.protocol === 'https:', 'forge-egress-denied', 'HTTPS required for forge API');
-  if (provider === 'github') requireThat(!isPrivateOrLoopbackPluginHost(baseUrl.host), 'forge-egress-denied', 'private/loopback forge host forbidden');
-  else requireThat(!isLoopbackOrMetadataPluginHost(baseUrl.host), 'forge-egress-denied', 'loopback/metadata forge host forbidden');
+  await assertSafeCentralUrl(apiBase, {
+    allowPrivate: provider === 'gitlab',
+    allowHttp: false,
+    skipDns: fetchImpl !== globalThis.fetch,
+    code: 'forge-egress-denied',
+  });
 
   const headers = {
     'User-Agent': 'agent-studio-central',
@@ -173,8 +208,10 @@ async function forgeWriteJson({ provider, host, hostSpec, path, method, payload,
     Accept: provider === 'github' ? 'application/vnd.github+json' : 'application/json',
     ...(provider === 'github' ? { 'X-GitHub-Api-Version': '2022-11-28', Authorization: `Bearer ${token}` } : { 'PRIVATE-TOKEN': token }),
   };
+  const limit = AbortSignal.timeout(FORGE_WRITE_TIMEOUT_MS);
+  const combined = signal ? AbortSignal.any([signal, limit]) : limit;
   const resp = await fetchImpl(`${apiBase.replace(/\/+$/, '')}${path}`, {
-    method, headers, body: JSON.stringify(payload), redirect: 'manual', signal,
+    method, headers, ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}), redirect: 'manual', signal: combined,
   });
   const raw = await resp.text();
   let data = null;
@@ -199,15 +236,18 @@ export async function createPullRequest(principal, input, {
   requireThat(Boolean(branch && branch !== 'HEAD'), 'invalid-input', 'cannot create PR from detached HEAD');
   requireThat(branch !== base, 'invalid-input', `source branch (${branch}) must differ from base branch (${base})`);
 
-  if (input.push !== false && typeof gitSvc.push === 'function') {
+  const { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy } = resolveProfileHostSpec(principal, ws.host_id, draftInfo.host, profiles);
+  if (input.push !== false && typeof gitSvc.push === 'function' && (!hasConfiguredPolicy || hostAllowed)) {
     const pushCreds = ws.kind === EnvironmentKind.sandbox
       ? (typeof profiles?.gitHosts === 'function' ? profiles.gitHosts(ws.host_id).map(host => ({ host })) : [])
       : (typeof profiles?.gitCredentials === 'function' ? await profiles.gitCredentials(ws.host_id) : []);
     await gitSvc.push({ credentials: pushCreds, setUpstream: true }, signal);
   }
 
-  const { hostSpec, gitTokenRef } = resolveProfileHostSpec(principal, ws.host_id, draftInfo.host, profiles);
-  const cred = await resolveForgeToken({ hostSpec, gitTokenRef, provider: draftInfo.provider, getCredentialProvider });
+  const cred = await resolveForgeToken({
+    host: draftInfo.host, hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy,
+    provider: draftInfo.provider, getCredentialProvider,
+  });
   if (!cred) {
     return {
       created: false,
@@ -235,7 +275,7 @@ export async function createPullRequest(principal, input, {
   }
   const prNumber = isGitLab ? res.data?.iid : res.data?.number;
   const prUrl = isGitLab ? res.data?.web_url : res.data?.html_url;
-  const headSha = isGitLab ? res.data?.sha : res.data?.head?.sha;
+  const headSha = isGitLab ? (res.data?.diff_refs?.head_sha ?? res.data?.sha) : res.data?.head?.sha;
 
   let binding = null;
   if (prReactions && Number.isInteger(prNumber)) {
@@ -257,12 +297,13 @@ export async function fetchPrCiLogs(principal, input, { workspaces, profiles, pr
   const binding = prReactions.get(principal, bindingId);
   const ws = workspaces.get(principal, binding.environment_id);
   const { hostSpec } = resolveProfileHostSpec(principal, ws.host_id, binding.host, profiles);
-  const adapter = prReactions.adapterFactory(binding.provider, prReactions.requester);
-  const snap = await adapter.fetchPullRequestSnapshot({
-    host_id: ws.host_id, host: binding.host, repo: binding.repo,
-    prNumber: binding.pr_number, api_route: binding.policy?.api_route ?? binding.auto_policy?.api_route ?? 'host_egress',
-    hostSpec, fetchLogs: true, signal,
-  });
+  const snap = typeof prReactions.fetchBindingSnapshot === 'function'
+    ? await prReactions.fetchBindingSnapshot(principal, bindingId, { fetchLogs: true, signal })
+    : await prReactions.adapterFactory(binding.provider, prReactions.requester).fetchPullRequestSnapshot({
+      host_id: ws.host_id, host: binding.host, repo: binding.repo,
+      prNumber: binding.pr_number, api_route: binding.policy?.api_route ?? binding.auto_policy?.api_route ?? 'host_egress',
+      hostSpec, fetchLogs: true, signal,
+    });
   const failedChecks = (snap.failed_checks ?? []).slice(0, MAX_FAILED_CHECKS).map(chk => {
     const rawLines = String(chk.log_excerpt ?? '').replace(/\r\n/g, '\n').split('\n');
     const tail = rawLines.slice(-LOG_TAIL_LINES).join('\n').slice(-12_000);
@@ -310,11 +351,35 @@ export async function mergePullRequest(principal, input, {
     throw new StudioError('head-sha-mismatch', `PR head moved (${binding.last_head_sha.slice(0, 8)} != ${expectedSha.slice(0, 8)}); sync and review before merging`);
   }
   const ws = workspaces.get(principal, binding.environment_id);
-  const { hostSpec, gitTokenRef } = resolveProfileHostSpec(principal, ws.host_id, binding.host, profiles);
-  const cred = await resolveForgeToken({ hostSpec, gitTokenRef, provider: binding.provider, getCredentialProvider });
+  const { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy } = resolveProfileHostSpec(principal, ws.host_id, binding.host, profiles);
+  const cred = await resolveForgeToken({
+    host: binding.host, hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy,
+    provider: binding.provider, getCredentialProvider,
+  });
   requireThat(Boolean(cred), 'credential-missing', 'configure AGENT_STUDIO_GIT_TOKEN (or host forge token_ref) to merge PRs');
 
   const isGitLab = binding.provider === 'gitlab';
+  if (isGitLab && method === 'rebase') {
+    const rebasePath = `/api/v4/projects/${encodeURIComponent(binding.repo)}/merge_requests/${binding.pr_number}/rebase`;
+    const reb = await forgeWriteJson({
+      provider: binding.provider, host: binding.host, hostSpec, path: rebasePath,
+      method: 'PUT', payload: {}, token: cred.token, fetchImpl, signal,
+    });
+    if (reb.status !== 200 && reb.status !== 202) {
+      const msg = reb.data?.message || `GitLab rebase returned HTTP ${reb.status}`;
+      throw new StudioError('forge-unavailable', String(msg).slice(0, 300));
+    }
+    try { await prReactions.control(principal, bindingId, { command: 'sync_now' }, { signal }); } catch { /* ignore */ }
+    store?.audit?.(principal, 'pr.merge', bindingId, 'rebase_requested', { pr_number: binding.pr_number, method, expected_head_sha: expectedSha });
+    return {
+      merged: false,
+      rebase_in_progress: true,
+      pr_number: binding.pr_number,
+      method,
+      sha: expectedSha,
+      message: reb.data?.message ?? 'GitLab MR rebase triggered; re-sync and merge once rebase completes.',
+    };
+  }
   const apiPath = isGitLab
     ? `/api/v4/projects/${encodeURIComponent(binding.repo)}/merge_requests/${binding.pr_number}/merge`
     : `/repos/${binding.repo}/pulls/${binding.pr_number}/merge`;
@@ -332,5 +397,5 @@ export async function mergePullRequest(principal, input, {
   }
   try { await prReactions.control(principal, bindingId, { command: 'sync_now' }, { signal }); } catch { /* ignore */ }
   store?.audit?.(principal, 'pr.merge', bindingId, 'merged', { pr_number: binding.pr_number, method, expected_head_sha: expectedSha });
-  return { merged: true, pr_number: binding.pr_number, method, sha: res.data?.sha ?? expectedSha, message: res.data?.message ?? 'Pull request merged.' };
+  return { merged: true, pr_number: binding.pr_number, method, sha: res.data?.merge_commit_sha ?? res.data?.sha ?? expectedSha, message: res.data?.message ?? 'Pull request merged.' };
 }

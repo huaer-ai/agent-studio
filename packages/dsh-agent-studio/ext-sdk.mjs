@@ -17,6 +17,6 @@ export {
 export { RunState } from './router/agent-run.mjs';
 export { BASE_CONFIG, BASE_ENV, LIMITS, redact } from './git/git-parse.mjs';
 export { worktreeSettlePush, worktreeStatusOnTarget } from './git/worktree-ops.mjs';
-export { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from './profiles/host-guard.mjs';
+export { assertSafeCentralUrl, isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from './profiles/host-guard.mjs';
 export { GIT_HOST, canonicalHttpsHost, normalizeGitRepoPath } from './profiles/profile-helpers.mjs';
 export { credentialRef } from './profiles/profile-service.mjs';

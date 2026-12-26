@@ -1,20 +1,21 @@
 // v2.8 Git Hunk-Level Stage/Unstage/Revert & Commit History / Per-Commit Diff Browser:
 // Pure unified diff hunk extraction + zero-SSH remote/sandbox `git apply` & `git log/show`.
 import { StudioError, requireThat } from '../store.mjs';
+import { BASE_CONFIG, BASE_ENV } from './git-parse.mjs';
 
 const SAFE_HASH_RE = /^[0-9a-fA-F]{7,40}$/;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
 const MAX_COMMIT_DIFF_BYTES = 96 * 1024;
 const GIT_SAFE_ENV = Object.freeze({
-  GIT_TERMINAL_PROMPT: '0',
+  ...BASE_ENV,
   GIT_OPTIONAL_LOCKS: '0',
-  LC_ALL: 'C',
 });
 
 function validateRepoRelPath(raw) {
   requireThat(typeof raw === 'string' && raw.trim().length > 0 && raw.length <= 1024, 'invalid-input', 'path is required');
   const clean = raw.replace(/\\/g, '/').trim();
-  requireThat(!clean.startsWith('/') && !clean.includes('\0') && !clean.split('/').includes('..'),
+  const segs = clean.split('/');
+  requireThat(!clean.startsWith('/') && !clean.includes('\0') && !segs.includes('..') && !segs.includes('.git'),
     'invalid-input', 'path must be a safe repository-relative path');
   return clean;
 }
@@ -80,7 +81,7 @@ async function runPipedGit(subprocess, cwd, gitArgs, { stdinText = '', timeoutMs
   try {
     const hasStdin = typeof stdinText === 'string' && stdinText.length > 0;
     const handle = subprocess.spawn({
-      argv: ['git', '-c', 'core.hooksPath=/dev/null', ...gitArgs],
+      argv: ['git', ...BASE_CONFIG, ...gitArgs],
       cwd,
       env: GIT_SAFE_ENV,
       stdio: {
@@ -122,10 +123,11 @@ export async function applyWorkspaceHunk({ entry, gitSvc, path, hunk_index, acti
   const subprocess = entry?.subprocess;
   const cwd = entry?.root ?? gitSvc?.root;
   requireThat(Boolean(subprocess && cwd), 'environment-unavailable', 'workspace runtime unavailable');
+  if (typeof gitSvc?.guard === 'function') await gitSvc.guard(signal, { fresh: true });
 
   const diffArgs = act === 'unstage'
-    ? ['diff', '--cached', '--no-ext-diff', '--no-color', '-U3', '--', relPath]
-    : ['diff', '--no-ext-diff', '--no-color', '-U3', '--', relPath];
+    ? ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath]
+    : ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath];
   const diffRes = await runPipedGit(subprocess, cwd, diffArgs, { maxBytes: 512 * 1024, signal });
   requireThat(diffRes.exitCode === 0, 'git-diff-failed', (diffRes.stderr || 'git diff failed').trim().slice(0, 300));
 
@@ -155,9 +157,10 @@ function parseShortStat(line) {
 /** List recent Git commits with shortstat counts and branch/tag decorations. */
 export async function listWorkspaceCommits(gitSvc, { limit = 25, signal } = {}) {
   requireThat(Boolean(gitSvc && typeof gitSvc.run === 'function'), 'invalid-git-service');
+  if (typeof gitSvc.guard === 'function') await gitSvc.guard(signal, { fresh: true });
   const n = Math.max(1, Math.min(60, Math.floor(Number(limit) || 25)));
   const res = await gitSvc.run(
-    [gitSvc.git, '-c', 'core.hooksPath=/dev/null', 'log', `-n`, String(n), '--format=__COMMIT__%x1f%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%D', '--shortstat'],
+    [gitSvc.git, ...BASE_CONFIG, 'log', `-n`, String(n), '--format=__COMMIT__%x1f%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%D', '--shortstat'],
     { cwd: gitSvc.root, env: GIT_SAFE_ENV, maxBytes: 256 * 1024, signal },
   );
   if (res.exitCode !== 0) {
@@ -190,12 +193,13 @@ export async function listWorkspaceCommits(gitSvc, { limit = 25, signal } = {}) 
 /** Inspect a single commit's full metadata, changed files list, and bounded unified diff. */
 export async function showWorkspaceCommit(gitSvc, { hash, path = '', signal } = {}) {
   requireThat(Boolean(gitSvc && typeof gitSvc.run === 'function'), 'invalid-git-service');
+  if (typeof gitSvc.guard === 'function') await gitSvc.guard(signal, { fresh: true });
   const cleanHash = String(hash ?? '').trim();
   requireThat(SAFE_HASH_RE.test(cleanHash), 'invalid-input', 'hash must be a 7-40 char hex commit SHA');
   const relPath = path ? validateRepoRelPath(path) : '';
 
   const metaRes = await gitSvc.run(
-    [gitSvc.git, '-c', 'core.hooksPath=/dev/null', 'show', '--no-patch', '--format=%H%x1f%h%x1f%an%x1f%ae%x1f%ai%x1f%s%x1f%b', cleanHash],
+    [gitSvc.git, ...BASE_CONFIG, 'show', '--no-patch', '--format=%H%x1f%h%x1f%an%x1f%ae%x1f%ai%x1f%s%x1f%b', cleanHash],
     { cwd: gitSvc.root, env: GIT_SAFE_ENV, maxBytes: 64 * 1024, signal },
   );
   requireThat(metaRes.exitCode === 0, 'commit-not-found', (metaRes.stderr || `commit ${cleanHash} not found`).trim().slice(0, 240));
@@ -203,7 +207,7 @@ export async function showWorkspaceCommit(gitSvc, { hash, path = '', signal } = 
   const body = bodyRest.join('\x1f').trim();
 
   const numRes = await gitSvc.run(
-    [gitSvc.git, '-c', 'core.hooksPath=/dev/null', 'show', '--format=', '--numstat', cleanHash],
+    [gitSvc.git, ...BASE_CONFIG, 'show', '--format=', '--numstat', cleanHash],
     { cwd: gitSvc.root, env: GIT_SAFE_ENV, maxBytes: 64 * 1024, signal },
   );
   const files = [];
@@ -220,7 +224,7 @@ export async function showWorkspaceCommit(gitSvc, { hash, path = '', signal } = 
     }
   }
 
-  const diffArgs = [gitSvc.git, '-c', 'core.hooksPath=/dev/null', 'show', '--format=', '--no-ext-diff', '--no-color', cleanHash];
+  const diffArgs = [gitSvc.git, ...BASE_CONFIG, 'show', '--format=', '--no-ext-diff', '--no-textconv', '--no-color', cleanHash];
   if (relPath) diffArgs.push('--', relPath);
   const diffRes = await gitSvc.run(diffArgs, { cwd: gitSvc.root, env: GIT_SAFE_ENV, maxBytes: MAX_COMMIT_DIFF_BYTES, signal });
   return {

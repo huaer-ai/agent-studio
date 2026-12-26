@@ -1,7 +1,8 @@
 // v2.1 GitHub / GitLab Issues Browser, Workspace Issue Linking & 1-Click Issue-to-Worktree Pipeline.
 // Reuses HTTPS + SSRF-guarded forge routing and zero-plaintext CredentialStore token resolution from pr-delivery.mjs.
 import { ChannelState, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
-import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from '../profiles/host-guard.mjs';
+import { assertSafeCentralUrl } from '../profiles/host-guard.mjs';
+import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { parseForgeRemote, resolveForgeToken, resolveProfileHostSpec } from './pr-delivery.mjs';
 import { getWorkspaceLinkedIssue, linkWorkspaceIssue, saveWorkspaceHandoff } from './worktree-handoff.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
@@ -12,8 +13,9 @@ const FORGE_TIMEOUT_MS = 10_000;
 async function readOriginUrl(gitSvc, ws, signal) {
   if (gitSvc && typeof gitSvc.run === 'function') {
     try {
-      const res = await gitSvc.run([gitSvc.git, '-c', 'core.hooksPath=/dev/null', 'remote', 'get-url', 'origin'], {
-        cwd: gitSvc.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 8192, signal,
+      if (typeof gitSvc.guard === 'function') await gitSvc.guard(signal, { fresh: true });
+      const res = await gitSvc.run([gitSvc.git, ...BASE_CONFIG, 'remote', 'get-url', 'origin'], {
+        cwd: gitSvc.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 8192, signal,
       });
       if (res.exitCode === 0 && res.stdout.trim()) return res.stdout.trim();
     } catch (err) {
@@ -27,12 +29,12 @@ async function forgeReadJson({ provider, host, hostSpec, path, token, fetchImpl 
   requireThat(typeof fetchImpl === 'function', 'forge-unavailable', 'fetch API unavailable');
   const apiBase = hostSpec?.api_base
     || (provider === 'github' ? (host === 'github.com' ? 'https://api.github.com' : `https://${host}/api/v3`) : `https://${host}`);
-  let baseUrl;
-  try { baseUrl = new URL(apiBase); }
-  catch { throw new StudioError('forge-egress-denied', 'invalid forge api_base URL'); }
-  requireThat(baseUrl.protocol === 'https:', 'forge-egress-denied', 'HTTPS required for forge API');
-  if (provider === 'github') requireThat(!isPrivateOrLoopbackPluginHost(baseUrl.host), 'forge-egress-denied', 'private/loopback forge host forbidden');
-  else requireThat(!isLoopbackOrMetadataPluginHost(baseUrl.host), 'forge-egress-denied', 'loopback/metadata forge host forbidden');
+  await assertSafeCentralUrl(apiBase, {
+    allowPrivate: provider === 'gitlab',
+    allowHttp: false,
+    skipDns: fetchImpl !== globalThis.fetch,
+    code: 'forge-egress-denied',
+  });
 
   const headers = {
     'User-Agent': 'agent-studio-central',
@@ -164,8 +166,11 @@ export async function listWorkspaceIssues(principal, input, {
     };
   }
 
-  const { hostSpec, gitTokenRef } = resolveProfileHostSpec(principal, ws.host_id, parsed.host, profiles);
-  const cred = await resolveForgeToken({ hostSpec, gitTokenRef, provider: parsed.provider, getCredentialProvider });
+  const { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy } = resolveProfileHostSpec(principal, ws.host_id, parsed.host, profiles);
+  const cred = await resolveForgeToken({
+    host: parsed.host, hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy,
+    provider: parsed.provider, getCredentialProvider,
+  });
   const isGitLab = parsed.provider === 'gitlab';
   const apiPath = isGitLab
     ? `/api/v4/projects/${encodeURIComponent(parsed.repo)}/issues?state=${state === 'open' ? 'opened' : state}&per_page=${limit}&order_by=updated_at&sort=desc${query ? `&search=${encodeURIComponent(query)}` : ''}`
@@ -210,8 +215,11 @@ export async function getWorkspaceIssue(principal, input, {
   const parsed = parseForgeRemote(await readOriginUrl(gitSvc, ws, signal));
   requireThat(Boolean(parsed), 'forge-unavailable', 'could not detect GitHub/GitLab origin remote for this workspace');
 
-  const { hostSpec, gitTokenRef } = resolveProfileHostSpec(principal, ws.host_id, parsed.host, profiles);
-  const cred = await resolveForgeToken({ hostSpec, gitTokenRef, provider: parsed.provider, getCredentialProvider });
+  const { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy } = resolveProfileHostSpec(principal, ws.host_id, parsed.host, profiles);
+  const cred = await resolveForgeToken({
+    host: parsed.host, hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy,
+    provider: parsed.provider, getCredentialProvider,
+  });
   const isGitLab = parsed.provider === 'gitlab';
   const issuePath = isGitLab
     ? `/api/v4/projects/${encodeURIComponent(parsed.repo)}/issues/${num}`

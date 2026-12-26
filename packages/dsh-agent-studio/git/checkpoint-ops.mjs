@@ -97,6 +97,8 @@ export async function createWorkspaceCheckpoint(gitService, store, workspaceId, 
   const stashOid = String(stashRes.stdout || '').trim();
   const dirty = OID.test(stashOid);
   const oid = dirty ? stashOid : headOid;
+  const indexTreeRes = await runSafeGit(gitService, ['write-tree'], { ok: [0, 1], readOnly: true, signal });
+  const indexTree = OID.test(String(indexTreeRes.stdout || '').trim()) ? String(indexTreeRes.stdout || '').trim() : null;
   const untrackedFiles = await listUntrackedFiles(gitService, signal);
 
   let changedFiles = 0;
@@ -118,6 +120,7 @@ export async function createWorkspaceCheckpoint(gitService, store, workspaceId, 
     oid,
     short_oid: oid.slice(0, 8),
     head_oid: headOid,
+    ...(indexTree ? { index_tree: indexTree } : {}),
     branch,
     dirty,
     changed_files: changedFiles,
@@ -193,9 +196,14 @@ export async function restoreWorkspaceCheckpoint(gitService, store, workspaceId,
     signal,
   });
 
-  // Restore tracked workspace files to checkpoint tree, then reset index back to HEAD without touching worktree.
+  // Restore tracked workspace files to checkpoint tree, then restore exact staged index (or reset to HEAD for legacy checkpoints).
   await runSafeGit(gitService, ['restore', '--source', resolvedOid, '--staged', '--worktree', '--no-recurse-submodules', '--', '.'], { ok: [0], signal });
-  await runSafeGit(gitService, ['reset', '-q', 'HEAD', '--', '.'], { ok: [0, 1], signal });
+  if (OID.test(target.index_tree ?? '')) {
+    await runSafeGit(gitService, ['read-tree', target.index_tree], { ok: [0], signal });
+    await runSafeGit(gitService, ['update-index', '-q', '--refresh'], { ok: [0, 1], signal });
+  } else {
+    await runSafeGit(gitService, ['reset', '-q', 'HEAD', '--', '.'], { ok: [0, 1], signal });
+  }
 
   let removedUntracked = [];
   if (Array.isArray(target.untracked_files)) {
