@@ -32,9 +32,13 @@ export function createDirectoryPicker({ React, call, Button, Problem, Icon, FOLD
   return function DirectoryPicker({ t, hostId, picker, browse, use, close }) {
     const [creating, setCreating] = useState(false);
     const [folderName, setFolderName] = useState('');
+    const [filter, setFilter] = useState('');
     const [mkdirBusy, setMkdirBusy] = useState(false);
     const [mkdirErr, setMkdirErr] = useState(null);
     const entries = picker.entries ?? [];
+    const filterQ = filter.trim().toLowerCase();
+    const visibleEntries = filterQ ? entries.filter(n => n.toLowerCase().includes(filterQ)) : entries;
+    const navTo = (targetPath, hidden) => { setFilter(''); return browse(targetPath, hidden); };
 
     const submitMkdir = async ev => {
       ev?.preventDefault?.();
@@ -63,8 +67,8 @@ export function createDirectoryPicker({ React, call, Button, Problem, Icon, FOLD
           onClick: () => { setCreating(v => !v); setMkdirErr(null); },
           testId: 'picker-new-folder-btn',
         }) : null,
-        h(Button, { label: `↑ ${t.up}`, small: true, disabled: picker.loading || !picker.parent, onClick: () => browse(picker.parent), testId: 'picker-up' }),
-        h(Button, { label: t.home, small: true, disabled: picker.loading, onClick: () => browse(picker.home), testId: 'picker-home' })),
+        h(Button, { label: `↑ ${t.up}`, small: true, disabled: picker.loading || !picker.parent, onClick: () => navTo(picker.parent), testId: 'picker-up' }),
+        h(Button, { label: t.home, small: true, disabled: picker.loading, onClick: () => navTo(picker.home), testId: 'picker-home' })),
       creating ? h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'nowrap' }, 'data-testid': 'picker-mkdir-form' },
         h('input', {
           className: 'as-input as-mono as-grow', value: folderName, disabled: mkdirBusy,
@@ -76,15 +80,24 @@ export function createDirectoryPicker({ React, call, Button, Problem, Icon, FOLD
         h(Button, { label: mkdirBusy ? (t.loading ?? '…') : (t.pickerCreateFolderBtn ?? 'Create'), small: true, variant: 'primary', disabled: mkdirBusy || !folderName.trim(), onClick: () => void submitMkdir(), testId: 'picker-new-folder-submit' }),
         h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => { setCreating(false); setMkdirErr(null); } })) : null,
       mkdirErr ? h(Problem, { t, error: mkdirErr, testId: 'picker-mkdir-error', className: 'as-note' }) : null,
-      h('label', { className: 'as-muted', style: { display: 'flex', gap: '6px', alignItems: 'center' } },
-        h('input', { type: 'checkbox', checked: picker.hidden, onChange: event => browse(picker.path, event.target.checked), 'data-testid': 'picker-hidden' }), t.showHidden),
+      h('div', { className: 'as-row', style: { gap: '8px', alignItems: 'center' } },
+        h('label', { className: 'as-muted', style: { display: 'flex', gap: '6px', alignItems: 'center', flex: 'none' } },
+          h('input', { type: 'checkbox', checked: picker.hidden, onChange: event => browse(picker.path, event.target.checked), 'data-testid': 'picker-hidden' }), t.showHidden),
+        entries.length > 0 ? h('input', {
+          className: 'as-input as-grow', type: 'search', value: filter,
+          style: { padding: '3px 8px', fontSize: '12px' },
+          placeholder: t.pickerFilterPlaceholder ?? 'Filter folders…',
+          onChange: e => setFilter(e.target.value), 'data-testid': 'picker-filter',
+        }) : null,
+        filterQ ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px', flex: 'none' } }, `${visibleEntries.length}/${entries.length}`) : null),
       picker.error ? h(Problem, { t, error: picker.error, testId: 'picker-error', className: 'as-note' }) : null,
       h('div', { className: 'as-scroll', style: { maxHeight: '240px' } },
         picker.loading && entries.length === 0 ? h('div', { className: 'as-muted', style: { padding: '8px' } }, t.loading)
           : entries.length === 0 && !picker.error ? h('div', { className: 'as-muted', style: { padding: '8px' } }, t.noSubdirectories)
-          : entries.map(name => h('button', {
+          : visibleEntries.length === 0 ? h('div', { className: 'as-muted', style: { padding: '8px' }, 'data-testid': 'picker-no-matches' }, t.noMatches ?? 'No matches.')
+          : visibleEntries.map(name => h('button', {
             key: name, type: 'button', className: 'as-list-row as-menu-item', style: { width: '100%', borderRadius: 0 },
-            'data-testid': 'dir-entry', 'data-name': name, disabled: picker.loading, onClick: () => browse(joinPath(picker.path, name)),
+            'data-testid': 'dir-entry', 'data-name': name, disabled: picker.loading, onClick: () => navTo(joinPath(picker.path, name)),
           }, h('span', { style: { color: 'var(--as-accent)', display: 'inline-flex' } }, h(Icon, { d: FOLDER })), h('span', { className: 'as-name' }, `${name}/`)))),
       picker.truncated ? h('div', { className: 'as-muted' }, t.truncated) : null,
       h('div', { className: 'as-actions' },
@@ -99,6 +112,7 @@ export function createDockerImagePicker({ React, call, Button }) {
 
   return function DockerImagePicker({ t, hostId, dockerReady, selectedImage, onSelect }) {
     const [state, setState] = useState({ hostId: '', loaded: false, loading: false, pullingImage: '', images: [], prebuilt: [], error: null, notice: null });
+    const [showOther, setShowOther] = useState(false);
 
     const load = async targetId => {
       if (!targetId || !dockerReady) return;
@@ -145,6 +159,11 @@ export function createDockerImagePicker({ React, call, Button }) {
     if (!hostId || !dockerReady) return null;
     const localSet = new Set(state.images.map(x => x.image));
     const missingPrebuilt = state.prebuilt.filter(p => p?.image && !localSet.has(p.image));
+    const recommendedImgs = state.images.filter(x => x.recommended);
+    const otherImgs = state.images.filter(x => !x.recommended);
+    const displayedImgs = recommendedImgs.length > 0
+      ? (showOther ? [...recommendedImgs, ...otherImgs.slice(0, 12)] : recommendedImgs)
+      : state.images.slice(0, 8);
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' }, 'data-testid': 'docker-images-picker' },
       h('div', { className: 'as-row', style: { gap: '6px', fontSize: '11.5px' } },
@@ -157,8 +176,8 @@ export function createDockerImagePicker({ React, call, Button }) {
         state.notice ? h('span', { className: 'as-muted', style: { color: 'var(--as-ok)' }, 'data-testid': 'docker-images-notice' }, state.notice) : null,
         state.loaded && !state.loading && state.images.length === 0 && !state.error
           ? h('span', { className: 'as-muted' }, t.dockerImagesNone ?? 'No local images found.') : null),
-      state.images.length > 0 ? h('div', { className: 'as-chips' },
-        ...state.images.slice(0, 8).map(img => h(Button, {
+      displayedImgs.length > 0 ? h('div', { className: 'as-chips' },
+        ...displayedImgs.map(img => h(Button, {
           key: img.image,
           label: `${img.recommended ? '★ ' : ''}${img.image}${img.clis?.length ? ` [${img.clis.join('·')}]` : ''}${img.size ? ` (${img.size})` : ''}`,
           small: true,
@@ -166,7 +185,11 @@ export function createDockerImagePicker({ React, call, Button }) {
           variant: img.recommended ? undefined : 'ghost',
           onClick: () => onSelect(img.image),
           testId: `docker-image-chip-${img.image.replace(/[^a-zA-Z0-9._-]/g, '_')}`,
-        }))) : null,
+        })),
+        recommendedImgs.length > 0 && otherImgs.length > 0 ? h(Button, {
+          label: showOther ? (t.dockerImagesHideOtherBtn ?? 'Hide other images') : (t.dockerImagesOtherBtn ? t.dockerImagesOtherBtn(otherImgs.length) : `Other local images (+${otherImgs.length})`),
+          small: true, variant: 'ghost', onClick: () => setShowOther(v => !v), testId: 'docker-images-toggle-other',
+        }) : null) : null,
       state.loaded && missingPrebuilt.length > 0 ? h('div', { className: 'as-chips', style: { marginTop: '2px' }, 'data-testid': 'docker-prebuilt-strip' },
         h('span', { className: 'as-muted', style: { fontSize: '11px' } }, t.dockerPrebuiltLabel ?? 'Prebuilt multi-arch (GHCR):'),
         ...missingPrebuilt.map(p => h(Button, {

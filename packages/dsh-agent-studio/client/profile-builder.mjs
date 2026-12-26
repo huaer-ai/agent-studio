@@ -153,14 +153,14 @@ export function createVisualProfileBuilder({ React, call, Button }) {
 
       sec === 'providers' ? h('div', { className: 'as-section', style: { gap: '10px' } },
         h('div', { className: 'as-chips' },
-          ...PB_PROVIDERS.map(p => h(Button, { key: p.id, label: `+ ${p.label}`, small: true, variant: 'ghost', disabled, onClick: () => addPresetProvider(p), testId: `visual-add-provider-${p.id}` })),
+          ...PB_PROVIDERS.map(p => h(Button, { key: p.id, label: `+ ${(t.save === 'Save' && p.labelEn) ? p.labelEn : p.label}`, small: true, variant: 'ghost', disabled, onClick: () => addPresetProvider(p), testId: `visual-add-provider-${p.id}` })),
           h(Button, {
             label: t.pbCustomGateway ?? '+ Custom Gateway', small: true, variant: 'ghost', disabled,
             onClick: () => addPresetProvider({ route: `gateway-${Object.keys(providers).length + 1}`, label: 'Custom Gateway', api: 'openai-completions', baseURL: 'https://api.example.com/v1', apiKeyRef: 'AGENT_STUDIO_GATEWAY_KEY', models: ['gpt-4o'] }),
           })),
         ...Object.entries(providers).map(([rKey, spec]) => h('div', { key: rKey, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-          h('div', { className: 'as-head' },
-            h('strong', { className: 'as-mono' }, rKey),
+          h('div', { className: 'as-head', style: { flexWrap: 'nowrap' } },
+            h('strong', { className: 'as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, rKey),
             h('select', {
               className: 'as-input', style: { width: 'auto' }, value: spec.api ?? 'openai-completions', disabled,
               onChange: e => patch(d => { d.model_config.providers[rKey].api = e.target.value; }),
@@ -168,10 +168,7 @@ export function createVisualProfileBuilder({ React, call, Button }) {
               h('option', { value: 'anthropic-messages' }, 'anthropic-messages'),
               h('option', { value: 'openai-responses' }, 'openai-responses'),
               h('option', { value: 'openai-completions' }, 'openai-completions')),
-            h('input', {
-              className: 'as-input as-mono as-grow', value: spec.baseURL ?? '', placeholder: 'https://api.example.com/v1', disabled,
-              onChange: e => patch(d => { d.model_config.providers[rKey].baseURL = e.target.value; }),
-            }),
+            h('span', { className: 'as-grow' }),
             h(Button, {
               label: '✕', small: true, variant: 'danger', disabled,
               onClick: () => patch(d => {
@@ -179,6 +176,10 @@ export function createVisualProfileBuilder({ React, call, Button }) {
                 for (const [b, bind] of Object.entries(d.model_config.backend_bindings ?? {})) if (bind?.provider === rKey) delete d.model_config.backend_bindings[b];
               }),
             })),
+          h('input', {
+            className: 'as-input as-mono', value: spec.baseURL ?? '', placeholder: 'https://api.example.com/v1', disabled,
+            onChange: e => patch(d => { d.model_config.providers[rKey].baseURL = e.target.value; }),
+          }),
           h('input', {
             className: 'as-input as-mono',
             value: (spec.models ?? []).map(m => (typeof m === 'string' ? m : m?.id ?? '')).join(', '),
@@ -334,10 +335,10 @@ export function createVisualProfileBuilder({ React, call, Button }) {
                 : { match: rule.match, action: act };
             }),
           },
-            h('option', { value: 'direct' }, 'direct'),
-            h('option', { value: 'llm_gateway' }, 'llm_gateway'),
-            h('option', { value: 'upstream_proxy' }, 'upstream_proxy'),
-            h('option', { value: 'deny' }, 'deny')),
+            h('option', { value: 'direct' }, t.pbEgressActions?.direct ?? 'direct'),
+            h('option', { value: 'llm_gateway' }, t.pbEgressActions?.llm_gateway ?? 'llm_gateway'),
+            h('option', { value: 'upstream_proxy' }, t.pbEgressActions?.upstream_proxy ?? 'upstream_proxy'),
+            h('option', { value: 'deny' }, t.pbEgressActions?.deny ?? 'deny')),
           rule.action === 'upstream_proxy' ? h('input', {
             className: 'as-input as-mono', style: { flex: '1 1 210px', minWidth: '210px' }, value: rule.upstream ?? '', placeholder: 'http://127.0.0.1:10080', disabled,
             onChange: e => patch(d => { d.egress_rules[idx].upstream = e.target.value; }),

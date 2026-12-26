@@ -159,6 +159,11 @@ export const ONBOARDING = {
     egressReasons: { denied: 'denied', 'ssrf-blocked': 'ssrf-blocked' },
     notifyKinds: { feishu: 'Feishu / Lark', slack: 'Slack', telegram: 'Telegram', dingtalk: 'DingTalk', webhook_notify: 'Generic Webhook' },
     notifyModeChip7A: 'Mode 7A (Link)', notifyModeChip7B: 'Mode 7B (Interactive)', notifyModeChip7BCmd: 'Mode 7B + Cmd',
+    worktreeToggle: 'Isolate in a task Git worktree',
+    worktreeBranch: 'Task branch (optional)', worktreeBaseRef: 'Base ref (optional)',
+    pickerFilterPlaceholder: 'Filter folders in current directory…',
+    dockerImagesOtherBtn: n => `Other local images (+${n})`, dockerImagesHideOtherBtn: 'Hide other images',
+    pbEgressActions: { direct: 'direct (allow)', llm_gateway: 'llm_gateway (inject key)', upstream_proxy: 'upstream_proxy (via proxy)', deny: 'deny (block)' },
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -319,5 +324,10 @@ export const ONBOARDING = {
     egressReasons: { denied: '已拦截', 'ssrf-blocked': 'SSRF 拦截' },
     notifyKinds: { feishu: '飞书 / Lark', slack: 'Slack', telegram: 'Telegram', dingtalk: '钉钉', webhook_notify: '通用 Webhook' },
     notifyModeChip7A: '模式 7A（跳转审批）', notifyModeChip7B: '模式 7B（卡片直批）', notifyModeChip7BCmd: '模式 7B + 指令',
+    worktreeToggle: '派生独立任务工作树 (Git Worktree)',
+    worktreeBranch: '任务分支名（可选）', worktreeBaseRef: '基线引用（可选）',
+    pickerFilterPlaceholder: '过滤当前目录中的文件夹…',
+    dockerImagesOtherBtn: n => `展开其他本地镜像 (+${n})`, dockerImagesHideOtherBtn: '收起其他镜像',
+    pbEgressActions: { direct: 'direct（直连放行）', llm_gateway: 'llm_gateway（LLM 密钥注入）', upstream_proxy: 'upstream_proxy（上游代理）', deny: 'deny（拦截）' },
   },
 };
