@@ -92,12 +92,14 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
       pendingApprovals: events.pendingApprovals ?? [],
     });
 
+    const zh = /^zh/i.test(globalThis.navigator?.language ?? '');
+    const tr = (zhText, enText) => (zh ? zhText : enText);
     const tipParts = [
-      `${ws.kind === 'sandbox' ? 'Sandbox' : 'Host'} · ${st.hostLabel}:${ws.remote_root}`,
+      `${ws.kind === 'sandbox' ? tr('沙箱', 'Sandbox') : tr('主机', 'Host')} · ${st.hostLabel}:${ws.remote_root}`,
       st.branch ? `⎇ ${st.branch}` : '',
       st.dirty ? `+${st.diffAdds} -${st.diffDels}` : '',
-      st.offline ? 'OFFLINE' : '',
-      st.hasApproval ? 'Approval needed' : st.activeRun ? 'Running' : st.hasUnreadFailed ? 'Failed (unread)' : st.hasUnreadDone ? 'Completed (unread)' : '',
+      st.offline ? tr('离线', 'OFFLINE') : '',
+      st.hasApproval ? tr('待审批', 'Approval needed') : st.activeRun ? tr('运行中', 'Running') : st.hasUnreadFailed ? tr('失败（未读）', 'Failed (unread)') : st.hasUnreadDone ? tr('已完成（未读）', 'Completed (unread)') : '',
     ].filter(Boolean);
 
     return h('span', {

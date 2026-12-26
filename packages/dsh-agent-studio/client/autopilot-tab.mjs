@@ -345,7 +345,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         h('span', { className: 'as-grow' }, notice),
         h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setNotice(null), testId: 'autopilot-notice-dismiss' })) : null,
       editing ? h(AutopilotRuleForm, {
-        key: editing === 'new' ? 'new' : editing.rule_id,
+        key: editing === 'new' ? 'form:new' : `form:${editing.rule_id}`,
         t, workspaces: data.workspaces, profiles: data.profiles, initial: editing === 'new' ? null : editing, busy,
         onCancel: () => setEditing(null),
         onSubmit: (payload, secrets = []) => run('autopilot-save', async () => {

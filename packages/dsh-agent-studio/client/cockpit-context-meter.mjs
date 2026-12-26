@@ -22,8 +22,10 @@ export function createCockpitContextMeter({ React, call, Button }) {
     const [alignLeft, setAlignLeft] = useState(false);
     const [busyPin, setBusyPin] = useState(false);
     const [busyCompact, setBusyCompact] = useState(false);
-    const [note, setNote] = useState('');
+    const [note, setNote] = useState(null);
     const boxRef = useRef(null);
+
+    useEffect(() => { setOpen(false); setNote(null); }, [sessionId]);
 
     useEffect(() => {
       if (!open) return undefined;
@@ -49,12 +51,12 @@ export function createCockpitContextMeter({ React, call, Button }) {
     const togglePin = async () => {
       if (!sessionId || busyPin) return;
       setBusyPin(true);
-      setNote('');
+      setNote(null);
       try {
         const res = await call('session.pin', { session_id: sessionId, pinned: !pinned });
         onPinnedChange?.(Boolean(res?.pinned));
       } catch (err) {
-        setNote(err?.message || err?.code || String(err));
+        setNote({ tone: 'bad', text: err?.message || err?.code || String(err) });
       } finally {
         setBusyPin(false);
       }
@@ -63,13 +65,13 @@ export function createCockpitContextMeter({ React, call, Button }) {
     const triggerCompact = async () => {
       if (!onCompact || busyCompact) return;
       setBusyCompact(true);
-      setNote('');
+      setNote(null);
       try {
         await onCompact();
-        setNote(t.ctxCompactSent ?? 'Compact command sent.');
+        setNote({ tone: 'ok', text: t.ctxCompactSent ?? 'Compact command sent.' });
         setTimeout(() => setOpen(false), 700);
       } catch (err) {
-        setNote(err?.message || err?.code || String(err));
+        setNote({ tone: 'bad', text: err?.message || err?.code || String(err) });
       } finally {
         setBusyCompact(false);
       }
@@ -80,22 +82,23 @@ export function createCockpitContextMeter({ React, call, Button }) {
       ? `${pctLabel} · ${ccmFormatTokens(used)}/${ccmFormatTokens(win)}`
       : `${ccmFormatTokens(win)} ctx`;
 
+    const pinLabel = pinned ? (t.ctxUnpinSession ?? 'Unpin session') : (t.ctxPinSession ?? 'Pin session to top of Cmd+K');
     return h('span', { ref: boxRef, style: { position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '4px' } },
       sessionId ? h('button', {
         type: 'button', className: 'as-cockpit-link',
-        title: pinned ? (t.ctxUnpinSession ?? 'Unpin session') : (t.ctxPinSession ?? 'Pin session to top of Cmd+K'),
+        title: pinLabel, 'aria-label': pinLabel, 'aria-pressed': String(Boolean(pinned)),
         disabled: busyPin, onClick: () => void togglePin(),
         'data-active': String(Boolean(pinned)), 'data-testid': 'cockpit-pin-session',
         style: { padding: '0 4px', fontSize: '12px' },
       }, pinned ? '★' : '☆') : null,
       h('button', {
         type: 'button', className: 'as-cockpit-link as-mono',
-        'data-active': String(open),
+        'aria-haspopup': 'dialog', 'aria-expanded': String(open), 'data-active': String(open),
         'data-warn': level !== 'ok' ? 'true' : undefined,
         style: { fontSize: '11px', color: level === 'bad' ? 'var(--as-danger)' : level === 'warn' ? 'var(--as-warn)' : undefined },
         title: t.ctxMeterHint ?? 'Context window utilization & quick /compact',
         onClick: () => {
-          setNote('');
+          setNote(null);
           setOpen(v => {
             const next = !v;
             if (next && typeof boxRef.current?.getBoundingClientRect === 'function') setAlignLeft(boxRef.current.getBoundingClientRect().right < 286);
@@ -118,7 +121,11 @@ export function createCockpitContextMeter({ React, call, Button }) {
           h('span', null, `${t.ctxSessionTotal ?? 'Session'}: ${ccmFormatTokens(total)}${costStr ? ` · ${costStr}` : ''}`)),
         meter?.model ? h('div', { className: 'as-muted as-mono', style: { fontSize: '10.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
           `${meter.backend || 'dsh'} · ${meter.model}`) : null,
-        note ? h('div', { className: 'as-muted', style: { fontSize: '11px', color: 'var(--as-ok)' }, 'data-testid': 'cockpit-context-note' }, note) : null,
+        note ? h('div', {
+          className: 'as-muted', role: note.tone === 'bad' ? 'alert' : 'status', 'data-tone': note.tone,
+          style: { fontSize: '11px', color: note.tone === 'bad' ? 'var(--as-danger)' : 'var(--as-ok)' },
+          'data-testid': 'cockpit-context-note',
+        }, note.text) : null,
         h('div', { className: 'as-actions', style: { marginTop: '2px' } },
           onCompact ? h(Button, {
             label: busyCompact ? '…' : `⚡ ${t.ctxCompactBtn ?? 'Compact (/compact)'}`,
