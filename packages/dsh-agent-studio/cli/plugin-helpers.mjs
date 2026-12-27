@@ -136,10 +136,19 @@ export function createCoordinatorEnvResolver({ workspaces, daemons, profiles, ds
 
 /** Enumerate protocol-compatible, routable models across profiles + DSH Single Source of Truth + subscription catalogs (#59). */
 export function listCatalogModelsForBackend(profiles, principal, backend, { hostId, hostIds, dshModelSync = null, codeAgents = null } = {}) {
+  let sourceProfiles = profiles.list(principal);
+  if (hostId && typeof profiles.assigned === 'function') {
+    const pid = profiles.assigned(hostId);
+    sourceProfiles = pid ? sourceProfiles.filter(p => p.profile_id === pid) : [];
+  } else if (Array.isArray(hostIds) && typeof profiles.assigned === 'function') {
+    const boundIds = new Set(hostIds.map(id => profiles.assigned(id)).filter(Boolean));
+    sourceProfiles = sourceProfiles.filter(p => boundIds.has(p.profile_id));
+  }
   if (backend === 'harness:*') {
+    const hids = new Set();
+    for (const prof of sourceProfiles) for (const hid of Object.keys(prof.content?.harnesses ?? {})) hids.add(hid);
+    if (hids.size === 0) return [];
     const baseModels = listCatalogModelsForBackend(profiles, principal, 'opencode', { hostId, hostIds, dshModelSync, codeAgents: null });
-    const hids = new Set(['grok-build', 'muse-code', 'cursor-cli', 'kimi-cli', 'pi-cli']);
-    for (const prof of profiles.list(principal)) for (const hid of Object.keys(prof.content?.harnesses ?? {})) hids.add(hid);
     return [...hids].flatMap(hid => [{ id: `${hid}::default`, name: `${hid} (Default)` }, ...baseModels.map(m => ({ ...m, id: `${hid}::${m.id}`, name: `${hid}: ${m.name || m.id}` }))]);
   }
   const allowed = BACKEND_PROTOCOLS[backend] ?? [];
@@ -153,14 +162,6 @@ export function listCatalogModelsForBackend(profiles, principal, backend, { host
     push({ id: m.id, name: m.name || m.id, ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}), ...(m.reasoningEfforts?.length ? { reasoningEfforts: m.reasoningEfforts } : {}) });
   }
 
-  let sourceProfiles = profiles.list(principal);
-  if (hostId && typeof profiles.assigned === 'function') {
-    const pid = profiles.assigned(hostId);
-    sourceProfiles = pid ? sourceProfiles.filter(p => p.profile_id === pid) : [];
-  } else if (Array.isArray(hostIds) && typeof profiles.assigned === 'function') {
-    const boundIds = new Set(hostIds.map(id => profiles.assigned(id)).filter(Boolean));
-    sourceProfiles = sourceProfiles.filter(p => boundIds.has(p.profile_id));
-  }
   for (const prof of sourceProfiles) {
     const providers = prof.content?.model_config?.providers;
     if (!providers || typeof providers !== 'object' || Array.isArray(providers)) continue;

@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import { dispatchStudioUxRpc } from './studio-ux-rpc.mjs';
 import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
 import { HARNESS_PROVIDER_ID, resolveProviderAndModel } from './dsh-llm-bridge-format.mjs';
+import { listCatalogModelsForBackend } from './plugin-helpers.mjs';
 import { handleSessionPolicySet } from './studio-ux-cockpit-rpc.mjs';
 import { createQuickSetupCard } from '../client/quick-setup-card.mjs';
 import { createVisualProfileBuilder } from '../client/profile-builder.mjs';
@@ -141,6 +142,12 @@ describe('R4 Wave 1 PR 1: Day-0 UX, M8 interactive harness & M7 Telegram polling
     for await (const _ of bridge.stream({ provider: HARNESS_PROVIDER_ID, model: 'grok-build::xai/grok-3', sessionId: 's-h1', messages: [{ role: 'user', content: 'hi' }] })) { /* drain */ }
     assert.equal(dispatched[0].backend, 'harness:grok-build');
     assert.equal(dispatched[0].model, 'xai/grok-3');
+
+    const emptyProfiles = { list: () => [{ profile_id: 'p1', content: { model_config: { providers: {} } } }] };
+    assert.deepEqual(listCatalogModelsForBackend(emptyProfiles, 'owner', 'harness:*'), [], 'no harnesses declared -> empty catalog (no routableProviders pollution)');
+    const withHarness = { list: () => [{ profile_id: 'p1', content: { harnesses: { 'grok-build': { protocol: 'cli_jsonl' } }, model_config: { providers: { xai: { api: 'openai-completions', models: ['grok-3'] } } } } }] };
+    const listed = listCatalogModelsForBackend(withHarness, 'owner', 'harness:*').map(m => m.id);
+    assert.ok(listed.includes('grok-build::default') && listed.includes('grok-build::xai/grok-3'));
 
     const sessionDefaults = new Map();
     const policyRes = await handleSessionPolicySet('owner', {
