@@ -791,3 +791,7 @@ check:
     max_file_lines: 450
   guards:
     forbid: [弱化类型, 吞掉异常, 跳过测试]
+  acceptance_cmd:
+    name: control-plane-acceptance
+    run: node --test acceptance/core-acceptance.test.mjs
+    when: stop
