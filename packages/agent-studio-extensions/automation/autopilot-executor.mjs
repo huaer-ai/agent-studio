@@ -131,6 +131,10 @@ export async function executeAutopilotRun({
     }
   };
 
+  let coderEnvId = rule.target_env_id;
+  let createdEphemeralEnv = false;
+  let dispatchedAnyCoder = false;
+
   try {
     store.db.prepare('UPDATE autopilot_runs SET started_at=? WHERE ap_run_id=?').run(startedAt, apRunId);
 
@@ -152,8 +156,6 @@ export async function executeAutopilotRun({
       });
     }
 
-    let coderEnvId = rule.target_env_id;
-    let createdEphemeralEnv = false;
     if (!coderEnvId) {
       if (ctrl.signal.aborted) throw new StudioError('cancelled', 'autopilot run cancelled');
       const ws = await workspaces.create(rule.principal_id, {
@@ -166,6 +168,7 @@ export async function executeAutopilotRun({
       });
       coderEnvId = ws.workspace_id;
       createdEphemeralEnv = true;
+      store.db.prepare('UPDATE autopilot_runs SET coder_env_id=? WHERE ap_run_id=?').run(coderEnvId, apRunId);
       if (ctrl.signal.aborted) {
         if (typeof workspaces.remove === 'function') {
           await workspaces.remove(rule.principal_id, coderEnvId, { force: true }).catch(err => logger?.warn?.('autopilot aborted sandbox cleanup failed: %s', err?.message ?? err));
@@ -185,6 +188,7 @@ export async function executeAutopilotRun({
       const coderRes = await runCoderTurn({
         store, coordinator, principal: rule.principal_id, apRunId, rule, envId: coderEnvId, prompt: coderPrompt, signal: ctrl.signal, isDisposed, emit,
       });
+      dispatchedAnyCoder = true;
       if (coderRes.approvalTimedOut) {
         return finish(AutopilotRunState.awaitingHuman, {
           summary: 'Autopilot Coder approval timed out and was Fail-Closed.',
@@ -230,9 +234,11 @@ export async function executeAutopilotRun({
       }
       feedback = `Read-only Verifier (round ${round}/${maxVerifyRounds}) reported FAIL:\n${vRes.summary}\nFindings:\n${(vRes.findings ?? []).join('\n')}`;
     }
-    void createdEphemeralEnv;
     return finish(AutopilotRunState.awaitingHuman, { error_code: 'verifier-failed' });
   } catch (err) {
+    if (createdEphemeralEnv && coderEnvId && !dispatchedAnyCoder && typeof workspaces?.remove === 'function') {
+      await workspaces.remove(rule.principal_id, coderEnvId, { force: true }).catch(rmErr => logger?.warn?.('autopilot failed sandbox cleanup error: %s', rmErr?.message ?? rmErr));
+    }
     if (err?.code === AutopilotRunState.cancelled || ctrl.signal.aborted) return finish(AutopilotRunState.cancelled, { error_code: AutopilotRunState.cancelled });
     logger?.warn?.('autopilot run %s failed: %s', apRunId, err?.message ?? err);
     return finish(AutopilotRunState.failed, { summary: String(err?.message ?? err).slice(0, 1000), error_code: err?.code ?? 'autopilot-failed' });

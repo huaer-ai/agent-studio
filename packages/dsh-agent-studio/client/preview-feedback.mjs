@@ -155,13 +155,20 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
     const navKey = `${preview?.preview_id ?? ''}|${path || '/'}|${reloadKey}`;
     const prevNavRef = useRef(navKey);
     const prevVpRef = useRef(viewport || 'desktop');
+    const aliveRef = useRef(true);
+    const inspectSeqRef = useRef(0);
+
+    useEffect(() => () => { aliveRef.current = false; inspectSeqRef.current += 1; }, []);
 
     useEffect(() => {
       if (prevNavRef.current !== navKey) {
         prevNavRef.current = navKey;
+        inspectSeqRef.current += 1;
         setInspect(null);
         setSnapshot(null);
         setShotExpanded(false);
+        setInspectingMode(null);
+        setSending(false);
         setFeedback(null);
         setError(null);
       }
@@ -171,13 +178,16 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       const vp = viewport || 'desktop';
       if (prevVpRef.current !== vp) {
         prevVpRef.current = vp;
+        inspectSeqRef.current += 1;
         setSnapshot(null);
         setShotExpanded(false);
+        setInspectingMode(null);
       }
     }, [viewport]);
 
     const runInspect = async (captureVisual = false) => {
       if (inspecting || !preview?.preview_id) return;
+      const seq = ++inspectSeqRef.current;
       setInspectingMode(captureVisual ? 'snapshot' : 'inspect');
       setError(null);
       setFeedback(null);
@@ -190,6 +200,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
             }))
           : Promise.resolve(null);
         const [res, shot] = await Promise.all([inspectPromise, shotPromise]);
+        if (!aliveRef.current || inspectSeqRef.current !== seq) return;
         setInspect(res ?? null);
         if (captureVisual) {
           const baseSnap = pvfCaptureFrameSnapshot(iframeRef?.current ?? null, res ?? null);
@@ -197,27 +208,28 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
           setShotExpanded(false);
         }
       } catch (err) {
-        setError(err);
+        if (aliveRef.current && inspectSeqRef.current === seq) setError(err);
       } finally {
-        setInspectingMode(null);
+        if (aliveRef.current && inspectSeqRef.current === seq) setInspectingMode(null);
       }
     };
 
     const sendToAgent = async ev => {
       ev?.preventDefault?.();
       if (sending) return;
+      const seq = ++inspectSeqRef.current;
       let latestInspect = inspect;
       if (!latestInspect && !note.trim() && clientErrors.length === 0 && preview?.preview_id) {
         setInspectingMode('inspect');
         try {
           latestInspect = await call('preview.inspect', { preview_id: preview.preview_id, path: path || '/' });
+          if (!aliveRef.current || inspectSeqRef.current !== seq) return;
           setInspect(latestInspect ?? null);
         } catch (err) {
-          setError(err);
-          setInspectingMode(null);
+          if (aliveRef.current && inspectSeqRef.current === seq) { setError(err); setInspectingMode(null); }
           return;
         } finally {
-          setInspectingMode(null);
+          if (aliveRef.current && inspectSeqRef.current === seq) setInspectingMode(null);
         }
       }
       const prompt = pvfFormatPreviewPrompt({ preview, path, viewport, inspect: latestInspect, snapshot, clientErrors, note });
@@ -227,13 +239,14 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       setFeedback(null);
       try {
         const out = await cdrDeliverPrompt(onSendPrompt, prompt, t);
+        if (!aliveRef.current || inspectSeqRef.current !== seq) return;
         if (out?.message) setFeedback(out.message);
         setNote('');
         setSnapshot(null);
       } catch (err) {
-        setError(err);
+        if (aliveRef.current && inspectSeqRef.current === seq) setError(err);
       } finally {
-        setSending(false);
+        if (aliveRef.current && inspectSeqRef.current === seq) setSending(false);
       }
     };
 

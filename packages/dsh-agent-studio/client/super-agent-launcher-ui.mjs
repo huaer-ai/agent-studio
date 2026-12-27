@@ -169,8 +169,8 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
           'data-testid': 'sal-goal-input',
         }),
         h(Button, {
-          label: `🚀 ${t.saLaunchRunBtn ?? 'Dispatch'}`, small: true, variant: 'primary',
-          disabled: !goal.trim() || typeof onSendPrompt !== 'function',
+          label: sending ? (t.loading ?? 'Sending…') : `🚀 ${t.saLaunchRunBtn ?? 'Dispatch'}`, small: true, variant: 'primary',
+          disabled: sending || !goal.trim() || typeof onSendPrompt !== 'function',
           onClick: launch, testId: 'sal-dispatch-btn',
         })),
       sentNote ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { fontSize: '11.5px', display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'sal-sent-note' },

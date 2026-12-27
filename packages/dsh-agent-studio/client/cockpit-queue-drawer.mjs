@@ -110,6 +110,8 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
     const loadSeqRef = useRef(0);
+    const sessionIdRef = useRef(sessionId);
+    sessionIdRef.current = sessionId;
 
     const applyItems = next => {
       const list = Array.isArray(next) ? next : [];
@@ -135,6 +137,7 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       aliveRef.current = true;
+      setBusy(null);
       setEditingId(null);
       setConfirmClear(false);
       setFeedback(null);
@@ -153,35 +156,38 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
     useEffect(() => { if (eventTick) void loadQueue(); }, [eventTick]);
 
     const mutate = async (key, payload) => {
-      if (busy || !sessionId) return null;
+      const targetSession = sessionId;
+      if (busy || !targetSession) return null;
       setBusy(key);
       setError(null);
       setFeedback(null);
       try {
-        const res = await call('queue.mutate', { session_id: sessionId, ...payload });
-        if (!aliveRef.current) return null;
+        const res = await call('queue.mutate', { session_id: targetSession, ...payload });
+        if (!aliveRef.current || sessionIdRef.current !== targetSession) return null;
         if (Array.isArray(res?.items)) applyItems(res.items);
         return res;
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (aliveRef.current && sessionIdRef.current === targetSession) setError(err);
         return null;
       } finally {
-        if (aliveRef.current) setBusy(null);
+        if (aliveRef.current && sessionIdRef.current === targetSession) setBusy(null);
       }
     };
 
     const submitAdd = async ev => {
       ev?.preventDefault?.();
+      const targetSession = sessionId;
       if (!draft.trim()) return;
       const res = await mutate('add', { action: 'add', text: draft.trim() });
-      if (res && aliveRef.current) setDraft('');
+      if (res && aliveRef.current && sessionIdRef.current === targetSession) setDraft('');
     };
 
     const submitEdit = async ev => {
       ev?.preventDefault?.();
+      const targetSession = sessionId;
       if (!editingId || !editText.trim()) return;
       const res = await mutate(`edit:${editingId}`, { action: 'edit', item_id: editingId, text: editText.trim() });
-      if (res && aliveRef.current) { setEditingId(null); setEditText(''); }
+      if (res && aliveRef.current && sessionIdRef.current === targetSession) { setEditingId(null); setEditText(''); }
     };
 
     const dispatchItem = async (item, mode) => {
@@ -195,15 +201,15 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
         const out = await cdrDeliverPrompt(deliver, item.text, t);
         const next = await call('queue.mutate', { session_id: targetSession, action: 'remove', item_id: item.id });
         if (Array.isArray(next?.items)) cquNotifyQueueChanged(targetSession, next.items);
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || sessionIdRef.current !== targetSession) return;
         if (Array.isArray(next?.items)) applyItems(next.items);
         setFeedback(mode === 'steer'
           ? (t.queueSteeredDone ?? 'Promoted to live steer immediately.')
           : (out?.message ?? t.queueSentDone ?? 'Queued prompt delivered to session.'));
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (aliveRef.current && sessionIdRef.current === targetSession) setError(err);
       } finally {
-        if (aliveRef.current) setBusy(null);
+        if (aliveRef.current && sessionIdRef.current === targetSession) setBusy(null);
       }
     };
 

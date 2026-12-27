@@ -86,7 +86,7 @@ export function pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabl
       }) : null)));
 }
 
-export function pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) {
+export function pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabled, patch, credMap, secretDrafts, setDraftVal, dropPluginDraft, markSaved }) {
   return h('div', { className: 'as-section', style: { gap: '8px' }, 'data-testid': 'pb-plugins-section' },
     h('div', { className: 'as-actions' },
       h(Button, {
@@ -133,7 +133,7 @@ export function pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabl
           className: 'as-input as-mono', style: { maxWidth: '90px' }, value: pl.ref ?? 'main', placeholder: 'main', disabled,
           onChange: e => patch(d => { d.plugins[idx].ref = e.target.value; }),
         }),
-        h(Button, { label: '✕', small: true, variant: 'ghost', disabled, onClick: () => patch(d => { d.plugins.splice(idx, 1); if (!d.plugins.length) delete d.plugins; }) })),
+        h(Button, { label: '✕', small: true, variant: 'ghost', disabled, onClick: () => { dropPluginDraft?.(idx); patch(d => { d.plugins.splice(idx, 1); if (!d.plugins.length) delete d.plugins; }); } })),
       h(SecretRefInput, {
         t, compact: true, disabled, label: 'Token Ref',
         refName: pl.credential_ref ?? '', defaultRef: 'AGENT_STUDIO_PLUGIN_TOKEN',

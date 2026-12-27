@@ -27,8 +27,9 @@ async function readOriginUrl(gitSvc, ws, signal) {
 
 async function forgeReadJson({ provider, host, hostSpec, path, token, fetchImpl = globalThis.fetch, signal }) {
   requireThat(typeof fetchImpl === 'function', 'forge-unavailable', 'fetch API unavailable');
-  const apiBase = hostSpec?.api_base
+  const rawBase = hostSpec?.api_base
     || (provider === 'github' ? (host === 'github.com' ? 'https://api.github.com' : `https://${host}/api/v3`) : `https://${host}`);
+  const apiBase = provider === 'gitlab' ? rawBase.replace(/\/api\/v4\/?$/i, '') : rawBase;
   await assertSafeCentralUrl(apiBase, {
     allowPrivate: Boolean(hostSpec),
     allowHttp: false,

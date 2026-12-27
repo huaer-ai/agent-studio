@@ -15,6 +15,9 @@ const CANONICAL_PUBLIC_FORGE_HOSTS = Object.freeze({
   gitlab: 'gitlab.com',
 });
 
+const FORGE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
+const FORGE_REPO_SEG_RE = /^[A-Za-z0-9._-]+$/;
+
 export function parseForgeRemote(rawUrl) {
   const raw = String(rawUrl ?? '').trim();
   if (!raw) return null;
@@ -30,9 +33,15 @@ export function parseForgeRemote(rawUrl) {
       }
     } catch { return null; }
   }
-  if (!host || !repo || !repo.includes('/')) return null;
+  if (!host || !FORGE_HOST_RE.test(host) || !repo || /[?#%\s\\]/.test(repo)) return null;
+  const segments = repo.split('/');
   const provider = host.includes('gitlab') ? 'gitlab' : 'github';
-  return { provider, host, repo };
+  const maxSegments = provider === 'gitlab' ? 10 : 2;
+  if (segments.length < 2 || segments.length > maxSegments) return null;
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || !FORGE_REPO_SEG_RE.test(seg)) return null;
+  }
+  return { provider, host, repo: segments.join('/') };
 }
 
 export function buildCompareUrl(parsed, branch, base = '') {

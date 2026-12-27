@@ -222,7 +222,7 @@ jobs:
             for cli in claude codex opencode; do
               bin="$(command -v "$cli")"
               ver_out="$("$bin" --version 2>&1)"
-              ver="$(printf '%s\n' "${ver_out}" | head -n 1)"
+              ver="$(printf "%s\n" "${ver_out}" | head -n 1)"
               [ -n "${ver}" ]
               echo "OK ${cli} -> ${bin} (${ver})"
             done

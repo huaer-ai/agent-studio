@@ -329,6 +329,8 @@ export function createAutoCheckDockPill({ React, call }) {
     const runRef = useRef(null);
     const seqRef = useRef(0);
     const aliveRef = useRef(true);
+    const wsIdRef = useRef(workspaceId);
+    wsIdRef.current = workspaceId;
     const load = () => {
       const seq = ++seqRef.current;
       if (!workspaceId) { setCfg(null); return; }
@@ -342,15 +344,15 @@ export function createAutoCheckDockPill({ React, call }) {
       setRunning(true);
       try {
         const res = await call('workspace.autocheck.run', { workspace_id: targetWs });
-        if (aliveRef.current && res?.ran) {
+        if (aliveRef.current && wsIdRef.current === targetWs && res?.ran) {
           setCfg(prev => (prev ? { ...prev, last_result: { passed: res.passed, exit_code: res.exit_code, duration_ms: res.duration_ms, command: res.command, ran_at: res.ran_at || new Date().toISOString(), ...(res.output_tail ? { output_tail: res.output_tail } : {}) } } : prev));
         }
       } catch (err) { console.warn('agent-studio: autocheck dock run failed:', err?.message ?? err); }
-      finally { if (aliveRef.current) setRunning(false); }
+      finally { if (aliveRef.current && wsIdRef.current === targetWs) setRunning(false); }
     };
     runRef.current = runNow;
     useEffect(() => {
-      aliveRef.current = true; setCfg(null); load();
+      aliveRef.current = true; setCfg(null); setRunning(false); load();
       return () => { aliveRef.current = false; seqRef.current += 1; };
     }, [workspaceId]);
     useEffect(() => {
