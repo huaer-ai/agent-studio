@@ -6,11 +6,11 @@ import { RunState } from '../router/agent-run.mjs';
 import { REMOTE_PROVIDERS } from '../router/remote-adapter.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 import {
-  PROVIDER_LABELS, PROVIDER_TO_BACKEND, buildAbortedFinish, buildAbortUnconfirmedFinish,
+  HARNESS_PROVIDER_ID, PROVIDER_LABELS, PROVIDER_TO_BACKEND, buildAbortedFinish, buildAbortUnconfirmedFinish,
   buildProviderErrorFinish, buildReplayIncompleteFinish, buildTerminalFinishChunk,
   dispatchParamsMatch, extractLatestUserTurn, formatEventObservation, hasAttachGap,
   isConfirmedTerminalFinish, isNormalCompletion, mergeAndSortEvents,
-  normalizeModelMetadata, resolveGapReplayPolicy, resolveTurnIdentity,
+  normalizeModelMetadata, resolveGapReplayPolicy, resolveProviderAndModel, resolveTurnIdentity,
 } from './dsh-llm-bridge-format.mjs';
 import { createInterruptController, createNativeCursorTracker, resolveEffectiveTurnModel, resolveInitialNativeId, resolveRunOrderSeq, resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 import { maybeAutoTurnCheckpoint, prepareTurnPrompt } from './dsh-llm-bridge-attachments.mjs';
@@ -39,7 +39,7 @@ export class DshLlmBridgeAdapter {
   }
 
   async listModels(provider) {
-    const backend = PROVIDER_TO_BACKEND[provider];
+    const backend = provider === HARNESS_PROVIDER_ID ? 'harness:*' : PROVIDER_TO_BACKEND[provider];
     if (!backend) return [];
     const seen = new Set(), out = [];
     for (const item of await this.modelsForBackend(backend)) {
@@ -51,7 +51,7 @@ export class DshLlmBridgeAdapter {
   }
 
   async resolveModel(provider, model) {
-    const backend = PROVIDER_TO_BACKEND[provider];
+    const backend = provider === HARNESS_PROVIDER_ID ? 'harness:*' : PROVIDER_TO_BACKEND[provider];
     const items = backend ? await this.modelsForBackend(backend) : [];
     return normalizeModelMetadata(provider, items.find(item => item?.id === model) ?? { id: model, name: model });
   }
@@ -67,8 +67,10 @@ export class DshLlmBridgeAdapter {
   }
 
   async *stream(options) {
-    const backend = PROVIDER_TO_BACKEND[options.provider];
+    const resolvedTarget = resolveProviderAndModel(options.provider, options.model);
+    const backend = resolvedTarget.backend;
     requireThat(backend !== undefined, 'invalid-backend', `unknown remote provider: ${String(options.provider)}`);
+    const effectiveOptions = options.provider === HARNESS_PROVIDER_ID ? { ...options, model: resolvedTarget.model } : options;
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
     const { prompt: rawPrompt, images, userIndex, userMessage } = extractLatestUserTurn(options.messages, { allowImages: true });
     requireThat(rawPrompt.trim().length > 0 || images.length > 0, 'unsupported-input', 'remote code agent requires a non-empty user prompt in the current turn');
@@ -80,7 +82,7 @@ export class DshLlmBridgeAdapter {
     const continuationNativeId = this.cursors.readContinuation(sessionId, backend, envTarget);
 
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
-    const { rawModel, effectiveEffort } = resolveEffectiveTurnModel(this.sessionDefaults, sessionId, backend, options);
+    const { rawModel, effectiveEffort } = resolveEffectiveTurnModel(this.sessionDefaults, sessionId, backend, effectiveOptions);
     const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(rawModel, backend, envTarget);
     if (typeof envTarget.assertBackendAvailable === 'function') await envTarget.assertBackendAvailable(backend);
     const subBinding = isSubscription && typeof envTarget.ensureFreshSubscription === 'function'
@@ -439,6 +441,6 @@ export class DshLlmBridgeAdapter {
 export function installDshLlmBridge(ctx, deps) {
   const adapter = new DshLlmBridgeAdapter(deps);
   if (!ctx?.llm?.registerAdapter) throw new StudioError('dsh-llm-unavailable', 'ctx.llm.registerAdapter is not mounted');
-  const handle = ctx.llm.registerAdapter([...REMOTE_PROVIDERS], adapter);
+  const handle = ctx.llm.registerAdapter([...REMOTE_PROVIDERS, HARNESS_PROVIDER_ID], adapter);
   return { adapter, dispose: () => { if (typeof handle === 'function') handle(); else handle?.dispose?.(); } };
 }

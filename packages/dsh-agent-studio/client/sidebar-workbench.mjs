@@ -18,6 +18,7 @@ export const WB_TAB_KIND = 'agent-studio-workbench';
 export const WB_SECTIONS = Object.freeze(['inbox', 'diff', 'pr', 'terminal', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
 
 let wbActiveSidebar = null;
+let wbPendingJump = null;
 const wbSectionBySession = new Map();
 const wbSectionListeners = new Set();
 const wbCockpitListeners = new Set();
@@ -215,6 +216,16 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     useEffect(() => {
       if (navSec && WB_SECTIONS.includes(navSec)) { setSection(navSec); if (sessionId) wbSectionBySession.set(sessionId, navSec); }
       if (navRunId) setFocusRunId(navRunId);
+      if (wbPendingJump && sessionId && Date.now() - wbPendingJump.at < 10_000) {
+        const hit = wbPendingJump.targetSessionId ? wbPendingJump.targetSessionId === sessionId : wbPendingJump.fromSessionId !== sessionId;
+        if (hit && WB_SECTIONS.includes(wbPendingJump.section)) {
+          const { section: jumpSec, runId: jumpRunId } = wbPendingJump;
+          wbPendingJump = null;
+          setSection(jumpSec);
+          wbSectionBySession.set(sessionId, jumpSec);
+          if (jumpRunId) setFocusRunId(jumpRunId);
+        }
+      }
     }, [navSec, navRunId, navRev, sessionId]);
 
     useEffect(() => {
@@ -296,8 +307,23 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       await loadStatus(refreshDiff);
       notifyCockpitChanged(sessionId, { refreshDiff, source: 'workbench' });
     };
-    const openRunSessionById = sid => { const uiWs = getUiWorkspace?.(); if (sid && uiWs?.openSession) void uiWs.openSession(sid); };
-    const openSpawnedSession = createdWs => {
+    const openRunSessionById = (sid, intent) => {
+      if (intent?.section && WB_SECTIONS.includes(intent.section)) {
+        if (sid && sid === sessionId) { if (intent.runId) setFocusRunId(intent.runId); pickSection(intent.section); return; }
+        wbPendingJump = { targetSessionId: sid, section: intent.section, runId: intent.runId ?? null, at: Date.now() };
+        if (sid) wbSectionBySession.set(sid, intent.section);
+      }
+      const uiWs = getUiWorkspace?.(); if (sid && uiWs?.openSession) void uiWs.openSession(sid);
+    };
+    const openSpawnedSession = (createdWs, intent) => {
+      if (intent?.section && WB_SECTIONS.includes(intent.section)) {
+        if (createdWs?.dsh_workspace_id && ws?.dsh_workspace_id && createdWs.dsh_workspace_id === ws.dsh_workspace_id) {
+          if (intent.runId) setFocusRunId(intent.runId);
+          pickSection(intent.section);
+          return;
+        }
+        wbPendingJump = { fromSessionId: sessionId, section: intent.section, runId: intent.runId ?? null, at: Date.now() };
+      }
       const uiWs = getUiWorkspace?.();
       if (createdWs?.dsh_workspace_id && uiWs?.openWorkspace) void uiWs.openWorkspace(createdWs.dsh_workspace_id);
     };
@@ -402,7 +428,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
               eventTick: (events.lastEventAt ?? 0) + refreshTick, refreshTick,
               initialPreviewPort: pendingPort, initialRunId: focusRunId,
-              onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode) => sendDshPrompt(sessionId, text, mode) : undefined,
+              onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
               onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
               onOpenPrTab: () => pickSection('pr'),
               onInspectRun: inspectRunInWb,

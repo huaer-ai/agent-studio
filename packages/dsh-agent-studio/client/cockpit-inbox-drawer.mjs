@@ -143,8 +143,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         return;
       }
       if (item.parent_session_id && !ibxIsSyntheticSession(item.parent_session_id) && onOpenSession) {
-        onOpenSession(item.parent_session_id);
-        if (item.run_id) onInspectRun?.(item.run_id);
+        onOpenSession(item.parent_session_id, item.run_id ? { section: 'runs', runId: item.run_id } : undefined);
         return;
       }
       if (item.run_id && onInspectRun) { onInspectRun(item.run_id); return; }
@@ -154,8 +153,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
 
     const jumpToPr = item => {
       if (item.dsh_workspace_id && onOpenWorkspace) {
-        onOpenWorkspace({ dsh_workspace_id: item.dsh_workspace_id });
-        onOpenPrTab?.();
+        onOpenWorkspace({ dsh_workspace_id: item.dsh_workspace_id }, { section: 'pr' });
         return;
       }
       const safeUrl = typeof item.url === 'string' && /^https?:\/\//i.test(item.url.trim()) ? item.url.trim() : null;

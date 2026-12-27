@@ -74,10 +74,11 @@ node scripts/real-host-check.mjs --alias <你的SSH别名>
 
 ### 2.2 用档案由中央下发端点与令牌（SC-05、SC-13）
 
-1. 写一个档案，例如把 Claude Code 的端点和模型放进 `env`，令牌用 `credentials`：
+1. 写一个档案：在 **Docker `--network none` 沙箱**中必须通过 `model_config` + 外置 Egress Gateway 注入凭据（`I10` 禁止把 `backends.<name>.credentials` 注入沙箱容器；仅裸机普通工作区可用 `backends.<name>.credentials`）：
    ```json
-   {"backends":{"claude":{"env":{"ANTHROPIC_BASE_URL":"https://你的端点","ANTHROPIC_MODEL":"你的模型"},
-                          "credentials":{"ANTHROPIC_AUTH_TOKEN":"AGENT_STUDIO_CLAUDE_TOKEN"}}}}
+   {"model_config":{"providers":{"anthropic":{"api":"anthropic-messages","baseURL":"https://api.anthropic.com","apiKeyRef":"AGENT_STUDIO_CLAUDE_TOKEN","models":["claude-sonnet-4-6"]}},
+                    "backend_bindings":{"claude-code":{"provider":"anthropic","model":"claude-sonnet-4-6"}}},
+    "egress_rules":[{"match":"api.anthropic.com","action":"llm_gateway"},{"match":"*","action":"deny"}]}
    ```
    ```bash
    agent-studio --state <状态目录> profile apply team --file profile.json
@@ -85,16 +86,15 @@ node scripts/real-host-check.mjs --alias <你的SSH别名>
    agent-studio --state <状态目录> host profile <主机ID> <档案ID>
    ```
 2. 开一个 Claude Code 会话。
-3. 预期：CLI 用的是你的端点与模型，而不是主机上自己的登录。
-4. **记录（这是目前最大的未知）**：真实的 Claude Code 实际认哪些变量名（上面的是否生效）；哪些需要换名字。Codex 同理，并记录它是否还需要自己的配置项（自定义 provider 通常需要，只靠环境变量不一定够）。
-5. 安全核对：在主机上对 CLI 进程读 `/proc/<pid>/environ`（同一用户），应当只有档案给的变量；没有中央的环境变量。再确认：**模型能读到这个令牌**（它在 CLI 的环境里，CLI 自己的工具继承它），所以用专门签发、可吊销、额度受限的令牌。
+3. 预期：CLI 经外置 Egress Gateway 访问你的端点与模型，容器内 `env` 绝不出现真实令牌。
+4. **记录**：真实 Claude Code / Codex 在外置代理与流式输出下是否稳定；若是裸机测试，核对 `/proc/<pid>/environ` 不含中央宿主无关环境变量。
 
 ### 2.3 断线与重连（SC-09、SC-15）
 
 1. 会话和文件树都在用的时候，断开中央到主机的网络，或在中央杀掉该主机的 ssh 主连接进程。
 2. 预期：工作区在面板里变成“已挂起”并说明原因；该工作区里的会话**直接失败，不会落到中央机器上的任何目录**；网络恢复后自动重连（或点“重新连接”），文件树恢复。
 3. 记录：挂起到恢复用了多久；中途有没有任何一次操作作用到了错误的机器上（有则是严重缺陷）。
-4. 注意：进行中的 Agent 进程与终端在断线时的去向（目前没有“续接”，见限制）。
+4. 注意：Go Host Daemon 守护进程模式下，运行中的 `AgentRun` 会在中央断线期间继续保活，网络恢复后按 `last_seq` 续播输出与待审批事件；仅纯 SSH 回退终端在断线时会断开。
 
 ### 2.4 手感（SC-07）
 

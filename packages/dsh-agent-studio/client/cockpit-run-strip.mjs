@@ -51,7 +51,7 @@ function crBuildRunTree(runs) {
 
 export function createCockpitLiveRunStrip({ React, call, Button }) {
   const h = React.createElement;
-  const { useState, useEffect } = React;
+  const { useState, useEffect, useRef = init => ({ current: init }) } = React;
 
   return function CockpitLiveRunStrip({ t, activeRun, latestRun = null, sessionRuns, onActionDone, onOpenRuns, onInspectRun, onOpenAgents = null, onOpenPicker = null }) {
     const [steerText, setSteerText] = useState('');
@@ -62,6 +62,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
     const [denyReason, setDenyReason] = useState('');
     const [dismissedFailedId, setDismissedFailedId] = useState(null);
     const [, setTick] = useState(0);
+    const retryOpIds = useRef(new Map());
 
     const runs = Array.isArray(sessionRuns) ? sessionRuns : [];
     const liveRun = (activeRun && (activeRun.state === 'running' || activeRun.state === 'starting'))
@@ -84,8 +85,12 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
     const sendControl = async (key, payload, okMsg) => {
       if (busy) return false;
       setBusy(key); setFeedback(null);
+      const opScope = `${key}:${payload.run_id ?? ''}:${payload.approval_id ?? ''}:${payload.decision ?? ''}`;
+      let opId = retryOpIds.current.get(opScope);
+      if (!opId) { opId = crOpId(key); retryOpIds.current.set(opScope, opId); }
       try {
-        await call('agent.control', { op_id: crOpId(key), ...payload });
+        await call('agent.control', { op_id: opId, ...payload });
+        retryOpIds.current.delete(opScope);
         if (okMsg) setFeedback({ tone: 'ok', text: okMsg });
         await onActionDone?.();
         return true;
@@ -97,13 +102,13 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
       }
     };
 
-    // Keyboard Y/N quick approval when a single reviewable approval is waiting and no input/terminal/modal is focused.
+    // Keyboard Alt+Y / Alt+N quick approval when a single reviewable approval is waiting (never bare Y to prevent accidental approval).
     const inlineAllowKey = pendingRuns.length === 1 && crCanInlineAllow(pendingRuns[0]);
     useEffect(() => {
       if (!inlineAllowKey || busy) return undefined;
       const pr = pendingRuns[0];
       const onKey = ev => {
-        if (ev.defaultPrevented || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+        if (ev.defaultPrevented || ev.isComposing || ev.metaKey || ev.ctrlKey || !ev.altKey) return;
         const target = ev.target;
         const tag = String(target?.tagName ?? '').toLowerCase();
         if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
@@ -161,7 +166,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
             }) : null,
             h('div', { className: 'as-actions', style: { flex: 'none' } },
               inlineAllowOk ? h(Button, {
-                label: `✓ ${t.runApprove ?? 'Allow'} (Y)`, small: true, variant: 'primary', disabled: Boolean(busy),
+                label: `✓ ${t.runApprove ?? 'Allow'} (Alt+Y)`, small: true, variant: 'primary', disabled: Boolean(busy),
                 onClick: () => sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' }),
                 testId: `cockpit-approve-allow-${pr.run_id}`,
               }) : h(Button, {

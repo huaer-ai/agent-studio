@@ -10,6 +10,7 @@ import { emptyHostSyncReport } from './plugin-helpers.mjs';
 import {
   DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS, extractPublicEgressDomain,
   isLoopbackOrMetadataHost, isPrivateIpLiteral, mergeDirectEgressHosts,
+  resolveDshTestSecret, resolveSecretString,
 } from './studio-ux-presets.mjs';
 import { egressMatchForBaseURL } from './dsh-model-sync-helpers.mjs';
 import {
@@ -79,23 +80,8 @@ const SESSION_SEARCH_METHOD_SET = new Set(SESSION_SEARCH_RPC_METHODS);
 
 export const isStudioUxRpc = method => STUDIO_UX_RPC_METHODS.has(method);
 
-async function resolveSecretString(getCredentialProvider, ref) {
-  const provider = getCredentialProvider?.();
-  if (!provider) return '';
-  if (typeof provider.resolve === 'function') {
-    const raw = await provider.resolve(ref);
-    if (typeof raw === 'string') return raw;
-    if (raw && typeof raw.value === 'string') return raw.value;
-  }
-  if (typeof provider.get === 'function') {
-    const val = await provider.get(ref);
-    if (typeof val === 'string') return val;
-  }
-  return '';
-}
-
 async function handleTestProvider(principal, input, signal, { profiles, getCredentialProvider, fetchImpl = globalThis.fetch }) {
-  fields(input, ['profile_id', 'route', 'api', 'baseURL', 'apiKeyRef', 'allow_private_gateway'], []);
+  fields(input, ['profile_id', 'route', 'api', 'baseURL', 'apiKeyRef', 'api_key', 'dsh_api_key_env', 'allow_private_gateway'], []);
   let api = input.api;
   let baseURL = input.baseURL;
   let keyRef = input.apiKeyRef;
@@ -128,9 +114,18 @@ async function handleTestProvider(principal, input, signal, { profiles, getCrede
 
   let secret = '';
   let credentialConfigured = false;
-  if (keyRef) {
+  if (typeof input.api_key === 'string' && input.api_key.trim().length > 0) {
+    secret = credentialValue(input.api_key.trim());
+    credentialConfigured = true;
+  } else if (keyRef) {
     const cleanRef = credentialRef(keyRef);
     secret = await resolveSecretString(getCredentialProvider, cleanRef);
+    credentialConfigured = secret.length > 0;
+  } else if (input.dsh_api_key_env || input.route) {
+    const dshEnv = input.dsh_api_key_env ? text(input.dsh_api_key_env, 'dsh_api_key_env', 128).trim() : '';
+    const dshRoute = input.route ? text(input.route, 'route', 128).trim() : '';
+    if (dshEnv) requireThat(/^[A-Z][A-Z0-9_]{1,127}$/.test(dshEnv), 'invalid-credential-ref', 'dsh_api_key_env must be a valid POSIX env var');
+    secret = await resolveDshTestSecret(getCredentialProvider, dshEnv, dshRoute);
     credentialConfigured = secret.length > 0;
   }
 

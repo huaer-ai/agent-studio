@@ -7,6 +7,7 @@ const STUDIO_PROVIDER_BADGE = Object.freeze({
   'studio:codex': { label: 'Codex', color: '#10a37f' },
   'studio:agy': { label: 'Antigravity', color: '#4285f4' },
   'studio:opencode': { label: 'OpenCode', color: '#8b5cf6' },
+  'studio:harness': { label: 'CLI Harness', color: '#0ea5e9' },
 });
 
 export function installDshNativeSlots(slots, { React, call, isZh, openStudioTab }) {

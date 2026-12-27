@@ -31,6 +31,8 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   let sessionPolicy = { backend: 'opencode', model: 'deepseek-chat', reasoning_effort: 'high', permission_mode: 'auto_edit' };
   const policyCalls = [];
   const credSetCalls = [];
+  const probeCalls = [];
+  const dshUpsertCalls = [];
 
   await page.route('**/agent-studio-rpc/dsh.models.list', r => ok(r, {
     auto_sync: true, disabled_routes: [], dsh_settings_writable: true, total_hosts: 1, online_hosts: 1,
@@ -66,10 +68,17 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
     candidates: [{ host_id: 'h-rb', name: 'rb-arm64', resources: { cores: 8, load1: 0.42, memory_available_kb: 12582912, disk_free_kb: 83886080 } }],
     excluded: [],
   }));
-  await page.route('**/agent-studio-rpc/profile.test_provider', r => ok(r, {
-    ok: true, status: 200, latency_ms: 36, credential_configured: true,
-    discovered_models: ['deepseek-chat', 'deepseek-reasoner'],
-  }));
+  await page.route('**/agent-studio-rpc/profile.test_provider', r => {
+    probeCalls.push(r.request().postDataJSON?.()?.payload ?? {});
+    return ok(r, {
+      ok: true, status: 200, latency_ms: 36, credential_configured: true,
+      discovered_models: ['deepseek-chat', 'deepseek-reasoner'],
+    });
+  });
+  await page.route('**/agent-studio-rpc/dsh.models.upsert', r => {
+    dshUpsertCalls.push(r.request().postDataJSON?.()?.payload ?? {});
+    return r.continue();
+  });
   await page.route('**/agent-studio-rpc/credential.describe', r => ok(r, {}));
   await page.route('**/agent-studio-rpc/credential.set', r => {
     const body = r.request().postDataJSON?.() ?? {};
@@ -188,7 +197,9 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   await ui('quick-save-btn').click();
   await ui('quick-setup-notice').waitFor();
   await ui('studio-quick-setup-modal').waitFor({ state: 'detached' });
-  assert.ok(credSetCalls.some(c => c.ref === 'DEEPSEEK_API_KEY'), 'DSH mode must save DEEPSEEK_API_KEY');
+  assert.equal(credSetCalls.length, 0, 'DSH mode probe must NOT call credential.set with non-AGENT_STUDIO_* ref');
+  assert.ok(probeCalls.some(c => c.dsh_api_key_env === 'DEEPSEEK_API_KEY' && c.api_key === 'sk-deepseek-demo'), 'DSH mode probe must pass dsh_api_key_env and ephemeral api_key');
+  assert.ok(dshUpsertCalls.some(c => c.route === 'deepseek' && c.apiKeyEnv === 'DEEPSEEK_API_KEY' && c.api_key === 'sk-deepseek-demo'), 'DSH mode must save DEEPSEEK_API_KEY via dsh.models.upsert');
 
   // 3b) Re-open and test Profile mode (profile.quick_setup + AGENT_STUDIO_DEEPSEEK_KEY)
   await ui('cockpit-quick-model').click();

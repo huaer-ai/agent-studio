@@ -155,3 +155,36 @@ export function mergeDirectEgressHosts(existingRules = [], hostsToAllow = [], ac
   }
   return [...rules, ...additions, { match: '*', action: 'deny' }];
 }
+
+export async function resolveSecretString(getCredentialProvider, ref) {
+  const provider = getCredentialProvider?.();
+  if (!provider) return '';
+  if (typeof provider.resolve === 'function') {
+    const raw = await provider.resolve(ref);
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw.value === 'string') return raw.value;
+  }
+  if (typeof provider.get === 'function') {
+    const val = await provider.get(ref);
+    if (typeof val === 'string') return val;
+  }
+  return '';
+}
+
+export async function resolveDshTestSecret(getCredentialProvider, dshEnv, route) {
+  const provider = getCredentialProvider?.();
+  if (!provider) return '';
+  if (dshEnv && /^[A-Z][A-Z0-9_]{1,127}$/.test(dshEnv)) {
+    const val = await resolveSecretString(getCredentialProvider, dshEnv);
+    if (val) return val;
+  }
+  if (typeof provider.readRecord === 'function' && route && /^[a-z0-9][a-z0-9-]*$/.test(route)) {
+    try {
+      const rec = await provider.readRecord(`llm-pi-ai/${route}`);
+      if (rec?.kind === 'api-key' && typeof rec.key === 'string' && rec.key.length > 0) return rec.key;
+      const tok = rec?.kind === 'grant' ? (rec.payload?.accessToken ?? rec.payload?.access_token ?? rec.payload?.apiKey) : '';
+      if (typeof tok === 'string' && tok.length > 0) return tok;
+    } catch (err) { void err; }
+  }
+  return '';
+}

@@ -285,4 +285,46 @@ describe('M7 IM Adapters, High-Risk Guard (#162), Nonce Replay & Desktop Grace D
     assert.equal(beforeCount - afterCount, 1);
     assert.equal(store.db.prepare('SELECT 1 FROM approval_nonces WHERE nonce_hash=?').get('aged-nonce-hash'), undefined);
   });
+
+  it('NotifyService.start() automatically schedules Telegram polling and calls answerCallbackQuery', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'as-m7-tg-loop-'));
+    const store = new Store(dir);
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const controls = [], fetched = [];
+    let nonce = '';
+    const service = new NotifyService({
+      store,
+      coordinator: { async controlAgentRun(_p, payload) { controls.push(payload); return { applied: true }; } },
+      credentials: { async resolve(ref) { return ref === 'AGENT_STUDIO_TG_BOT' ? 'bot-tok-1' : null; } },
+      getCentralOrigin: () => 'https://studio.example.com',
+      telegramPollIntervalMs: 25,
+      fetchImpl: async (url, opts) => {
+        fetched.push({ url: String(url), body: opts?.body ? JSON.parse(opts.body) : null });
+        if (String(url).includes('/sendMessage')) {
+          nonce = JSON.parse(opts.body).reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data ?? '';
+          return { ok: true, status: 200, async json() { return { ok: true }; } };
+        }
+        if (String(url).includes('/getUpdates')) {
+          const result = nonce ? [{ update_id: 91, callback_query: { id: 'cq-loop-1', from: { id: 555 }, data: nonce } }] : [];
+          nonce = '';
+          return { ok: true, status: 200, async json() { return { ok: true, result }; } };
+        }
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      },
+    });
+    t.after(() => service.dispose());
+    service.createChannel(store.principal, {
+      kind: NotificationChannelKind.telegram, name: 'tg-auto',
+      config: { chat_id: '555', telegram_polling: true },
+      secret_ref: 'AGENT_STUDIO_TG_BOT', callback_mode: ApprovalCallbackMode.interactiveCallback,
+      allowed_user_ids: ['555'], push_delay_sec: 0,
+    });
+    await service.notifyApproval(store.principal, { run_id: 'run-loop', approval_id: 'ap-loop', tool_name: 'bash', command: 'echo ok', summary: 'echo ok' });
+    service.start();
+    await new Promise(res => setTimeout(res, 110));
+    service.dispose();
+    assert.equal(controls.length, 1);
+    assert.equal(controls[0].run_id, 'run-loop');
+    assert.ok(fetched.some(u => u.url.includes('/answerCallbackQuery') && u.body?.callback_query_id === 'cq-loop-1'));
+  });
 });

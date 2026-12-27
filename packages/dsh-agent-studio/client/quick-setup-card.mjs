@@ -53,6 +53,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
     const defaultProfName = boundProfile?.name ?? profiles[0]?.name ?? '';
     const [saveTarget, setSaveTarget] = useState(defaultTargetMode === 'dsh' ? 'dsh' : 'profile');
     const [dshWritable, setDshWritable] = useState(defaultTargetMode === 'dsh');
+    const [dshProviders, setDshProviders] = useState([]);
     const [profileSelect, setProfileSelect] = useState(() => (defaultProfName || '__new__'));
     const [newProfileName, setNewProfileName] = useState(() => (defaultProfName ? '' : 'default'));
     const profileTouched = useRef(false);
@@ -116,6 +117,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
         if (!alive) return;
         const canWrite = Boolean(res?.dsh_settings_writable);
         setDshWritable(canWrite);
+        if (Array.isArray(res?.providers)) setDshProviders(res.providers);
         if (defaultTargetMode !== 'profile' && canWrite) setSaveTarget('dsh');
       }).catch(err => { void err; });
       return () => { alive = false; };
@@ -152,7 +154,11 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
     };
 
     const cleanRef = effectiveKeyRef;
+    const matchedDshProv = (saveTarget === 'dsh' && dshWritable)
+      ? dshProviders.find(p => p?.route === route.trim() || (cleanRef && p?.apiKeyEnv === cleanRef))
+      : null;
     const apiKeyConfigured = (cleanRef && credStatus[cleanRef]?.configured === true)
+      || Boolean(matchedDshProv?.configured === true)
       || Boolean(initialProvider && route.trim() === initialProvider.route && initialProvider.configured === true);
     const gitTokenConfigured = credStatus.AGENT_STUDIO_GIT_TOKEN?.configured === true;
     const isCustomOrLan = presetId === 'custom' || presetId === 'local-lan';
@@ -166,21 +172,33 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
       if (busy) return;
       setBusy('probe'); setError(null); setProbe(null);
       try {
-        const effRef = cleanRef || (apiKey.trim()
-          ? (saveTarget === 'dsh' && dshWritable
-            ? `${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
-            : `AGENT_STUDIO_${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`)
-          : '');
-        if (apiKey.trim() && effRef) {
-          if (saveTarget !== 'dsh' && !apiKeyRef.trim()) setApiKeyRef(effRef);
-          await call('credential.set', { ref: effRef, value: apiKey.trim() });
-          setCredStatus(prev => ({ ...prev, [effRef]: { configured: true, writable: true } }));
+        const isDshMode = saveTarget === 'dsh' && dshWritable;
+        let probeArgs;
+        if (isDshMode) {
+          probeArgs = {
+            api, baseURL: baseURL.trim(),
+            ...(route.trim() ? { route: route.trim() } : {}),
+            ...(cleanRef ? { dsh_api_key_env: cleanRef } : {}),
+            ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+            ...(allowPrivate ? { allow_private_gateway: true } : {}),
+          };
+        } else {
+          const effRef = cleanRef || (apiKey.trim()
+            ? `AGENT_STUDIO_${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`
+            : '');
+          if (apiKey.trim() && effRef && SI_REF_RE.test(effRef)) {
+            if (!apiKeyRef.trim()) setApiKeyRef(effRef);
+            await call('credential.set', { ref: effRef, value: apiKey.trim() });
+            setCredStatus(prev => ({ ...prev, [effRef]: { configured: true, writable: true } }));
+          }
+          probeArgs = {
+            api, baseURL: baseURL.trim(),
+            ...(effRef && SI_REF_RE.test(effRef) ? { apiKeyRef: effRef } : {}),
+            ...(apiKey.trim() && (!effRef || !SI_REF_RE.test(effRef)) ? { api_key: apiKey.trim() } : {}),
+            ...(allowPrivate ? { allow_private_gateway: true } : {}),
+          };
         }
-        const res = await call('profile.test_provider', {
-          api, baseURL: baseURL.trim(),
-          ...(effRef ? { apiKeyRef: effRef } : {}),
-          ...(allowPrivate ? { allow_private_gateway: true } : {}),
-        });
+        const res = await call('profile.test_provider', probeArgs);
         setProbe(res);
         const presetDefaults = activePreset?.models ?? [];
         const isUneditedPreset = parsedModels.length === 0

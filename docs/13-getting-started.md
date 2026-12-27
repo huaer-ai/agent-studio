@@ -29,7 +29,7 @@ DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin
 
 这里直接调用刚安装的 SDK，**不要换成 PATH 上的全局 `dsh`**。`--no-open` 表示不自动打开浏览器。保持终端运行；端口已占用可换空闲端口，并同步修改下文中的转发端口和接入地址。停止按 `Ctrl+C`，下次重复启动命令即可，不必重装。
 
-**怎么看实际版本？** [RC4 首次欢迎弹窗仍写着 0.2](https://github.com/huaer-ai/agent-studio/issues/133)，不代表升级失败。阅读并确认后，打开左下角 **账号菜单 → 设置 → 通用设置**，在底部查看「当前版本」。本版 Web 页面应显示 `0.3.0-rc.4`。
+**怎么看实际版本？** [首次欢迎弹窗可能仍写着 0.2](https://github.com/huaer-ai/agent-studio/issues/133)，不代表升级失败。阅读并确认后，打开左下角 **账号菜单 → 设置 → 通用设置**，在底部查看「当前版本」。本版 Web 页面应显示 `0.3.0-rc.5`。
 
 要核对中央机的启动入口，在仓库根目录另开终端运行 `node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --version`。自定义 SDK 时用 Launch command 中的同一个入口。若网页与命令行版本不同，先确认连接的是刚启动的服务，再重新加载页面。
 
@@ -111,11 +111,11 @@ agent-studio workspace list
 
 ### M4 · PR / CI 自动反应（GitHub & 自建 GitLab）
 1. 在「档案 → 凭据」配置 GitHub PAT 或 GitLab Token 引用（仅写 `AGENT_STUDIO_*` 引用键，密钥留在宿主机外置 Egress Gateway，绝不进容器）。
-2. 在「工作区」为目标 Worktree 绑定 PR/MR（或用 CLI `agent-studio pr bind <工作区 ID> --provider github --repo owner/repo --pr 42`）。
+2. 在「工作区」为目标 Worktree 绑定 PR/MR（或用 CLI `agent-studio pr bind --workspace <工作区 ID> --provider github --repo owner/repo --pr 42`）。
 3. 系统按 ETag 轮询 CI 与评审评论，对外部不可信日志做防注入清洗与密文擦除，受保护路径（如 `.github/workflows/`、`kernel.yaml`）禁止自动推送，跨 `head_sha` 累计预算耗尽自动挂起待人工，**永不自动合并 PR**。
 
 ### M5 · 零打洞沙箱端口预览
-- **Mode 5B（开箱即用，无需泛域名）**：执行机无需 `docker -p`，在工作区卡片或 CLI 执行 `agent-studio preview open <工作区 ID> --port 3000`，中央代理经 `/agent-studio/preview-ws` 与沙箱专属只读 `preview.sock` 转发，并强制不透明 CSP 沙箱、剥离 Cookie/Authorization。
+- **Mode 5B（开箱即用，无需泛域名）**：执行机无需 `docker -p`，在工作区卡片或 CLI 执行 `agent-studio preview open --workspace <工作区 ID> --port 3000`，中央代理经 `/agent-studio/preview-ws` 与沙箱专属只读 `preview.sock` 转发，并强制不透明 CSP 沙箱、剥离 Cookie/Authorization。
 - **Mode 5A（独立泛域名，可选）**：在 HTTPS 反代将 `*.preview.example.com` 指向中央 dsh，并在启动环境变量设置 `AGENT_STUDIO_PREVIEW_DOMAIN=preview.example.com`；访问时以 30 秒一次性 `handoff_code` 换取隔离 Cookie，环境挂起或移除瞬间返回 `410`；端口 `18080` 全链路硬禁。
 
 ### M6 · Autopilot 与只读 Verifier
@@ -135,9 +135,9 @@ agent-studio workspace list
 ### M4–M7 CLI 速查
 
 ```bash
-agent-studio pr list && agent-studio pr control <binding_id> --action pause
-agent-studio preview open <workspace_id> --port 3000 && agent-studio preview list
-agent-studio autopilot list && agent-studio autopilot trigger <rule_id>
+agent-studio pr list && agent-studio pr pause <binding_id>
+agent-studio preview open --workspace <workspace_id> --port 3000 && agent-studio preview list
+agent-studio autopilot list && agent-studio autopilot trigger --rule <rule_id>
 agent-studio verifier run --workspace <workspace_id> --prompt "Review diff read-only"
 agent-studio notify vapid && agent-studio notify channel-list
 ```

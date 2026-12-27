@@ -325,34 +325,39 @@ export async function handleSessionPolicySet(principal, input, {
         merged.model_config = { ...(merged.model_config ?? {}), providers: provs };
         return merged;
       };
+      const isHarness = requestedBackend.startsWith('harness:');
+      const harnessId = isHarness ? requestedBackend.slice(8) : '';
+      const rawRemoteModel = isHarness && effectiveModelInput.startsWith(`${harnessId}::`)
+        ? effectiveModelInput.slice(harnessId.length + 2)
+        : effectiveModelInput;
       modelSwitch = await switchSessionModel(principal, {
         session_id: sessionId,
         backend: requestedBackend,
-        model: effectiveModelInput,
+        model: rawRemoteModel || 'default',
         reasoning_effort: input.reasoning_effort,
         expected_run_id: input.expected_run_id,
       }, { coordinator, store, profileForSession: mergedProfileForSession, checkCredentialConfigured, sessionDefaults });
       const normRemote = requestedBackend === 'claude' ? 'claude-code' : requestedBackend;
+      const isRemoteDshBackend = ['claude-code', 'codex', 'agy', 'opencode'].includes(normRemote) || normRemote.startsWith('harness:');
       const activeNow = coordinator?.activeForSession?.(principal, sessionId);
-      if (!active && !activeNow && modelSwitch?.mode === 'fork_required' && modelSwitch.reason === 'backend_changed' && ['claude-code', 'codex', 'agy', 'opencode'].includes(normRemote)) {
+      if (!active && !activeNow && modelSwitch?.mode === 'fork_required' && modelSwitch.reason === 'backend_changed' && isRemoteDshBackend) {
         const effortVal = typeof input.reasoning_effort === 'string' ? (input.reasoning_effort.trim() || undefined) : undefined;
-        if (sessionDefaults) recordExplicitSessionDefault(sessionDefaults, sessionId, { backend: normRemote, model: effectiveModelInput, reasoning_effort: effortVal });
+        if (sessionDefaults) recordExplicitSessionDefault(sessionDefaults, sessionId, { backend: normRemote, model: rawRemoteModel || 'default', reasoning_effort: effortVal });
         modelSwitch = {
           mode: 'configured', cross_backend: true, session_id: sessionId,
           previous_backend: modelSwitch.previous_backend, backend: normRemote,
-          model: effectiveModelInput, ...(effortVal ? { reasoning_effort: effortVal } : {}),
+          model: rawRemoteModel || 'default', ...(effortVal ? { reasoning_effort: effortVal } : {}),
         };
       }
       const applied = modelSwitch?.mode === 'switched' || modelSwitch?.mode === 'configured' || modelSwitch?.mode === 'next_turn';
-      if (applied && ['claude-code', 'codex', 'agy', 'opencode'].includes(normRemote)) {
+      if (applied && isRemoteDshBackend) {
         const effortVal = modelSwitch?.reasoning_effort ?? (typeof input.reasoning_effort === 'string' ? input.reasoning_effort.trim() : '');
         const curSaved = sessionDefaults?.get?.(sessionId);
         if (curSaved && curSaved.backend === normRemote) sessionDefaults.set(sessionId, { ...curSaved, dsh_synced: true });
-        dshSelectModel = {
-          provider: `studio:${normRemote}`,
-          model: modelSwitch?.model ?? effectiveModelInput,
-          ...(effortVal ? { reasoningEffort: effortVal } : {}),
-        };
+        const chosenModel = modelSwitch?.model ?? (rawRemoteModel || 'default');
+        dshSelectModel = normRemote.startsWith('harness:')
+          ? { provider: 'studio:harness', model: `${normRemote.slice(8)}::${chosenModel || 'default'}`, ...(effortVal ? { reasoningEffort: effortVal } : {}) }
+          : { provider: `studio:${normRemote}`, model: chosenModel, ...(effortVal ? { reasoningEffort: effortVal } : {}) };
       }
     }
   }

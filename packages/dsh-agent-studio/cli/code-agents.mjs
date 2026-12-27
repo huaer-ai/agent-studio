@@ -446,11 +446,18 @@ export class CodeAgentsService {
       }));
       const models = dshSnap.providers.filter(p => p.sync_enabled).flatMap(p => p.models.map(m => ({
         id: `${p.route}/${m.id}`, qualified_id: `${p.route}/${m.id}`, label: m.name || m.id, route: p.route,
-        provider_label: p.displayName || p.route, dsh_provider: null, dsh_model: `${p.route}/${m.id}`,
+        provider_label: p.displayName || p.route, dsh_provider: 'studio:harness', dsh_model: `${hid}::${p.route}/${m.id}`,
         source: 'dsh', configured: p.configured, reasoningEfforts: m.reasoningEfforts?.length ? m.reasoningEfforts : p.reasoningEfforts,
       })));
+      if (models.length === 0) {
+        models.push({
+          id: 'default', qualified_id: 'default', label: 'Default', route: hid,
+          provider_label: preset?.name || hid, dsh_provider: 'studio:harness', dsh_model: `${hid}::default`,
+          source: 'builtin', configured: true, reasoningEfforts: [],
+        });
+      }
       agents.push({
-        id: `harness:${hid}`, name: preset?.name || hid, name_en: preset?.name || hid, icon: '⚙', dsh_provider: null,
+        id: `harness:${hid}`, name: preset?.name || hid, name_en: preset?.name || hid, icon: '⚙', dsh_provider: 'studio:harness',
         cli_name: exe, protocols: BACKEND_PROTOCOLS.opencode, supports_subscription: false, subscription_label: null,
         cli_installed: hostStatus.some(hs => hs.cli_installed), subscription_authenticated: false,
         ready: hostStatus.some(hs => hs.cli_installed), models, hosts: hostStatus,

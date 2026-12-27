@@ -350,3 +350,14 @@ export async function sendImTextReply({ channel, secret, text, chatId = '', fetc
   }
   return sendImCard({ channel, secret: secret ?? '', cardPayload: payload, fetchImpl });
 }
+
+/** Acknowledge a Telegram inline-keyboard callback_query so the client spinner clears immediately. */
+export async function answerTelegramCallback({ secret, callbackQueryId, res, fetchImpl = globalThis.fetch, logger = console }) {
+  if (!secret || !callbackQueryId) return;
+  const msg = res?.body?.ok ? `Recorded: ${res.body.decision}` : (res?.body?.error || 'Request rejected');
+  await fetchImpl(`https://api.telegram.org/bot${encodeURIComponent(secret)}/answerCallbackQuery`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ callback_query_id: String(callbackQueryId), text: String(msg).slice(0, 180) }),
+    redirect: 'error',
+  }).catch(err => { logger?.warn?.('telegram answerCallbackQuery failed: %s', err?.message ?? err); });
+}
