@@ -49,12 +49,12 @@ func openPTY(cols, rows int) (master *os.File, slave *os.File, err error) {
 	}()
 
 	var unlock int32
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); errno != 0 {
-		return nil, nil, fmt.Errorf("pty-unlock-failed: %w", errno)
+	if err := ptyIoctl(master, syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); err != nil {
+		return nil, nil, fmt.Errorf("pty-unlock-failed: %w", err)
 	}
 	var ptyNo uint32
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCGPTN, uintptr(unsafe.Pointer(&ptyNo))); errno != 0 {
-		return nil, nil, fmt.Errorf("pty-number-failed: %w", errno)
+	if err := ptyIoctl(master, syscall.TIOCGPTN, uintptr(unsafe.Pointer(&ptyNo))); err != nil {
+		return nil, nil, fmt.Errorf("pty-number-failed: %w", err)
 	}
 	slavePath := fmt.Sprintf("/dev/pts/%d", ptyNo)
 	slave, err = os.OpenFile(slavePath, os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
@@ -69,21 +69,37 @@ func openPTY(cols, rows int) (master *os.File, slave *os.File, err error) {
 	return master, slave, nil
 }
 
+func ptyIoctl(master *os.File, req uintptr, arg uintptr) error {
+	rc, err := master.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var ioctlErr error
+	if cerr := rc.Control(func(fd uintptr) {
+		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, arg); errno != 0 {
+			ioctlErr = errno
+		}
+	}); cerr != nil {
+		return cerr
+	}
+	return ioctlErr
+}
+
 func setPTYSize(master *os.File, cols, rows int) error {
 	if cols < 1 || cols > 10000 || rows < 1 || rows > 10000 {
 		return errors.New("pty-invalid-size: cols and rows must be between 1 and 10000")
 	}
 	ws := ptyWinsize{Row: uint16(rows), Col: uint16(cols)}
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws))); errno != 0 {
-		return fmt.Errorf("pty-resize-failed: %w", errno)
+	if err := ptyIoctl(master, syscall.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws))); err != nil {
+		return fmt.Errorf("pty-resize-failed: %w", err)
 	}
 	return nil
 }
 
 func getPTYForegroundPgid(master *os.File) (int, error) {
 	var pgid int32
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), syscall.TIOCGPGRP, uintptr(unsafe.Pointer(&pgid))); errno != 0 {
-		return 0, fmt.Errorf("pty-foreground-failed: %w", errno)
+	if err := ptyIoctl(master, syscall.TIOCGPGRP, uintptr(unsafe.Pointer(&pgid))); err != nil {
+		return 0, fmt.Errorf("pty-foreground-failed: %w", err)
 	}
 	if pgid <= 0 {
 		return 0, errors.New("pty-no-foreground-group")

@@ -2,7 +2,6 @@ package egress
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -67,8 +66,12 @@ func (g *Gateway) UpdatePolicy(policy *Policy) {
 	revokedTunnels := g.revokeDisallowedTunnelsLocked(policy)
 	g.mu.Unlock()
 	// Drop pooled connections from the retired policy transport and tear down revoked SSE/CONNECT sessions immediately.
-	if oldTr != nil { oldTr.CloseIdleConnections() }
-	for _, cancel := range evictedSSE { cancel() }
+	if oldTr != nil {
+		oldTr.CloseIdleConnections()
+	}
+	for _, cancel := range evictedSSE {
+		cancel()
+	}
 	closeTunnels(revokedTunnels)
 	g.pruneAllowedDenied(policy)
 }
@@ -168,12 +171,18 @@ func (g *Gateway) Close(ctx context.Context) error {
 	allTunnels := g.closeAllTunnelsLocked()
 	allSSE := g.cancelAllSSESessionsLocked()
 	g.mu.Unlock()
-	for _, cancel := range allSSE { cancel() }
+	for _, cancel := range allSSE {
+		cancel()
+	}
 	closeTunnels(allTunnels)
 	g.closeLoopback(ctx)
 	var err error
-	if srv != nil { err = srv.Shutdown(ctx) }
-	if curTr != nil { curTr.CloseIdleConnections() }
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	}
+	if curTr != nil {
+		curTr.CloseIdleConnections()
+	}
 	removeSocketIfSame(g.socketPath, ownInfo)
 	return err
 }
@@ -305,7 +314,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "upstream_proxy rule missing valid upstream url", http.StatusBadGateway)
 				return
 			}
-			if err := pol.checkUpstreamProxyTarget(target.Host); err != nil {
+			if err := pol.checkUpstreamProxyTargetContext(r.Context(), target.Host); err != nil {
 				g.writeDialError(w, target.Host, err, "upstream error")
 				return
 			}
@@ -380,7 +389,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "upstream_proxy rule missing valid upstream url", http.StatusBadGateway)
 			return
 		}
-		if err := pol.checkUpstreamProxyTarget(targetHost); err != nil {
+		if err := pol.checkUpstreamProxyTargetContext(r.Context(), targetHost); err != nil {
 			g.writeDialError(w, targetHost, err, "proxy upstream error")
 			return
 		}
@@ -411,42 +420,4 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	removeHopByHopHeaders(w.Header())
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
-}
-
-func (g *Gateway) writeDialError(w http.ResponseWriter, target string, err error, prefix string) {
-	if errors.Is(err, ErrSSRFBlocked) {
-		g.recordDenied(target, "ssrf-blocked")
-		w.Header().Set("X-Agent-Studio-Egress", "ssrf-blocked")
-		http.Error(w, err.Error(), http.StatusForbidden)
-		return
-	}
-	if errors.Is(err, ErrPolicyDenied) {
-		g.recordDenied(target, "denied")
-		w.Header().Set("X-Agent-Studio-Egress", "denied")
-		http.Error(w, "egress target denied by policy", http.StatusForbidden)
-		return
-	}
-	http.Error(w, fmt.Sprintf("%s: %v", prefix, err), http.StatusBadGateway)
-}
-
-func (g *Gateway) allowProxyRule(w http.ResponseWriter, target string, rule *CompiledRule) bool {
-	if rule == nil || rule.Raw.Action == "deny" {
-		g.recordDenied(target, "denied")
-		w.Header().Set("X-Agent-Studio-Egress", "denied")
-		http.Error(w, "egress target denied by policy", http.StatusForbidden)
-		return false
-	}
-	if rule.Raw.Action == "llm_gateway" {
-		g.recordDenied(target, "use-llm-gateway")
-		w.Header().Set("X-Agent-Studio-Egress", "use-llm-gateway")
-		http.Error(w, "direct proxy blocked for llm_gateway target; use /_llm/<provider> reverse gateway", http.StatusForbidden)
-		return false
-	}
-	if rule.MissingCredential != "" {
-		g.recordDenied(target, "credential-missing")
-		w.Header().Set("X-Agent-Studio-Egress", "credential-missing")
-		http.Error(w, "credential-missing: "+rule.MissingCredential, http.StatusServiceUnavailable)
-		return false
-	}
-	return true
 }

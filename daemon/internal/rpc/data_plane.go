@@ -18,6 +18,7 @@ func isAsyncRPCMethod(method string) bool {
 	case "agent.switch_model", "agent.approve",
 		"sandbox.create", "sandbox.inspect", "sandbox.start", "sandbox.list", "sandbox.remove",
 		"worktree.create", "worktree.status", "worktree.remove", "worktree.list",
+		"forge.request",
 		"preview.channel_open",
 		"daemon.info":
 		return true
@@ -74,7 +75,7 @@ func (s *Server) uploadManager() *hostfs.UploadManager {
 
 // dispatchDataPlane handles zero-SSH/zero-Node fs.*, host.*, and exec.* RPC methods.
 // Returns (handled, result, rpcErr).
-func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto.Request, emitExec func(hostexec.Event), setExecSub func(string, func())) (bool, any, *proto.RPCError) {
+func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto.Request, emitExec func(hostexec.Event), subs *connSubs) (bool, any, *proto.RPCError) {
 	switch req.Method {
 	case "fs.workspaceRead":
 		var p struct {
@@ -304,10 +305,10 @@ func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto
 		return true, hostfs.Resources(), nil
 
 	default:
-		if handled, res, rpcErr := s.dispatchFSWritePlane(connID, req); handled {
+		if handled, res, rpcErr := s.dispatchFSWritePlane(ctx, connID, req); handled {
 			return true, res, rpcErr
 		}
-		return s.dispatchExecPlane(ctx, req, emitExec, setExecSub)
+		return s.dispatchExecPlane(ctx, req, emitExec, subs)
 	}
 }
 

@@ -137,6 +137,14 @@ func TestGatewayBlocksAndRoutesTrailingDotFQDNTargets(t *testing.T) {
 	}
 
 	// 3. Wildcard upstream_proxy target with trailing dot MUST route via upstream proxy.
+	origLookup := upstreamLookupIPAddr
+	upstreamLookupIPAddr = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		if host == "git.corp.example" {
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		return origLookup(context.Background(), host)
+	}
+	t.Cleanup(func() { upstreamLookupIPAddr = origLookup })
 	resp, err = proxyClient.Get("http://git.corp.example./repo")
 	if err != nil {
 		t.Fatalf("HTTP proxy git.corp.example. err: %v", err)

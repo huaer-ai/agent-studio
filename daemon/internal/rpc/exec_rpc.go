@@ -10,47 +10,87 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
+type subHandle struct {
+	unsub  func()
+	closed bool
+}
+
 type connSubs struct {
-	mu    sync.Mutex
-	runs  map[string]func()
-	execs map[string]func()
+	mu     sync.Mutex
+	closed bool
+	runs   map[string]*subHandle
+	execs  map[string]*subHandle
 }
 
 func newConnSubs() *connSubs {
-	return &connSubs{runs: make(map[string]func()), execs: make(map[string]func())}
+	return &connSubs{runs: make(map[string]*subHandle), execs: make(map[string]*subHandle)}
 }
 
 func (c *connSubs) hasRun(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, ok := c.runs[id]
-	return ok
+	h, ok := c.runs[id]
+	return ok && h != nil && !h.closed
 }
 
-func (c *connSubs) set(m *map[string]func(), id string, fn func()) {
-	if fn == nil {
+func (c *connSubs) reserve(m *map[string]*subHandle, id string) *subHandle {
+	h := &subHandle{}
+	c.mu.Lock()
+	if c.closed || *m == nil {
+		h.closed = true
+		c.mu.Unlock()
+		return h
+	}
+	prev := (*m)[id]
+	(*m)[id] = h
+	var prevUnsub func()
+	if prev != nil {
+		prev.closed = true
+		prevUnsub, prev.unsub = prev.unsub, nil
+	}
+	c.mu.Unlock()
+	if prevUnsub != nil {
+		prevUnsub()
+	}
+	return h
+}
+
+func (c *connSubs) bind(m *map[string]*subHandle, id string, h *subHandle, fn func()) {
+	if h == nil {
+		if fn != nil {
+			fn()
+		}
 		return
 	}
 	c.mu.Lock()
-	if *m == nil {
+	if c.closed || h.closed || *m == nil || (*m)[id] != h {
+		h.closed = true
 		c.mu.Unlock()
-		fn()
+		if fn != nil {
+			fn()
+		}
 		return
 	}
-	prev := (*m)[id]
-	(*m)[id] = fn
-	c.mu.Unlock()
-	if prev != nil {
-		prev()
+	if fn == nil {
+		delete(*m, id)
+		h.closed = true
+		c.mu.Unlock()
+		return
 	}
+	h.unsub = fn
+	c.mu.Unlock()
 }
 
-func (c *connSubs) del(m *map[string]func(), id string) {
+func (c *connSubs) finish(m *map[string]*subHandle, id string, target *subHandle) {
 	c.mu.Lock()
 	var fn func()
 	if *m != nil {
-		fn = (*m)[id]
-		delete(*m, id)
+		cur := (*m)[id]
+		if cur != nil && (target == nil || cur == target) {
+			cur.closed = true
+			fn, cur.unsub = cur.unsub, nil
+			delete(*m, id)
+		}
 	}
 	c.mu.Unlock()
 	if fn != nil {
@@ -58,20 +98,39 @@ func (c *connSubs) del(m *map[string]func(), id string) {
 	}
 }
 
-func (c *connSubs) setRun(id string, fn func())  { c.set(&c.runs, id, fn) }
-func (c *connSubs) setExec(id string, fn func()) { c.set(&c.execs, id, fn) }
-func (c *connSubs) delRun(id string)             { c.del(&c.runs, id) }
-func (c *connSubs) delExec(id string)            { c.del(&c.execs, id) }
+func (c *connSubs) reserveRun(id string) *subHandle             { return c.reserve(&c.runs, id) }
+func (c *connSubs) bindRun(id string, h *subHandle, fn func())  { c.bind(&c.runs, id, h, fn) }
+func (c *connSubs) delRun(id string, h *subHandle)              { c.finish(&c.runs, id, h) }
+func (c *connSubs) reserveExec(id string) *subHandle            { return c.reserve(&c.execs, id) }
+func (c *connSubs) bindExec(id string, h *subHandle, fn func()) { c.bind(&c.execs, id, h, fn) }
+func (c *connSubs) delExec(id string, h *subHandle)             { c.finish(&c.execs, id, h) }
 
 func (c *connSubs) cleanup() {
 	c.mu.Lock()
+	c.closed = true
 	runs, execs := c.runs, c.execs
 	c.runs, c.execs = nil, nil
-	c.mu.Unlock()
-	for _, fn := range runs {
-		fn()
+	var fns []func()
+	for _, h := range runs {
+		if h != nil {
+			h.closed = true
+			if h.unsub != nil {
+				fns = append(fns, h.unsub)
+				h.unsub = nil
+			}
+		}
 	}
-	for _, fn := range execs {
+	for _, h := range execs {
+		if h != nil {
+			h.closed = true
+			if h.unsub != nil {
+				fns = append(fns, h.unsub)
+				h.unsub = nil
+			}
+		}
+	}
+	c.mu.Unlock()
+	for _, fn := range fns {
 		fn()
 	}
 }
@@ -82,9 +141,11 @@ func waitGroupBounded(wg *sync.WaitGroup, timeout time.Duration) {
 		wg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(timeout):
+	case <-timer.C:
 	}
 }
 
@@ -96,7 +157,7 @@ func (s *Server) startExecAsync(
 	dataPlaneSem chan struct{},
 	wg *sync.WaitGroup,
 	emitExec func(hostexec.Event),
-	setExecSub func(string, func()),
+	subs *connSubs,
 	sendResp func(json.RawMessage, any, *proto.RPCError),
 	sendBusy func(json.RawMessage, string),
 ) {
@@ -117,37 +178,67 @@ func (s *Server) startExecAsync(
 		sendResp(req.ID, nil, internalErr(err))
 		return
 	}
+	var h *subHandle
+	if p.PTY && subs != nil {
+		h = subs.reserveExec(p.ID)
+	}
+	emitForHandle := func(ev hostexec.Event) {
+		emitExec(ev)
+		if ev.Kind == "exit" && ev.ID != "" && subs != nil {
+			subs.delExec(ev.ID, h)
+		}
+	}
 	wg.Add(1)
-	go func(id json.RawMessage, r *hostexec.StartReservation, execID string) {
+	go func(id json.RawMessage, r *hostexec.StartReservation, execID string, handle *subHandle) {
 		defer func() {
 			<-dataPlaneSem
 			wg.Done()
 		}()
-		pid, unsub, runErr := s.execManager().RunReservedContext(ctx, r, emitExec)
+		pid, unsub, runErr := s.execManager().RunReservedContext(ctx, r, emitForHandle)
 		if runErr != nil {
+			if handle != nil && subs != nil {
+				subs.delExec(execID, handle)
+			}
 			sendResp(id, nil, internalErr(runErr))
 			return
 		}
-		if unsub != nil && setExecSub != nil {
-			setExecSub(execID, unsub)
+		if handle != nil && subs != nil {
+			subs.bindExec(execID, handle, unsub)
+		} else if unsub != nil {
+			unsub()
 		}
 		sendResp(id, map[string]any{"pid": pid}, nil)
-	}(req.ID, res, p.ID)
+	}(req.ID, res, p.ID, h)
 }
 
-func (s *Server) dispatchExecPlane(ctx context.Context, req proto.Request, emitExec func(hostexec.Event), setExecSub func(string, func())) (bool, any, *proto.RPCError) {
+func (s *Server) dispatchExecPlane(ctx context.Context, req proto.Request, emitExec func(hostexec.Event), subs *connSubs) (bool, any, *proto.RPCError) {
 	switch req.Method {
 	case "exec.start":
 		var p hostexec.StartParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		pid, unsub, err := s.execManager().StartWithUnsubContext(ctx, p, emitExec)
+		var h *subHandle
+		if p.PTY && subs != nil {
+			h = subs.reserveExec(p.ID)
+		}
+		emitH := func(ev hostexec.Event) {
+			emitExec(ev)
+			if ev.Kind == "exit" && ev.ID != "" && subs != nil {
+				subs.delExec(ev.ID, h)
+			}
+		}
+		pid, unsub, err := s.execManager().StartWithUnsubContext(ctx, p, emitH)
 		if err != nil {
+			if h != nil && subs != nil {
+				subs.delExec(p.ID, h)
+			}
 			return true, nil, internalErr(err)
 		}
-		if unsub != nil && setExecSub != nil {
-			setExecSub(p.ID, unsub)
+		if h != nil && subs != nil {
+			subs.bindExec(p.ID, h, unsub)
+		} else if unsub != nil {
+			unsub()
 		}
 		return true, map[string]any{"pid": pid}, nil
 
@@ -159,12 +250,27 @@ func (s *Server) dispatchExecPlane(ctx context.Context, req proto.Request, emitE
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		res, unsub, err := s.execManager().AttachPTY(p.ID, p.LastSeq, emitExec)
+		var h *subHandle
+		if subs != nil {
+			h = subs.reserveExec(p.ID)
+		}
+		emitH := func(ev hostexec.Event) {
+			emitExec(ev)
+			if ev.Kind == "exit" && ev.ID != "" && subs != nil {
+				subs.delExec(ev.ID, h)
+			}
+		}
+		res, unsub, err := s.execManager().AttachPTY(p.ID, p.LastSeq, emitH)
 		if err != nil {
+			if h != nil && subs != nil {
+				subs.delExec(p.ID, h)
+			}
 			return true, nil, internalErr(err)
 		}
-		if unsub != nil && setExecSub != nil {
-			setExecSub(p.ID, unsub)
+		if h != nil && subs != nil {
+			subs.bindExec(p.ID, h, unsub)
+		} else if unsub != nil {
+			unsub()
 		}
 		return true, res, nil
 

@@ -1,13 +1,111 @@
 package sandbox
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
+
+type sandboxEnvLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (m *Manager) lockSandboxEnv(envID string) func() {
+	key := strings.TrimSpace(envID)
+	if key == "" {
+		return func() {}
+	}
+	m.mu.Lock()
+	if m.envOpMu == nil {
+		m.envOpMu = make(map[string]*sandboxEnvLock)
+	}
+	el := m.envOpMu[key]
+	if el == nil {
+		el = &sandboxEnvLock{}
+		m.envOpMu[key] = el
+	}
+	el.refs++
+	m.mu.Unlock()
+	el.mu.Lock()
+	return func() {
+		el.mu.Unlock()
+		m.mu.Lock()
+		el.refs--
+		if el.refs == 0 && m.envOpMu[key] == el {
+			delete(m.envOpMu, key)
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) hasManagedContainerForEnv(ctx context.Context, host, envID string) (bool, error) {
+	key := strings.TrimSpace(envID)
+	if !safeIDRe.MatchString(key) {
+		return false, nil
+	}
+	out, _, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "ps", "-a", "-q",
+		"--filter", "label=agent-studio.managed=true",
+		"--filter", "label=agent-studio.env_id="+key)...)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) != "", nil
+}
+
+func (m *Manager) cleanupEnvState(envID string) {
+	envID = strings.TrimSpace(envID)
+	if !safeIDRe.MatchString(envID) {
+		return
+	}
+	if m.previewRemove != nil {
+		m.previewRemove(envID)
+	}
+	if m.stateRoot != "" {
+		base := filepath.Clean(filepath.Join(m.stateRoot, "sandboxes"))
+		target := filepath.Clean(filepath.Join(base, envID))
+		if strings.HasPrefix(target, base+string(filepath.Separator)) {
+			removeSandboxStateDir(target)
+		}
+	}
+}
+
+// removeSandboxStateDir relaxes read-only directory modes (such as 0555/0500 Go module caches)
+// without ever following symlinks so non-root daemons can cleanly reclaim sandbox state trees (#225).
+func removeSandboxStateDir(target string) {
+	_ = filepath.WalkDir(target, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(target)
+}
+
+func (m *Manager) cleanupEnvStateIfUnused(ctx context.Context, host, envID string) {
+	key := strings.TrimSpace(envID)
+	if !safeIDRe.MatchString(key) {
+		return
+	}
+	unlock := m.lockSandboxEnv(key)
+	defer unlock()
+	if has, err := m.hasManagedContainerForEnv(ctx, host, key); err == nil && !has {
+		m.cleanupEnvState(key)
+	}
+}
 
 // ValidateWorkspaceRootForSandbox enforces M2/M6 workspace mount boundaries (I10, I15).
 // Cross-environment verification via VerifySourceEnvID is strictly allowed ONLY when
@@ -94,12 +192,15 @@ func parseInspectOutput(out string) (parsedInspectLine, bool) {
 		status:  parts[1],
 		managed: parts[2] == "true",
 	}
-	// Locate the first part starting with '[' as the mounts JSON array (handles legacy 4/5-field mocks and 7-field live output).
+	// Locate the mounts JSON array using json.Valid so IPv6 registry images like [::1]:5000/img are never misparsed (C2-P2-5).
 	mountIdx := -1
-	for i := 3; i < len(parts); i++ {
+	for i := len(parts) - 1; i >= 3; i-- {
 		if strings.HasPrefix(strings.TrimSpace(parts[i]), "[") {
-			mountIdx = i
-			break
+			cand := strings.Join(parts[i:], "|")
+			if json.Valid([]byte(cand)) {
+				mountIdx = i
+				break
+			}
 		}
 	}
 	if mountIdx == -1 {

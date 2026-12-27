@@ -99,26 +99,21 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	}
 	emitAgent := func(ev proto.AgentEvent) {
 		send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
-		if ev.Kind == "exited" && ev.RunID != "" {
-			subs.delRun(ev.RunID)
-		}
 	}
 	emitExec := func(ev hostexec.Event) {
 		send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
-		if ev.Kind == "exit" && ev.ID != "" {
-			subs.delExec(ev.ID)
-		}
 	}
 	handleReq := func(req proto.Request) {
-		result, rpcErr := s.dispatch(connCtx, connID, req, emitAgent, emitExec, subs.hasRun, subs.setRun, subs.setExec)
+		result, rpcErr := s.dispatch(connCtx, connID, req, emitAgent, emitExec, subs)
 		sendResp(req.ID, result, rpcErr)
 	}
 
 	var wg sync.WaitGroup
 	defer func() {
 		subs.cleanup()
-		s.uploadManager().AbortOwner(connID)
 		waitGroupBounded(&wg, 5*time.Second)
+		subs.cleanup()
+		s.uploadManager().AbortOwner(connID)
 	}()
 	asyncSem := make(chan struct{}, 32)
 	dataPlaneSem := make(chan struct{}, 64)
@@ -196,7 +191,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			continue
 		}
 		if req.Method == "exec.start" {
-			s.startExecAsync(connCtx, req, dataPlaneSem, &wg, emitExec, subs.setExec, sendResp, sendBusy)
+			s.startExecAsync(connCtx, req, dataPlaneSem, &wg, emitExec, subs, sendResp, sendBusy)
 			continue
 		}
 		if isAsyncRPCMethod(req.Method) {
@@ -281,15 +276,19 @@ func (s *Server) handleProfileSync(ctx context.Context, rawParams json.RawMessag
 	}, nil
 }
 
-func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), hasRunSub func(string) bool, setRunSub func(string, func()), setExecSub func(string, func())) (any, *proto.RPCError) {
-	if handled, res, rpcErr := s.dispatchDataPlane(ctx, connID, req, emitExec, setExecSub); handled {
+func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), subs *connSubs) (any, *proto.RPCError) {
+	if handled, res, rpcErr := s.dispatchDataPlane(ctx, connID, req, emitExec, subs); handled {
 		return res, rpcErr
 	}
 	if handled, res, rpcErr := s.dispatchWorktree(ctx, req); handled {
 		return res, rpcErr
 	}
-	if handled, res, rpcErr := s.dispatchForge(ctx, req); handled { return res, rpcErr }
-	if handled, res, rpcErr := s.dispatchPreview(ctx, req); handled { return res, rpcErr }
+	if handled, res, rpcErr := s.dispatchForge(ctx, req); handled {
+		return res, rpcErr
+	}
+	if handled, res, rpcErr := s.dispatchPreview(ctx, req); handled {
+		return res, rpcErr
+	}
 	switch req.Method {
 	case "daemon.info":
 		arch := runtime.GOOS + "/" + runtime.GOARCH
@@ -308,9 +307,9 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			Docker:           dk,
 			DockerReady:      dk.Available,
 			DockerRootless:   dk.Rootless,
-			ManagedConfigDir:       s.Syncer.ManagedDir(),
-			SandboxRootGuard:       true, SandboxReadOnlySupport: true, HarnessSupport: true, SubscriptionProxySupport: true, AgySandboxTokenSupport: true, PermissionModeSupport: true,
-			EgressSocket:           s.Gateway.Status().SocketPath,
+			ManagedConfigDir: s.Syncer.ManagedDir(),
+			SandboxRootGuard: true, SandboxReadOnlySupport: true, HarnessSupport: true, SubscriptionProxySupport: true, AgySandboxTokenSupport: true, PermissionModeSupport: true,
+			EgressSocket: s.Gateway.Status().SocketPath,
 		}, nil
 
 	case "profile.sync":
@@ -366,9 +365,16 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		subFn := emit
-		if hasRunSub(p.RunID) {
-			subFn = nil
+		var h *subHandle
+		var subFn func(proto.AgentEvent)
+		if subs != nil && !subs.hasRun(p.RunID) {
+			h = subs.reserveRun(p.RunID)
+			subFn = func(ev proto.AgentEvent) {
+				emit(ev)
+				if ev.Kind == "exited" && ev.RunID != "" {
+					subs.delRun(ev.RunID, h)
+				}
+			}
 		}
 		maxBytes := p.MaxBytes
 		if maxBytes <= 0 {
@@ -376,9 +382,16 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		}
 		res, unsub, err := s.Supervisor.AttachPaged(p.RunID, p.LastSeq, maxBytes, subFn)
 		if err != nil {
+			if h != nil && subs != nil {
+				subs.delRun(p.RunID, h)
+			}
 			return nil, internalErr(err)
 		}
-		setRunSub(p.RunID, unsub)
+		if h != nil && subs != nil {
+			subs.bindRun(p.RunID, h, unsub)
+		} else if unsub != nil {
+			unsub()
+		}
 		return res, nil
 
 	case "agent.input":

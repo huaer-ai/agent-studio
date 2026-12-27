@@ -26,6 +26,9 @@ export const CONTROL_PLANE_JOURNAL_TABLES = Object.freeze({
 
 export function applyControlPlaneMigrations(store, version, now) {
   if (version < 19) store.transaction(() => {
+    const cur = store.db.prepare('PRAGMA user_version').get().user_version;
+    if (cur >= 19) return;
+    if (cur < 18) throw new Error(`schema-migration-order: expected user_version>=18 before v19, got ${cur}`);
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS run_history(
         run_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, environment_id TEXT NOT NULL,

@@ -83,15 +83,15 @@ type ManagedProcess struct {
 
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
 type Supervisor struct {
-	mu                sync.RWMutex
-	runs              map[string]*ManagedProcess
-	starting          map[string]*startingRun
-	abortedRuns       map[string]*ManagedProcess
-	abortedOrder      []string
+	mu           sync.RWMutex
+	runs         map[string]*ManagedProcess
+	starting     map[string]*startingRun
+	abortedRuns  map[string]*ManagedProcess
+	abortedOrder []string
 	terminalReplayCache
-	managedDir        string
-	hostGateway       HostGatewayFunc
-	dockerHost        DockerHostFunc
+	managedDir         string
+	hostGateway        HostGatewayFunc
+	dockerHost         DockerHostFunc
 	sandboxCodexSetup  SandboxCodexSetupFunc
 	sandboxAgySetup    SandboxAgySetupFunc
 	hasSubToken        HasSubTokenFunc
@@ -408,9 +408,14 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 		if run.approvals[p.ApprovalID] == "resolving" {
 			run.approvals[p.ApprovalID] = "pending"
 		}
+		stdinToClose := run.stdin
+		run.stdin = nil
 		run.stdinClosed = true
-		run.closeInputQueue()
+		run.abortInputQueue()
 		run.mu.Unlock()
+		if stdinToClose != nil {
+			_ = stdinToClose.Close()
+		}
 		return proto.AgentApproveResult{}, fmt.Errorf("approval-write-failed: %w", werr)
 	}
 	run.markApprovalResolvedLocked(p.ApprovalID, p.Decision)

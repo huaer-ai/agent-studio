@@ -152,6 +152,10 @@
           "permission_mode_support": {
             "type": "boolean",
             "description": "Supports native CLI permission_mode flags (read_only, auto_edit, full_access) in agent.start."
+          },
+          "agy_sandbox_token_support": {
+            "type": "boolean",
+            "description": "Supports short-lived Antigravity sandbox token injection via container-external gateway."
           }
         }
       }
@@ -178,6 +182,13 @@
             "type": "object",
             "additionalProperties": {
               "type": "string"
+            }
+          },
+          "subscription_tokens": {
+            "type": "object",
+            "description": "In-memory OAuth subscription token projections for container-external proxy routes; never written to disk.",
+            "additionalProperties": {
+              "type": "object"
             }
           }
         }
@@ -206,6 +217,15 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "plugins_projected": {
+            "type": "integer"
+          },
+          "plugin_failures": {
+            "type": "array",
+            "items": {
+              "type": "object"
             }
           }
         }
@@ -338,7 +358,13 @@
           "rootless",
           "egress_socket_mount",
           "agent_state_dir"
-        ]
+        ],
+        "properties": {
+          "workspace_read_only": {
+            "type": "boolean",
+            "description": "True when /workspace is mechanically bind-mounted read-only (:ro)."
+          }
+        }
       }
     },
     "sandbox.inspect": {
@@ -359,6 +385,14 @@
             "items": {
               "type": "string"
             }
+          },
+          "workspace_read_only": {
+            "type": "boolean",
+            "description": "Verify that the sandbox carries agent-studio.read_only=true and a :ro /workspace mount."
+          },
+          "verify_source_env_id": {
+            "type": "string",
+            "description": "Expected source Coder environment ID for read-only verifier sandboxes."
           }
         }
       },
@@ -409,6 +443,14 @@
             "items": {
               "type": "string"
             }
+          },
+          "workspace_read_only": {
+            "type": "boolean",
+            "description": "Verify that the sandbox carries agent-studio.read_only=true and a :ro /workspace mount."
+          },
+          "verify_source_env_id": {
+            "type": "string",
+            "description": "Expected source Coder environment ID for read-only verifier sandboxes."
           }
         }
       },
@@ -442,6 +484,10 @@
           },
           "force": {
             "type": "boolean"
+          },
+          "env_id": {
+            "type": "string",
+            "description": "Fallback environment ID used to clean up unused host state if container_id is already gone."
           }
         }
       },

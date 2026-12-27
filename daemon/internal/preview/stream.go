@@ -107,6 +107,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 	if len(st.recvBuf) > 0 {
 		n := copy(p, st.recvBuf)
 		st.recvBuf = st.recvBuf[n:]
+		if len(st.recvBuf) == 0 {
+			st.recvBuf = nil
+		}
 		st.recvConsumed += n
 		var credit uint32
 		if st.recvConsumed >= windowUpdateThreshold {

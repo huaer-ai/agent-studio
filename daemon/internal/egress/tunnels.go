@@ -2,6 +2,8 @@ package egress
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -74,7 +76,7 @@ func tunnelAllowedByPolicy(pol *Policy, t *activeTunnel) bool {
 		return false
 	}
 	if rule.Raw.Action == "upstream_proxy" {
-		return rule.UpstreamURL != nil && pol.checkUpstreamProxyTarget(t.target) == nil
+		return rule.UpstreamURL != nil && pol.checkUpstreamProxyTargetStatic(t.target) == nil
 	}
 	if t.remoteIP != nil {
 		if pol.isIPExplicitlyDenied(t.remoteIP) {
@@ -142,4 +144,42 @@ func closeTunnels(tunnels []*activeTunnel) {
 		_ = t.client.Close()
 		_ = t.up.Close()
 	}
+}
+
+func (g *Gateway) writeDialError(w http.ResponseWriter, target string, err error, prefix string) {
+	if errors.Is(err, ErrSSRFBlocked) {
+		g.recordDenied(target, "ssrf-blocked")
+		w.Header().Set("X-Agent-Studio-Egress", "ssrf-blocked")
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	if errors.Is(err, ErrPolicyDenied) {
+		g.recordDenied(target, "denied")
+		w.Header().Set("X-Agent-Studio-Egress", "denied")
+		http.Error(w, "egress target denied by policy", http.StatusForbidden)
+		return
+	}
+	http.Error(w, fmt.Sprintf("%s: %v", prefix, err), http.StatusBadGateway)
+}
+
+func (g *Gateway) allowProxyRule(w http.ResponseWriter, target string, rule *CompiledRule) bool {
+	if rule == nil || rule.Raw.Action == "deny" {
+		g.recordDenied(target, "denied")
+		w.Header().Set("X-Agent-Studio-Egress", "denied")
+		http.Error(w, "egress target denied by policy", http.StatusForbidden)
+		return false
+	}
+	if rule.Raw.Action == "llm_gateway" {
+		g.recordDenied(target, "use-llm-gateway")
+		w.Header().Set("X-Agent-Studio-Egress", "use-llm-gateway")
+		http.Error(w, "direct proxy blocked for llm_gateway target; use /_llm/<provider> reverse gateway", http.StatusForbidden)
+		return false
+	}
+	if rule.MissingCredential != "" {
+		g.recordDenied(target, "credential-missing")
+		w.Header().Set("X-Agent-Studio-Egress", "credential-missing")
+		http.Error(w, "credential-missing: "+rule.MissingCredential, http.StatusServiceUnavailable)
+		return false
+	}
+	return true
 }

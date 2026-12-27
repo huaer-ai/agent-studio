@@ -1,6 +1,7 @@
 package hostfs
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -115,6 +116,14 @@ func (u *UploadManager) Begin(owner, root, dir, name string, size, maxBytes int6
 // BeginStrict pins the workspace root with os.OpenRoot (rejecting non-canonical roots when strictRoot is true)
 // and pins the destination parent directory FD so Commit cannot be redirected outside the workspace (#46).
 func (u *UploadManager) BeginStrict(owner, root, dir, name string, size, maxBytes int64, overwrite, strictRoot bool) (string, error) {
+	return u.BeginStrictContext(context.Background(), owner, root, dir, name, size, maxBytes, overwrite, strictRoot)
+}
+
+// BeginStrictContext is BeginStrict honoring ctx cancellation before registering the upload (D2-P1-3).
+func (u *UploadManager) BeginStrictContext(ctx context.Context, owner, root, dir, name string, size, maxBytes int64, overwrite, strictRoot bool) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	u.pruneIdle()
 	if size < 0 || (maxBytes > 0 && size > maxBytes) {
 		return "", fsErr("file-too-large", "upload exceeds size limit")
@@ -168,6 +177,14 @@ func (u *UploadManager) BeginStrict(owner, root, dir, name string, size, maxByte
 	_, _ = rand.Read(idBytes[:])
 	id := hex.EncodeToString(idBytes[:])
 	u.mu.Lock()
+	if ctx != nil && ctx.Err() != nil {
+		u.mu.Unlock()
+		_ = tmp.Close()
+		_ = unlinkatFile(int(parentFD.Fd()), tmpBase)
+		_ = parentFD.Close()
+		_ = w.Close()
+		return "", ctx.Err()
+	}
 	u.uploads[id] = &activeUpload{
 		owner:      owner,
 		ws:         w,

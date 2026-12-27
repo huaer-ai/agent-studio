@@ -181,16 +181,77 @@ func safeDialContextChecked(ctx context.Context, dialer *net.Dialer, allowPrivat
 }
 
 var blockedMetadataHosts = map[string]struct{}{
-	"metadata.google.internal": {},
-	"metadata.goog":            {},
-	"metadata":                 {},
-	"instance-data":            {},
+	"metadata.google.internal":     {},
+	"metadata.goog":                {},
+	"metadata":                     {},
+	"instance-data":                {},
+	"instance-data.ec2.internal":   {},
+	"metadata.tencentyun.com":      {},
+	"metadata.packet.net":          {},
+	"metadata.platformequinix.com": {},
+	"ip6-localhost":                {},
+	"ip6-loopback":                 {},
+	"localhost.localdomain":        {},
+}
+
+// upstreamLookupIPAddr is the DNS lookup seam for upstream_proxy SSRF checks (overridable in unit tests).
+var upstreamLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+func isBlockedMetadataHost(normHost string) bool {
+	if _, blocked := blockedMetadataHosts[normHost]; blocked {
+		return true
+	}
+	return strings.HasSuffix(normHost, ".internal") && strings.Contains(normHost, "metadata")
+}
+
+// checkUpstreamProxyTargetStatic performs purely synchronous SSRF checks (no network DNS),
+// safe to invoke under Gateway.mu during policy hot-reload (S2-P1-2).
+func (p *Policy) checkUpstreamProxyTargetStatic(targetHostPort string) error {
+	rawHost := extractRawHost(targetHostPort)
+	if rawHost == "" {
+		return nil
+	}
+	if strings.ContainsAny(rawHost, "%[]") {
+		return ErrSSRFBlocked
+	}
+	targetRule := p.Match(targetHostPort)
+	normHost := normalizeHostFQDN(strings.ToLower(rawHost))
+	if parsed, legacy, ok := parseIPLiteral(normHost); ok {
+		if legacy || parsed.Zone() != "" {
+			return ErrSSRFBlocked
+		}
+		ip := net.IP(parsed.Unmap().AsSlice())
+		if p.isIPExplicitlyDenied(ip) {
+			if isPrivateOrSpecialIP(ip) {
+				return ErrSSRFBlocked
+			}
+			return ErrPolicyDenied
+		}
+		if isPrivateOrSpecialIP(ip) && (targetRule == nil || targetRule.Raw.Action != "upstream_proxy" || !targetRule.AllowPrivate) {
+			return ErrSSRFBlocked
+		}
+		return nil
+	}
+	if normHost == "localhost" || strings.HasSuffix(normHost, ".localhost") {
+		explicitLocalhost := targetRule != nil && targetRule.Raw.Action == "upstream_proxy" && targetRule.MatchLower != "*" &&
+			(targetRule.MatchLower == "localhost" || targetRule.MatchLower == normHost || strings.HasSuffix(targetRule.MatchLower, ".localhost"))
+		if !explicitLocalhost || p.isIPExplicitlyDenied(net.ParseIP("127.0.0.1")) || p.isIPExplicitlyDenied(net.ParseIP("::1")) {
+			return ErrSSRFBlocked
+		}
+		return nil
+	}
+	if isBlockedMetadataHost(normHost) {
+		return ErrSSRFBlocked
+	}
+	return nil
 }
 
 // checkUpstreamProxyHostnameDNS guards upstream_proxy hostnames against cloud metadata
-// aliases and DNS-rebound/private IP targets (S-P1-4).
+// aliases and DNS-rebound/private IP targets (S-P1-4, S2-P1-1).
 func checkUpstreamProxyHostnameDNS(ctx context.Context, p *Policy, normHost string, targetRule *CompiledRule) error {
-	if _, blocked := blockedMetadataHosts[normHost]; blocked || (strings.HasSuffix(normHost, ".internal") && strings.Contains(normHost, "metadata")) {
+	if isBlockedMetadataHost(normHost) {
 		return ErrSSRFBlocked
 	}
 	if ctx == nil {
@@ -198,9 +259,9 @@ func checkUpstreamProxyHostnameDNS(ctx context.Context, p *Policy, normHost stri
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, normHost)
+	addrs, err := upstreamLookupIPAddr(lookupCtx, normHost)
 	if err != nil {
-		if targetRule == nil || targetRule.MatchLower == "*" {
+		if targetRule == nil || !targetRule.AllowPrivate {
 			return ErrSSRFBlocked
 		}
 		return nil

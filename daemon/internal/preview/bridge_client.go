@@ -101,7 +101,11 @@ func pumpBiDir(stream *Stream, conn net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(conn, stream)
+		if _, err := io.Copy(conn, stream); err != nil {
+			_ = conn.Close()
+			_ = stream.Close()
+			return
+		}
 		if tc, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
@@ -109,7 +113,11 @@ func pumpBiDir(stream *Stream, conn net.Conn) {
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(stream, conn)
+		if _, err := io.Copy(stream, conn); err != nil {
+			_ = stream.Close()
+			_ = conn.Close()
+			return
+		}
 		_ = stream.CloseWrite()
 	}()
 	wg.Wait()

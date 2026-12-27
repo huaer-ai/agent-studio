@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +56,15 @@ func (q *agentInputQueue) close() {
 	q.mu.Unlock()
 }
 
+func (q *agentInputQueue) abort() {
+	q.mu.Lock()
+	q.items = nil
+	q.queuedBytes = 0
+	q.closed = true
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
 func (r *ManagedProcess) startInputWriter(w io.WriteCloser) {
 	if r.inputQ == nil || w == nil {
 		return
@@ -90,10 +100,14 @@ func (r *ManagedProcess) startInputWriter(w io.WriteCloser) {
 				_, err := io.WriteString(w, msg.text)
 				r.stdinWriteMu.Unlock()
 				if err != nil {
+					_ = w.Close()
 					r.mu.Lock()
 					r.stdinClosed = true
+					if r.stdin == w {
+						r.stdin = nil
+					}
 					r.mu.Unlock()
-					r.inputQ.close()
+					r.inputQ.abort()
 					return
 				}
 			}
@@ -117,15 +131,27 @@ func (r *ManagedProcess) closeInputQueue() {
 	}
 }
 
-// writeStdinBounded writes a control frame to process stdin without blocking the RPC worker forever (P0-4).
-func writeStdinBounded(mu *sync.Mutex, w io.Writer, data []byte, timeout time.Duration) error {
+func (r *ManagedProcess) abortInputQueue() {
+	if r.inputQ != nil {
+		r.inputQ.abort()
+	}
+}
+
+// writeStdinBounded writes a control frame to process stdin without blocking the RPC worker forever (P0-4, D2-P0-1).
+// On timeout it marks the write aborted and closes w immediately so a late queued goroutine can never emit a ghost frame.
+func writeStdinBounded(mu *sync.Mutex, w io.WriteCloser, data []byte, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
+	var aborted atomic.Bool
 	errCh := make(chan error, 1)
 	go func() {
 		mu.Lock()
 		defer mu.Unlock()
+		if aborted.Load() {
+			errCh <- errors.New("stdin-write-timeout")
+			return
+		}
 		_, err := w.Write(data)
 		errCh <- err
 	}()
@@ -135,6 +161,10 @@ func writeStdinBounded(mu *sync.Mutex, w io.Writer, data []byte, timeout time.Du
 	case err := <-errCh:
 		return err
 	case <-timer.C:
+		aborted.Store(true)
+		if w != nil {
+			_ = w.Close()
+		}
 		return errors.New("stdin-write-timeout")
 	}
 }

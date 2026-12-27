@@ -169,18 +169,36 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 	reqBuf.WriteString("\r\n")
 
+	closeRawFast := func(nc net.Conn) error {
+		if tc, ok := nc.(*tls.Conn); ok {
+			return tc.NetConn().Close()
+		}
+		return nc.Close()
+	}
+	stopUpgradeCancel := context.AfterFunc(ctx, func() { _ = closeRawFast(raw) })
+	defer stopUpgradeCancel()
 	_ = raw.SetDeadline(time.Now().Add(15 * time.Second))
 	if _, err := io.WriteString(raw, reqBuf.String()); err != nil {
-		_ = raw.Close()
+		_ = closeRawFast(raw)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	br := bufio.NewReaderSize(raw, 64*1024)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
-		_ = raw.Close()
+		_ = closeRawFast(raw)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	_ = raw.SetDeadline(time.Time{})
+	if ctx.Err() != nil {
+		_ = closeRawFast(raw)
+		return nil, ctx.Err()
+	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		_ = raw.Close()
 		return nil, fmt.Errorf("websocket upgrade rejected: HTTP %d", resp.StatusCode)
@@ -344,7 +362,12 @@ func (c *Conn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	err := c.raw.Close()
+	var err error
+	if tc, ok := c.raw.(*tls.Conn); ok {
+		err = tc.NetConn().Close()
+	} else {
+		err = c.raw.Close()
+	}
 	c.pipeMu.Lock()
 	closers := c.pipeClosers
 	c.pipeClosers = nil
