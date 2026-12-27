@@ -149,22 +149,29 @@ export function wrapUntrustedFeedback({
 }
 
 function normalizeRepoRelPath(p) {
-  return String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  return String(p ?? '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
 }
+
+const NESTED_PROTECTED_RE = /(?:^|\/)(?:kernel\.yaml|kernel\.md|\.gitlab-ci\.yml)$/i;
+const PROTECTED_DIR_RE = /(?:^|\/)(?:\.github\/workflows|\.agent-studio)\//i;
 
 /**
  * Inspect git diff file paths and return any files touching protected CI / kernel / studio paths (I12).
+ * Protects kernel.yaml / KERNEL.md at any subsystem depth and case-insensitively guards CI/studio directories.
  * When non-empty, automated push MUST be blocked and escalated to awaiting_human.
  */
 export function findProtectedPathChanges(changedFiles = [], extraPatterns = []) {
-  const extra = Array.isArray(extraPatterns) ? extraPatterns.map(normalizeRepoRelPath).filter(Boolean) : [];
+  const extra = Array.isArray(extraPatterns) ? extraPatterns.map(p => normalizeRepoRelPath(String(p ?? '').trim())).filter(Boolean) : [];
   const hits = [];
   for (const raw of changedFiles) {
     const file = normalizeRepoRelPath(raw);
     if (!file) continue;
-    const isDefault = DEFAULT_PROTECTED_FILES.includes(file)
-      || DEFAULT_PROTECTED_PREFIXES.some(pfx => file.startsWith(pfx));
-    const isExtra = extra.some(pat => (pat.endsWith('/') ? file.startsWith(pat) : file === pat));
+    const lower = file.toLowerCase();
+    const isDefault = NESTED_PROTECTED_RE.test(lower)
+      || PROTECTED_DIR_RE.test(lower)
+      || DEFAULT_PROTECTED_FILES.some(f => lower === f.toLowerCase())
+      || DEFAULT_PROTECTED_PREFIXES.some(pfx => lower.startsWith(pfx.toLowerCase()));
+    const isExtra = extra.some(pat => (pat.endsWith('/') ? lower.startsWith(pat.toLowerCase()) : lower === pat.toLowerCase()));
     if (isDefault || isExtra) hits.push(file);
   }
   return [...new Set(hits)].sort();

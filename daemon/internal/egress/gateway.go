@@ -23,10 +23,14 @@ const GatewayHost = "agent-studio.egress"
 type Gateway struct {
 	socketPath    string
 	socketInfo    os.FileInfo
+	roSocketPath  string
+	roSocketInfo  os.FileInfo
 	mu            sync.RWMutex
 	policy        *Policy
 	listener      net.Listener
 	server        *http.Server
+	roListener    net.Listener
+	roServer      *http.Server
 	loopbackSrv   *http.Server
 	loopbackAddr  string
 	loopbackToken string
@@ -145,6 +149,17 @@ func (g *Gateway) Start() error {
 		removeSocketIfSame(g.socketPath, ownInfo)
 		return err
 	}
+	if err := g.startReadOnlySocket(dirMode, sockMode); err != nil {
+		g.closeLoopback(context.Background())
+		_ = ln.Close()
+		g.mu.Lock()
+		g.listener = nil
+		g.socketInfo = nil
+		g.server = nil
+		g.mu.Unlock()
+		removeSocketIfSame(g.socketPath, ownInfo)
+		return err
+	}
 	go func() { _ = g.server.Serve(ln) }()
 	return nil
 }
@@ -175,6 +190,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 		cancel()
 	}
 	closeTunnels(allTunnels)
+	g.closeReadOnlySocket(ctx)
 	g.closeLoopback(ctx)
 	var err error
 	if srv != nil {

@@ -1,7 +1,7 @@
 // v2.1 GitHub / GitLab Issues Browser, Workspace Issue Linking & 1-Click Issue-to-Worktree Pipeline.
 // Reuses HTTPS + SSRF-guarded forge routing and zero-plaintext CredentialStore token resolution from pr-delivery.mjs.
 import { ChannelState, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
-import { assertSafeCentralUrl } from '../profiles/host-guard.mjs';
+import { pinnedCentralFetch } from '../profiles/pinned-fetch.mjs';
 import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { parseForgeRemote, resolveForgeToken, resolveProfileHostSpec } from './pr-delivery.mjs';
 import { getWorkspaceLinkedIssue, linkWorkspaceIssue, saveWorkspaceHandoff } from './worktree-handoff.mjs';
@@ -30,13 +30,6 @@ async function forgeReadJson({ provider, host, hostSpec, path, token, fetchImpl 
   const rawBase = hostSpec?.api_base
     || (provider === 'github' ? (host === 'github.com' ? 'https://api.github.com' : `https://${host}/api/v3`) : `https://${host}`);
   const apiBase = provider === 'gitlab' ? rawBase.replace(/\/api\/v4\/?$/i, '') : rawBase;
-  await assertSafeCentralUrl(apiBase, {
-    allowPrivate: Boolean(hostSpec),
-    allowHttp: false,
-    skipDns: fetchImpl !== globalThis.fetch,
-    code: 'forge-egress-denied',
-  });
-
   const headers = {
     'User-Agent': 'agent-studio-central',
     Accept: provider === 'github' ? 'application/vnd.github+json' : 'application/json',
@@ -45,8 +38,17 @@ async function forgeReadJson({ provider, host, hostSpec, path, token, fetchImpl 
   };
   const limit = AbortSignal.timeout(FORGE_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, limit]) : limit;
-  const resp = await fetchImpl(`${apiBase.replace(/\/+$/, '')}${path}`, {
-    method: 'GET', headers, redirect: 'manual', signal: combined,
+  const resp = await pinnedCentralFetch(`${apiBase.replace(/\/+$/, '')}${path}`, {
+    method: 'GET',
+    headers,
+    redirect: 'manual',
+    signal: combined,
+    timeoutMs: FORGE_TIMEOUT_MS,
+    maxBytes: 512 * 1024,
+    allowPrivate: Boolean(hostSpec),
+    allowHttp: false,
+    code: 'forge-egress-denied',
+    fetchImpl,
   });
   const raw = await resp.text();
   let data = null;

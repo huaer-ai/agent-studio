@@ -411,6 +411,11 @@ export class NotifyService {
     }
     if (verified.challenge) return { status: 200, body: { challenge: verified.challenge } };
     if (!verified.actionNonce && (verified.messageText || verified.isBotMessage)) {
+      if (channel.kind === NotificationChannelKind.telegram && verified.updateId !== undefined) {
+        const minNext = this.#telegramOffset.get(channel.channel_id) ?? 0;
+        if (verified.updateId < minNext) return { status: 200, body: { ok: true, deduplicated: true } };
+        this.#telegramOffset.set(channel.channel_id, verified.updateId + 1);
+      }
       if (!verified.messageId && verified.replayNonce && !this.#claimReplay('feishu_nonce', channel.channel_id, verified.replayNonce, NOTIFY_LIMITS.callbackSkewSec * 2 * 1000, nowMs)) {
         this.#store.audit(channel.principal_id, 'im.callback.denied', channel.channel_id, 'denied', { reason: 'replay-nonce-reused' });
         return { status: 401, body: { ok: false, error: 'unauthorized', reason: 'replay-nonce-reused' } };

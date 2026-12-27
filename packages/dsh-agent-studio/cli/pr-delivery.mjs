@@ -1,7 +1,7 @@
 // v1.8 Full PR Delivery Closure: offline-capable PR Draft, HTTPS SSRF-guarded PR Create + Auto-Bind,
 // Live Failing CI Job Log Tail viewer (`pr.ci_logs`), and SHA-pinned Confirmed PR Merge (`pr.merge`).
 import { EnvironmentKind, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
-import { assertSafeCentralUrl } from '../profiles/host-guard.mjs';
+import { pinnedCentralFetch } from '../profiles/pinned-fetch.mjs';
 import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { suggestCommitMessage } from '../git/commit-suggest.mjs';
 import { getWorkspaceLinkedIssue } from './worktree-handoff.mjs';
@@ -208,13 +208,6 @@ async function forgeWriteJson({ provider, host, hostSpec, path, method, payload,
   if (provider === 'gitlab' && apiBase.endsWith('/api/v4') && path.startsWith('/api/v4/')) {
     apiBase = apiBase.slice(0, -'/api/v4'.length);
   }
-  await assertSafeCentralUrl(apiBase, {
-    allowPrivate: Boolean(hostSpec),
-    allowHttp: false,
-    skipDns: fetchImpl !== globalThis.fetch,
-    code: 'forge-egress-denied',
-  });
-
   const headers = {
     'User-Agent': 'agent-studio-central',
     'Content-Type': 'application/json',
@@ -223,8 +216,18 @@ async function forgeWriteJson({ provider, host, hostSpec, path, method, payload,
   };
   const limit = AbortSignal.timeout(FORGE_WRITE_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, limit]) : limit;
-  const resp = await fetchImpl(`${apiBase}${path}`, {
-    method, headers, ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}), redirect: 'manual', signal: combined,
+  const resp = await pinnedCentralFetch(`${apiBase}${path}`, {
+    method,
+    headers,
+    ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+    redirect: 'manual',
+    signal: combined,
+    timeoutMs: FORGE_WRITE_TIMEOUT_MS,
+    maxBytes: 512 * 1024,
+    allowPrivate: Boolean(hostSpec),
+    allowHttp: false,
+    code: 'forge-egress-denied',
+    fetchImpl,
   });
   const raw = await resp.text();
   let data = null;

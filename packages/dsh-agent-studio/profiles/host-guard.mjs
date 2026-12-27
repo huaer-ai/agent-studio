@@ -151,15 +151,21 @@ function isIPv6Nat64(g) {
 function isIPv6AwsImds(g) {
   return g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254;
 }
+function isIPv6SiteLocal(g) { return (g[0] & 0xffc0) === 0xfec0; }
+function isIPv6Teredo(g) { return g[0] === 0x2001 && g[1] === 0x0000; }
+function isIPv6Documentation(g) { return g[0] === 0x2001 && g[1] === 0x0db8; }
+function isIPv6SixToFour(g) { return g[0] === 0x2002; }
 
 function isIPv6LoopbackOrMeta(g) {
-  if (isIPv6UnspecifiedOrLoopback(g) || isIPv6LinkLocal(g) || isIPv6AwsImds(g) || isIPv6Multicast(g) || isIPv6Discard(g)) return true;
+  if (isIPv6UnspecifiedOrLoopback(g) || isIPv6LinkLocal(g) || isIPv6SiteLocal(g) || isIPv6AwsImds(g)
+    || isIPv6Teredo(g) || isIPv6Documentation(g) || isIPv6SixToFour(g) || isIPv6Multicast(g) || isIPv6Discard(g)) return true;
   if (isIPv6MappedV4(g)) return isIPv4LoopbackOrMeta(((g[6] << 16) | g[7]) >>> 0);
   return isIPv6CompatV4(g) || isIPv6Nat64(g);
 }
 
 function isIPv6NonPublic(g) {
-  if (isIPv6UnspecifiedOrLoopback(g) || isIPv6LinkLocal(g) || isIPv6ULA(g) || isIPv6Multicast(g) || isIPv6Discard(g)) return true;
+  if (isIPv6UnspecifiedOrLoopback(g) || isIPv6LinkLocal(g) || isIPv6SiteLocal(g) || isIPv6ULA(g)
+    || isIPv6Teredo(g) || isIPv6Documentation(g) || isIPv6SixToFour(g) || isIPv6Multicast(g) || isIPv6Discard(g)) return true;
   if (isIPv6MappedV4(g)) return isIPv4NonPublic(((g[6] << 16) | g[7]) >>> 0);
   return isIPv6CompatV4(g) || isIPv6Nat64(g);
 }

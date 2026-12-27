@@ -2,6 +2,8 @@
 // (host.git.clone), and local Docker image discovery (host.docker.images) over existing daemon exec RPC.
 import { posix } from 'node:path';
 import { HostState, StudioError, fields, requireThat, text } from '../store.mjs';
+import { BASE_CONFIG } from '../git/git-parse.mjs';
+import { isLoopbackOrMetadataPluginHost } from '../profiles/host-guard.mjs';
 
 export const HOST_ONBOARDING_RPC_METHODS = Object.freeze([
   'host.mkdir',
@@ -84,17 +86,38 @@ function validateFolderSegment(raw, fieldName) {
   return s;
 }
 
+const FORBIDDEN_HOST_PREFIXES = ['/etc', '/proc', '/sys', '/dev', '/boot', '/bin', '/sbin', '/usr', '/lib', '/lib64'];
+
+function assertSafeTargetDir(absPath, fieldName) {
+  requireThat(
+    absPath !== '/' && !FORBIDDEN_HOST_PREFIXES.some(p => absPath === p || absPath.startsWith(`${p}/`)),
+    'unsafe-path',
+    `${fieldName} cannot target protected system path "${absPath}"`,
+  );
+  requireThat(
+    !/(?:^|\/)(?:\.ssh|\.gnupg|\.agent-studio\/(?:daemon|daemon-state))(?:\/|$)/.test(absPath),
+    'unsafe-path',
+    `${fieldName} cannot target protected credentials or daemon state path`,
+  );
+  return absPath;
+}
+
 export function validateGitCloneUrl(raw) {
   const url = text(raw, 'repo_url', 2048).trim();
   requireThat(url.length > 0 && !/\s/.test(url) && !CTRL_RE.test(url), 'invalid-input', 'repo_url must not contain spaces or control characters');
   requireThat(!url.startsWith('-'), 'invalid-input', 'repo_url must not start with "-"');
-  if (SCP_GIT_RE.test(url)) return { url, sanitized: url };
+  if (SCP_GIT_RE.test(url)) {
+    const scpHost = url.slice(url.indexOf('@') + 1, url.indexOf(':'));
+    requireThat(!isLoopbackOrMetadataPluginHost(scpHost), 'egress-ssrf-blocked', `repo_url host "${scpHost}" is forbidden`);
+    return { url, sanitized: url };
+  }
   let parsed;
   try { parsed = new URL(url); } catch {
     throw new StudioError('invalid-input', 'repo_url must be a valid https://, http://, ssh://, or git@host:org/repo URL');
   }
   requireThat(['https:', 'http:', 'ssh:'].includes(parsed.protocol), 'invalid-input', `unsupported git protocol "${parsed.protocol}"`);
   requireThat(Boolean(parsed.hostname), 'invalid-input', 'repo_url must include a host');
+  requireThat(!isLoopbackOrMetadataPluginHost(parsed.hostname), 'egress-ssrf-blocked', `repo_url host "${parsed.hostname}" is forbidden`);
   const safe = new URL(parsed.href);
   if (safe.password) safe.password = '***';
   return { url, sanitized: safe.href };
@@ -107,7 +130,7 @@ export function deriveCloneFolderName(repoUrl) {
 }
 
 function resolveCloneProxyEnv(profiles, principal, host) {
-  const env = { GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '0' };
+  const env = { GIT_TERMINAL_PROMPT: '0', GIT_LFS_SKIP_SMUDGE: '1' };
   let proxyUrl = '';
   try {
     const prof = profiles?.assignedForExecution
@@ -193,9 +216,9 @@ function resolveReadyHostDaemon(principal, hostId, { hosts, daemons }) {
 export async function handleHostMkdir(principal, input, deps, execCmd) {
   fields(input, ['host_id', 'path', 'name'], ['host_id', 'path', 'name']);
   const hostId = text(input.host_id, 'host_id');
-  const parent = validateAbsDir(input.path, 'path');
+  const parent = assertSafeTargetDir(validateAbsDir(input.path, 'path'), 'path');
   const name = validateFolderSegment(input.name, 'name');
-  const target = posix.join(parent, name);
+  const target = assertSafeTargetDir(posix.join(parent, name), 'path');
   const { daemon } = resolveReadyHostDaemon(principal, hostId, deps);
   const res = await execCmd(daemon, ['mkdir', '-p', '--', target], { timeoutMs: 10_000 });
   requireThat(!res.timedOut && res.exitCode === 0, 'mkdir-failed', res.stderr.trim() || `mkdir failed (exit=${res.exitCode})`);
@@ -213,6 +236,7 @@ export async function handleHostGitClone(principal, input, deps, execCmd) {
     const home = await daemon.hostBrowse(undefined, false, { timeoutMs: 10_000 });
     parentDir = validateAbsDir(home?.path || home?.home || '/tmp', 'parent_dir');
   }
+  assertSafeTargetDir(parentDir, 'parent_dir');
   const folderName = input.folder_name
     ? validateFolderSegment(input.folder_name, 'folder_name')
     : validateFolderSegment(deriveCloneFolderName(url), 'folder_name');
@@ -220,7 +244,7 @@ export async function handleHostGitClone(principal, input, deps, execCmd) {
   if (branch) {
     requireThat(!branch.startsWith('-') && BRANCH_RE.test(branch), 'invalid-input', 'invalid git branch name');
   }
-  const target = posix.join(parentDir, folderName);
+  const target = assertSafeTargetDir(posix.join(parentDir, folderName), 'target');
 
   const prep = await execCmd(daemon, [
     '/bin/sh', '-c',
@@ -230,7 +254,7 @@ export async function handleHostGitClone(principal, input, deps, execCmd) {
   requireThat(prep.exitCode !== 2, 'target-exists', `directory "${target}" already exists and is not empty`);
   requireThat(!prep.timedOut && prep.exitCode === 0, 'clone-prep-failed', prep.stderr.trim() || 'failed to prepare clone directory');
 
-  const argv = ['git', 'clone', '--no-recurse-submodules'];
+  const argv = ['git', ...BASE_CONFIG, '-c', 'core.symlinks=false', 'clone', '--no-recurse-submodules'];
   if (input.shallow === true) argv.push('--depth', '1');
   if (branch) argv.push('--branch', branch);
   argv.push('--', url, target);

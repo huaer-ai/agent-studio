@@ -41,6 +41,7 @@ type Manager struct {
 	dockerBin             string
 	managedConfigDir      string
 	egressSocketDir       string
+	egressROSocketDir     string
 	stateRoot             string
 	installDir            string
 	protectedPaths        []string
@@ -60,13 +61,22 @@ func NewManager(managedConfigDir, egressSocketDir, stateRoot string, runner Comm
 		runner = execRunner{}
 	}
 	return &Manager{
-		dockerBin:        "docker",
-		managedConfigDir: managedConfigDir,
-		egressSocketDir:  egressSocketDir,
-		stateRoot:        stateRoot,
-		installDir:       defaultDaemonInstallDir(),
-		runner:           runner,
+		dockerBin:         "docker",
+		managedConfigDir:  managedConfigDir,
+		egressSocketDir:   egressSocketDir,
+		egressROSocketDir: filepath.Join(filepath.Dir(egressSocketDir), "ro"),
+		stateRoot:         stateRoot,
+		installDir:        defaultDaemonInstallDir(),
+		runner:            runner,
 	}
+}
+
+// WithReadOnlyEgressDir overrides the host directory holding the read-only Verifier Egress UDS (SEC-P1-2).
+func (m *Manager) WithReadOnlyEgressDir(dir string) *Manager {
+	if strings.TrimSpace(dir) != "" {
+		m.egressROSocketDir = dir
+	}
+	return m
 }
 
 // resolveDockerHost pins the effective Docker engine endpoint (DOCKER_HOST or active docker context)
@@ -212,17 +222,21 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	)
 	codexStateDir := filepath.Join(filepath.Dir(agentStateDir), codexStateDirName)
 	codexManagedFile := filepath.Join(m.managedConfigDir, "backends", "codex", ".live-config.toml")
+	egressMountDir := m.egressSocketDir
+	if p.WorkspaceReadOnly && strings.TrimSpace(m.egressROSocketDir) != "" {
+		egressMountDir = m.egressROSocketDir
+	}
 	args = append(args,
 		"--cpus", strconv.FormatFloat(cpus, 'f', -1, 64),
 		"--memory", fmt.Sprintf("%dm", memMB),
 		"--pids-limit", strconv.Itoa(pids),
 		"-w", "/workspace",
-		// Project workspace (rw)
+		// Project workspace (rw or :ro for Verifier)
 		"-v", workspaceMount,
 		// Host managed non-secret config/skills/plugins/mcp (read-only)
 		"-v", m.managedConfigDir+":/etc/agent-studio/managed:ro",
-		// Container-external Egress Gateway UDS directory ONLY (zero proxy rules or secrets inside)
-		"-v", m.egressSocketDir+":/run/agent-studio:ro",
+		// Container-external Egress Gateway UDS directory ONLY (read-only socket for :ro Verifier, SEC-P1-2)
+		"-v", egressMountDir+":/run/agent-studio:ro",
 		// Persistent per-sandbox backend native state (e.g. .claude/ session state survives image rebuild without touching host $HOME)
 		"-v", agentStateDir+":/var/lib/agent-studio/state:rw",
 		// #215: bind-mount .codex as its own mountpoint BEFORE config.toml:ro so Linux VFS rejects rename(.codex) with EBUSY.

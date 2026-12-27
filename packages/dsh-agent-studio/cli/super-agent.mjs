@@ -268,9 +268,18 @@ export function createSuperAgentGuard({
       fail(meta, 'super-agent-approval-forbidden',
         'Super Agent cannot release held awaiting_human Autopilot runs (#162); ask the human operator to approve it.');
     }
-    if (method === 'pr.control' && (args.command === 'trigger_fix' || args.command === 'reset_budget')) {
+    if (method === 'pr.control' && ['trigger_fix', 'reset_budget', 'resume', 'unbind'].includes(args.command)) {
       fail(meta, 'super-agent-approval-forbidden',
         `Super Agent cannot invoke pr.control "${args.command}" (#162/M4 human gate); escalate to the human operator.`);
+    }
+    if (method === 'pr.bind' && args.policy && typeof args.policy === 'object') {
+      const p = args.policy;
+      if (p.push_policy === 'auto_push_worktree' || p.auto_push_on_fix === true || p.auto_react_trusted_reviewers === true
+        || p.trusted_reviewers !== undefined || p.max_auto_rounds !== undefined || p.protected_paths !== undefined
+        || p.api_route === 'central_direct') {
+        fail(meta, 'super-agent-governance-forbidden',
+          'Super Agent cannot escalate PR automation policy on pr.bind (push_policy/trusted_reviewers/max_auto_rounds/protected_paths/central_direct require human operator).');
+      }
     }
     if (RUN_SPAWN_METHODS.has(method)) {
       const m = collectFleetMetrics({ coordinator, runLineage, principal: effectivePrincipal });

@@ -96,14 +96,21 @@ export async function readLocalHead(git, ws, signal) {
   }
 }
 
+const SAFE_COMMIT_SHA_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$/;
+
 export async function diffFilesSinceBase(targetGit, baseSha) {
-  if (!baseSha) return [];
+  const sha = typeof baseSha === 'string' ? baseSha.trim() : '';
+  if (!SAFE_COMMIT_SHA_RE.test(sha)) return ['.github/workflows/_missing-base-sha-fail-closed'];
   try {
-    const res = await targetGit.run([targetGit.git, ...BASE_CONFIG, 'diff', '--name-only', `${baseSha}..HEAD`], {
+    const res = await targetGit.run([
+      targetGit.git, ...BASE_CONFIG, '-c', 'core.quotePath=false', 'diff', '--name-only', '-z', `${sha}..HEAD`, '--',
+    ], {
       cwd: targetGit.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: LIMITS.output,
     });
     if (res.exitCode !== 0) return ['.github/workflows/_diff-failed-fail-closed'];
-    return String(res.stdout ?? '').split('\n').map(s => s.trim()).filter(Boolean);
+    const raw = String(res.stdout ?? '');
+    if (!raw) return [];
+    return (raw.includes('\0') ? raw.split('\0') : raw.split('\n')).filter(s => s.length > 0);
   } catch (err) {
     console.warn('pr protected-path diff probe failed:', err?.message ?? err);
     return ['.github/workflows/_diff-failed-fail-closed'];

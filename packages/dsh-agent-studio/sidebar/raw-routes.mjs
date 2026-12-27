@@ -10,7 +10,7 @@
 // install, and a route that cannot be wrapped is left alone and logged.
 import {posix} from 'node:path';
 import {LIMITS} from '../transfer/file-transfer.mjs';
-import {WireError,clientPath,clientRelative,describe,fail,pathUnderAnchors,readBody,send} from './wire.mjs';
+import {WireError,clientPath,clientRelative,describe,fail,isTrustedSidebarOrigin,pathUnderAnchors,readBody,send} from './wire.mjs';
 import {acceptWebSocket} from './ws.mjs';
 
 export const WRITE_BODY_MAX=8*1024*1024;
@@ -202,6 +202,7 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
   };
   const wrap=(method,work)=>original=>async(req,res)=>{
     if(!admit(req)) return fail(res,403,'forbidden','forbidden');
+    if(method==='POST' && !isTrustedSidebarOrigin(req)) return fail(res,403,'forbidden','untrusted origin');
     const current=await hostSession(req);
     if(current===undefined) {
       if(queryTouchesAnchor(req)) return fail(res,503,'unavailable','The host workspace is not connected (workspace-not-found). Reconnect it in Hosts.');

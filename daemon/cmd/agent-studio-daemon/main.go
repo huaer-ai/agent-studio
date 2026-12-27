@@ -113,8 +113,11 @@ func run(args []string) int {
 	managedDir := filepath.Join(stateDir, "managed")
 	egressDir := filepath.Join(stateDir, "egress")
 	egressSock := filepath.Join(egressDir, "egress.sock")
+	// Keep read-only Verifier socket path shorter than egress/egress.sock so sun_path (108 bytes) never overflows.
+	egressRODir := filepath.Join(stateDir, "ro")
+	egressROSock := filepath.Join(egressRODir, "egress.sock")
 
-	gw := egress.NewGateway(egressSock).WithAuthRoot(filepath.Join(stateDir, "auth"))
+	gw := egress.NewGateway(egressSock).WithReadOnlySocket(egressROSock).WithAuthRoot(filepath.Join(stateDir, "auth"))
 	if err := gw.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-studio-daemon: start egress gateway failed: %v\n", err)
 		return 1
@@ -125,7 +128,7 @@ func run(args []string) int {
 		_ = gw.Close(shutCtx)
 	}()
 
-	sb := sandbox.NewManager(managedDir, egressDir, stateDir, nil)
+	sb := sandbox.NewManager(managedDir, egressDir, stateDir, nil).WithReadOnlyEgressDir(egressRODir)
 	// Custom --token-file or --listen-uds may live outside stateDir; sandbox roots must never expose them (#198).
 	var protected []string
 	for _, raw := range []string{tokenFile, listenUDS} {

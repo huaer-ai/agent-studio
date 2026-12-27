@@ -8,6 +8,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StudioError, requireThat, text } from '../store.mjs';
 import { sanitizePreviewPath } from './preview-inspect.mjs';
+import {
+  buildChromiumLaunchConfig, createEphemeralChromiumProfileDir,
+  removeEphemeralChromiumProfileDir, startCaptureProxy,
+} from './preview-screenshot-proxy.mjs';
 
 export const PREVIEW_SCREENSHOT_VIEWPORTS = Object.freeze({
   desktop: Object.freeze({ width: 1280, height: 800, mobile: false }),
@@ -217,23 +221,10 @@ function formatConsoleArg(arg) {
 }
 
 async function runChromiumCapture({ bin, localPort, path, width, height, mobile, fullPage, waitMs, signal }) {
-  const args = [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-sandbox',
-    '--disable-dev-shm-usage',
-    '--incognito',
-    '--disable-extensions',
-    '--disable-background-networking',
-    '--disable-sync',
-    '--no-first-run',
-    '--mute-audio',
-    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-    `--window-size=${width},${height}`,
-    '--remote-debugging-port=0',
-    'about:blank',
-  ];
-  const proc = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const proxy = await startCaptureProxy(localPort);
+  const userDataDir = createEphemeralChromiumProfileDir();
+  const { args, env } = buildChromiumLaunchConfig({ proxyPort: proxy.port, userDataDir, width, height });
+  const proc = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], env });
   let cdp = null;
   let killed = false;
   const killProc = () => {
@@ -263,7 +254,10 @@ async function runChromiumCapture({ bin, localPort, path, width, height, mobile,
       const t = setTimeout(() => done(new Error(`Chromium DevTools startup timed out: ${stderr.slice(-240)}`)), DEVTOOLS_START_TIMEOUT_MS);
       t.unref?.();
       proc.once('error', err => done(err));
-      proc.once('exit', code => done(new Error(`Chromium exited (${code}): ${stderr.slice(-240)}`)));
+      proc.once('exit', code => {
+        const hint = /no usable sandbox|zygote/i.test(stderr) ? ' (set AGENT_STUDIO_CHROMIUM_NO_SANDBOX=1 if running inside a restricted container)' : '';
+        done(new Error(`Chromium exited (${code})${hint}: ${stderr.slice(-240)}`));
+      });
       proc.stderr.on('data', chunk => {
         stderr += chunk.toString('utf8');
         if (stderr.length > 8192) stderr = stderr.slice(-4096);
@@ -283,6 +277,17 @@ async function runChromiumCapture({ bin, localPort, path, width, height, mobile,
     const loadPromise = new Promise(res => { loadResolve = res; });
 
     cdp.onEvent(msg => {
+      if (msg.method === 'Target.attachedToTarget') {
+        const childId = msg.params?.targetInfo?.targetId;
+        const childSid = msg.params?.sessionId;
+        if (childId && childId !== targetId) {
+          blockedExternal += 1;
+          const onTargetErr = err => { if (!killed) console.warn('agent-studio: preview screenshot target cleanup:', err?.message ?? err); };
+          void cdp.send('Target.closeTarget', { targetId: childId }).catch(onTargetErr);
+          if (childSid) void cdp.send('Target.detachFromTarget', { sessionId: childSid }).catch(onTargetErr);
+        }
+        return;
+      }
       if (msg.sessionId !== sessionId) return;
       if (msg.method === 'Page.loadEventFired') { loadResolve?.(); return; }
       if (msg.method === 'Fetch.requestPaused') {
@@ -322,6 +327,7 @@ async function runChromiumCapture({ bin, localPort, path, width, height, mobile,
     });
 
     await Promise.all([
+      cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
       sendS('Page.enable'),
       sendS('Runtime.enable'),
       sendS('Log.enable'),
@@ -369,13 +375,15 @@ async function runChromiumCapture({ bin, localPort, path, width, height, mobile,
       broken_images: Number(dom.brokenImages) || 0,
       text_excerpt: dom.textExcerpt || '',
       console_errors: consoleErrors,
-      blocked_external_requests: blockedExternal,
+      blocked_external_requests: blockedExternal + proxy.getBlockedCount(),
     };
   } finally {
     clearTimeout(overallTimer);
     signal?.removeEventListener?.('abort', onAbort);
     cdp?.close();
     killProc();
+    await proxy.close();
+    removeEphemeralChromiumProfileDir(userDataDir);
   }
 }
 

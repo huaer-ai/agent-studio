@@ -5,6 +5,7 @@ import {
   BACKENDS, BACKEND_PROTOCOLS, MODEL_PROTOCOLS, credentialRef, credentialValue, normalizeContent,
 } from '../profiles/profile-service.mjs';
 import { assertSafeCentralUrl } from '../profiles/host-guard.mjs';
+import { pinnedCentralFetch } from '../profiles/pinned-fetch.mjs';
 import { HARNESS_PRESETS, toWireHarnessSpec } from '../profiles/harness-presets.mjs';
 import { emptyHostSyncReport } from './plugin-helpers.mjs';
 import {
@@ -152,7 +153,18 @@ async function handleTestProvider(principal, input, signal, { profiles, getCrede
   timer.unref?.();
   const t0 = Date.now();
   try {
-    const res = await fetchImpl(probeUrl, { method: 'GET', headers, redirect: 'error', signal: ctrl.signal });
+    const res = await pinnedCentralFetch(probeUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: ctrl.signal,
+      timeoutMs: 8000,
+      maxBytes: 256 * 1024,
+      allowPrivate: input.allow_private_gateway === true,
+      allowHttp: input.allow_private_gateway === true,
+      code: 'egress-ssrf-blocked',
+      fetchImpl,
+    });
     const latency_ms = Date.now() - t0;
     const rawText = await res.text();
     let discovered = [];

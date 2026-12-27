@@ -2,6 +2,7 @@
 // Enforces HTTPS-only DNS SSRF guards, Profile host allowlist scoping, pagination, and zero-plaintext CredentialStore resolution.
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { assertSafeCentralUrl } from '../profiles/host-guard.mjs';
+import { pinnedCentralFetch } from '../profiles/pinned-fetch.mjs';
 import { applyWorkspaceHunk, listWorkspaceCommits, showWorkspaceCommit } from '../git/hunk-ops.mjs';
 import { resolveForgeToken, resolveProfileHostSpec } from './pr-delivery.mjs';
 
@@ -123,15 +124,21 @@ async function resolveScopedThreadAuth(principal, binding, { workspaces, profile
   return { token: cred?.token ?? '', hostSpec: spec.hostSpec };
 }
 
-async function forgeJson(fetchFn, url, { method = 'GET', headers = {}, body, signal, returnHeaders = false } = {}) {
+async function forgeJson(fetchFn, url, { method = 'GET', headers = {}, body, signal, returnHeaders = false, allowPrivate = false } = {}) {
   const limit = AbortSignal.timeout(FORGE_THREAD_TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, limit]) : limit;
-  const res = await fetchFn(url, {
+  const res = await pinnedCentralFetch(url, {
     method,
     headers: { accept: 'application/json', 'user-agent': 'agent-studio', ...headers },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     redirect: 'error',
     signal: combined,
+    timeoutMs: FORGE_THREAD_TIMEOUT_MS,
+    maxBytes: 1024 * 1024,
+    allowPrivate,
+    allowHttp: false,
+    code: 'ssrf-blocked',
+    fetchImpl: fetchFn,
   });
   const raw = await res.text();
   let json = null;
@@ -173,7 +180,7 @@ export async function listPrReviewThreads(principal, input, {
   if (binding.provider === 'gitlab') {
     for (let page = 1; page <= MAX_THREAD_PAGES; page += 1) {
       const url = `${endpoint}?per_page=50&page=${page}`;
-      const { data: list, headers } = await forgeJson(fetchImpl, url, { headers: { 'PRIVATE-TOKEN': token }, signal, returnHeaders: true });
+      const { data: list, headers } = await forgeJson(fetchImpl, url, { headers: { 'PRIVATE-TOKEN': token }, signal, returnHeaders: true, allowPrivate: true });
       const items = Array.isArray(list) ? list : [];
       for (const d of items) {
         const notes = (Array.isArray(d?.notes) ? d.notes : []).filter(n => !n?.system);
@@ -269,6 +276,7 @@ export async function replyToPrReviewThread(principal, input, {
       headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' },
       body: { body },
       signal,
+      allowPrivate: true,
     });
     comment = {
       id: String(created?.id ?? ''),
@@ -317,6 +325,7 @@ export async function setPrReviewThreadResolved(principal, input, {
       headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' },
       body: { resolved },
       signal,
+      allowPrivate: true,
     });
   } else {
     const endpoint = await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl);
