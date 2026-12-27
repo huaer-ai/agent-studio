@@ -171,10 +171,6 @@ func (m *Manager) handleCentralOpen(ctx context.Context, st *Stream, meta []byte
 	if err != nil {
 		return err
 	}
-	if err := st.AcceptOpen(); err != nil {
-		_ = target.Close()
-		return err
-	}
 	untrackSt, okSt := m.trackEnvStream(req.EnvID, st)
 	if !okSt {
 		_ = target.Close()
@@ -185,6 +181,12 @@ func (m *Manager) handleCentralOpen(ctx context.Context, st *Stream, meta []byte
 		untrackSt()
 		_ = target.Close()
 		return errors.New("preview manager closed")
+	}
+	if err := st.AcceptOpen(); err != nil {
+		untrackTarget()
+		untrackSt()
+		_ = target.Close()
+		return err
 	}
 	go func() {
 		defer untrackSt()

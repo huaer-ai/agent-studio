@@ -184,7 +184,7 @@ func (s *Server) startExecAsync(
 	}
 	emitForHandle := func(ev hostexec.Event) {
 		emitExec(ev)
-		if ev.Kind == "exit" && ev.ID != "" && subs != nil {
+		if ev.Kind == "exit" && ev.ID != "" && h != nil && subs != nil {
 			subs.delExec(ev.ID, h)
 		}
 	}
@@ -224,7 +224,7 @@ func (s *Server) dispatchExecPlane(ctx context.Context, req proto.Request, emitE
 		}
 		emitH := func(ev hostexec.Event) {
 			emitExec(ev)
-			if ev.Kind == "exit" && ev.ID != "" && subs != nil {
+			if ev.Kind == "exit" && ev.ID != "" && h != nil && subs != nil {
 				subs.delExec(ev.ID, h)
 			}
 		}
@@ -256,7 +256,7 @@ func (s *Server) dispatchExecPlane(ctx context.Context, req proto.Request, emitE
 		}
 		emitH := func(ev hostexec.Event) {
 			emitExec(ev)
-			if ev.Kind == "exit" && ev.ID != "" && subs != nil {
+			if ev.Kind == "exit" && ev.ID != "" && h != nil && subs != nil {
 				subs.delExec(ev.ID, h)
 			}
 		}
