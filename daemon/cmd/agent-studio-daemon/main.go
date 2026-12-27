@@ -113,7 +113,8 @@ func run(args []string) int {
 	managedDir := filepath.Join(stateDir, "managed")
 	egressDir := filepath.Join(stateDir, "egress")
 	egressSock := filepath.Join(egressDir, "egress.sock")
-	egressRODir := filepath.Join(stateDir, "egress-ro")
+	// Keep read-only Verifier socket path shorter than egress/egress.sock so sun_path (108 bytes) never overflows.
+	egressRODir := filepath.Join(stateDir, "ro")
 	egressROSock := filepath.Join(egressRODir, "egress.sock")
 
 	gw := egress.NewGateway(egressSock).WithReadOnlySocket(egressROSock).WithAuthRoot(filepath.Join(stateDir, "auth"))

@@ -8,7 +8,7 @@ import { GitLabForgeAdapter } from './gitlab-adapter.mjs';
 const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required', 'startup_failure', 'cancelled']);
 const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const MAX_DIRECT_BYTES = 512 * 1024;
-const SAFE_SHA_RE = /^[0-9a-f]{40,64}$/i;
+const SAFE_SHA_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$/;
 const SAFE_NUMERIC_ID_RE = /^\d{1,20}$/;
 
 function parseJsonSafe(raw, context) {

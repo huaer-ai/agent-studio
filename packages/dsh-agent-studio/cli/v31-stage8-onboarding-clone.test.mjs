@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HostState } from '../store.mjs';
+import { BASE_CONFIG } from '../git/git-parse.mjs';
 import {
   deriveCloneFolderName,
   handleHostDockerImages,
@@ -73,9 +74,10 @@ test('Stage 8: handleHostGitClone clones with profile proxy env, GIT_TERMINAL_PR
   assert.equal(cloned.path, '/home/ubuntu/demo');
   assert.equal(cloned.name, 'demo');
   assert.equal(execs.length, 2);
-  assert.deepEqual(execs[1].argv, ['git', 'clone', '--no-recurse-submodules', '--depth', '1', '--branch', 'main', '--', 'https://github.com/huaer-ai/demo.git', '/home/ubuntu/demo']);
+  assert.deepEqual(execs[1].argv, ['git', ...BASE_CONFIG, '-c', 'core.symlinks=false', 'clone', '--no-recurse-submodules', '--depth', '1', '--branch', 'main', '--', 'https://github.com/huaer-ai/demo.git', '/home/ubuntu/demo']);
   assert.equal(execs[1].opts.env.HTTPS_PROXY, 'http://127.0.0.1:10080');
   assert.equal(execs[1].opts.env.GIT_TERMINAL_PROMPT, '0');
+  assert.equal(execs[1].opts.env.GIT_LFS_SKIP_SMUDGE, '1');
 
   prepExit = 2;
   await assert.rejects(

@@ -254,7 +254,7 @@ export async function handleHostGitClone(principal, input, deps, execCmd) {
   requireThat(prep.exitCode !== 2, 'target-exists', `directory "${target}" already exists and is not empty`);
   requireThat(!prep.timedOut && prep.exitCode === 0, 'clone-prep-failed', prep.stderr.trim() || 'failed to prepare clone directory');
 
-  const argv = ['git', ...BASE_CONFIG, '-c', 'core.symlinks=false', '-c', 'submodule.recurse=false', 'clone', '--no-recurse-submodules'];
+  const argv = ['git', ...BASE_CONFIG, '-c', 'core.symlinks=false', 'clone', '--no-recurse-submodules'];
   if (input.shallow === true) argv.push('--depth', '1');
   if (branch) argv.push('--branch', branch);
   argv.push('--', url, target);

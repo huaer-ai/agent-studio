@@ -96,7 +96,7 @@ export async function readLocalHead(git, ws, signal) {
   }
 }
 
-const SAFE_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+const SAFE_COMMIT_SHA_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$/;
 
 export async function diffFilesSinceBase(targetGit, baseSha) {
   const sha = typeof baseSha === 'string' ? baseSha.trim() : '';

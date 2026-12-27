@@ -64,7 +64,7 @@ func NewManager(managedConfigDir, egressSocketDir, stateRoot string, runner Comm
 		dockerBin:         "docker",
 		managedConfigDir:  managedConfigDir,
 		egressSocketDir:   egressSocketDir,
-		egressROSocketDir: filepath.Join(filepath.Dir(egressSocketDir), "egress-ro"),
+		egressROSocketDir: filepath.Join(filepath.Dir(egressSocketDir), "ro"),
 		stateRoot:         stateRoot,
 		installDir:        defaultDaemonInstallDir(),
 		runner:            runner,
