@@ -375,3 +375,11 @@ check:
     max_file_lines: 450
   guards:
     forbid: [弱化类型, 吞掉异常, 跳过测试]
+  commands:
+    - name: go-vet
+      run: 'PATH="${HOME}/.local/go/bin:${PATH}" go vet ./...'
+      when: fast
+  acceptance_cmd:
+    name: daemon-acceptance
+    run: 'PATH="${HOME}/.local/go/bin:${PATH}" go test -count=1 ./internal/rpc -run TestDaemonKernelAcceptance'
+    when: stop

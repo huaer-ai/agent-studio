@@ -466,7 +466,7 @@ const TOKEN = "__KERNEL_STUDIO_TOKEN__";
 if (/[?&]token=/.test(location.search)) history.replaceState(null, "", location.pathname + location.hash);
 const S = {
   meta: null, data: null, src: "", format: "yaml", hash: "", exists: true, readonly: false, project: "",
-  analysis: { findings: [], dims: {}, refs: [], ports: {}, counts: {}, kernel_paths: [], open: [] },
+  analysis: { findings: [], dims: {}, refs: [], ports: {}, counts: {}, kernel_paths: [], kernel_test_only_paths: [], open: [] },
   saved: "", undo: [], redo: [], view: "overview", sel: null, machine: null, focus: null, kindTab: null,
   srcTab: "file", anchors: {}, anchorSig: {}, check: null, tf: {}, issues: {}, inRefs: {}, outRefs: {}, diskChanged: false, filter: "",
   // view state, never written to the model: what each diagram shows (null = everything), the open filter menu, the element list's source filter

@@ -61,8 +61,9 @@ TEST_DIR_PARTS = {"test", "tests", "__tests__", "spec", "specs", "e2e", "accepta
                   "integration", "testing", "testdata", "fixtures", "__mocks__", "cypress",
                   "playwright"}
 TEST_NAME_RE = re.compile(
-    r"(^test_.*\.py$|_test\.py$|_test\.go$|\.(test|spec)\.[cm]?[jt]sx?$|Test\.java$|"
-    r"Tests?\.kt$|_spec\.rb$|Test\.php$|Tests?\.cs$|\.feature$)")
+    r"(^test_.*\.py$|_test\.(py|go|rs|dart|rb|c|cc|cpp|cxx)$|"
+    r"\.(test|spec)\.(?:[cm]?[jt]sx?|py|rb|php|cs|java|kt|kts|scala|go|rs|swift|dart)$|"
+    r"Tests?\.(java|kt|kts|scala|php|cs|swift)$|_spec\.rb$|\.feature$)")
 ACCEPT_PARTS = {"e2e", "acceptance", "integration", "features", "cypress", "playwright", "contract", "contracts"}
 
 KERNEL_DIR_HINTS = {"domain", "core", "kernel", "model", "models", "entity", "entities", "schema",
@@ -200,7 +201,7 @@ RE_ROUTE = re.compile(r"(@(app|router|bp|blueprint)\.(get|post|put|patch|delete|
                       r"\bhttp\.HandleFunc\(|\bpath\(|\burlpatterns\b|createBrowserRouter|"
                       r"\bnew Hono\(|\bcreateRouter\(|export\s+(async\s+)?function\s+(GET|POST|PUT|PATCH|DELETE)\b)")
 ENTRY_NAMES = re.compile(r"^(main|index|app|server|cli|manage|wsgi|asgi|program|bootstrap)\.[\w]+$", re.I)
-RE_MOCK = re.compile(r"(\bmock\w*|\bMock\w*|\bpatch\(|@patch\b|\bstub\w*|spyOn|MagicMock|vi\.fn|"
+RE_MOCK = re.compile(r"(\bmock\w*|\bMock\w*|(?<!\.)\bpatch\(|@patch\b|\bstub\w*|spyOn|MagicMock|vi\.fn|"
                      r"jest\.fn|sinon\.|mockk|Mockito|gomock|testify/mock)")
 
 

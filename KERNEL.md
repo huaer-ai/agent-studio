@@ -9,7 +9,7 @@
 
 | 系统 | 管什么 | 目录 | 负责 | exports | 元素 | 错误 | 缺口 | 提示 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `daemon` | 执行端零依赖静态 Go Host Daemon（linux/amd64 & linux/arm64）、容器外 Egress Gateway、--network none Docker 沙箱、机械 :ro Verifier 挂载与反向 preview.sock 隧道 | `daemon/` | runtime | `daemon/proto/` | 40 | 0 | 0 | 2 |
+| `daemon` | 执行端零依赖静态 Go Host Daemon（linux/amd64 & linux/arm64）、容器外 Egress Gateway、--network none Docker 沙箱、机械 :ro Verifier 挂载与反向 preview.sock 隧道 | `daemon/` | runtime | `daemon/proto/` | 40 | 0 | 0 | 3 |
 | `control_plane` | 中央 dsh 控制面插件核心（SQLite 持久化内核、透明路由器、单版本 Profile 与 5 后端投影、主机/沙箱生命周期、工作区文件与 Git 数据面、桌面面板与 CLI/MCP 入口） | `packages/dsh-agent-studio/` | owner | `packages/dsh-agent-studio/ext-sdk.mjs`、`packages/dsh-agent-studio/ext-test-sdk.mjs` | 80 | 0 | 0 | 7 |
 | `extensions` | Phase B/C 自动化与交付扩展包（M4 PR/CI 自动反应、M5 零打洞端口预览代理、M6 Autopilot 与只读 Verifier 编排、M7 纯 Node WebPush PWA 与 IM 交互审批） | `packages/agent-studio-extensions/` | owner | `packages/agent-studio-extensions/schema.mjs`、`packages/agent-studio-extensions/index.mjs` | 74 | 0 | 0 | 13 |
 

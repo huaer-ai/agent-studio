@@ -123,5 +123,5 @@ check:
   loop:
     max_rounds: 2
     base: HEAD
-    run_commands: false
+    run_commands: stop
     scope: changed

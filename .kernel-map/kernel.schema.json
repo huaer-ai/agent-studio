@@ -332,6 +332,191 @@
       "compact"
      ],
      "description": "KERNEL.md 写成哪一种：full 完整（默认）· compact 紧凑（去掉来源列、重复的术语、流程图、变更记录；视图超过 24 KB 时用它）。render --write、工作台保存和检查器核对“视图过期”都按它"
+    },
+    "ignore": {
+     "anyOf": [
+      {
+       "type": "string",
+       "minLength": 1
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "minLength": 1
+       }
+      }
+     ]
+    },
+    "commands": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "run"
+      ],
+      "properties": {
+       "name": {
+        "type": "string",
+        "minLength": 1
+       },
+       "run": {
+        "type": "string",
+        "minLength": 1
+       },
+       "when": {
+        "enum": [
+         "fast",
+         "stop",
+         "ci"
+        ]
+       },
+       "timeout": {
+        "type": "number",
+        "exclusiveMinimum": 0
+       }
+      }
+     }
+    },
+    "acceptance_cmd": {
+     "anyOf": [
+      {
+       "type": "string",
+       "minLength": 1
+      },
+      {
+       "type": "object",
+       "required": [
+        "run"
+       ],
+       "properties": {
+        "name": {
+         "type": "string",
+         "minLength": 1
+        },
+        "run": {
+         "type": "string",
+         "minLength": 1
+        },
+        "when": {
+         "enum": [
+          "fast",
+          "stop",
+          "ci"
+         ]
+        },
+        "timeout": {
+         "type": "number",
+         "exclusiveMinimum": 0
+        }
+       }
+      }
+     ]
+    },
+    "loop": {
+     "type": "object",
+     "properties": {
+      "max_rounds": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "base": {
+       "type": "string",
+       "minLength": 1
+      },
+      "scope": {
+       "enum": [
+        "all",
+        "changed"
+       ]
+      },
+      "run_commands": {
+       "anyOf": [
+        {
+         "type": "boolean"
+        },
+        {
+         "enum": [
+          "none",
+          "fast",
+          "stop",
+          "ci",
+          "all"
+         ]
+        }
+       ]
+      }
+     }
+    },
+    "limits": {
+     "type": "object",
+     "properties": {
+      "max_file_lines": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "exclude": {
+       "anyOf": [
+        {
+         "type": "string",
+         "minLength": 1
+        },
+        {
+         "type": "array",
+         "items": {
+          "type": "string",
+          "minLength": 1
+         }
+        }
+       ]
+      },
+      "max_acceptance_mocks": {
+       "anyOf": [
+        {
+         "type": "integer",
+         "minimum": 0
+        },
+        {
+         "const": false
+        }
+       ]
+      }
+     }
+    },
+    "guards": {
+     "type": "object",
+     "properties": {
+      "forbid": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "minLength": 1
+       }
+      },
+      "custom": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "required": [
+         "name",
+         "pattern"
+        ],
+        "properties": {
+         "name": {
+          "type": "string",
+          "minLength": 1
+         },
+         "pattern": {
+          "type": "string",
+          "minLength": 1
+         }
+        }
+       }
+      }
+     }
+    },
+    "check_tests": {
+     "type": "boolean"
     }
    }
   },
@@ -844,22 +1029,22 @@
         {
          "type": "object",
          "properties": {
-          "derived": {
-           "type": "string"
+          "immutable": {
+           "type": "boolean"
           },
           "unique": {
-           "type": "boolean"
-          },
-          "pii": {
-           "type": "boolean"
-          },
-          "immutable": {
            "type": "boolean"
           },
           "type": {
            "type": "string"
           },
+          "pii": {
+           "type": "boolean"
+          },
           "def": {
+           "type": "string"
+          },
+          "derived": {
            "type": "string"
           }
          },
@@ -1531,22 +1716,22 @@
         {
          "type": "object",
          "properties": {
-          "derived": {
-           "type": "string"
+          "immutable": {
+           "type": "boolean"
           },
           "unique": {
-           "type": "boolean"
-          },
-          "pii": {
-           "type": "boolean"
-          },
-          "immutable": {
            "type": "boolean"
           },
           "type": {
            "type": "string"
           },
+          "pii": {
+           "type": "boolean"
+          },
           "def": {
+           "type": "string"
+          },
+          "derived": {
            "type": "string"
           }
          },
