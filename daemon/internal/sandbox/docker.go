@@ -273,6 +273,8 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if needsRegistryAuth && host == "" {
 		return proto.SandboxCreateResult{}, fmt.Errorf("cannot isolate private registry auth without pinned docker host endpoint: %w", hostErr)
 	}
+	unlockEnv := m.lockSandboxEnv(p.EnvID)
+	defer unlockEnv()
 	// Parents stay private; explicitly Chmod daemon-owned directories so restrictive umask (e.g. 0077)
 	// or pre-existing modes cannot break container access. Never chmod the user's project directory.
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
@@ -312,8 +314,6 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := writeContainerIdentityFiles(identityDir, uid, gid); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	unlockEnv := m.lockSandboxEnv(p.EnvID)
-	defer unlockEnv()
 	if m.previewPrepare != nil {
 		if _, pErr := m.previewPrepare(p.EnvID); pErr != nil {
 			return proto.SandboxCreateResult{}, fmt.Errorf("prepare preview socket failed: %w", pErr)

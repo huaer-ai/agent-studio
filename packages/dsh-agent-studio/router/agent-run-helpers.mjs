@@ -304,12 +304,14 @@ export async function probeCandidateAttach({ daemon, binding, candidate, publish
         onAttached: (a, ord) => publishRun(binding.principal_id, candidate).resetContiguousBaseline(a, ord?.length ? ord : a?.events),
         onFlushed: a => applyAttachMeta(publishRun(binding.principal_id, candidate), a),
       });
-      daemon.onAttachedRun?.(binding.run_id, att);
+      if (typeof daemon.onAttachedRun === 'function') {
+        try { await daemon.onAttachedRun(binding.environment_id ?? null, null, att); }
+        catch (hookErr) { console.warn('agent.reconcile lineage hook error', hookErr); }
+      }
       return att;
     }
     const att = await daemon.attachAgent(binding.run_id, 0);
     consumeAttached(publishRun(binding.principal_id, candidate), att);
-    daemon.onAttachedRun?.(binding.run_id, att);
     return att;
   } catch (err) {
     if (isRunNotFoundRpcError(err) && markEvicted) onEvicted();

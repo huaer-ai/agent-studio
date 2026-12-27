@@ -159,7 +159,9 @@ func (s *MuxSession) writeFrame(typ byte, streamID uint32, payload []byte) error
 	binary.BigEndian.PutUint32(frame[5:9], uint32(len(payload)))
 	copy(frame[muxHeaderSize:], payload)
 	s.writeMu.Lock()
-	s.touch()
+	if typ != FramePing && typ != FramePong {
+		s.touch()
+	}
 	_, err := s.rw.Write(frame)
 	s.writeMu.Unlock()
 	if err != nil {
@@ -312,8 +314,10 @@ func (s *MuxSession) readLoop() {
 		if _, err := io.ReadFull(s.rw, hdr[:]); err != nil {
 			return
 		}
-		s.touch()
 		typ := hdr[0]
+		if typ != FramePing && typ != FramePong {
+			s.touch()
+		}
 		id := binary.BigEndian.Uint32(hdr[1:5])
 		n := binary.BigEndian.Uint32(hdr[5:9])
 		if n > MaxFramePayload {

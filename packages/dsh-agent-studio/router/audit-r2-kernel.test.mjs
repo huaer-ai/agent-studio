@@ -28,15 +28,21 @@ test('R2-Kernel CP2-P2-10 & CP2-P2-15: schema migration guards, EXTENSION_TABLES
   );
   store.db.exec('PRAGMA user_version=19;');
 
-  // probeCandidateAttach notifies daemon.onAttachedRun on both attachAndReplay and attachAgent paths.
+  // R3-CP-P1-1: probeCandidateAttach invokes awaited 3-arg daemon.onAttachedRun(env_id, null, att) on attachAndReplay,
+  // isolates hook errors, and does not duplicate/corrupt onAttachedRun on legacy attachAgent (which already invokes it internally).
   const attachedCalls = [];
   const fakeRun = { resetContiguousBaseline() {} };
+  let hookCompleted = false;
   await probeCandidateAttach({
     daemon: {
-      attachAndReplay: async () => ({ run_id: 'r-1', state: 'completed', events: [] }),
-      onAttachedRun: (id, att) => attachedCalls.push(['replay', id, att.state]),
+      attachAndReplay: async () => ({ run_id: 'r-1', state: 'completed', events: [{ seq: 1, kind: 'exited' }] }),
+      onAttachedRun: async (envId, summary, att) => {
+        await Promise.resolve();
+        hookCompleted = true;
+        attachedCalls.push(['replay', envId, summary, att?.run_id, att?.state, att?.events?.length]);
+      },
     },
-    binding: { run_id: 'r-1', principal_id: 'p1' },
+    binding: { run_id: 'r-1', environment_id: 'ws-real-1', principal_id: 'p1' },
     candidate: fakeRun,
     publishRun: () => fakeRun,
     consumeAttached: () => {},
@@ -44,12 +50,33 @@ test('R2-Kernel CP2-P2-10 & CP2-P2-15: schema migration guards, EXTENSION_TABLES
     markEvicted: false,
     onEvicted: () => {},
   });
+  assert.equal(hookCompleted, true, 'probeCandidateAttach must await async onAttachedRun');
+
+  // Hook error must not fail probeCandidateAttach or evict binding.
+  let evictedOnHookErr = false;
+  const attWithErr = await probeCandidateAttach({
+    daemon: {
+      attachAndReplay: async () => ({ run_id: 'r-err', state: 'completed', events: [] }),
+      onAttachedRun: async () => { throw new Error('lineage-hook-boom'); },
+    },
+    binding: { run_id: 'r-err', environment_id: 'ws-real-1', principal_id: 'p1' },
+    candidate: fakeRun,
+    publishRun: () => fakeRun,
+    consumeAttached: () => {},
+    applyAttachMeta: () => {},
+    markEvicted: true,
+    onEvicted: () => { evictedOnHookErr = true; },
+  });
+  assert.equal(attWithErr?.run_id, 'r-err');
+  assert.equal(evictedOnHookErr, false);
+
+  // Legacy attachAgent path does not perform a broken 2-arg onAttachedRun call.
   await probeCandidateAttach({
     daemon: {
       attachAgent: async () => ({ run_id: 'r-2', state: 'failed', events: [] }),
-      onAttachedRun: (id, att) => attachedCalls.push(['legacy', id, att.state]),
+      onAttachedRun: (...args) => attachedCalls.push(['unexpected-legacy', ...args]),
     },
-    binding: { run_id: 'r-2', principal_id: 'p1' },
+    binding: { run_id: 'r-2', environment_id: 'ws-real-2', principal_id: 'p1' },
     candidate: fakeRun,
     publishRun: () => fakeRun,
     consumeAttached: () => {},
@@ -57,5 +84,5 @@ test('R2-Kernel CP2-P2-10 & CP2-P2-15: schema migration guards, EXTENSION_TABLES
     markEvicted: false,
     onEvicted: () => {},
   });
-  assert.deepEqual(attachedCalls, [['replay', 'r-1', 'completed'], ['legacy', 'r-2', 'failed']]);
+  assert.deepEqual(attachedCalls, [['replay', 'ws-real-1', null, 'r-1', 'completed', 1]]);
 });

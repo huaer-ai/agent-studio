@@ -112,6 +112,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	defer func() {
 		subs.cleanup()
 		waitGroupBounded(&wg, 5*time.Second)
+		connCancel()
 		subs.cleanup()
 		s.uploadManager().AbortOwner(connID)
 	}()
