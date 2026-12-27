@@ -1,14 +1,35 @@
 package egress
 
 import (
+	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
-const maxRecentDenied = 50
+const (
+	maxRecentDenied  = 50
+	deniedLogMinGap  = 2 * time.Second
+)
+
+func (g *Gateway) logDeniedLocked(host, reason string, count int64) {
+	nowT := time.Now()
+	if !g.lastDeniedLogAt.IsZero() && nowT.Sub(g.lastDeniedLogAt) < deniedLogMinGap {
+		g.suppressedLogCnt++
+		return
+	}
+	suppressed := g.suppressedLogCnt
+	g.suppressedLogCnt = 0
+	g.lastDeniedLogAt = nowT
+	if suppressed > 0 {
+		fmt.Fprintf(os.Stderr, "agent-studio-egress: denied host=%s reason=%s count=%d suppressed=%d\n", host, reason, count, suppressed)
+	} else {
+		fmt.Fprintf(os.Stderr, "agent-studio-egress: denied host=%s reason=%s count=%d\n", host, reason, count)
+	}
+}
 
 // sanitizeDeniedHost extracts only the lowercase host/IP from target, stripping scheme, userinfo, port, path, query, and control chars.
 func sanitizeDeniedHost(raw string) string {
@@ -63,6 +84,7 @@ func (g *Gateway) recordDenied(target, reason string) {
 			entry.Timestamp = now
 			copy(g.recentDenied[1:i+1], g.recentDenied[0:i])
 			g.recentDenied[0] = entry
+			g.logDeniedLocked(host, cleanReason, entry.Count)
 			return
 		}
 	}
@@ -72,6 +94,7 @@ func (g *Gateway) recordDenied(target, reason string) {
 	}
 	copy(g.recentDenied[1:], g.recentDenied[0:len(g.recentDenied)-1])
 	g.recentDenied[0] = entry
+	g.logDeniedLocked(host, cleanReason, 1)
 }
 
 func (g *Gateway) snapshotRecentDenied() []proto.EgressDeniedEntry {

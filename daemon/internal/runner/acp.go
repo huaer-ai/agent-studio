@@ -32,9 +32,10 @@ func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[str
 	}
 	r.pendingSwitches[reqID] = entry
 	r.mu.Unlock()
-	r.stdinWriteMu.Lock()
-	_, werr := w.Write(append(payload, '\n'))
-	r.stdinWriteMu.Unlock()
+	if timeout <= 0 {
+		timeout = defaultACPInitTimeout
+	}
+	werr := writeStdinBounded(&r.stdinWriteMu, w, append(payload, '\n'), timeout)
 	if werr != nil {
 		r.mu.Lock()
 		if r.pendingSwitches[reqID] == entry {
@@ -46,9 +47,6 @@ func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[str
 		return switchAck{ok: false, errMsg: werr.Error()}, false
 	}
 
-	if timeout <= 0 {
-		timeout = defaultACPInitTimeout
-	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
@@ -276,7 +274,7 @@ func (s *Supervisor) switchModelACP(
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 		}
 		run.mu.Lock()
-		if ack.hasConfigOpts {
+		if ack.hasConfigOpts && modelGen > run.committedModelGen && modelGen > run.effortConfirmedModelGen {
 			run.updateACPConfigOptionsLocked(ack.configOptions)
 			effortConfigID = run.acpEffortConfigID
 		}
@@ -319,11 +317,12 @@ func (s *Supervisor) switchModelACP(
 	run.effortSwitchGen++
 	effGen := run.effortSwitchGen
 	curModelGen := run.committedModelGen
+	issuedModelGen := run.modelSwitchGen
 	run.mu.Unlock()
 
 	effCtrl := formatACPSetConfigOptionPayload(effReqID, sessionID, effortConfigID, p.ReasoningEffort)
 	effMeta := &pendingSwitch{
-		ch: make(chan switchAck, 1), kind: "effort", isACP: true, opGen: effGen, modelGen: curModelGen,
+		ch: make(chan switchAck, 1), kind: "effort", isACP: true, opGen: effGen, modelGen: curModelGen, issuedModelGen: issuedModelGen,
 		prevModel: actualModel, upstreamModel: upstreamModel, effectiveModel: actualModel, newRoute: actualRoute,
 		prevEffort: postModelEffort, requestedEffort: p.ReasoningEffort, nextEffort: desiredEffort,
 	}
@@ -366,7 +365,7 @@ func (s *Supervisor) switchModelACP(
 	}
 	appliedEffort, unappliedEffort := desiredEffort, ""
 	run.mu.Lock()
-	if effAck.hasConfigOpts {
+	if effAck.hasConfigOpts && effGen > run.committedEffortGen && curModelGen >= run.committedModelGen {
 		run.updateACPConfigOptionsLocked(effAck.configOptions)
 		effortConfigID = run.acpEffortConfigID
 	}
@@ -387,7 +386,7 @@ func (s *Supervisor) switchModelACP(
 		_, _ = commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, confirmedRoute, appliedEffort, unappliedEffort, true, false, nextMGen, effGen)
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: backend confirmed active model %q instead of requested %q", confirmedModel, actualModel)
 	}
-	res, err := commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, confirmedRoute, appliedEffort, unappliedEffort, false, true, curModelGen, effGen)
+	res, err := commitModelSwitchWithIssued(run, p.RunID, effReqID, backend, actualModel, confirmedModel, confirmedRoute, appliedEffort, unappliedEffort, false, true, curModelGen, issuedModelGen, effGen)
 	if err != nil {
 		return proto.AgentSwitchModelResult{}, err
 	}

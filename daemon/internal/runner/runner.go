@@ -57,6 +57,8 @@ type ManagedProcess struct {
 	preStartEvents           []pendingOutputEvent
 	processExited            bool
 	processWaitDone          atomic.Bool
+	waitDoneOnce             sync.Once
+	waitDoneCh               chan struct{}
 	processExitCode          int
 	processExitErr           string
 	buf                      *ringbuf.Buffer
@@ -72,6 +74,7 @@ type ManagedProcess struct {
 	switchSeq                uint64
 	modelSwitchGen           uint64
 	committedModelGen        uint64
+	effortConfirmedModelGen  uint64
 	timedOutModelGen         uint64
 	effortSwitchGen          uint64
 	committedEffortGen       uint64
@@ -254,6 +257,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		nativeSessionID: initialNativeSession, meta: sanitizeRunMeta(p), handshakePending: protocol == protocolACP,
 		acpModelConfigID: "model", acpEffortConfigID: "effort",
 		buf: sr.buf, stdin: stdin, inputQ: newAgentInputQueue(), cmd: cmd, cancel: cancel,
+		waitDoneCh: make(chan struct{}),
 		approvals: make(map[string]string), approvalMeta: make(map[string]approvalMetaEntry),
 		pendingSwitches: make(map[string]*pendingSwitch),
 	}
@@ -341,12 +345,12 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		_ = stdin.Close()
 		run.closeInputQueue()
 	} else if largePromptStdin {
-		// Oversized prompt (>64 KiB) is streamed asynchronously to avoid pipe-buffer deadlock while stdinClosed blocks concurrent callers (#39).
+		// Oversized prompt (>64 KiB) is streamed asynchronously with a bounded deadline so a wedged child never leaks a goroutine (#39, DistSys-P1-2).
 		run.closeInputQueue()
-		go func(w io.WriteCloser, text string) {
-			_, _ = io.WriteString(w, text)
+		go func(r *ManagedProcess, w io.WriteCloser, text string) {
+			_ = writeStdinBounded(&r.stdinWriteMu, w, []byte(text), 30*time.Second)
 			_ = w.Close()
-		}(stdin, p.Prompt)
+		}(run, stdin, p.Prompt)
 	} else {
 		if p.Prompt != "" {
 			_ = run.inputQ.enqueue(p.Prompt+"\n", false)

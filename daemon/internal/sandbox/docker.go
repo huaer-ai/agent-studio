@@ -53,6 +53,7 @@ type Manager struct {
 	envOpMu               map[string]*sandboxEnvLock
 	dockerHost            string
 	hostResolved          bool
+	lastProbeErr          string
 }
 
 // NewManager creates a Docker sandbox manager.
@@ -132,10 +133,23 @@ func (m *Manager) dockerArgs(host, cfgDir string, subcmd ...string) []string {
 // Probe checks Docker daemon availability and detects Rootless Docker (Q11=B).
 func (m *Manager) Probe(ctx context.Context) proto.DockerInfo {
 	host, _ := m.resolveDockerHost(ctx)
-	out, _, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "info", "--format", "{{.ServerVersion}}|{{.SecurityOptions}}")...)
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "info", "--format", "{{.ServerVersion}}|{{.SecurityOptions}}")...)
 	if err != nil {
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(err.Error())
+		}
+		if len(detail) > 240 {
+			detail = detail[:240]
+		}
+		m.mu.Lock()
+		m.lastProbeErr = detail
+		m.mu.Unlock()
 		return proto.DockerInfo{Available: false}
 	}
+	m.mu.Lock()
+	m.lastProbeErr = ""
+	m.mu.Unlock()
 	parts := strings.SplitN(strings.TrimSpace(out), "|", 2)
 	version := strings.TrimSpace(parts[0])
 	rootless := len(parts) > 1 && strings.Contains(strings.ToLower(parts[1]), "rootless")
@@ -266,6 +280,12 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (proto.SandboxCreateResult, error) {
 	info := m.Probe(ctx)
 	if !info.Available {
+		m.mu.Lock()
+		reason := m.lastProbeErr
+		m.mu.Unlock()
+		if reason != "" {
+			return proto.SandboxCreateResult{}, fmt.Errorf("docker-unavailable: %s", reason)
+		}
 		return proto.SandboxCreateResult{}, errors.New("docker-unavailable")
 	}
 	host, hostErr := m.resolveDockerHost(ctx)

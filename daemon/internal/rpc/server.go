@@ -41,8 +41,9 @@ type Server struct {
 	Uploads       *hostfs.UploadManager
 	BinarySHA256  string
 	WriteTimeout  time.Duration
-	initMu        sync.Mutex
-	profileSyncMu sync.Mutex
+	initMu          sync.Mutex
+	profileSyncOnce sync.Once
+	profileSyncSem  chan struct{}
 }
 
 // ServeConn serves one NDJSON RPC stream; closing the stream cleans up event subscriptions & unfinished uploads without killing AgentRuns (I11).
@@ -111,12 +112,16 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	var wg sync.WaitGroup
 	defer func() {
 		subs.cleanup()
-		waitGroupBounded(&wg, 5*time.Second)
+		if !waitGroupBounded(&wg, 2*time.Second) {
+			connCancel()
+			waitGroupBounded(&wg, 3*time.Second)
+		}
 		connCancel()
 		subs.cleanup()
 		s.uploadManager().AbortOwner(connID)
 	}()
-	asyncSem := make(chan struct{}, 32)
+	agentSem := make(chan struct{}, 128)
+	heavySem := make(chan struct{}, 32)
 	dataPlaneSem := make(chan struct{}, 64)
 	profileSyncCh := make(chan proto.Request, 16)
 	wg.Add(1)
@@ -163,7 +168,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 				continue
 			}
 			select {
-			case asyncSem <- struct{}{}:
+			case agentSem <- struct{}{}:
 			default:
 				sendBusy(req.ID, req.Method)
 				continue
@@ -172,14 +177,14 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			// agent.cancel / agent.list / agent.attach NEVER races ahead of startup registration!
 			res, err := s.Supervisor.ReserveStart(p)
 			if err != nil {
-				<-asyncSem
+				<-agentSem
 				sendResp(req.ID, nil, internalErr(err))
 				continue
 			}
 			wg.Add(1)
 			go func(id json.RawMessage, r *runner.StartReservation) {
 				defer func() {
-					<-asyncSem
+					<-agentSem
 					wg.Done()
 				}()
 				out, runErr := s.Supervisor.RunReserved(r)
@@ -196,20 +201,24 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			continue
 		}
 		if isAsyncRPCMethod(req.Method) {
+			sem := heavySem
+			if req.Method == "agent.switch_model" || req.Method == "agent.approve" {
+				sem = agentSem
+			}
 			select {
-			case asyncSem <- struct{}{}:
+			case sem <- struct{}{}:
 			default:
 				sendBusy(req.ID, req.Method)
 				continue
 			}
 			wg.Add(1)
-			go func(r proto.Request) {
+			go func(r proto.Request, sCh chan struct{}) {
 				defer func() {
-					<-asyncSem
+					<-sCh
 					wg.Done()
 				}()
 				handleReq(r)
-			}(req)
+			}(req, sem)
 			continue
 		}
 		if isDataPlaneAsyncMethod(req.Method) {
@@ -244,14 +253,16 @@ func (s *Server) handleProfileSync(ctx context.Context, rawParams json.RawMessag
 	if err := decodeParams(rawParams, &p); err != nil {
 		return nil, invalidParams(err)
 	}
-	// Serialize disk commit and Gateway policy installation across all concurrent connections
-	// so an older profile.sync can never overwrite a newer Gateway policy after releasing syncer lock.
-	s.profileSyncMu.Lock()
-	defer s.profileSyncMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, internalErr(err)
+	syncCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	// Serialize profile commits + Gateway policy installation with a context-cancelable semaphore
+	// (while Syncer.SyncDetailed runs remote plugin git fetches outside Syncer.mu so auth.sync is never blocked, DistSys-P1-8).
+	release, lockErr := s.acquireProfileSync(syncCtx)
+	if lockErr != nil {
+		return nil, internalErr(lockErr)
 	}
-	syncOut, err := s.Syncer.SyncDetailed(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
+	defer release()
+	syncOut, err := s.Syncer.SyncDetailed(syncCtx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
 		return p.ResolvedSecrets[ref]
 	})
 	if err != nil {

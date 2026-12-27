@@ -96,9 +96,7 @@ func (r *ManagedProcess) startInputWriter(w io.WriteCloser) {
 			r.inputQ.mu.Unlock()
 
 			if msg.text != "" {
-				r.stdinWriteMu.Lock()
-				_, err := io.WriteString(w, msg.text)
-				r.stdinWriteMu.Unlock()
+				err := writeStdinBounded(&r.stdinWriteMu, w, []byte(msg.text), 15*time.Second)
 				if err != nil {
 					_ = w.Close()
 					r.mu.Lock()
@@ -151,6 +149,10 @@ func writeStdinBounded(mu *sync.Mutex, w io.WriteCloser, data []byte, timeout ti
 		if aborted.Load() {
 			errCh <- errors.New("stdin-write-timeout")
 			return
+		}
+		if dw, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			_ = dw.SetWriteDeadline(time.Now().Add(timeout))
+			defer func() { _ = dw.SetWriteDeadline(time.Time{}) }()
 		}
 		_, err := w.Write(data)
 		errCh <- err

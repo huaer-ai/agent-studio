@@ -160,6 +160,8 @@ func run(args []string) int {
 	}
 
 	if listenUDS != "" || connectURL != "" {
+		fmt.Fprintf(os.Stderr, "agent-studio-daemon: starting version=%s arch=%s/%s state_dir=%s uds=%q rws=%t\n",
+			proto.DaemonVersion, runtime.GOOS, runtime.GOARCH, stateDir, listenUDS, connectURL != "")
 		var wg sync.WaitGroup
 		errCh := make(chan error, 2)
 		if listenUDS != "" {
@@ -188,6 +190,7 @@ func run(args []string) int {
 			}()
 		}
 		wg.Wait()
+		fmt.Fprintln(os.Stderr, "agent-studio-daemon: shutdown complete")
 		select {
 		case err := <-errCh:
 			fmt.Fprintf(os.Stderr, "agent-studio-daemon: %v\n", err)

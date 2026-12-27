@@ -135,7 +135,7 @@ func (c *connSubs) cleanup() {
 	}
 }
 
-func waitGroupBounded(wg *sync.WaitGroup, timeout time.Duration) {
+func waitGroupBounded(wg *sync.WaitGroup, timeout time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -145,7 +145,28 @@ func waitGroupBounded(wg *sync.WaitGroup, timeout time.Duration) {
 	defer timer.Stop()
 	select {
 	case <-done:
+		return true
 	case <-timer.C:
+		return false
+	}
+}
+
+func (s *Server) acquireProfileSync(ctx context.Context) (func(), error) {
+	s.profileSyncOnce.Do(func() {
+		s.profileSyncSem = make(chan struct{}, 1)
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case s.profileSyncSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-s.profileSyncSem
+			return nil, err
+		}
+		return func() { <-s.profileSyncSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 

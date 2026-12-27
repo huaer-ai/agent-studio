@@ -373,6 +373,9 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 	wg.Wait()
 	err := run.cmd.Wait()
 	run.processWaitDone.Store(true)
+	if run.waitDoneCh != nil {
+		run.waitDoneOnce.Do(func() { close(run.waitDoneCh) })
+	}
 
 	run.mu.Lock()
 	if run.exitedEmitted {

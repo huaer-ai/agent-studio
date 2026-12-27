@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 )
@@ -267,10 +268,12 @@ func checkUpstreamProxyHostnameDNS(ctx context.Context, p *Policy, normHost stri
 	defer cancel()
 	addrs, err := upstreamLookupIPAddr(lookupCtx, normHost)
 	if err != nil {
-		if targetRule == nil || !targetRule.AllowPrivate {
-			return ErrSSRFBlocked
+		// Opt-in escape hatch for air-gapped corporate hosts where external DNS only resolves inside the upstream proxy (Ops-P2-2).
+		if targetRule != nil && targetRule.Raw.Action == "upstream_proxy" &&
+			(targetRule.AllowPrivate || os.Getenv("AGENT_STUDIO_UPSTREAM_PROXY_SKIP_LOCAL_DNS") == "1") {
+			return nil
 		}
-		return nil
+		return ErrSSRFBlocked
 	}
 	for _, a := range addrs {
 		ip := a.IP

@@ -206,11 +206,29 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 	if ctx != nil && ctx.Err() != nil {
 		return SyncOutcome{}, ctx.Err()
 	}
-	// Pre-validate all plugin names and sources BEFORE touching disk so collisions or invalid specs never partially overwrite state.
-	planned, err := planPlugins(content.Plugins)
+	prep, err := s.PreparePlugins(ctx, content, resolveSecret)
 	if err != nil {
 		return SyncOutcome{}, err
 	}
+	defer prep.Close()
+	return s.SyncDetailedPrepared(ctx, profileID, digest, content, prep)
+}
+
+// SyncDetailedPrepared commits pre-fetched plugin generations and profile projections atomically under s.mu
+// without holding locks across remote git fetches (DistSys-P1-8).
+func (s *Syncer) SyncDetailedPrepared(ctx context.Context, profileID, digest string, content proto.ProfileContent, prep *PreparedPlugins) (SyncOutcome, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return SyncOutcome{}, ctx.Err()
+	}
+	if prep == nil {
+		var err error
+		prep, err = s.PreparePlugins(ctx, content, nil)
+		if err != nil {
+			return SyncOutcome{}, err
+		}
+		defer prep.Close()
+	}
+	planned := prep.planned
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -296,9 +314,9 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 		}
 	}()
 
-	// Phase 1: stage ALL plugin generations into unreferenced plugin-store/<asset>/<gen> dirs.
+	// Phase 1b: place pre-fetched plugin generations into unreferenced plugin-store/<asset>/<gen> dirs.
 	// Nothing live (plugins/<asset> symlinks, old generations, or projections) changes yet.
-	for _, pp := range planned {
+	for i, pp := range planned {
 		pl := pp.spec
 		mp := MaterializedPlugin{
 			Name:        pl.Name,
@@ -315,31 +333,20 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 		}
 		projected := pp.enabled
 		if pp.enabled && s.fetcher != nil && pp.cloneURL != "" && !isSyntheticTestHost(pp.fetchHost) {
-			var token string
-			if resolveSecret != nil && pl.CredentialRef != "" {
-				token = resolveSecret(pl.CredentialRef)
+			res := prep.results[i]
+			if res.commitErr != nil {
+				return SyncOutcome{}, res.commitErr
 			}
-			authHdr := buildGitAuthHeader(pl.SourceKind, token)
-			fetcher := s.fetcher
-			isGitFetcher := false
-			switch gf := fetcher.(type) {
-			case GitFetcher:
-				isGitFetcher = true
-				if gf.DirMode == 0 {
-					gf.DirMode = dirMode
-					fetcher = gf
+			var pub stagedPluginPublish
+			fetchErr := res.fetchErr
+			if fetchErr == nil && res.stageGenDir != "" {
+				var placeErr error
+				pub, placeErr = s.placeGenerationInStore(res.stageGenDir, pp.assetName, res.meta, dirMode, true)
+				res.stageGenDir = ""
+				prep.results[i] = res
+				if placeErr != nil {
+					return SyncOutcome{}, fmt.Errorf("stage plugin %q generation: %w", pl.Name, placeErr)
 				}
-			case *GitFetcher:
-				isGitFetcher = true
-				if gf != nil && gf.DirMode == 0 {
-					cp := *gf
-					cp.DirMode = dirMode
-					fetcher = cp
-				}
-			}
-			pub, fetchErr, commitErr := s.stagePluginGeneration(ctx, fetcher, isGitFetcher, dirMode, pp, authHdr)
-			if commitErr != nil {
-				return SyncOutcome{}, commitErr
 			}
 			if fetchErr != nil {
 				if existingGen, existingMeta, ok := readVerifiedPublishedGen(s.managedDir, pp.assetName, pl.SourceKind, pp.cloneURL, pl.Ref, dirMode); ok {

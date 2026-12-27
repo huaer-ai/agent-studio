@@ -118,9 +118,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 		}
 		st.recvMu.Unlock()
 		if credit > 0 {
-			var b [4]byte
-			binary.BigEndian.PutUint32(b[:], credit)
-			_ = st.sess.writeFrame(FrameWindowUpdate, st.id, b[:])
+			b := make([]byte, 4)
+			binary.BigEndian.PutUint32(b, credit)
+			st.sess.enqueueControl(FrameWindowUpdate, st.id, b)
 		}
 		return n, nil
 	}

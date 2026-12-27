@@ -321,7 +321,17 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 					signalHostProcessGroup(run.pid, syscall.SIGTERM)
 				}
 				go func(r *ManagedProcess) {
-					time.Sleep(grace)
+					timer := time.NewTimer(grace)
+					defer timer.Stop()
+					if r.waitDoneCh != nil {
+						select {
+						case <-r.waitDoneCh:
+							return
+						case <-timer.C:
+						}
+					} else {
+						<-timer.C
+					}
 					r.mu.Lock()
 					if !r.forceKillSent && !r.processWaitDone.Load() {
 						r.dispatchForceKillLocked(sigFn)

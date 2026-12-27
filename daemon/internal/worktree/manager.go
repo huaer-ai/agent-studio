@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
@@ -53,6 +54,10 @@ type Manager struct {
 	mu            sync.Mutex
 	inFlight      map[string]struct{}
 	stagingDirs   map[string]struct{}
+	cacheValid    bool
+	cacheModTime  time.Time
+	cacheSize     int64
+	cachedIdx     indexFile
 }
 
 // DefaultWorktreesRoot returns ~/.agent-studio/worktrees for the current daemon user.
@@ -162,6 +167,7 @@ func (m *Manager) List(_ context.Context) (proto.WorktreeListResult, error) {
 		if realRoot == "" {
 			realRoot = m.worktreesRoot
 		}
+		var candidates []string
 		for _, entry := range entries {
 			name := entry.Name()
 			if _, tracked := idx.Records[name]; tracked {
@@ -173,10 +179,31 @@ func (m *Manager) List(_ context.Context) (proto.WorktreeListResult, error) {
 			if _, staging := activeStaging[name]; staging {
 				continue
 			}
-			orphans = append(orphans, proto.WorktreeOrphan{
-				EnvID: name,
-				Path:  filepath.Join(realRoot, name),
-			})
+			candidates = append(candidates, name)
+		}
+		// Re-verify candidates under m.mu AFTER ReadDir so a worktree created concurrently
+		// between our initial snapshot and ReadDir is never falsely classified as an orphan (DistSys-P2-2).
+		if len(candidates) > 0 {
+			m.mu.Lock()
+			freshIdx, freshErr := m.loadIndexLocked()
+			for _, name := range candidates {
+				if freshErr == nil {
+					if _, tracked := freshIdx.Records[name]; tracked {
+						continue
+					}
+				}
+				if _, busy := m.inFlight[name]; busy {
+					continue
+				}
+				if _, staging := m.stagingDirs[name]; staging {
+					continue
+				}
+				orphans = append(orphans, proto.WorktreeOrphan{
+					EnvID: name,
+					Path:  filepath.Join(realRoot, name),
+				})
+			}
+			m.mu.Unlock()
 		}
 		sort.Slice(orphans, func(i, j int) bool { return orphans[i].EnvID < orphans[j].EnvID })
 	} else if !errors.Is(rerr, os.ErrNotExist) {
@@ -215,16 +242,38 @@ func (m *Manager) ensureWorktreesRoot() (string, error) {
 	return realRoot, nil
 }
 
+func cloneIndex(src indexFile) indexFile {
+	recs := make(map[string]proto.WorktreeRecord, len(src.Records))
+	for k, v := range src.Records {
+		recs[k] = v
+	}
+	return indexFile{Version: src.Version, Records: recs}
+}
+
 func (m *Manager) loadIndexLocked() (indexFile, error) {
 	out := indexFile{Version: 1, Records: make(map[string]proto.WorktreeRecord)}
-	raw, err := os.ReadFile(m.indexPath())
+	path := m.indexPath()
+	fi, statErr := os.Stat(path)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			m.cacheValid = false
+			return out, nil
+		}
+		return out, fmt.Errorf("read worktrees index: %w", statErr)
+	}
+	if m.cacheValid && fi.ModTime().Equal(m.cacheModTime) && fi.Size() == m.cacheSize {
+		return cloneIndex(m.cachedIdx), nil
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			m.cacheValid = false
 			return out, nil
 		}
 		return out, fmt.Errorf("read worktrees index: %w", err)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
+		m.cacheValid = false
 		return out, nil
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -233,6 +282,10 @@ func (m *Manager) loadIndexLocked() (indexFile, error) {
 	if out.Records == nil {
 		out.Records = make(map[string]proto.WorktreeRecord)
 	}
+	m.cachedIdx = cloneIndex(out)
+	m.cacheModTime = fi.ModTime()
+	m.cacheSize = fi.Size()
+	m.cacheValid = true
 	return out, nil
 }
 
@@ -276,6 +329,7 @@ func (m *Manager) saveIndexLocked(idx indexFile) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	m.cacheValid = false
 	return nil
 }
 
