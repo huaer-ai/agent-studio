@@ -194,7 +194,8 @@ test('#123/#124: keyboard users can navigate the panel, recover focus and hear a
   });
   let code = 'invalid-environment-root';
   await page.route('**/agent-studio-rpc/workspace.reconcile', route => route.fulfill({json:{result:{ok:false, error:{code, message:code}}}}));
-  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  // Use domcontentloaded because profiles-tab.mjs is intentionally gated on moduleGate above (would deadlock networkidle).
+  await page.goto(dsh.origin, {waitUntil:'domcontentloaded'});
   await dismissPreviewNotice(page, 'Continue');
   await page.getByRole('button', {name:'Hosts', exact:true}).click();
   const focused = async id => assert.equal(await ui(id).evaluate(el => el === document.activeElement), true, id);

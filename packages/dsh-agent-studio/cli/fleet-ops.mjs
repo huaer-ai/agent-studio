@@ -11,6 +11,7 @@ import { clearSandboxToolsProbeCache } from './sandbox-tools-probe.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
 import { HOST_ONBOARDING_RPC_METHODS, dispatchHostOnboardingRpc } from './host-onboarding-rpc.mjs';
 import { OPS_AUDIT_RPC_METHODS, dispatchOpsAuditRpc } from './ops-audit-rpc.mjs';
+import { INSTALL_AND_RESTART_SH, assertHostNotBusy } from './fleet-upgrade-helpers.mjs';
 
 export const FLEET_OPS_RPC_METHODS = Object.freeze([
   'fleet.telemetry',
@@ -172,44 +173,14 @@ async function waitForReconnectedClient(daemons, hostId, prevClient, timeoutMs =
   });
 }
 
-const INSTALL_AND_RESTART_SH = [
-  'set -eu',
-  'BIN="$1"; TMP="$2"; EXPECT="$3"; MODE="$4"',
-  'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"',
-  'GOT="$(sha256sum "$TMP" | awk \'{print $1}\')"',
-  'if [ "$GOT" != "$EXPECT" ]; then rm -f "$TMP"; echo "sha256-mismatch:$GOT" >&2; exit 11; fi',
-  'IS_SYS=0; IS_USR=0',
-  'if [ "$MODE" = "systemd-system" ] && command -v systemctl >/dev/null 2>&1; then IS_SYS=1; fi',
-  'if [ "$IS_SYS" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active agent-studio-daemon.service >/dev/null 2>&1; then IS_USR=1; fi',
-  'ARGS=""',
-  'if [ "$IS_SYS" -eq 0 ] && [ "$IS_USR" -eq 0 ]; then',
-  '  ARGS="$(tr \'\\0\' \'\\n\' < "/proc/$PPID/cmdline" 2>/dev/null | tail -n +2 | sed "s/\'/\'\\\\\\\\\'\'/g; s/^/\'/; s/$/\'/" | tr \'\\n\' \' \' || true)"',
-  '  if [ -z "$(printf "%s" "$ARGS" | tr -d "[:space:]")" ]; then',
-  '    rm -f "$TMP"; echo "nohup-args-unavailable: cannot inspect /proc/$PPID/cmdline (e.g. hidepid=2); refuse unsafe upgrade" >&2; exit 12',
-  '  fi',
-  'fi',
-  'chmod 0755 "$TMP"',
-  'mv -f "$TMP" "$BIN"',
-  'if [ "$IS_SYS" -eq 1 ]; then',
-  '  nohup sh -c \'sleep 0.4; systemctl restart agent-studio-daemon.service\' >/dev/null 2>&1 </dev/null &',
-  '  echo "restarting:systemd-system"',
-  'elif [ "$IS_USR" -eq 1 ]; then',
-  '  nohup sh -c \'sleep 0.4; XDG_RUNTIME_DIR="$1" systemctl --user restart agent-studio-daemon.service\' _ "$XDG_RUNTIME_DIR" >/dev/null 2>&1 </dev/null &',
-  '  echo "restarting:systemd-user"',
-  'else',
-  '  STATE_DIR="${HOME}/.agent-studio/daemon-state"',
-  '  nohup sh -c \'sleep 0.4; kill "$1" 2>/dev/null || true; w=0; while [ "$w" -lt 50 ] && kill -0 "$1" 2>/dev/null; do w=$((w+1)); sleep 0.1; done; mkdir -p "$3"; printf "%s\\n" "$$" > "$3/daemon.pid"; eval "set -- $4"; exec "$2" "$@" >>"$3/daemon.log" 2>&1\' _ "$PPID" "$BIN" "$STATE_DIR" "$ARGS" >/dev/null 2>&1 </dev/null &',
-  '  echo "restarting:nohup"',
-  'fi',
-].join('\n');
-
-export async function upgradeHostDaemon(principal, input, { hosts, daemons, store, syncHosts }) {
+export async function upgradeHostDaemon(principal, input, { hosts, workspaces, coordinator, daemons, store, syncHosts }) {
   fields(input, ['host_id', 'force'], ['host_id']);
   const hostId = text(input.host_id, 'host_id');
   const force = input.force === true;
   const host = hosts.get(principal, hostId);
   requireThat(host.state === HostState.ready, 'host-not-ready', `host ${host.name} is not ready`);
   requireThat(Boolean(daemons && host.arch && daemons.hasBinaryFor?.(host.arch)), 'daemon-binary-missing', `central has no compiled daemon binary for ${host.arch ?? 'unknown arch'}`);
+  assertHostNotBusy(coordinator, workspaces, principal, hostId, force);
   const artifact = daemons.artifactForArch(host.arch);
   const startedAt = Date.now();
 

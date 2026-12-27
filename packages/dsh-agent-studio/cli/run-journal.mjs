@@ -2,9 +2,8 @@
 import { RunState } from '../router/agent-run.mjs';
 import { StudioError, now, requireThat } from '../store.mjs';
 import { BASE_CONFIG, BASE_ENV, LIMITS } from '../git/git-parse.mjs';
-import {
-  aggregateFleetUsage, applyEventToUsageAccumulator, createUsageAccumulator, extractEventUsage, finalizeUsageSummary,
-} from './run-usage.mjs';
+import { aggregateFleetUsage, extractEventUsage } from './run-usage.mjs';
+import { RunJournalBuffer } from './run-journal-buffer.mjs';
 import { redactStructuredValue, redactSubagentText } from './sandbox-subagent-helpers.mjs';
 
 const TERMINAL_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
@@ -130,10 +129,19 @@ export async function computeWorkspaceDiffSummary(gitService, { baseRef = 'HEAD'
 }
 
 export class RunJournal {
-  #store; #ready = null; #pruneTimer = null; #disposed = false;
+  #store; #ready = null; #pruneTimer = null; #disposed = false; #buffer;
 
-  constructor({ store } = {}) {
+  constructor({ store, flushMs, maxBatch } = {}) {
     this.#store = store ?? null;
+    this.#buffer = new RunJournalBuffer({
+      store: this.#store,
+      runTx: fn => this.#runTx(fn),
+      serializeEvent: serializeBoundedEventData,
+      redactText,
+      hasTables: () => this.hasTables(),
+      flushMs,
+      maxBatch,
+    });
   }
 
   hasTables() {
@@ -162,9 +170,22 @@ export class RunJournal {
   }
 
   dispose() {
+    this.#buffer?.dispose();
     this.#disposed = true;
     this.#ready = false;
     if (this.#pruneTimer) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
+  }
+
+  flushEvents() {
+    return this.#buffer?.flush() ?? 0;
+  }
+
+  get pendingEventCount() {
+    return this.#buffer?.pendingCount ?? 0;
+  }
+
+  get flushedBatchCount() {
+    return this.#buffer?.flushedBatches ?? 0;
   }
 
   #runTx(fn) {
@@ -174,6 +195,7 @@ export class RunJournal {
 
   upsertRun(principal, runView, meta = {}) {
     if (!this.hasTables() || !runView?.run_id) return null;
+    this.#buffer.flush();
     const db = this.#store.db;
     const runId = runView.run_id;
     const existingAny = db.prepare('SELECT * FROM run_history WHERE run_id=?').get(runId);
@@ -234,63 +256,21 @@ export class RunJournal {
         state, exitCode, errorCode, lastSeq, startedAt, finishedAt, createdAt, ts,
       );
     }
+    this.#buffer.noteKnownRun(runId);
     return formatHistoryRow(db.prepare('SELECT * FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal));
   }
 
   appendEvent(runId, ev) {
-    if (!this.hasTables() || !runId || !ev) return false;
-    const seq = typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq) && ev.seq > 0 ? ev.seq : 0;
-    if (seq <= 0) return false;
-    const db = this.#store.db;
-    return this.#runTx(() => {
-      const existing = db.prepare('SELECT run_id, state, error_code, last_seq, finished_at FROM run_history WHERE run_id=?').get(runId);
-      if (!existing) return false;
-      const ts = typeof ev.timestamp === 'string' && ev.timestamp ? ev.timestamp : now();
-      const kind = String(ev.kind ?? 'event').slice(0, 64);
-      const payload = serializeBoundedEventData(kind, ev.data ?? {});
-      const ins = db.prepare('INSERT OR IGNORE INTO run_events(run_id, seq, kind, payload_json, created_at) VALUES(?,?,?,?,?)').run(
-        runId, seq, kind, payload, ts,
-      );
-      const nextSeq = Math.max(Number(existing.last_seq ?? 0), seq);
-      const canSupersede = !TERMINAL_STATES.has(existing.state)
-        || (existing.state === RunState.interrupted && existing.error_code === 'daemon-restarted');
-      if (kind === 'exited' && canSupersede) {
-        const exitCode = typeof ev.data?.exit_code === 'number' ? ev.data.exit_code : null;
-        const explicitState = TERMINAL_STATES.has(ev.data?.state) ? ev.data.state : null;
-        const termState = explicitState ?? (exitCode === 0 ? RunState.completed : RunState.failed);
-        const errText = ev.data?.error ? redactText(String(ev.data.error)).slice(0, 500) : null;
-        const nextErr = errText ?? (existing.error_code === 'daemon-restarted' ? null : existing.error_code);
-        db.prepare('UPDATE run_history SET last_seq=?, state=?, exit_code=?, error_code=?, finished_at=?, updated_at=? WHERE run_id=?').run(
-          nextSeq, termState, exitCode, nextErr, ts, now(), runId,
-        );
-      } else if (nextSeq > Number(existing.last_seq ?? 0)) {
-        db.prepare('UPDATE run_history SET last_seq=?, updated_at=? WHERE run_id=?').run(nextSeq, now(), runId);
-      }
-      return (ins?.changes ?? 0) > 0;
-    });
+    return this.#buffer.enqueue(runId, ev);
   }
 
   #attachUsageSummaries(formattedRows) {
-    if (!this.hasTables() || formattedRows.length === 0) return formattedRows;
-    const accMap = new Map();
-    const CHUNK = 400;
-    for (let i = 0; i < formattedRows.length; i += CHUNK) {
-      const ids = formattedRows.slice(i, i + CHUNK).map(r => r.run_id);
-      const placeholders = ids.map(() => '?').join(',');
-      const evRows = this.#store.db.prepare(
-        `SELECT run_id, kind, payload_json FROM run_events WHERE run_id IN (${placeholders}) AND kind IN ('usage','tool_call','assistant_delta','stdout') ORDER BY run_id ASC, seq ASC`,
-      ).all(...ids);
-      for (const evRow of evRows) {
-        let acc = accMap.get(evRow.run_id);
-        if (!acc) { acc = createUsageAccumulator(); accMap.set(evRow.run_id, acc); }
-        applyEventToUsageAccumulator(acc, { kind: evRow.kind, data: safeJsonParse(evRow.payload_json, {}) });
-      }
-    }
-    return formattedRows.map(r => ({ ...r, usage_summary: finalizeUsageSummary(accMap.get(r.run_id), r) }));
+    return this.#buffer.attachUsageSummaries(formattedRows);
   }
 
   getRun(principal, runId) {
     if (!this.hasTables()) return null;
+    this.#buffer.flush();
     const row = this.#store.db.prepare('SELECT * FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal);
     const formatted = formatHistoryRow(row);
     return formatted ? this.#attachUsageSummaries([formatted])[0] : null;
@@ -305,12 +285,14 @@ export class RunJournal {
   /** Aggregate fleet usage across ALL retained runs for principal (no LIMIT 500 window dropoff for budget caps). */
   getFleetUsageTotals(principal) {
     if (!this.hasTables()) return aggregateFleetUsage([]);
+    this.#buffer.flush();
     const rows = this.#store.db.prepare('SELECT * FROM run_history WHERE principal_id=?').all(principal).map(formatHistoryRow);
     return aggregateFleetUsage(this.#attachUsageSummaries(rows));
   }
 
   listHistory(principal, { environment_id, host_id, session_id, parent_session_id, parent_run_id, root_run_id, state, include_read = true, limit = 100 } = {}) {
     if (!this.hasTables()) return [];
+    this.#buffer.flush();
     const clauses = ['principal_id=?'];
     const params = [principal];
     if (environment_id) { clauses.push('environment_id=?'); params.push(environment_id); }
@@ -401,8 +383,9 @@ export class RunJournal {
   /** Archive removed-workspace runs so deleted temp worktrees/sandboxes never pollute live Inbox or show zombie running state. */
   archiveWorkspace(environmentId) {
     if (!this.hasTables() || !environmentId) return 0;
+    this.#buffer.flush();
     const ts = now();
-    return this.#store.db.prepare(
+    const changed = this.#store.db.prepare(
       `UPDATE run_history
           SET read_at = COALESCE(read_at, ?),
               state = CASE WHEN state = 'running' THEN 'interrupted' ELSE state END,
@@ -411,11 +394,14 @@ export class RunJournal {
               updated_at = ?
         WHERE environment_id = ?`,
     ).run(ts, ts, ts, environmentId).changes;
+    if (changed > 0) this.#buffer.invalidateUsage();
+    return changed;
   }
 
   /** Reconcile stale pre-restart running rows absent from live coordinator runs so zombie tasks never linger. */
   reconcileStaleRunning(principal, liveRunIds, { minAgeMs = 60_000, nowMs = Date.now(), onlineHostIds = null } = {}) {
     if (!this.hasTables() || !principal) return 0;
+    this.#buffer.flush();
     const cutoff = new Date(nowMs - minAgeMs).toISOString();
     const stale = this.#store.db.prepare(
       `SELECT run_id, host_id FROM run_history WHERE principal_id=? AND state='running' AND updated_at < ?`,
@@ -441,10 +427,13 @@ export class RunJournal {
   /** K11 bounded retention: prune aged terminal rows + stale zombie running rows older than retentionDays. */
   pruneOldHistory(retentionDays = 30, nowMs = Date.now()) {
     if (!this.hasTables()) return 0;
+    this.#buffer.flush();
     const days = Number.isFinite(retentionDays) && retentionDays > 0 ? retentionDays : 30;
     const cutoff = new Date(nowMs - days * 86_400_000).toISOString();
-    return this.#store.db.prepare(
+    const deleted = this.#store.db.prepare(
       `DELETE FROM run_history WHERE (state IN ('completed','interrupted','failed') AND COALESCE(finished_at, updated_at) < ?) OR (state='running' AND updated_at < ?)`,
     ).run(cutoff, cutoff).changes;
+    if (deleted > 0) this.#buffer.invalidateUsage();
+    return deleted;
   }
 }

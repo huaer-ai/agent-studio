@@ -134,6 +134,16 @@ export async function executeAutopilotRun({
   let coderEnvId = rule.target_env_id;
   let createdEphemeralEnv = false;
   let dispatchedAnyCoder = false;
+  const persistVerifierIds = info => {
+    if (isDisposed() || !info) return;
+    try {
+      store.db.prepare(
+        'UPDATE autopilot_runs SET verifier_env_id=COALESCE(?,verifier_env_id), verifier_run_id=COALESCE(?,verifier_run_id) WHERE ap_run_id=?',
+      ).run(info.verifier_env_id ?? null, info.verifier_run_id ?? null, apRunId);
+    } catch (err) {
+      logger?.warn?.('autopilot persist verifier ids failed for %s: %s', apRunId, err?.message ?? err);
+    }
+  };
 
   try {
     store.db.prepare('UPDATE autopilot_runs SET started_at=? WHERE ap_run_id=?').run(startedAt, apRunId);
@@ -147,6 +157,7 @@ export async function executeAutopilotRun({
         prompt: [rule.template.verifier_prompt ?? rule.template.prompt, contextBlock].filter(Boolean).join('\n\n'),
         approvalTimeoutSec: rule.approval_timeout_sec, approvalOnTimeout: rule.approval_on_timeout,
         retainOnFail: rule.template.retain_verifier_on_fail, apRunId, signal: ctrl.signal, onEvent: emit,
+        onVerifierCreated: persistVerifierIds,
       });
       const finalState = vRes.verdict === VerifierVerdict.pass ? AutopilotRunState.completed : AutopilotRunState.awaitingHuman;
       return finish(finalState, {
@@ -218,6 +229,7 @@ export async function executeAutopilotRun({
         prompt: rule.template.verifier_prompt, approvalTimeoutSec: rule.approval_timeout_sec,
         approvalOnTimeout: rule.approval_on_timeout, retainOnFail: rule.template.retain_verifier_on_fail,
         apRunId, signal: ctrl.signal, onEvent: emit,
+        onVerifierCreated: persistVerifierIds,
       });
       if (vRes.verdict === VerifierVerdict.pass) {
         return finish(AutopilotRunState.completed, {

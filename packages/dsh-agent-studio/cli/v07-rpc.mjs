@@ -1,6 +1,7 @@
 // v0.7 Owner RPC handlers: M8 Declarative Harnesses, D6-B Persistent Run History/Replay/Diff, and Safe Batch Worktree Prune.
 import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 import {
   HARNESS_PRESETS, listAvailableHarnesses, resolveHarnessForDispatch,
 } from '../profiles/harness-presets.mjs';
@@ -230,7 +231,7 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       fields(input, ['environment_id', 'session_id', 'parent_session_id', 'parent_run_id', 'root_run_id', 'state', 'include_read', 'limit', 'tree']);
       requireThat(Boolean(journal?.hasTables()), 'journal-unavailable', 'run journal tables are not initialized');
       const liveRunningIds = new Set((coordinator?.list?.(principal) ?? []).filter(r => r?.state === RunState.running).map(r => r.run_id));
-      const onlineHostIds = deps.daemons?.clients ? new Set([...deps.daemons.clients.entries()].filter(([, c]) => c && !c.closed).map(([hid]) => hid)) : undefined;
+      const onlineHostIds = resolveReconciledHostIds(deps.daemons ?? runLineage?.daemons);
       try { journal.reconcileStaleRunning?.(principal, liveRunningIds, { onlineHostIds }); }
       catch (err) { console.warn('agent.history reconcileStaleRunning skipped:', err?.message ?? err); }
       const opts = {

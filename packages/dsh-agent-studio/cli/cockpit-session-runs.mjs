@@ -3,6 +3,7 @@
 // (matching session_id, parent_session_id, and descendant root_run_id trees) so subagents survive restarts.
 
 import { findCheckpointForRun } from '../git/checkpoint-ops.mjs';
+import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 
 const SAFE_URL_RE = /https:\/\/[^\s"'<>)\]]+/;
 
@@ -144,7 +145,8 @@ export function collectSessionRuns(principal, sessionId, coordinator, runLineage
   // 1. Seed with persisted SQLite run_history for this session & its delegated child runs.
   const journal = runLineage?.journal;
   if (journal?.hasTables?.()) {
-    try { journal.reconcileStaleRunning?.(principal, liveIds); }
+    const onlineHostIds = resolveReconciledHostIds(runLineage?.daemons);
+    try { journal.reconcileStaleRunning?.(principal, liveIds, { onlineHostIds }); }
     catch (err) { console.warn('agent-studio: cockpit reconcileStaleRunning skipped:', err?.message ?? err); }
     const directHist = journal.listHistory(principal, { session_id: sessionId, limit: 25 }) ?? [];
     const childHist = journal.listHistory(principal, { parent_session_id: sessionId, limit: 25 }) ?? [];

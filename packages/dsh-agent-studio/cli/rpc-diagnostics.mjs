@@ -1,11 +1,12 @@
-// Test-only diagnostic RPC handlers (strictly gated behind AGENT_STUDIO_DIAGNOSTICS === '1').
+// Test-only diagnostic RPC handlers (gated behind AGENT_STUDIO_DIAG_RPC === '1' or legacy AGENT_STUDIO_DIAGNOSTICS === '1').
 import { randomUUID } from 'node:crypto';
 import { StudioError, fields, requireThat, text } from '../store.mjs';
+import { isDiagRpcEnabled } from './health-routes.mjs';
 
 export async function dispatchDiagnostic({
   ctx, hosts, workspaces, router, method, input, signal, principal, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
-  requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS === '1', 'unknown-method');
+  requireThat(isDiagRpcEnabled(), 'unknown-method');
   if (method === 'diag.session.create') {
     fields(input, ['workspace_id'], ['workspace_id']);
     const workspace = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));

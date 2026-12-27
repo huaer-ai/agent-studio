@@ -30,12 +30,19 @@ jobs:
           python3 .kernel-map/bin/check_alignment.py --root . --base HEAD
       - name: Run Go Host Daemon race tests
         run: make -C daemon test
-      - name: Run Node release-gate tests
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .deps
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci/deps.lock.json', 'scripts/ci/setup-deps.sh', 'scripts/ci/locks/**/package-lock.json') }}
+      - name: SSH host fixture
         run: |
-          node --test --test-concurrency=1 \
-            packages/dsh-agent-studio/cli/v36-ghcr-prebuilt-sandbox.test.mjs \
-            packages/dsh-agent-studio/cli/audit-wave5-ci-supply-chain.test.mjs \
-            packages/dsh-agent-studio/cli/v29-fleet-ops.test.mjs
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends openssh-server ripgrep
+          scripts/ci/ssh-host-fixture.sh start 2
+      - name: Run full offline release gate (Go + Python + Node suite + Zero-SSH E2E)
+        run: |
+          scripts/ci/run-offline.sh
+          node daemon/sandbox/verify-zero-ssh.mjs
 
   release-daemon:
     needs: verify

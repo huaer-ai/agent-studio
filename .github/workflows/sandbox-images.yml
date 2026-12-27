@@ -28,10 +28,10 @@ on:
         type: boolean
         default: true
       npm_packages:
-        description: 'Global npm CLI packages to bake into all-in-one image'
+        description: 'Global npm CLI packages to bake into all-in-one image (pinned versions by default)'
         required: false
         type: string
-        default: '@anthropic-ai/claude-code @openai/codex opencode-ai'
+        default: '@anthropic-ai/claude-code@2.1.358 @openai/codex@0.180.0 opencode-ai@1.19.6'
 
 concurrency:
   group: sandbox-images-${{ github.ref }}-${{ inputs.tag || github.event_name }}
@@ -68,7 +68,7 @@ jobs:
           publish="false"
           publish_base="true"
           publish_all="true"
-          npm_pkgs="@anthropic-ai/claude-code @openai/codex opencode-ai"
+          npm_pkgs="@anthropic-ai/claude-code@2.1.358 @openai/codex@0.180.0 opencode-ai@1.19.6"
 
           if [ "${EVENT_NAME}" = "push" ]; then
             tag="${REF_NAME}"

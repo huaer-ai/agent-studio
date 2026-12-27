@@ -3,7 +3,10 @@ import { EnvironmentState, HostState, StudioError, id, now, requireThat } from '
 import {
   AUTOPILOT_LIMITS, AutopilotRuleState, AutopilotRunState, AutopilotTriggerKind,
 } from './constants.mjs';
-import { ACTIVE_AUTOPILOT_RUN_STATES, formatRuleRow, formatRunRow, normalizeRuleInput, recoverOrphanedAutopilotRuns } from './autopilot-helpers.mjs';
+import {
+  ACTIVE_AUTOPILOT_RUN_STATES, cleanupAutopilotVerifier, formatRuleRow, formatRunRow,
+  normalizeRuleInput, recoverOrphanedAutopilotRuns,
+} from './autopilot-helpers.mjs';
 import { evaluateCronTick } from './cron-parser.mjs';
 import { evaluateWebhookFilter, extractAndSanitizeWebhookPayload, verifyWebhookRequest } from './webhook-guard.mjs';
 import { runReadOnlyVerifier } from './verifier-runner.mjs';
@@ -17,6 +20,7 @@ export class AutopilotService {
   #pruneTimer = null;
   #maxGlobalConcurrent;
   #tickMs;
+  #cronTickInFlight = false;
   #disposed = false;
 
   constructor({
@@ -49,7 +53,10 @@ export class AutopilotService {
 
   recoverOrphanedRuns() {
     if (this.#disposed) return 0;
-    return recoverOrphanedAutopilotRuns({ store: this.#store, activeTasks: this.#activeTasks, nowFn: now, emit: ev => this.#emit(ev) });
+    return recoverOrphanedAutopilotRuns({
+      store: this.#store, activeTasks: this.#activeTasks, daemons: this.#daemons,
+      coordinator: this.#coordinator, logger: this.#logger, nowFn: now, emit: ev => this.#emit(ev),
+    });
   }
 
   start() {
@@ -309,37 +316,42 @@ export class AutopilotService {
     return { status: 202, body: { ok: true, ap_run_id: inserted.run.ap_run_id, state: inserted.run.state } };
   }
 
-  /** Advance Cron rules with skip-misfire protection on restart (I16). */
+  /** Advance Cron rules with skip-misfire protection on restart (I16) and re-entrancy guard (DistSys-P2-1). */
   async tickCron(nowMs = Date.now()) {
-    if (this.#disposed) return [];
-    const rows = this.#store.db.prepare('SELECT * FROM autopilot_rules WHERE state=? AND trigger_kind=?').all(AutopilotRuleState.enabled, AutopilotTriggerKind.cron);
-    const fired = [];
-    for (const row of rows) {
-      let tick;
-      try {
-        tick = evaluateCronTick({ scheduleExpr: row.schedule_expr, timezone: row.timezone, nextRunAtMs: row.next_run_at, nowMs });
-      } catch (err) {
-        this.pauseRule(row.principal_id, row.rule_id, 'invalid-cron');
-        void err;
-        continue;
-      }
-      if (tick.action === 'wait') continue;
-      this.#store.db.prepare('UPDATE autopilot_rules SET next_run_at=?, updated_at=? WHERE rule_id=?').run(tick.nextRunAtMs, new Date(nowMs).toISOString(), row.rule_id);
-      if (tick.action === 'skip_misfire') {
-        this.#store.audit(row.principal_id, 'autopilot.misfire_skipped', row.rule_id, 'skipped', { actor: 'automation', missed_at: tick.missedAtMs, next_run_at: tick.nextRunAtMs });
-        continue;
-      }
-      if (tick.action === 'fire') {
-        const res = this.#insertRunAtomic(row, { triggerKind: AutopilotTriggerKind.cron, triggerKey: tick.triggerKey, initialState: AutopilotRunState.queued, nowMs });
-        if (res.inserted) {
-          this.#store.audit(row.principal_id, 'autopilot.cron', row.rule_id, AutopilotRunState.queued, { actor: 'automation', ap_run_id: res.run.ap_run_id, trigger_key: tick.triggerKey });
-          this.#emit({ type: 'run_queued', rule_id: row.rule_id, run: res.run });
-          fired.push(res.run);
-          this.#launchRun(res.run.ap_run_id);
+    if (this.#disposed || this.#cronTickInFlight) return [];
+    this.#cronTickInFlight = true;
+    try {
+      const rows = this.#store.db.prepare('SELECT * FROM autopilot_rules WHERE state=? AND trigger_kind=?').all(AutopilotRuleState.enabled, AutopilotTriggerKind.cron);
+      const fired = [];
+      for (const row of rows) {
+        let tick;
+        try {
+          tick = evaluateCronTick({ scheduleExpr: row.schedule_expr, timezone: row.timezone, nextRunAtMs: row.next_run_at, nowMs });
+        } catch (err) {
+          this.pauseRule(row.principal_id, row.rule_id, 'invalid-cron');
+          void err;
+          continue;
+        }
+        if (tick.action === 'wait') continue;
+        this.#store.db.prepare('UPDATE autopilot_rules SET next_run_at=?, updated_at=? WHERE rule_id=?').run(tick.nextRunAtMs, new Date(nowMs).toISOString(), row.rule_id);
+        if (tick.action === 'skip_misfire') {
+          this.#store.audit(row.principal_id, 'autopilot.misfire_skipped', row.rule_id, 'skipped', { actor: 'automation', missed_at: tick.missedAtMs, next_run_at: tick.nextRunAtMs });
+          continue;
+        }
+        if (tick.action === 'fire') {
+          const res = this.#insertRunAtomic(row, { triggerKind: AutopilotTriggerKind.cron, triggerKey: tick.triggerKey, initialState: AutopilotRunState.queued, nowMs });
+          if (res.inserted) {
+            this.#store.audit(row.principal_id, 'autopilot.cron', row.rule_id, AutopilotRunState.queued, { actor: 'automation', ap_run_id: res.run.ap_run_id, trigger_key: tick.triggerKey });
+            this.#emit({ type: 'run_queued', rule_id: row.rule_id, run: res.run });
+            fired.push(res.run);
+            this.#launchRun(res.run.ap_run_id);
+          }
         }
       }
+      return fired;
+    } finally {
+      this.#cronTickInFlight = false;
     }
-    return fired;
   }
 
   /** Manually trigger a rule or release a held awaiting_human webhook run (owner/orchestrator). */
@@ -382,6 +394,13 @@ export class AutopilotService {
     if (row.coder_run_id && this.#coordinator?.controlAgentRun) {
       await this.#coordinator.controlAgentRun(principal, { op_id: `ap-cancel:${apRunId}:${row.coder_run_id}`, run_id: row.coder_run_id, command: 'interrupt' })
         .catch(err => this.#logger?.warn?.('autopilot cancel interrupt failed for %s: %s', apRunId, err?.message ?? err));
+    }
+    if (row.verifier_run_id || row.verifier_env_id) {
+      const ruleRow = this.#store.db.prepare('SELECT target_host_id FROM autopilot_rules WHERE rule_id=?').get(row.rule_id);
+      await cleanupAutopilotVerifier({
+        daemons: this.#daemons, hostId: ruleRow?.target_host_id ?? null,
+        verifierRunId: row.verifier_run_id, verifierEnvId: row.verifier_env_id, logger: this.#logger,
+      });
     }
     const upd = this.#store.db.prepare('UPDATE autopilot_runs SET state=?, finished_at=? WHERE ap_run_id=? AND state IN (?,?,?,?)').run(
       AutopilotRunState.cancelled, now(), apRunId, AutopilotRunState.queued, AutopilotRunState.coding, AutopilotRunState.verifying, AutopilotRunState.awaitingHuman,

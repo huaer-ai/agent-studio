@@ -240,7 +240,8 @@ case "${SOURCE_MODE}" in
       echo "uid=$(id -u) user=$(whoami)"
       for c in '"${FOUND_CLIS[*]}"'; do
         p="$(command -v "$c")"
-        ver="$("$p" --version 2>&1 | head -n 1 || true)"
+        ver_out="$("$p" --version 2>&1)"
+        ver="$(printf "%s\n" "$ver_out" | head -n 1)"
         echo "OK $c -> $p ($ver)"
       done
     '

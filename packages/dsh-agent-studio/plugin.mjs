@@ -41,6 +41,7 @@ import { assertSandboxBackendInstalled, createBridgeRunLifecycleHooks } from './
 import { consumeSessionForkCarry, consumeWorkspaceHandoff } from './cli/worktree-handoff.mjs';
 import { attachCheckpointRunId, createWorkspaceCheckpoint } from './git/checkpoint-ops.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
+import { OPS_PRUNE_INTERVAL_MS, installHealthRoutes, isVerboseErrorsEnabled } from './cli/health-routes.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -141,13 +142,17 @@ export async function apply(ctx, config = {}) {
     root, store, daemons, logger: ctx.logger,
     onHostOnline: async host_id => {
       if (disposed) return;
+      daemons.clearHostReconciled(host_id);
       ownerEvents?.publish({ topic: 'host', action: 'online', resource_id: host_id, detail: { host_id } });
       await syncBoundHosts([host_id], { reconnect: false });
       if (disposed) return;
       await workspaces?.reconnectSuspendedOnHost(host_id);
-      if (!disposed) ownerEvents?.publish({ topic: 'host', action: 'synced', resource_id: host_id, detail: { host_id } });
+      if (disposed) return;
+      daemons.markHostReconciled(host_id);
+      ownerEvents?.publish({ topic: 'host', action: 'synced', resource_id: host_id, detail: { host_id } });
     },
     onHostOffline: host_id => {
+      daemons.clearHostReconciled(host_id);
       if (disposed) return;
       ownerEvents?.publish({ topic: 'host', action: 'offline', resource_id: host_id, detail: { host_id } });
     },
@@ -195,6 +200,12 @@ export async function apply(ctx, config = {}) {
     resolveEnv: createCoordinatorEnvResolver({ workspaces, daemons, profiles, dshModelSync }),
   });
   attachCoordinator?.(coordinator);
+  const opsPruneTimer = setInterval(() => {
+    if (disposed) return;
+    try { coordinator.pruneExpiredOps(); }
+    catch (err) { ctx.logger?.warn?.('agent-studio: periodic agent op prune failed: %s', err?.message ?? String(err)); }
+  }, OPS_PRUNE_INTERVAL_MS);
+  opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
@@ -294,7 +305,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => async () => {
     disposed = true;
     disposeCodeAgents?.(); ownerEvents?.dispose(); runLineage.dispose();
-    clearInterval(auditPruneTimer);
+    clearInterval(auditPruneTimer); clearInterval(opsPruneTimer);
     clearReadinessFiles();
     await workspaceChanges?.dispose();
     await workspaces.dispose();
@@ -399,7 +410,7 @@ export async function apply(ctx, config = {}) {
       const code = error instanceof StudioError ? error.code : 'internal';
       auditRpcFailure(store, { method, input, principal, code });
       if (!(error instanceof StudioError)) ctx.logger.error('agent-studio RPC failed (%s): %s', method, error);
-      return { ok: false, error: { code: `agent-studio/${code}`, message: error instanceof StudioError ? error.message : process.env.AGENT_STUDIO_DIAGNOSTICS === '1' ? String(error?.stack ?? error) : 'Operation failed; see the server log', details: {} } };
+      return { ok: false, error: { code: `agent-studio/${code}`, message: error instanceof StudioError ? error.message : isVerboseErrorsEnabled() ? String(error?.stack ?? error) : 'Operation failed; see the server log', details: {} } };
     }
   }
 
@@ -414,6 +425,7 @@ export async function apply(ctx, config = {}) {
     },
   });
 
+  ctx.effect(() => installHealthRoutes({ webServer: ctx.webServer, store, isDisposed: () => disposed }), 'agent-studio: /healthz & /readyz probes');
   ctx.effect(() => mountOwnerRpc(ctx, '/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
   ctx.effect(() => {
     const disposeEvents = installOwnerEvents({ webServer: ctx.webServer, admit: admitRequest, hub: ownerEvents });

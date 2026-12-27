@@ -370,6 +370,23 @@ async function main() {
       containerId = null;
       assert.equal(readFileSync(join(projectDir, 'sentinel.txt'), 'utf8').trim(), 'host-project-must-survive');
       console.log('[PASS] sandbox.remove: container removed, host project untouched');
+
+      // Assertion 6 (I15 / SEC-P1-2): Real Docker :ro Verifier enforces Linux VFS EROFS & read-only ro/egress.sock.
+      const roCreated = await client.createSandbox({
+        env_id: 'deploy-ro-verify-1', owner: 'deploy-verify', generation: 1, name: 'deploy-ro-verify',
+        workspace_root: projectDir, workspace_read_only: true, image: SANDBOX_IMAGE,
+      });
+      assert.equal(roCreated.workspace_read_only, true, 'daemon must confirm workspace_read_only');
+      containerId = roCreated.container_id;
+      await waitForBridgeReady(timeout => probeBridge(containerId, timeout));
+      const roWrite = await dockerExec(containerId, '/bin/sh', '-c', 'printf tamper > /workspace/tamper.txt 2>&1 || echo EROFS_BLOCKED');
+      assert.ok(roWrite.includes('EROFS_BLOCKED'), `expected :ro /workspace write failure, got: ${roWrite}`);
+      assert.equal(existsSync(join(projectDir, 'tamper.txt')), false, ':ro verifier must never write to host workspace');
+      assert.equal(await curlCode(containerId, '--noproxy', '*', 'http://127.0.0.1:18080/_llm/testllm/v1/models'), '200', ':ro verifier must allow /_llm/');
+      assert.equal(await curlCode(containerId, '--noproxy', '*', 'http://127.0.0.1:18080/_mcp/testmcp/tools'), '403', ':ro verifier must reject /_mcp/ via ro/egress.sock');
+      await client.removeSandbox(containerId, true);
+      containerId = null;
+      console.log('[PASS] I15/SEC-P1-2 real Docker :ro Verifier: EROFS write-block + ro/egress.sock (/_llm/ 200, /_mcp/ 403) verified');
     } else {
       // No dockerd mode: still verify live `agent-studio-daemon uds-bridge` -> `egress.sock` secret injection + default-deny!
       const bridgePort = 18080 + (process.pid % 500);
