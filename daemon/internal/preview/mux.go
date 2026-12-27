@@ -286,11 +286,21 @@ func (s *MuxSession) ctrlWriteLoop() {
 func (s *MuxSession) enqueueControl(typ byte, streamID uint32, payload []byte) {
 	select {
 	case s.ctrlCh <- muxCtrlFrame{typ: typ, streamID: streamID, payload: payload}:
+		return
 	case <-s.closeCh:
+		return
 	default:
-		if typ == FramePong {
-			return
-		}
+	}
+	if typ == FramePong {
+		return
+	}
+	// Tolerate transient control queue bursts across 32 active streams before tearing down the mux (DistSys-P2-4).
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case s.ctrlCh <- muxCtrlFrame{typ: typ, streamID: streamID, payload: payload}:
+	case <-s.closeCh:
+	case <-timer.C:
 		_ = s.Close()
 	}
 }

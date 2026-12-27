@@ -44,8 +44,10 @@ type Gateway struct {
 	subTokens     map[string]proto.SubscriptionTokenProjection
 	deniedCount   atomic.Int64
 	proxiedCount  atomic.Int64
-	deniedMu      sync.Mutex
-	recentDenied  []proto.EgressDeniedEntry
+	deniedMu          sync.Mutex
+	recentDenied      []proto.EgressDeniedEntry
+	lastDeniedLogAt   time.Time
+	suppressedLogCnt  int64
 }
 
 // NewGateway constructs an Egress Gateway bound to socketPath with an initial default-deny policy.

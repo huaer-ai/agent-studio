@@ -119,8 +119,8 @@ func isReadOnlyGitSmartHTTP(method, restEsc, rawQuery string) bool {
 	}
 }
 
-func rejectVerifierReadOnly(g *Gateway, w http.ResponseWriter, reason string) {
-	g.deniedCount.Add(1)
+func rejectVerifierReadOnly(g *Gateway, w http.ResponseWriter, target, reason string) {
+	g.recordDenied(target, "verifier-egress-read-only")
 	w.Header().Set("X-Agent-Studio-Egress", "verifier-egress-read-only")
 	http.Error(w, "verifier read-only egress denied: "+reason, http.StatusForbidden)
 }
@@ -139,23 +139,23 @@ func (g *Gateway) serveReadOnlyHTTP(w http.ResponseWriter, r *http.Request) {
 			g.handleReverseGateway(w, r)
 			return
 		case strings.HasPrefix(escPath, "/_mcp/"):
-			rejectVerifierReadOnly(g, w, "remote MCP routes are disabled in read-only verifier containers")
+			rejectVerifierReadOnly(g, w, GatewayHost, "remote MCP routes are disabled in read-only verifier containers")
 			return
 		case strings.HasPrefix(escPath, "/_git/"):
-			_, rest := splitFirstSegment(strings.TrimPrefix(escPath, "/_git/"))
+			rawHost, rest := splitFirstSegment(strings.TrimPrefix(escPath, "/_git/"))
 			if !isReadOnlyGitSmartHTTP(r.Method, rest, r.URL.RawQuery) {
-				rejectVerifierReadOnly(g, w, "only read-only git-upload-pack and LFS GET are allowed in read-only verifier containers")
+				rejectVerifierReadOnly(g, w, rawHost, "only read-only git-upload-pack and LFS GET are allowed in read-only verifier containers")
 				return
 			}
 			g.handleReverseGateway(w, r)
 			return
 		default:
-			rejectVerifierReadOnly(g, w, "route disallowed in read-only verifier containers")
+			rejectVerifierReadOnly(g, w, GatewayHost, "route disallowed in read-only verifier containers")
 			return
 		}
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		rejectVerifierReadOnly(g, w, "mutating HTTP proxy method "+r.Method+" disallowed in read-only verifier containers")
+		rejectVerifierReadOnly(g, w, r.Host, "mutating HTTP proxy method "+r.Method+" disallowed in read-only verifier containers")
 		return
 	}
 	g.handleHTTPProxy(w, r)
