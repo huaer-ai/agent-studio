@@ -1,0 +1,30 @@
+# Production systemd unit template for the central Agent Studio (dsh Web) control plane.
+# Copy to /etc/systemd/system/agent-studio-central.service (or ~/.config/systemd/user/),
+# replace <USER> and <REPO_DIR> with actual absolute paths, then run:
+#   systemctl daemon-reload && systemctl enable --now agent-studio-central.service
+
+[Unit]
+Description=Agent Studio Central Control Plane (dsh Web)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=<REPO_DIR>
+Environment=DSH_HOME=/home/<USER>/.dsh
+Environment=AGENT_STUDIO_ROOT=/home/<USER>/.agent-studio/state
+# Optional: enable Mode 5A wildcard subdomain preview
+# Environment=AGENT_STUDIO_PREVIEW_DOMAIN=preview.example.com
+# Optional: verbose RPC stack traces without unlocking diag.* RPCs
+# Environment=AGENT_STUDIO_VERBOSE_ERRORS=1
+ExecStart=/usr/bin/env node <REPO_DIR>/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile agent-studio --host 127.0.0.1 --port 3081 --no-open
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

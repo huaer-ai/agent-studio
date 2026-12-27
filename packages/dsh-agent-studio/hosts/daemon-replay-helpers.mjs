@@ -11,12 +11,55 @@ export function isRangeTruncated(attached, reqFromSeq, wireFromSeq) {
   return typeof attached.last_seq === 'number' ? reqFromSeq < attached.last_seq : true;
 }
 
+export const MAX_HOLDBACK_EVENTS = 256;
+export const DEFAULT_GAP_RECOVER_MS = 2000;
+export const ATTACH_ACTIVE_CONCURRENCY = 8;
+
 export function createSubState() {
   return {
     initialized: false, cursor: 0, holdback: new Map(),
     active: 0, callers: new Set(), maxLastSeq: 0,
     truncated: false, hasBatchSeqs: false, batchBySeq: new Map(), noSeq: [], onAttachedHooks: [], onFlushedHooks: [],
+    gapTimer: null, gapRecovering: false,
   };
+}
+
+export function clearSubGapTimer(sub) {
+  if (sub?.gapTimer) {
+    clearTimeout(sub.gapTimer);
+    sub.gapTimer = null;
+  }
+}
+
+export function recordHoldbackEvent(sub, ev, maxSize = MAX_HOLDBACK_EVENTS) {
+  if (!sub.holdback.has(ev.seq)) sub.holdback.set(ev.seq, ev);
+  let overflow = false;
+  if (sub.holdback.size > maxSize) {
+    overflow = true;
+    const sorted = [...sub.holdback.keys()].sort((a, b) => a - b);
+    const dropCount = sub.holdback.size - maxSize;
+    for (let i = 0; i < dropCount; i += 1) sub.holdback.delete(sorted[i]);
+  }
+  return overflow;
+}
+
+export async function runBoundedConcurrent(items, limit, worker) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const cap = Math.max(1, Math.min(limit, items.length));
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let firstErr = null;
+  const runWorker = async () => {
+    while (!firstErr) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      try { results[idx] = await worker(items[idx], idx); }
+      catch (err) { if (!firstErr) firstErr = err; return; }
+    }
+  };
+  await Promise.all(Array.from({ length: cap }, runWorker));
+  if (firstErr) throw firstErr;
+  return results;
 }
 
 export function resetSubBatch(sub) {

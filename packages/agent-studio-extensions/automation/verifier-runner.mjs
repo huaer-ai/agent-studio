@@ -177,7 +177,7 @@ export async function runReadOnlyVerifier({
   sourceEnvId, hostId, workspaceRoot, image, backend = 'codex', model,
   prompt, timeoutMs = 10 * 60_000, approvalTimeoutSec = AUTOPILOT_LIMITS.defaultApprovalTimeoutSec,
   approvalOnTimeout = ApprovalOnTimeout.deny, retainOnFail = false,
-  apRunId = id('vrun'), signal, onEvent,
+  apRunId = id('vrun'), signal, onEvent, onVerifierCreated,
 }) {
   if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
   const approvalPolicy = normalizeApprovalPolicy({ timeoutSec: approvalTimeoutSec, onTimeout: approvalOnTimeout });
@@ -242,6 +242,16 @@ export async function runReadOnlyVerifier({
   }, signal ? { signal } : undefined);
 
   const runId = id('run');
+  try {
+    onVerifierCreated?.({
+      verifier_env_id: verifierEnvId,
+      verifier_run_id: runId,
+      container_id: created?.container_id ?? null,
+      host_id: resolvedHostId,
+    });
+  } catch (err) {
+    console.warn('verifier onVerifierCreated hook failed:', err?.message ?? err);
+  }
   const chunks = [], stderrLines = [], errorMsgs = [];
   let approvalTimedOut = false, exitCode = null, unsub = null;
   let retained = false, hardTimer = null, unsubClose = null, onAbort = null;

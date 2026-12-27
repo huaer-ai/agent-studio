@@ -4,7 +4,10 @@ import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { StudioError } from '../store.mjs';
 import { localHostIdentity } from './ssh-host.mjs';
-import { createSubState, ingestAttachEvents, isRangeTruncated, prepareReattachCommit } from './daemon-replay-helpers.mjs';
+import {
+  ATTACH_ACTIVE_CONCURRENCY, DEFAULT_GAP_RECOVER_MS, clearSubGapTimer, createSubState,
+  ingestAttachEvents, isRangeTruncated, prepareReattachCommit, recordHoldbackEvent, runBoundedConcurrent,
+} from './daemon-replay-helpers.mjs';
 
 export const DAEMON_RPC_PROTOCOL = '1.0.0';
 
@@ -20,6 +23,7 @@ export class DaemonClient {
       input, output, sendLineImpl: sendLine, closeImpl: close, nextId: 1, closed: false,
       pending: new Map(), listeners: new Set(), notificationListeners: new Map(),
       closeListeners: new Set(), lastSeqByRun: new Map(), subState: new Map(),
+      gapRecoverMs: DEFAULT_GAP_RECOVER_MS,
     });
     if (typeof onLine === 'function') {
       onLine(line => this.#onLine(line));
@@ -197,7 +201,10 @@ export class DaemonClient {
       if (res?.has_more !== true) break;
       let next = typeof res.next_seq === 'number' ? res.next_seq : cursor;
       for (const ev of batch) if (typeof ev?.seq === 'number' && ev.seq > next) next = ev.seq;
-      if (next <= cursor) break;
+      if (next <= cursor || page === 63) {
+        truncated = true;
+        break;
+      }
       cursor = next;
     }
     return { ...(last ?? first ?? {}), truncated, events: allEvents };
@@ -263,6 +270,33 @@ export class DaemonClient {
       sub.holdback.delete(sub.cursor + 1);
       this.#emitAgentEvent(next, sub);
     }
+    if (sub.holdback.size === 0) clearSubGapTimer(sub);
+  }
+
+  #triggerGapRecovery(run_id, sub) {
+    if (this.closed || sub.active > 0 || sub.gapRecovering || sub.holdback.size === 0) return;
+    sub.gapRecovering = true;
+    clearSubGapTimer(sub);
+    const fromSeq = sub.initialized ? sub.cursor : this.lastSeqOf(run_id);
+    void this.attachAndReplay(run_id, fromSeq)
+      .catch(err => { if (!this.closed) console.warn('daemon gap replay failed for %s: %s', run_id, err?.message ?? err); })
+      .finally(() => { sub.gapRecovering = false; });
+  }
+
+  #holdOutOfOrder(run_id, sub, ev) {
+    const overflow = recordHoldbackEvent(sub, ev);
+    if (sub.active > 0) return;
+    if (overflow) {
+      this.#triggerGapRecovery(run_id, sub);
+      return;
+    }
+    if (!sub.gapTimer && !sub.gapRecovering && this.gapRecoverMs > 0) {
+      sub.gapTimer = setTimeout(() => {
+        sub.gapTimer = null;
+        this.#triggerGapRecovery(run_id, sub);
+      }, this.gapRecoverMs);
+      sub.gapTimer.unref?.();
+    }
   }
 
   #onAgentEvent(ev) {
@@ -273,7 +307,7 @@ export class DaemonClient {
     }
     const sub = this.#sub(ev.run_id);
     if (sub.active > 0) {
-      if (!sub.holdback.has(ev.seq)) sub.holdback.set(ev.seq, ev);
+      recordHoldbackEvent(sub, ev);
       return;
     }
     if (!sub.initialized) {
@@ -281,8 +315,8 @@ export class DaemonClient {
         sub.initialized = true;
         this.#emitAgentEvent(ev, sub);
         this.#drainHoldback(sub);
-      } else if (!sub.holdback.has(ev.seq)) {
-        sub.holdback.set(ev.seq, ev);
+      } else {
+        this.#holdOutOfOrder(ev.run_id, sub, ev);
       }
       return;
     }
@@ -290,9 +324,8 @@ export class DaemonClient {
     if (ev.seq === sub.cursor + 1) {
       this.#emitAgentEvent(ev, sub);
       this.#drainHoldback(sub);
-    } else if (!sub.holdback.has(ev.seq)) {
-      // Gap detected (ev.seq > sub.cursor + 1): hold until missing seqs are filled without advancing cursor.
-      sub.holdback.set(ev.seq, ev);
+    } else {
+      this.#holdOutOfOrder(ev.run_id, sub, ev);
     }
   }
 
@@ -330,6 +363,7 @@ export class DaemonClient {
   }
 
   #finishReattach(run_id, sub) {
+    clearSubGapTimer(sub);
     const committed = prepareReattachCommit(sub);
     if (!committed) {
       if (!sub.initialized && sub.holdback.has(1)) {
@@ -344,12 +378,11 @@ export class DaemonClient {
     for (const hook of committed.onFlushedHooks) hook();
   }
 
-  /** Reattach surviving runs for an environment after reconnect, gating discovery via optional onDiscovered (I11). */
+  /** Reattach surviving runs for an environment after reconnect with bounded parallelism (I11, DistSys-P1-7). */
   async attachActiveRuns(env_id, { fromSeqByRun, onDiscovered, onAttached, onFlushed } = {}) {
     const { runs = [] } = await this.listAgents(env_id);
-    const replayed = [];
-    for (const run of runs) {
-      if (onDiscovered && onDiscovered(run) === false) continue;
+    const selected = runs.filter(run => !(onDiscovered && onDiscovered(run) === false));
+    const settled = await runBoundedConcurrent(selected, ATTACH_ACTIVE_CONCURRENCY, async run => {
       const fromSeq = fromSeqByRun?.get(run.run_id) ?? this.lastSeqOf(run.run_id);
       let attached;
       try {
@@ -358,21 +391,26 @@ export class DaemonClient {
           onFlushed: onFlushed ? att => onFlushed(run.run_id, { ...att, summary: run }) : undefined,
         });
       } catch (err) {
-        if (err?.code === 'daemon-rpc-error' && /(?:run-not-found|run-replay-expired)/.test(err.message)) continue;
+        if (err?.code === 'daemon-rpc-error' && /(?:run-not-found|run-replay-expired)/.test(err.message)) return null;
         throw err;
       }
       if (typeof this.onAttachedRun === 'function') {
         try { await this.onAttachedRun(env_id, run, attached); }
         catch (err) { console.warn('daemon attachActiveRuns lineage hook error', err); }
       }
-      replayed.push({ ...attached, summary: run });
-    }
-    return replayed;
+      return { ...attached, summary: run };
+    });
+    return settled.filter(Boolean);
+  }
+
+  #clearSubState() {
+    for (const sub of this.subState.values()) clearSubGapTimer(sub);
+    this.subState.clear();
   }
 
   close() {
     if (this.closed) return;
-    this.closed = true; this.reader?.close(); this.closeImpl(); this.subState.clear();
+    this.closed = true; this.reader?.close(); this.closeImpl(); this.#clearSubState();
     this.#rejectAll('daemon-closed'); this.#notifyClose('daemon-closed');
   }
 
@@ -417,7 +455,7 @@ export class DaemonClient {
 
   #onClosed(reason) {
     if (this.closed) return;
-    this.closed = true; this.subState.clear(); this.#rejectAll(reason); this.#notifyClose(reason);
+    this.closed = true; this.#clearSubState(); this.#rejectAll(reason); this.#notifyClose(reason);
   }
 
   #notifyClose(reason) {

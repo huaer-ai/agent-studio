@@ -4,6 +4,7 @@
 // Strictly preserves #162: approval items link to review details rather than approving inline.
 import { HostState, requireThat, text } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 
 const TERMINAL_STATES = new Set([RunState.completed, RunState.failed, RunState.interrupted, RunState.cancelled]);
 const ATTENTION_PR_STATES = new Set(['awaiting_human', 'ready_to_merge']);
@@ -97,7 +98,7 @@ function buildAutopilotItem(apRun, wsById, hostById) {
 }
 
 /** Build the unified cross-host Fleet Attention Inbox snapshot. */
-export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, prReactions, autopilot } = {}) {
+export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, daemons, prReactions, autopilot } = {}) {
   const hostFilter = input?.host_id ? text(input.host_id, 'host_id') : '';
   const wsFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
 
@@ -113,7 +114,8 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
   const mergedRuns = new Map();
   const journal = runLineage?.journal;
   if (journal?.hasTables?.()) {
-    try { journal.reconcileStaleRunning?.(principal, liveRunIds); }
+    const onlineHostIds = resolveReconciledHostIds(daemons ?? runLineage?.daemons);
+    try { journal.reconcileStaleRunning?.(principal, liveRunIds, { onlineHostIds }); }
     catch (err) { console.warn('agent-studio: inbox reconcileStaleRunning skipped:', err?.message ?? err); }
     const history = journal.listHistory(principal, { limit: 120, include_read: true }) ?? [];
     for (const r of history) if (r?.run_id) mergedRuns.set(r.run_id, r);

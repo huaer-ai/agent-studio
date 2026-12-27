@@ -1,6 +1,7 @@
 // Event-driven level-triggered anti-spin `studio_agent_wait` engine for Layer 2 orchestrator (M3 §3.1).
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 import { isPlainObject, validateDispatchArgs } from './rpc-validators.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 import { resolveDispatchHarness } from './v07-rpc.mjs';
@@ -423,7 +424,7 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
         : allLiveRuns;
       if (runLineage?.journal?.hasTables?.()) {
         const activeIds = new Set(allLiveRuns.filter(r => r?.state === RunState.running).map(r => r.run_id));
-        const onlineHostIds = daemons?.clients instanceof Map ? new Set([...daemons.clients.entries()].filter(([, c]) => c && !c.closed).map(([hid]) => hid)) : null;
+        const onlineHostIds = resolveReconciledHostIds(daemons ?? runLineage?.daemons);
         try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds, { onlineHostIds }); }
         catch (err) { console.warn('agent.list reconcileStaleRunning skipped:', err?.message ?? err); }
       }

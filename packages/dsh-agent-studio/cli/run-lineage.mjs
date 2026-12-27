@@ -321,6 +321,7 @@ export class RunLineageStore {
 
   hookDaemons(daemons) {
     if (!daemons) return () => {};
+    this.daemons = daemons;
     const attachClient = client => {
       if (this.#disposed || !client || this.clientHooks.has(client)) return;
       this.clientHooks.add(client);

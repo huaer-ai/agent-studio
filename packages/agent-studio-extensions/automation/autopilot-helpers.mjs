@@ -207,11 +207,44 @@ export const LIVE_RULE_STATES = Object.freeze([
   AutopilotRuleState.paused,
 ]);
 
-/** Recover orphaned queued/coding/verifying runs left behind after central restart so quotas never deadlock (P0-8). */
-export function recoverOrphanedAutopilotRuns({ store, activeTasks, nowFn = () => new Date().toISOString(), emit }) {
+/** Best-effort cancellation of a surviving :ro verifier run and removal of its ephemeral container (DistSys-P1-4). */
+export async function cleanupAutopilotVerifier({ daemons, hostId, verifierRunId, verifierEnvId, logger }) {
+  if (!daemons || (!verifierRunId && !verifierEnvId)) return;
+  const targets = [];
+  if (hostId && typeof daemons.getClient === 'function') {
+    const c = daemons.getClient(hostId);
+    if (c && !c.closed) targets.push(c);
+  }
+  if (targets.length === 0 && daemons.clients instanceof Map) {
+    for (const c of daemons.clients.values()) {
+      if (c && !c.closed) targets.push(c);
+    }
+  }
+  for (const daemon of targets) {
+    if (verifierRunId && typeof daemon.cancelAgent === 'function') {
+      await daemon.cancelAgent(verifierRunId, true).catch(err => {
+        logger?.warn?.('autopilot verifier cancelAgent %s skipped: %s', verifierRunId, err?.message ?? err);
+      });
+    }
+    if (verifierEnvId && typeof daemon.listSandboxes === 'function' && typeof daemon.removeSandbox === 'function') {
+      try {
+        const listed = await daemon.listSandboxes();
+        const hit = (listed?.containers ?? []).find(c => c?.env_id === verifierEnvId && c?.container_id);
+        if (hit) await daemon.removeSandbox(hit.container_id, true, { env_id: verifierEnvId });
+      } catch (err) {
+        logger?.warn?.('autopilot verifier sandbox cleanup %s skipped: %s', verifierEnvId, err?.message ?? err);
+      }
+    }
+  }
+}
+
+/** Recover orphaned queued/coding/verifying runs left behind after central restart so quotas never deadlock (P0-8, DistSys-P1-4). */
+export function recoverOrphanedAutopilotRuns({ store, activeTasks, daemons, coordinator, logger, nowFn = () => new Date().toISOString(), emit }) {
   if (!store?.db) return 0;
   const [q1, q2, q3] = ACTIVE_AUTOPILOT_RUN_STATES;
-  const rows = store.db.prepare('SELECT ap_run_id, rule_id, principal_id FROM autopilot_runs WHERE state IN (?,?,?)').all(q1, q2, q3);
+  const rows = store.db.prepare(
+    'SELECT ap_run_id, rule_id, principal_id, coder_run_id, verifier_env_id, verifier_run_id FROM autopilot_runs WHERE state IN (?,?,?)',
+  ).all(q1, q2, q3);
   if (rows.length === 0) return 0;
   const ts = nowFn();
   let recovered = 0;
@@ -226,6 +259,18 @@ export function recoverOrphanedAutopilotRuns({ store, activeTasks, nowFn = () =>
       store.audit?.(r.principal_id, 'autopilot.recover_orphan', r.ap_run_id, AutopilotRunState.failed, { rule_id: r.rule_id, error_code: 'central-restarted' });
       const fresh = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(r.ap_run_id);
       if (fresh) emit?.({ type: 'run_failed', rule_id: r.rule_id, run: formatRunRow(fresh) });
+      if (r.coder_run_id && coordinator?.controlAgentRun) {
+        void coordinator.controlAgentRun(r.principal_id, {
+          op_id: `ap-orphan-cancel:${r.ap_run_id}:${r.coder_run_id}`, run_id: r.coder_run_id, command: 'interrupt',
+        }).catch(err => logger?.warn?.('autopilot orphan coder cancel %s skipped: %s', r.coder_run_id, err?.message ?? err));
+      }
+      if (r.verifier_run_id || r.verifier_env_id) {
+        const ruleRow = store.db.prepare('SELECT target_host_id FROM autopilot_rules WHERE rule_id=?').get(r.rule_id);
+        void cleanupAutopilotVerifier({
+          daemons, hostId: ruleRow?.target_host_id ?? null,
+          verifierRunId: r.verifier_run_id, verifierEnvId: r.verifier_env_id, logger,
+        });
+      }
     }
   }
   return recovered;

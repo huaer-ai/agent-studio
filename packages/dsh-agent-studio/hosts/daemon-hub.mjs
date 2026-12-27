@@ -11,6 +11,8 @@ import { DaemonClient } from './daemon-client.mjs';
 export const DAEMON_WS_PATH = '/agent-studio/daemon-ws';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_SOCKET_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
+const MAX_PENDING_PER_HOST = 2;
 const MAX_FRAGMENTS = 1024;
 const PING_INTERVAL_MS = 20_000;
 const VALID_OPCODES = new Set([0x0, 0x1, 0x2, 0x8, 0x9, 0xA]);
@@ -81,6 +83,10 @@ export function acceptWebSocket(req, socket, head) {
   };
   const safeWrite = (buf, label) => {
     if (closed || socket.destroyed || socket.writableEnded) return false;
+    if ((socket.writableLength ?? 0) > MAX_SOCKET_BACKPRESSURE_BYTES) {
+      finish('write-backpressure-overflow');
+      return false;
+    }
     try { socket.write(buf); return true; }
     catch (err) { console.warn(`daemon-hub: ${label} failed:`, err?.message ?? err); finish(`${label}-error`); return false; }
   };
@@ -143,6 +149,10 @@ export function acceptWebSocket(req, socket, head) {
   return {
     sendLine(line) {
       if (closed || socket.destroyed || socket.writableEnded) throw new Error('websocket closed');
+      if ((socket.writableLength ?? 0) > MAX_SOCKET_BACKPRESSURE_BYTES) {
+        finish('write-backpressure-overflow');
+        throw new Error('websocket write backpressure overflow');
+      }
       try { socket.write(encodeServerFrame(0x1, Buffer.from(line, 'utf8'))); }
       catch (err) { finish(err?.message ?? 'write-error'); throw err; }
     },
@@ -299,6 +309,12 @@ export class DaemonHub {
   #trackPending(host_id, client) {
     let set = this.pending.get(host_id);
     if (!set) { set = new Set(); this.pending.set(host_id, set); }
+    while (set.size >= MAX_PENDING_PER_HOST) {
+      const oldest = set.values().next().value;
+      if (!oldest) break;
+      set.delete(oldest);
+      oldest.close();
+    }
     set.add(client);
     return () => {
       const cur = this.pending.get(host_id);

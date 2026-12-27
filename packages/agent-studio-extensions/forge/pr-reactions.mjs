@@ -37,7 +37,7 @@ export class PrReactionService {
     this.requester = requester ?? createForgeRequester({ daemons, profiles, credentials });
     this.listeners = new Set(); this.inFlight = new Map(); this.firstFailureSeen = new Map();
     this.lastDispatchAt = new Map(); this.runUnsubs = new Map(); this.settlingBindings = new Set();
-    this.timer = null; this.lastPruneAt = 0; this.disposed = false;
+    this.timer = null; this.lastPruneAt = 0; this.tickInFlight = false; this.disposed = false;
   }
 
   onEvent(listener) { if (typeof listener !== 'function') return () => {}; this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
@@ -61,18 +61,26 @@ export class PrReactionService {
   }
 
   async #tick() {
-    if (this.disposed) return;
+    if (this.disposed || this.tickInFlight) return;
+    this.tickInFlight = true;
     try {
       this.#reconcileReacting();
       const nowMs = this.nowFn();
       if (nowMs - this.lastPruneAt > 6 * 3600 * 1000) { this.lastPruneAt = nowMs; this.store.prunePrEvents(); }
       const due = this.store.db.prepare('SELECT binding_id, principal_id FROM pr_bindings WHERE state IN (?,?) AND (next_poll_at IS NULL OR next_poll_at <= ?)').all(PrBindingState.watching, PrBindingState.readyToMerge, nowMs);
-      for (const row of due) {
-        if (this.disposed || this.inFlight.has(row.binding_id)) continue;
-        try { await this.pollAndReact(row.principal_id, row.binding_id, { nowMs }); }
-        catch (err) { console.warn(`pr poll ${row.binding_id} error:`, err?.message ?? err); }
-      }
+      const pending = due.filter(row => !this.inFlight.has(row.binding_id));
+      let idx = 0;
+      const concurrency = Math.min(4, pending.length);
+      await Promise.all(Array.from({ length: concurrency }, async () => {
+        while (!this.disposed && idx < pending.length) {
+          const row = pending[idx++];
+          if (this.inFlight.has(row.binding_id)) continue;
+          try { await this.pollAndReact(row.principal_id, row.binding_id, { nowMs }); }
+          catch (err) { console.warn(`pr poll ${row.binding_id} error:`, err?.message ?? err); }
+        }
+      }));
     } catch (err) { if (!this.disposed) console.warn('prReactions tick error:', err?.message ?? err); }
+    finally { this.tickInFlight = false; }
   }
 
   #profileHostSpec(principal, hostId, host) {

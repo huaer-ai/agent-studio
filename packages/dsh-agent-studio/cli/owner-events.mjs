@@ -19,6 +19,64 @@ export const HIGH_SIGNAL_RUN_EVENTS = Object.freeze(new Set([
   'error',
 ]));
 
+const LIVE_STEP_EVENTS = new Set(['tool_call', 'tool_start', 'step']);
+
+/** Multi-approval per-run tracker (Map<runId, Set<approvalId>>, DistSys-P1-9). */
+export function createPendingApprovalTracker() {
+  const byRun = new Map();
+  return {
+    add(runId, approvalId) {
+      if (!runId || !approvalId) return;
+      let set = byRun.get(runId);
+      if (!set) { set = new Set(); byRun.set(runId, set); }
+      set.add(String(approvalId));
+    },
+    remove(runId, approvalId) {
+      if (!runId || !approvalId) return;
+      const set = byRun.get(runId);
+      if (!set) return;
+      set.delete(String(approvalId));
+      if (set.size === 0) byRun.delete(runId);
+    },
+    drain(runId) {
+      const set = byRun.get(runId);
+      if (!set) return [];
+      byRun.delete(runId);
+      return [...set];
+    },
+    clear() { byRun.clear(); },
+    sizeOf(runId) { return byRun.get(runId)?.size ?? 0; },
+  };
+}
+
+/** LRU/timestamp-bounded step/tool_call rate limiter for SSE owner events (DistSys-P0-10). */
+export function createStepEventGate({ minIntervalMs = 1000, maxEntries = 512, maxAgeMs = 60_000, nowFn = () => Date.now() } = {}) {
+  const lastPub = new Map();
+  return {
+    classify(kind, runId) {
+      if (HIGH_SIGNAL_RUN_EVENTS.has(kind)) {
+        if (kind === 'exited' && runId) lastPub.delete(runId);
+        return 'immediate';
+      }
+      if (!LIVE_STEP_EVENTS.has(kind) || !runId) return false;
+      const ts = nowFn();
+      const prev = lastPub.get(runId);
+      if (prev !== undefined && ts - prev < minIntervalMs) return false;
+      if (prev !== undefined) lastPub.delete(runId);
+      lastPub.set(runId, ts);
+      if (lastPub.size > maxEntries) {
+        const target = Math.max(1, maxEntries - 32);
+        for (const [k, seenAt] of lastPub) {
+          if (ts - seenAt > maxAgeMs || lastPub.size > target) lastPub.delete(k);
+          else break;
+        }
+      }
+      return 'coalesce';
+    },
+    get size() { return lastPub.size; },
+  };
+}
+
 function headerValue(headers, name) {
   if (!headers || typeof headers !== 'object') return undefined;
   const raw = headers[name] ?? headers[name.toLowerCase()];
@@ -121,6 +179,8 @@ export class OwnerEventHub {
     this.buffer = [];
     this.clients = new Set();
     this.disposed = false;
+    this._coalesceTimer = null;
+    this._coalescedPayload = null;
   }
 
   get clientCount() {
@@ -155,6 +215,11 @@ export class OwnerEventHub {
 
   publish({ topic, action, resource_id = null, detail } = {}) {
     if (this.disposed) return null;
+    if (this._coalesceTimer) {
+      clearTimeout(this._coalesceTimer);
+      this._coalesceTimer = null;
+      this._coalescedPayload = null;
+    }
     let snap;
     try {
       snap = this.buildSnapshot();
@@ -185,6 +250,21 @@ export class OwnerEventHub {
     const frame = formatSseFrame('change', event, event.event_id);
     for (const client of [...this.clients]) client.write(frame);
     return event;
+  }
+
+  /** Coalesce bursty low-priority change events (e.g. step/tool_call updates) into one snapshot build (DistSys-P0-10). */
+  publishCoalesced(payload, delayMs = 150) {
+    if (this.disposed) return;
+    this._coalescedPayload = payload;
+    if (this._coalesceTimer) return;
+    const wait = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 150;
+    this._coalesceTimer = setTimeout(() => {
+      const next = this._coalescedPayload;
+      this._coalesceTimer = null;
+      this._coalescedPayload = null;
+      if (!this.disposed && next) this.publish(next);
+    }, wait);
+    this._coalesceTimer.unref?.();
   }
 
   handleRequest(req, res, { admit } = {}) {
@@ -276,6 +356,11 @@ export class OwnerEventHub {
 
   dispose() {
     this.disposed = true;
+    if (this._coalesceTimer) {
+      clearTimeout(this._coalesceTimer);
+      this._coalesceTimer = null;
+      this._coalescedPayload = null;
+    }
     for (const client of [...this.clients]) client.close();
     this.clients.clear();
   }

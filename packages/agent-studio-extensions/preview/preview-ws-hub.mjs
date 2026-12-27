@@ -2,11 +2,12 @@
 // Completely isolated from /agent-studio/daemon-ws so heavy dev-server / HMR traffic never HoL-blocks N2 / I11.
 import { createHash } from 'node:crypto';
 import { HostState, StudioError } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { PreviewMuxSession } from './preview-mux.mjs';
+import { ByteFifo, PreviewMuxSession } from './preview-mux.mjs';
 
 export const PREVIEW_WS_PATH = '/agent-studio/preview-ws';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_SOCKET_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
 const PING_INTERVAL_MS = 25_000;
 const CHANNEL_CONNECT_TIMEOUT_MS = 10_000;
 const VALID_OPCODES = new Set([0x0, 0x1, 0x2, 0x8, 0x9, 0xA]);
@@ -39,7 +40,8 @@ export function acceptBinaryWebSocket(req, socket, head) {
   );
   socket.setNoDelay?.(true);
 
-  let buf = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+  const fifo = new ByteFifo();
+  if (head && head.length > 0) fifo.push(Buffer.from(head));
   let fragments = [];
   let fragBytes = 0;
   let inFragment = false;
@@ -61,8 +63,9 @@ export function acceptBinaryWebSocket(req, socket, head) {
   };
 
   const drain = () => {
-    while (!closed && buf.length >= 2) {
-      const b0 = buf[0], b1 = buf[1];
+    while (!closed && fifo.length >= 2) {
+      const h2 = fifo.peek(2);
+      const b0 = h2[0], b1 = h2[1];
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       if (!VALID_OPCODES.has(opcode)) { finish('protocol-error'); socket.destroy(); return; }
@@ -70,20 +73,20 @@ export function acceptBinaryWebSocket(req, socket, head) {
       let len = b1 & 0x7f;
       if (opcode >= 0x8 && (!fin || len > 125)) { finish('protocol-error'); socket.destroy(); return; }
       let offset = 2;
-      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); offset = 4; }
+      if (len === 126) { const h4 = fifo.peek(4); if (!h4) return; len = h4.readUInt16BE(2); offset = 4; }
       else if (len === 127) {
-        if (buf.length < 10) return;
-        const big = buf.readBigUInt64BE(2);
+        const h10 = fifo.peek(10); if (!h10) return;
+        const big = h10.readBigUInt64BE(2);
         if (big > BigInt(MAX_FRAME_BYTES)) { finish('frame-too-large'); socket.destroy(); return; }
         len = Number(big); offset = 10;
       }
       if (len > MAX_FRAME_BYTES) { finish('frame-too-large'); socket.destroy(); return; }
       const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + len) return;
+      if (fifo.length < offset + maskLen + len) return;
 
-      const mask = masked ? buf.subarray(offset, offset + 4) : null;
-      const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
-      buf = buf.subarray(offset + maskLen + len);
+      const frame = fifo.take(offset + maskLen + len);
+      const mask = masked ? frame.subarray(offset, offset + 4) : null;
+      const payload = Buffer.from(frame.subarray(offset + maskLen));
       if (mask) { for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3]; }
 
       if (opcode === 0x8) {
@@ -115,7 +118,7 @@ export function acceptBinaryWebSocket(req, socket, head) {
 
   socket.on('data', chunk => {
     if (closed) return;
-    buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
+    fifo.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     drain();
   });
   // dsh's HTTP server upgrade sockets are half-open capable (allowHalfOpen=true):
@@ -134,7 +137,7 @@ export function acceptBinaryWebSocket(req, socket, head) {
   }, PING_INTERVAL_MS);
   pingTimer.unref?.();
 
-  if (buf.length > 0) queueMicrotask(drain);
+  if (fifo.length > 0) queueMicrotask(drain);
 
   return {
     onBinary(fn) {
@@ -146,6 +149,11 @@ export function acceptBinaryWebSocket(req, socket, head) {
       if (closed) return;
       if (socket.destroyed || socket.writableEnded || socket.readableEnded) {
         finish('socket-closed');
+        socket.destroy();
+        return;
+      }
+      if ((socket.writableLength ?? 0) > MAX_SOCKET_BACKPRESSURE_BYTES) {
+        finish('write-backpressure-overflow');
         socket.destroy();
         return;
       }

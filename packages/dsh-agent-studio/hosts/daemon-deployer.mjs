@@ -34,6 +34,17 @@ export class DaemonDeployer {
     this.disconnectGen = new Map();
     this.syncChains = new Map();
     this.clientListeners = new Set();
+    this.reconciledHosts = new Set();
+  }
+
+  /** Mark a host as having completed post-connect workspace/run reconciliation (DistSys-P1-6). */
+  markHostReconciled(host_id) {
+    if (host_id && this.getClient(host_id)) this.reconciledHosts.add(host_id);
+  }
+
+  /** Clear post-connect reconciliation flag when a host disconnects or reconnects. */
+  clearHostReconciled(host_id) {
+    if (host_id) this.reconciledHosts.delete(host_id);
   }
 
   onClient(listener) {
@@ -71,6 +82,7 @@ export class DaemonDeployer {
   disconnectHost(host_id) {
     this.disconnectGen.set(host_id, (this.disconnectGen.get(host_id) ?? 0) + 1);
     this.connecting.delete(host_id);
+    this.reconciledHosts.delete(host_id);
     const client = this.clients.get(host_id);
     if (client) {
       client.close();
@@ -82,6 +94,7 @@ export class DaemonDeployer {
   registerClient(host_id, client) {
     this.disconnectGen.set(host_id, (this.disconnectGen.get(host_id) ?? 0) + 1);
     this.connecting.delete(host_id);
+    this.reconciledHosts.delete(host_id);
     const prev = this.clients.get(host_id);
     if (prev && prev !== client) {
       this.clients.delete(host_id);

@@ -19,8 +19,11 @@ if command -v go >/dev/null 2>&1 || [ -x "${HOME}/.local/go/bin/go" ]; then
   echo '== go host daemon (test -race + linux/amd64 & linux/arm64 static build)'
   PATH="${HOME}/.local/go/bin:${PATH}" make -C daemon test
   PATH="${HOME}/.local/go/bin:${PATH}" make -C daemon verify-static
+elif [ "${AGENT_STUDIO_ALLOW_SKIP_GO:-0}" = "1" ]; then
+  echo '== go host daemon skipped (AGENT_STUDIO_ALLOW_SKIP_GO=1 and go toolchain not installed)'
 else
-  echo '== go host daemon skipped (go toolchain not installed)'
+  echo 'ERROR: go toolchain is required for run-offline.sh (set AGENT_STUDIO_ALLOW_SKIP_GO=1 to bypass locally)' >&2
+  exit 1
 fi
 
 if [ -f .kernel-map/bin/check_alignment.py ] && [ -f kernel.yaml ]; then

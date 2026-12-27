@@ -20,7 +20,7 @@ const WINDOW_UPDATE_THRESHOLD = 64 * 1024;
 const DEFAULT_MAX_STREAMS = 64;
 const DEFAULT_OPEN_TIMEOUT_MS = 10_000;
 
-class ByteFifo {
+export class ByteFifo {
   constructor() { this.chunks = []; this.length = 0; }
   push(buf) {
     if (!buf || buf.length === 0) return;
@@ -65,14 +65,37 @@ class PreviewMuxStream extends Duplex {
     this.streamId = id;
     this.sendWindow = INITIAL_WINDOW;
     this.recvConsumed = 0;
+    this.deferredCredit = 0;
     this.remoteEOF = false;
     this.localWriteEOF = false;
     this.muxClosed = false;
     this.pendingWrite = null;
   }
 
+  #sendWindowCredit(force = false) {
+    if (this.muxClosed || this.destroyed || this.session.closed) return;
+    if (this.recvConsumed <= 0) return;
+    if (!force && this.recvConsumed < WINDOW_UPDATE_THRESHOLD) return;
+    const credit = this.recvConsumed;
+    this.recvConsumed = 0;
+    const b = Buffer.allocUnsafe(4);
+    b.writeUInt32BE(credit, 0);
+    this.session._writeFrame(FRAME_WINDOW_UPDATE, this.streamId, b);
+  }
+
   _read() {
-    // Backpressure credit is sent as bytes are consumed by pushData -> _read consumer.
+    // True backpressure (DistSys-P0-12): window credits are accounted in pushIncoming/read on actual byte consumption.
+  }
+
+  read(n) {
+    const chunk = super.read(n);
+    if (chunk && chunk.length > 0 && this.deferredCredit > 0 && !this.muxClosed && !this.destroyed) {
+      const release = Math.min(this.deferredCredit, chunk.length);
+      this.deferredCredit -= release;
+      this.recvConsumed += release;
+      this.#sendWindowCredit(false);
+    }
+    return chunk;
   }
 
   // Node http.ClientRequest socket compatibility shims (used with agent: false).
@@ -84,14 +107,14 @@ class PreviewMuxStream extends Duplex {
 
   pushIncoming(chunk) {
     if (this.muxClosed || this.destroyed) return;
+    const before = this.readableLength;
     this.push(chunk);
-    this.recvConsumed += chunk.length;
-    if (this.recvConsumed >= WINDOW_UPDATE_THRESHOLD) {
-      const credit = this.recvConsumed;
-      this.recvConsumed = 0;
-      const b = Buffer.allocUnsafe(4);
-      b.writeUInt32BE(credit, 0);
-      this.session._writeFrame(FRAME_WINDOW_UPDATE, this.streamId, b);
+    const bufferedDelta = Math.max(0, this.readableLength - before);
+    const deliveredNow = Math.max(0, chunk.length - bufferedDelta);
+    if (bufferedDelta > 0) this.deferredCredit += bufferedDelta;
+    if (deliveredNow > 0) {
+      this.recvConsumed += deliveredNow;
+      this.#sendWindowCredit(false);
     }
   }
 

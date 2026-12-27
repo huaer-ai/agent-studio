@@ -2,6 +2,7 @@
 // Aggregates persisted SQLite RunJournal history (`run_history`) + live runs into daily series,
 // workspace/project breakdowns, backend/model breakdowns, and configurable daily/monthly USD alerts.
 import { requireThat, text } from '../store.mjs';
+import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 
 const BUDGET_KV_KEY = 'studio_usage_budget';
 const DAY_MS = 86_400_000;
@@ -69,13 +70,14 @@ function canonicalModelName(raw) {
   return parts.length > 0 ? parts[parts.length - 1] : s;
 }
 
-function collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter }) {
+function collectRuns(principal, { runLineage, coordinator, daemons, envFilter, hostFilter }) {
   const byId = new Map();
   const rawLive = (typeof coordinator?.list === 'function' ? coordinator.list(principal) : coordinator?.listAgentRuns?.(principal)) ?? [];
   const live = typeof runLineage?.decorateRuns === 'function' ? runLineage.decorateRuns(rawLive, { includeJournal: false }) : rawLive;
   if (runLineage?.journal?.hasTables?.()) {
     const activeIds = new Set(live.filter(r => r?.state === 'running').map(r => r.run_id));
-    try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds); }
+    const onlineHostIds = resolveReconciledHostIds(daemons ?? runLineage?.daemons);
+    try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds, { onlineHostIds }); }
     catch (err) { console.warn('usage.analytics reconcileStaleRunning skipped:', err?.message ?? err); }
     const hist = runLineage.journal.listHistory(principal, {
       ...(envFilter ? { environment_id: envFilter } : {}),
@@ -113,7 +115,7 @@ function extractUsage(run) {
 }
 
 /** Build daily trend series, workspace/project breakdown, backend/model breakdown & soft budget status. */
-export function buildUsageAnalytics(principal, input, { store, workspaces, runLineage, coordinator, nowMsFn = () => Date.now() }) {
+export function buildUsageAnalytics(principal, input, { store, workspaces, runLineage, coordinator, daemons, nowMsFn = () => Date.now() }) {
   const rawDays = Number(input?.days ?? 14);
   const days = [7, 14, 30].includes(rawDays) ? rawDays : Math.max(1, Math.min(90, Math.floor(rawDays) || 14));
   const envFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
@@ -135,7 +137,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     if (w?.workspace_id) wsNameById.set(w.workspace_id, w.name || w.workspace_id);
   }
 
-  const allRuns = collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter });
+  const allRuns = collectRuns(principal, { runLineage, coordinator, daemons, envFilter, hostFilter });
   const wsAgg = new Map();
   const modelAgg = new Map();
   let totalRuns = 0, completedRuns = 0, failedRuns = 0, totalTokens = 0, totalCost = 0, unpricedTokens = 0;

@@ -6,7 +6,7 @@ import {
   NotifyService, createMobileApprovalHttp,
 } from '../../agent-studio-extensions/index.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
-import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
+import { HIGH_SIGNAL_RUN_EVENTS, createPendingApprovalTracker, createStepEventGate } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 import { startBackupScheduler } from './ops-audit-rpc.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
@@ -69,11 +69,14 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
   const service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, logger });
   const http = createMobileApprovalHttp({ notifyService: service, admit });
   const unsubs = [];
-  const pendingApprovalByRun = new Map();
+  const pendingApprovals = createPendingApprovalTracker();
+  const cancelRunApprovals = runId => {
+    for (const id of pendingApprovals.drain(runId)) service.cancelPendingApproval(id);
+  };
 
   const dispatchApprovalNotice = ({ runId, envId, approvalId, detail }) => {
     if (!approvalId) return;
-    if (runId) pendingApprovalByRun.set(runId, String(approvalId));
+    pendingApprovals.add(runId, approvalId);
     const ws = envId ? workspaces?.list?.(store.principal, { include_failed: true })?.find(w => w.workspace_id === envId) : null;
     const host = ws ? hosts?.list?.(store.principal)?.find(h => h.host_id === ws.host_id) : null;
     void service.notifyApproval(store.principal, {
@@ -106,11 +109,10 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
           detail,
         });
       } else if (change.kind === 'approval_resolved' && approvalId) {
-        if (runId && pendingApprovalByRun.get(runId) === String(approvalId)) pendingApprovalByRun.delete(runId);
+        pendingApprovals.remove(runId, approvalId);
         service.cancelPendingApproval(approvalId);
       } else if (change.kind === 'exited' && runId) {
-        const pendingId = pendingApprovalByRun.get(runId);
-        if (pendingId) { pendingApprovalByRun.delete(runId); service.cancelPendingApproval(pendingId); }
+        cancelRunApprovals(runId);
       }
     }));
   } else if (daemons) {
@@ -130,12 +132,11 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
           try { runView = coordinator?.get?.(store.principal, ev.run_id) ?? null; } catch { runView = null; }
           if (!runView) return;
           dispatchApprovalNotice({ runId: ev.run_id, envId: runView.environment_id, approvalId, detail: ev.data ?? {} });
+        } else if (ev.kind === 'approval_resolved') {
+          const approvalId = ev.data?.approval_id ?? ev.data?.id;
+          if (approvalId) { pendingApprovals.remove(ev.run_id, approvalId); service.cancelPendingApproval(approvalId); }
         } else if (ev.kind === 'exited') {
-          const pendingId = pendingApprovalByRun.get(ev.run_id);
-          if (pendingId) {
-            pendingApprovalByRun.delete(ev.run_id);
-            service.cancelPendingApproval(pendingId);
-          }
+          cancelRunApprovals(ev.run_id);
         }
       });
       if (typeof unsub === 'function') {
@@ -160,14 +161,10 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
     onRpc(method, input) {
       if (method !== 'agent.control' || !input) return;
       if (input.command === 'approve' && input.approval_id) {
-        if (input.run_id) pendingApprovalByRun.delete(input.run_id);
+        if (input.run_id) pendingApprovals.remove(input.run_id, input.approval_id);
         service.cancelPendingApproval(input.approval_id);
       } else if (input.command === 'interrupt' && input.run_id) {
-        const pendingId = pendingApprovalByRun.get(input.run_id);
-        if (pendingId) {
-          pendingApprovalByRun.delete(input.run_id);
-          service.cancelPendingApproval(pendingId);
-        }
+        cancelRunApprovals(input.run_id);
       }
     },
     mount(webServer) {
@@ -177,7 +174,7 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
     },
     dispose() {
       for (const fn of unsubs.splice(0)) { try { fn(); } catch { /* ignore */ } }
-      pendingApprovalByRun.clear();
+      pendingApprovals.clear();
       service.dispose();
     },
   };
@@ -371,27 +368,20 @@ export function wireOwnerEvents({ principal, store, router, hosts, workspaces, c
       if (!isDisposed()) hub.publish({ topic: 'workspace', action: ev?.type ?? 'changed', resource_id: ev?.workspace_id ?? null, detail: ev });
     }));
   }
-  const LIVE_STEP_EVENTS = new Set(['tool_call', 'tool_start', 'step']);
-  const stepLastPub = new Map();
-  const allowRunKind = (kind, runId) => {
-    if (HIGH_SIGNAL_RUN_EVENTS.has(kind)) {
-      if (kind === 'exited' && runId) stepLastPub.delete(runId);
-      return true;
-    }
-    if (!LIVE_STEP_EVENTS.has(kind) || !runId) return false;
-    const now = Date.now();
-    if (now - (stepLastPub.get(runId) ?? 0) < 1000) return false;
-    stepLastPub.set(runId, now);
-    if (stepLastPub.size > 128) stepLastPub.clear();
-    return true;
+  const stepGate = createStepEventGate();
+  const allowRunKind = (kind, runId) => stepGate.classify(kind, runId);
+  const publishRunChange = (mode, payload) => {
+    if (mode === 'coalesce' && typeof hub.publishCoalesced === 'function') hub.publishCoalesced(payload, 150);
+    else hub.publish(payload);
   };
   if (typeof coordinator?.subscribeAll === 'function') {
     unsubs.push(coordinator.subscribeAll((change, view) => {
       if (isDisposed() || !change) return;
       const run = view ?? change.run;
       const runId = run?.run_id ?? change.run_id ?? change.environment_id ?? null;
-      if ((!change.type || change.type === 'event') && !allowRunKind(change.kind, runId)) return;
-      hub.publish({ topic: 'run', action: change.kind ?? 'updated', resource_id: runId, detail: run });
+      const mode = (!change.type || change.type === 'event') ? allowRunKind(change.kind, runId) : 'immediate';
+      if (!mode) return;
+      publishRunChange(mode, { topic: 'run', action: change.kind ?? 'updated', resource_id: runId, detail: run });
     }));
   } else if (daemons) {
     const hookedClients = new WeakSet();
@@ -402,12 +392,14 @@ export function wireOwnerEvents({ principal, store, router, hosts, workspaces, c
       const prevUnsub = hostId ? clientUnsubs.get(hostId) : null;
       if (typeof prevUnsub === 'function') { try { prevUnsub(); } catch { /* ignore */ } }
       const unsub = client.onEvent(ev => {
-        if (isDisposed() || !allowRunKind(ev?.kind, ev?.run_id)) return;
+        if (isDisposed()) return;
+        const mode = allowRunKind(ev?.kind, ev?.run_id);
+        if (!mode) return;
         queueMicrotask(() => {
           if (isDisposed()) return;
           let view;
           try { view = ev?.run_id ? coordinator?.get?.(principal, ev.run_id) : undefined; } catch { view = undefined; }
-          hub.publish({ topic: 'run', action: ev.kind, resource_id: ev?.run_id ?? null, detail: view });
+          publishRunChange(mode, { topic: 'run', action: ev.kind, resource_id: ev?.run_id ?? null, detail: view });
         });
       });
       if (typeof unsub === 'function') {
