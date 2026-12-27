@@ -2,12 +2,44 @@ package rws
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"math/rand/v2"
+	"os"
+	"strings"
 	"time"
 )
 
-// ConnectLoop keeps a persistent outbound Reverse WebSocket session alive with exponential backoff,
-// ping keepalive, and Pong read-deadline detection against silent NAT/firewall blackholes.
+func jitteredBackoff(minB, cur, maxB time.Duration) time.Duration {
+	if cur < minB {
+		cur = minB
+	}
+	high := cur * 3
+	if high > maxB {
+		high = maxB
+	}
+	if high <= minB {
+		return minB
+	}
+	return minB + time.Duration(rand.Int64N(int64(high-minB)+1))
+}
+
+func redactRWSLogErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\n", " "), "\r", " ")
+	if idx := strings.Index(strings.ToLower(s), "bearer "); idx >= 0 {
+		s = s[:idx] + "Bearer <redacted>"
+	}
+	if len(s) > 180 {
+		s = s[:180] + "..."
+	}
+	return s
+}
+
+// ConnectLoop keeps a persistent outbound Reverse WebSocket session alive with decorrelated jittered backoff,
+// rate-limited redacted stderr logging (Ops-P0-9, DistSys-P1-7), ping keepalive, and Pong read-deadline detection.
 func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io.Reader, io.Writer) error) {
 	minB := cfg.MinBackoff
 	if minB <= 0 {
@@ -25,6 +57,23 @@ func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io
 		cfg.ReadTimeout = pingPeriod * 3
 	}
 	backoff := minB
+	var lastErrLog time.Time
+	var suppressedErrs int
+
+	logDialErr := func(err error, wait time.Duration) {
+		now := time.Now()
+		if !lastErrLog.IsZero() && now.Sub(lastErrLog) < 30*time.Second {
+			suppressedErrs++
+			return
+		}
+		if suppressedErrs > 0 {
+			_, _ = fmt.Fprintf(os.Stderr, "agent-studio-rws: dial failed host_id=%s retry_in=%s suppressed=%d err=%q\n", cfg.HostID, wait.Round(time.Millisecond), suppressedErrs, redactRWSLogErr(err))
+			suppressedErrs = 0
+		} else {
+			_, _ = fmt.Fprintf(os.Stderr, "agent-studio-rws: dial failed host_id=%s retry_in=%s err=%q\n", cfg.HostID, wait.Round(time.Millisecond), redactRWSLogErr(err))
+		}
+		lastErrLog = now
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -32,17 +81,18 @@ func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io
 		}
 		conn, err := Dial(ctx, cfg)
 		if err != nil {
+			wait := jitteredBackoff(minB, backoff, maxB)
+			logDialErr(err, wait)
+			backoff = wait
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(backoff):
-				backoff *= 2
-				if backoff > maxB {
-					backoff = maxB
-				}
+			case <-time.After(wait):
 				continue
 			}
 		}
+		lastErrLog = time.Time{}
+		suppressedErrs = 0
 		connectedAt := time.Now()
 		connCtx, cancel := context.WithCancel(ctx)
 		go func() {
@@ -65,19 +115,20 @@ func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io
 			_ = conn.Close()
 		}()
 		r, w := conn.newNDJSONStreams(cancel)
-		_ = serve(connCtx, r, w)
+		serveErr := serve(connCtx, r, w)
 		cancel()
 		if rc, ok := r.(io.Closer); ok {
 			_ = rc.Close()
 		}
 		_ = conn.Close()
-		if time.Since(connectedAt) >= 10*time.Second {
+		dur := time.Since(connectedAt)
+		if dur >= 10*time.Second {
 			backoff = minB
 		} else {
-			backoff *= 2
-			if backoff > maxB {
-				backoff = maxB
-			}
+			backoff = jitteredBackoff(minB, backoff, maxB)
+		}
+		if ctx.Err() == nil {
+			_, _ = fmt.Fprintf(os.Stderr, "agent-studio-rws: disconnected host_id=%s after=%s retry_in=%s err=%q\n", cfg.HostID, dur.Round(time.Millisecond), backoff.Round(time.Millisecond), redactRWSLogErr(serveErr))
 		}
 		select {
 		case <-ctx.Done():

@@ -25,6 +25,8 @@
 // The helper remains authoritative: guarded writes still compare versions
 // remotely, so a cache can at worst cause a conflict, never a lost update.
 const MUTATIONS=new Set(['writeText','editText','patchText','deleteFile','moveFile','writeBytes','mkdir','createDirectory','remove']);
+const MAX_CACHE_ENTRIES=2048;
+function boundedSet(map,k,v){if(map.has(k))map.delete(k);map.set(k,v);if(map.size>MAX_CACHE_ENTRIES){const old=map.keys().next().value;if(old!==undefined)map.delete(old);}}
 
 export function accelerateFs(fs,{resolveTtlMs=3000,directoryTtlMs=1000,maxStaleMs=10000,coalesceMs=200,smallFileBytes=512*1024,clock=Date.now}={}) {
   const resolved=new Map(),settled=new Map(),directories=new Map(),sizes=new Map(),seeds=new Map();
@@ -40,14 +42,14 @@ export function accelerateFs(fs,{resolveTtlMs=3000,directoryTtlMs=1000,maxStaleM
       refresh().then(value=>{
         if(at!==generation || map.get(cacheKey)!==entry) return;
         if(accept && !accept(value)) {map.delete(cacheKey);return;}
-        map.set(cacheKey,{at:clock(),value,settled:true,promise:Promise.resolve(value)});
+        boundedSet(map,cacheKey,{at:clock(),value,settled:true,promise:Promise.resolve(value)});
       },()=>{if(map.get(cacheKey)===entry) map.delete(cacheKey);});
     }
     return entry.value;
   };
   const invalidate=()=>{generation++;resolved.clear();settled.clear();directories.clear();sizes.clear();seeds.clear();};
   const isDir=value=>value?.type==='directory';
-  const noteFile=(targetKey,value)=>{if(targetKey!==undefined && Number.isSafeInteger(value?.size)) sizes.set(targetKey,{at:clock(),size:value.size});};
+  const noteFile=(targetKey,value)=>{if(targetKey!==undefined && Number.isSafeInteger(value?.size)) boundedSet(sizes,targetKey,{at:clock(),size:value.size});};
   const key=target=>target?.targetKey;
   const handlersStat=async(target,...rest)=>{
     const targetKey=key(target),cacheKey=`stat\0${targetKey}`;
@@ -56,7 +58,7 @@ export function accelerateFs(fs,{resolveTtlMs=3000,directoryTtlMs=1000,maxStaleM
     const seed=seeds.get(targetKey);
     if(seed!==undefined) {seeds.delete(targetKey);if(fresh(seed,coalesceMs)) {stats.coalescedStats++;return seed.value;}}
     const value=await fs.stat(target,...rest);
-    if(targetKey!==undefined) {if(value?.type==='directory') directories.set(cacheKey,{at:clock(),value});else if(value?.type==='file') noteFile(targetKey,value);}
+    if(targetKey!==undefined) {if(value?.type==='directory') boundedSet(directories,cacheKey,{at:clock(),value});else if(value?.type==='file') noteFile(targetKey,value);}
     return value;
   };
   // lstat is path-based: lstat(path, {cwd, ...}, signal).
@@ -65,10 +67,10 @@ export function accelerateFs(fs,{resolveTtlMs=3000,directoryTtlMs=1000,maxStaleM
     const cached=directories.get(cacheKey);
     if(usable(cached)) {stats.directoryHits++;return serve(directories,cacheKey,cached,directoryTtlMs,()=>fs.lstat(path,options,...rest),isDir);}
     const value=await fs.lstat(path,options,...rest);
-    if(value?.type==='directory') directories.set(cacheKey,{at:clock(),value});
+    if(value?.type==='directory') boundedSet(directories,cacheKey,{at:clock(),value});
     else if(value?.type==='file') {
       const targetKey=settled.get(pathKey);
-      if(targetKey!==undefined) {seeds.set(targetKey,{at:clock(),value});noteFile(targetKey,value);}
+      if(targetKey!==undefined) {boundedSet(seeds,targetKey,{at:clock(),value});noteFile(targetKey,value);}
     }
     return value;
   };
@@ -80,14 +82,14 @@ export function accelerateFs(fs,{resolveTtlMs=3000,directoryTtlMs=1000,maxStaleM
       const {signal,...rest}=options;
       if(usable(cached) && cached.settled) {
         stats.resolveHits++;
-        return Promise.resolve(serve(resolved,cacheKey,cached,resolveTtlMs,()=>fs.resolve(path,rest).then(target=>{settled.set(cacheKey,key(target));return target;})));
+        return Promise.resolve(serve(resolved,cacheKey,cached,resolveTtlMs,()=>fs.resolve(path,rest).then(target=>{boundedSet(settled,cacheKey,key(target));return target;})));
       }
       if(cached!==undefined && !cached.settled && fresh(cached,resolveTtlMs)) {stats.resolveHits++;return cached.promise;}
       const promise=fs.resolve(path,rest);
       const entry={at:clock(),promise};
-      resolved.set(cacheKey,entry);
+      boundedSet(resolved,cacheKey,entry);
       promise.then(target=>{if(resolved.get(cacheKey)===entry) {entry.value=target;entry.settled=true;}},()=>{});
-      promise.then(target=>{if(resolved.get(cacheKey)?.promise===promise && key(target)!==undefined) settled.set(cacheKey,key(target));},()=>{});
+      promise.then(target=>{if(resolved.get(cacheKey)?.promise===promise && key(target)!==undefined) boundedSet(settled,cacheKey,key(target));},()=>{});
       promise.catch(()=>{if(resolved.get(cacheKey)?.promise===promise) resolved.delete(cacheKey);});
       return promise;
     },

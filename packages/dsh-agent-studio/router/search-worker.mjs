@@ -29,15 +29,41 @@ export const encodeFrame=(type,id,payload=Buffer.alloc(0))=>{
 
 /** Incremental parser for the worker's frames: push chunks, get whole frames. */
 export class FrameReader {
-  #buffer=Buffer.alloc(0);
+  #chunks=[];#length=0;
+  #peek(n) {
+    if(this.#length<n) return null;
+    if(this.#chunks[0].length>=n) return this.#chunks[0].subarray(0,n);
+    const flat=Buffer.concat(this.#chunks,this.#length);
+    this.#chunks=[flat];
+    return flat.subarray(0,n);
+  }
+  #take(n) {
+    if(n===0) return Buffer.alloc(0);
+    if(this.#chunks.length===1) {
+      const first=this.#chunks[0],out=Buffer.from(first.subarray(0,n));
+      this.#chunks=first.length>n?[first.subarray(n)]:[];
+      this.#length-=n;
+      return out;
+    }
+    const out=Buffer.allocUnsafe(n);
+    let off=0;
+    while(off<n) {
+      const head=this.#chunks[0],take=Math.min(head.length,n-off);
+      head.copy(out,off,0,take);off+=take;
+      if(take===head.length) this.#chunks.shift(); else this.#chunks[0]=head.subarray(take);
+    }
+    this.#length-=n;
+    return out;
+  }
   push(chunk) {
-    this.#buffer=Buffer.concat([this.#buffer,chunk]);
+    if(chunk && chunk.length>0) {this.#chunks.push(chunk);this.#length+=chunk.length;}
     const frames=[];
-    while(this.#buffer.length>=HEADER) {
-      const length=this.#buffer.readUInt32BE(5);
-      if(this.#buffer.length<HEADER+length) break;
-      frames.push({type:this.#buffer[0],id:this.#buffer.readUInt32BE(1),payload:this.#buffer.subarray(HEADER,HEADER+length)});
-      this.#buffer=this.#buffer.subarray(HEADER+length);
+    while(this.#length>=HEADER) {
+      const hdr=this.#peek(HEADER);
+      const length=hdr.readUInt32BE(5);
+      if(this.#length<HEADER+length) break;
+      const frame=this.#take(HEADER+length);
+      frames.push({type:frame[0],id:frame.readUInt32BE(1),payload:frame.subarray(HEADER)});
     }
     return frames;
   }

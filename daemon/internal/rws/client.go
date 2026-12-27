@@ -55,6 +55,7 @@ type Conn struct {
 	pipeMu       sync.Mutex
 	pipeClosers  []func()
 	closed       atomic.Bool
+	pongInFlight atomic.Bool
 }
 
 func isLoopbackHost(hostPort string) bool {
@@ -286,6 +287,7 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 // If readTimeout > 0, each frame read refreshes the socket read deadline so silent NAT drops fail fast.
 func (c *Conn) ReadText() ([]byte, error) {
 	var msg []byte
+	inFragment := false
 	for {
 		if c.readTimeout > 0 {
 			_ = c.raw.SetReadDeadline(time.Now().Add(c.readTimeout))
@@ -334,14 +336,29 @@ func (c *Conn) ReadText() ([]byte, error) {
 		}
 		switch opcode {
 		case 0x8: // Close
-			_ = c.writeFrame(0x8, nil)
+			if !c.closed.Load() {
+				go func() { _ = c.writeFrame(0x8, nil) }()
+			}
 			return nil, io.EOF
-		case 0x9: // Ping
-			_ = c.writeFrame(0xA, payload)
+		case 0x9: // Ping (non-blocking bounded async Pong prevents ReadText HoL blocking behind slow writes)
+			if c.pongInFlight.CompareAndSwap(false, true) {
+				go func(p []byte) {
+					defer c.pongInFlight.Store(false)
+					_ = c.writeFrame(0xA, p)
+				}(payload)
+			}
 			continue
 		case 0xA: // Pong
 			continue
 		case 0x1, 0x2, 0x0:
+			if opcode == 0x0 && !inFragment {
+				_ = c.Close()
+				return nil, errors.New("websocket protocol error: unexpected continuation frame")
+			}
+			if opcode != 0x0 && inFragment {
+				_ = c.Close()
+				return nil, errors.New("websocket protocol error: unexpected data frame inside fragment")
+			}
 			msg = append(msg, payload...)
 			if len(msg) > maxFrameSize {
 				_ = c.Close()
@@ -350,6 +367,7 @@ func (c *Conn) ReadText() ([]byte, error) {
 			if fin {
 				return msg, nil
 			}
+			inFragment = true
 		default:
 			return nil, fmt.Errorf("unsupported websocket opcode %d", opcode)
 		}

@@ -225,7 +225,7 @@ export class Store {
 
   #init() {
     chmodSync(this.path, 0o600);
-    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;');
     const curVer = () => this.db.prepare('PRAGMA user_version').get().user_version;
     const version = curVer();
     requireThat(version <= CURRENT_SCHEMA_VERSION, 'newer-database');
