@@ -5,11 +5,13 @@ import { ApprovalCallbackMode, NOTIFY_LIMITS, NotificationChannelKind } from './
 import { pinnedHttpsPost, resolvePinnedPushEndpoint } from './webpush-crypto.mjs';
 
 const HIGH_RISK_CMD_PATTERNS = [
-  /\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b/,
+  /\brm\s+[^\n]*(?:-[a-zA-Z]*[rf][a-zA-Z]*\b|--recursive\b|--force\b)/,
   /\bsudo\b/,
-  /\bchmod\s+777\b/,
+  /\bchmod\s+[^\n]*(?:0?777\b|a\+rwx\b|[ug]?\+s\b)/,
   /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh)\b/,
-  /\bgit\s+push\b[^\n]*--force(?:-with-lease)?\b/,
+  /\bgit\s+push\b[^\n]*(?:\s-f\b|--force(?:-with-lease)?\b)/,
+  /\bfind\b[^\n]*\s-delete\b/,
+  /\b(?:sh|bash|zsh|python3?|perl|ruby)\s+-c\b|\bnode\s+-e\b/,
   /\b(?:mkfs|dd\s+if=|shutdown|reboot)\b/,
   /(?:\.github\/workflows\/|\.gitlab-ci\.yml|kernel\.yaml|KERNEL\.md|\.ssh\/|\.env\b)/,
 ];
@@ -261,6 +263,11 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
     }
     const msg = payload?.message;
     if (msg && typeof msg.text === 'string') {
+      if (msg.date !== undefined && Number.isFinite(Number(msg.date))) {
+        if (Math.abs(nowSec - Number(msg.date)) > NOTIFY_LIMITS.callbackSkewSec) {
+          return { ok: false, status: 401, reason: 'timestamp-out-of-window' };
+        }
+      }
       return {
         ok: true,
         actorUserId: String(msg.from?.id ?? '').trim(),
@@ -269,6 +276,7 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
         messageId: String(msg.message_id ?? payload?.update_id ?? '').trim(),
         chatId: String(msg.chat?.id ?? '').trim(),
         isBotMessage: msg.from?.is_bot === true,
+        ...(Number.isInteger(payload?.update_id) ? { updateId: payload.update_id } : {}),
       };
     }
     return { ok: true, actorUserId: '', actionNonce: '' };

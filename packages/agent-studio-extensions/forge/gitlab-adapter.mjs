@@ -10,6 +10,7 @@ const GL_PENDING_STATUSES = new Set([
 ]);
 const GL_FAILING_STATUSES = new Set(['failed', 'canceled']);
 const GL_PASSING_STATUSES = new Set(['success', 'skipped']);
+const SAFE_GL_ID_RE = /^\d{1,20}$/;
 const GL_BLOCKED_MERGE_STATUSES = new Set([
   'not_approved', 'ci_must_pass', 'discussions_not_resolved', 'draft_status',
   'blocked_status', 'ci_still_running', 'checking', 'unchecked', 'approvals_syncing',
@@ -125,14 +126,15 @@ export class GitLabForgeAdapter {
     let hasPassing = false;
     const failedChecks = [];
 
-    if (matchingPipeline?.id) {
+    if (matchingPipeline?.id && SAFE_GL_ID_RE.test(String(matchingPipeline.id))) {
+      const pipeId = String(matchingPipeline.id);
       const pipeStatus = String(matchingPipeline.status ?? '').toLowerCase();
       if (GL_PENDING_STATUSES.has(pipeStatus)) checksInProgress = true;
       else if (GL_PASSING_STATUSES.has(pipeStatus)) hasPassing = true;
 
       const jobsRes = await this.request({
         ...ctx, provider: ForgeProvider.gitlab,
-        path: `/api/v4/projects/${proj}/pipelines/${matchingPipeline.id}/jobs`,
+        path: `/api/v4/projects/${proj}/pipelines/${pipeId}/jobs`,
         query: 'per_page=100',
       });
       const jobs = jobsRes.status === 200 ? parseJsonSafe(jobsRes.body, 'gitlab.pipeline.jobs') : [];
@@ -167,11 +169,11 @@ export class GitLabForgeAdapter {
 
     if (ctx.fetchLogs !== false && failedChecks.length > 0) {
       for (const chk of failedChecks.slice(0, FORGE_SANITIZE_LIMITS.maxFailedChecks)) {
-        if (!chk.job_id) continue;
+        if (!chk.job_id || !SAFE_GL_ID_RE.test(String(chk.job_id))) continue;
         try {
           const traceRes = await this.request({
             ...ctx, provider: ForgeProvider.gitlab,
-            path: `/api/v4/projects/${proj}/jobs/${chk.job_id}/trace`,
+            path: `/api/v4/projects/${proj}/jobs/${String(chk.job_id)}/trace`,
             max_bytes: 128 * 1024,
           });
           if (traceRes.status === 200 && traceRes.body) chk.log_excerpt = traceRes.body;

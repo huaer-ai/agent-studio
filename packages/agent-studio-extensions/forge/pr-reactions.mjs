@@ -137,9 +137,11 @@ export class PrReactionService {
     const bindingId = id('prb'), at = now();
     try {
       this.store.transaction(() => {
-        this.store.db.prepare(`INSERT INTO pr_bindings(binding_id,principal_id,environment_id,provider,host,repo,pr_number,branch,last_head_sha,state,ci_state,review_state,mergeable_state,auto_policy_json,auto_rounds_used,active_run_id,etag,next_poll_at,last_polled_at,error_code,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,?,?,?,NULL,?,?)`)
-          .run(bindingId, principal, ws.workspace_id, target.provider, target.host, target.repo, prNumber, branch, snap.head_sha || null, PrBindingState.watching, snap.ci_state, snap.review_state, snap.mergeable_state, JSON.stringify(policy), snap.etag || null, this.nowFn() + policy.poll_interval_sec * 1000, at, at, at);
-        this.store.audit(principal, 'pr.bind', bindingId, PrBindingState.watching, { environment_id: ws.workspace_id, provider: target.provider, host: target.host, repo: target.repo, pr_number: prNumber });
+        const prior = this.store.db.prepare('SELECT COALESCE(MAX(auto_rounds_used), 0) AS used FROM pr_bindings WHERE principal_id=? AND host=? AND repo=? AND pr_number=?').get(principal, target.host, target.repo, prNumber);
+        const carriedRounds = Number(prior?.used ?? 0);
+        this.store.db.prepare(`INSERT INTO pr_bindings(binding_id,principal_id,environment_id,provider,host,repo,pr_number,branch,last_head_sha,state,ci_state,review_state,mergeable_state,auto_policy_json,auto_rounds_used,active_run_id,etag,next_poll_at,last_polled_at,error_code,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,NULL,?,?)`)
+          .run(bindingId, principal, ws.workspace_id, target.provider, target.host, target.repo, prNumber, branch, snap.head_sha || null, PrBindingState.watching, snap.ci_state, snap.review_state, snap.mergeable_state, JSON.stringify(policy), carriedRounds, snap.etag || null, this.nowFn() + policy.poll_interval_sec * 1000, at, at, at);
+        this.store.audit(principal, 'pr.bind', bindingId, PrBindingState.watching, { environment_id: ws.workspace_id, provider: target.provider, host: target.host, repo: target.repo, pr_number: prNumber, carried_rounds: carriedRounds });
       });
     } catch (err) {
       if (String(err?.message ?? '').includes('UNIQUE constraint')) throw new StudioError('pr-binding-exists', 'environment or pull request already has an active binding');

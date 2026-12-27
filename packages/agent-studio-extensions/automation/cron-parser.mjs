@@ -62,6 +62,30 @@ export function validateTimezone(tz = 'UTC') {
   return clean;
 }
 
+const TZ_FORMATTERS = new Map();
+const MAX_TZ_CACHE = 64;
+const DOW_MAP = Object.freeze({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 });
+
+function formatterForZone(timeZone) {
+  let fmt = TZ_FORMATTERS.get(timeZone);
+  if (fmt) return fmt;
+  fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: 'numeric',
+    weekday: 'short',
+    hourCycle: 'h23',
+  });
+  if (TZ_FORMATTERS.size >= MAX_TZ_CACHE) {
+    TZ_FORMATTERS.delete(TZ_FORMATTERS.keys().next().value);
+  }
+  TZ_FORMATTERS.set(timeZone, fmt);
+  return fmt;
+}
+
 function zonedParts(date, timeZone) {
   if (timeZone === 'UTC' || timeZone === 'Etc/UTC') {
     return {
@@ -72,24 +96,13 @@ function zonedParts(date, timeZone) {
       dow: date.getUTCDay(),
     };
   }
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: 'numeric',
-    weekday: 'short',
-    hourCycle: 'h23',
-  });
-  const map = Object.fromEntries(fmt.formatToParts(date).map(p => [p.type, p.value]));
-  const dowMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const map = Object.fromEntries(formatterForZone(timeZone).formatToParts(date).map(p => [p.type, p.value]));
   return {
     minute: Number(map.minute),
     hour: Number(map.hour) % 24,
     dom: Number(map.day),
     month: Number(map.month),
-    dow: dowMap[map.weekday] ?? 0,
+    dow: DOW_MAP[map.weekday] ?? 0,
   };
 }
 
@@ -132,23 +145,37 @@ export function parseCron(expression, timezone = 'UTC') {
     `cron interval must be at least ${AUTOPILOT_LIMITS.minCronMinutes} minutes (got ${minGap}m)`,
   );
 
-  function matches(date) {
-    const p = zonedParts(date, tz);
-    if (!months.has(p.month) || !hours.has(p.hour) || !minutes.has(p.minute)) return false;
+  function dayMatches(p) {
     if (domWild && dowWild) return true;
     if (domWild) return dows.has(p.dow);
     if (dowWild) return doms.has(p.dom);
     return doms.has(p.dom) || dows.has(p.dow);
   }
 
-  /** Compute the first matching UTC timestamp strictly after `fromMs` (bounded scan up to 366 days). */
+  function matches(date) {
+    const p = zonedParts(date, tz);
+    return months.has(p.month) && hours.has(p.hour) && minutes.has(p.minute) && dayMatches(p);
+  }
+
+  /** Compute the first matching UTC timestamp strictly after `fromMs` (DST-safe fast-skip up to 366 days). */
   function nextAfter(fromMs = Date.now()) {
     const startMinMs = Math.floor(fromMs / 60_000) * 60_000 + 60_000;
-    const maxSteps = 366 * 24 * 60;
-    for (let i = 0; i < maxSteps; i++) {
-      const candidateMs = startMinMs + i * 60_000;
-      const d = new Date(candidateMs);
-      if (matches(d)) return candidateMs;
+    const endMs = startMinMs + 366 * 24 * 60 * 60_000;
+    let curMs = startMinMs;
+    while (curMs < endMs) {
+      const p = zonedParts(new Date(curMs), tz);
+      if (!months.has(p.month) || !dayMatches(p)) {
+        // Leave a 2h safety margin before local midnight so DST transitions never skip a valid firing.
+        const skipMins = p.hour < 22 ? Math.max(60, (22 - p.hour) * 60 - p.minute) : Math.max(1, 60 - p.minute);
+        curMs += skipMins * 60_000;
+        continue;
+      }
+      if (!hours.has(p.hour)) {
+        curMs += Math.max(1, Math.min(30, 60 - p.minute)) * 60_000;
+        continue;
+      }
+      if (minutes.has(p.minute)) return curMs;
+      curMs += 60_000;
     }
     throw new StudioError('invalid-input', 'cron expression has no firing within 366 days');
   }

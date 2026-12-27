@@ -1,74 +1,15 @@
 // Unified ForgeAdapter (M4-D1/D5): routes via host EgressGateway `forge.request` by default or opt-in central_direct.
 // M4.1 ships GitHub REST v3; M4.2 plugs GitLab REST v4 behind the exact same adapter interface.
 import { ForgeProvider } from '../schema.mjs';
-import { StudioError, assertSafeCentralUrl, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { StudioError, assertSafeCentralUrl, pinnedCentralFetch, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { FORGE_SANITIZE_LIMITS } from './forge-sanitize.mjs';
 import { GitLabForgeAdapter } from './gitlab-adapter.mjs';
 
 const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required', 'startup_failure', 'cancelled']);
 const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const MAX_DIRECT_BYTES = 512 * 1024;
-const MAX_STREAM_READ_BYTES = 16 * 1024 * 1024;
-
-async function readBoundedResponseBody(resp, maxBytes, keepTail) {
-  if (resp.status === 304) return { body: '', truncated: false };
-  if (resp.body && typeof resp.body.getReader === 'function') {
-    const reader = resp.body.getReader();
-    const chunks = [];
-    let bufferedBytes = 0;
-    let totalRead = 0;
-    let truncated = false;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const buf = Buffer.from(value);
-        totalRead += buf.length;
-        if (keepTail) {
-          chunks.push(buf);
-          bufferedBytes += buf.length;
-          // Keep bounded rolling tail window so huge CI logs cannot OOM central dsh.
-          while (bufferedBytes > Math.max(maxBytes * 2, 1024 * 1024) && chunks.length > 1) {
-            bufferedBytes -= chunks.shift().length;
-            truncated = true;
-          }
-          if (totalRead > MAX_STREAM_READ_BYTES) {
-            truncated = true;
-            try { await reader.cancel(); } catch (err) { console.warn('forge stream cancel failed:', err?.message ?? err); }
-            break;
-          }
-        } else {
-          if (bufferedBytes + buf.length <= maxBytes) {
-            chunks.push(buf);
-            bufferedBytes += buf.length;
-          } else {
-            const take = Math.max(0, maxBytes - bufferedBytes);
-            if (take > 0) chunks.push(buf.subarray(0, take));
-            truncated = true;
-            try { await reader.cancel(); } catch (err) { console.warn('forge stream cancel failed:', err?.message ?? err); }
-            break;
-          }
-        }
-      }
-    } finally {
-      try { reader.releaseLock(); } catch (err) { console.warn('forge stream releaseLock failed:', err?.message ?? err); }
-    }
-    const combined = Buffer.concat(chunks);
-    if (combined.length > maxBytes) {
-      truncated = true;
-      const sliced = keepTail ? combined.subarray(combined.length - maxBytes) : combined.subarray(0, maxBytes);
-      return { body: sliced.toString('utf8'), truncated: true };
-    }
-    return { body: combined.toString('utf8'), truncated };
-  }
-  const rawBody = await resp.text();
-  const buf = Buffer.from(rawBody, 'utf8');
-  const truncated = buf.length > maxBytes;
-  const body = truncated
-    ? (keepTail ? buf.subarray(buf.length - maxBytes).toString('utf8') : buf.subarray(0, maxBytes).toString('utf8'))
-    : rawBody;
-  return { body, truncated };
-}
+const SAFE_SHA_RE = /^[0-9a-f]{40,64}$/i;
+const SAFE_NUMERIC_ID_RE = /^\d{1,20}$/;
 
 function parseJsonSafe(raw, context) {
   try { return JSON.parse(raw); } catch {
@@ -142,7 +83,19 @@ export function createForgeRequester({ daemons, profiles, credentials, fetchImpl
     const targetUrl = `${apiBase.replace(/\/+$/, '')}${path}${query ? `?${query}` : ''}`;
     let cur = targetUrl, curHeaders = { ...headers }, redirected = false;
     for (let hop = 0; hop <= 2; hop += 1) {
-      const resp = await fetchImpl(cur, { method: 'GET', headers: curHeaders, redirect: 'manual', signal });
+      const curHost = new URL(cur).host;
+      const resp = await pinnedCentralFetch(cur, {
+        method: 'GET',
+        headers: curHeaders,
+        redirect: 'manual',
+        signal,
+        maxBytes: max_bytes,
+        keepTail: isLogs,
+        allowPrivate: curHost === baseUrl.host && provider !== ForgeProvider.github,
+        allowHttp: false,
+        code: hop === 0 ? 'forge-egress-denied' : 'forge-redirect-blocked',
+        fetchImpl,
+      });
       if ([301, 302, 303, 307, 308].includes(resp.status)) {
         const loc = resp.headers?.get?.('location');
         if (!isLogs || hop >= 2 || !loc) throw new StudioError('forge-redirect-blocked', `redirect blocked (${resp.status})`);
@@ -164,13 +117,12 @@ export function createForgeRequester({ daemons, profiles, credentials, fetchImpl
         redirected = true;
         continue;
       }
-      const { body, truncated } = await readBoundedResponseBody(resp, max_bytes, isLogs);
       return {
         status: resp.status,
         etag: resp.headers?.get?.('etag') ?? '',
         content_type: resp.headers?.get?.('content-type') ?? '',
-        body,
-        truncated,
+        body: resp.bodyText ?? await resp.text(),
+        truncated: Boolean(resp.truncated),
         rate_limit_remaining: resp.headers?.get?.('x-ratelimit-remaining') ?? '',
         rate_limit_reset: resp.headers?.get?.('x-ratelimit-reset') ?? '',
         retry_after: resp.headers?.get?.('retry-after') ?? '',
@@ -232,6 +184,7 @@ export class GitHubForgeAdapter {
         checks_in_progress: false, failed_checks: [], feedback: [],
       };
     }
+    requireThat(SAFE_SHA_RE.test(String(headSha)), 'forge-invalid-response', 'invalid head_sha from forge');
 
     const [checksRes, statusRes, reviewsRes, prCommRes, issueCommRes] = await Promise.all([
       this.request({ ...ctx, provider: ForgeProvider.github, path: `/repos/${ctx.repo}/commits/${headSha}/check-runs`, query: 'per_page=100' }),
@@ -274,10 +227,10 @@ export class GitHubForgeAdapter {
     }
     if (ctx.fetchLogs !== false && failedChecks.length > 0) {
       for (const chk of failedChecks.slice(0, FORGE_SANITIZE_LIMITS.maxFailedChecks)) {
-        if (!chk.job_id) continue;
+        if (!chk.job_id || !SAFE_NUMERIC_ID_RE.test(String(chk.job_id))) continue;
         try {
           const logRes = await this.request({
-            ...ctx, provider: ForgeProvider.github, path: `/repos/${ctx.repo}/actions/jobs/${chk.job_id}/logs`,
+            ...ctx, provider: ForgeProvider.github, path: `/repos/${ctx.repo}/actions/jobs/${String(chk.job_id)}/logs`,
             max_bytes: 128 * 1024,
           });
           if (logRes.status === 200 && logRes.body) chk.log_excerpt = logRes.body;

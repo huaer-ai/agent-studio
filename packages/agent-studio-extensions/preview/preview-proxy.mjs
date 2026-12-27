@@ -104,7 +104,15 @@ export function sanitizeUpstreamHeaders(reqHeaders, { mode, targetPort, isUpgrad
   return out;
 }
 
-/** Build downstream response headers enforcing Mode 5B forced CSP sandbox & Set-Cookie stripping (I14). */
+const MODE_5B_BLOCKED_RESPONSE_HEADERS = new Set([
+  'set-cookie', 'content-security-policy', 'content-security-policy-report-only',
+  'clear-site-data', 'report-to', 'nel', 'reporting-endpoints', 'strict-transport-security',
+  'accept-ch', 'critical-ch', 'service-worker-allowed', 'origin-agent-cluster',
+  'cross-origin-opener-policy', 'cross-origin-embedder-policy', 'cross-origin-resource-policy',
+  'permissions-policy', 'feature-policy', 'referrer-policy', 'x-content-type-options',
+]);
+
+/** Build downstream response headers enforcing Mode 5B forced CSP sandbox & origin-wide header stripping (I14). */
 export function sanitizeDownstreamHeaders(respHeaders, { mode }) {
   const out = {};
   for (const [rawKey, val] of Object.entries(respHeaders ?? {})) {
@@ -112,7 +120,7 @@ export function sanitizeDownstreamHeaders(respHeaders, { mode }) {
     const key = rawKey.toLowerCase();
     if (HOP_BY_HOP.has(key)) continue;
     if (mode === PreviewIsolationMode.cspSandbox) {
-      if (key === 'set-cookie' || key === 'content-security-policy' || key === 'content-security-policy-report-only') continue;
+      if (MODE_5B_BLOCKED_RESPONSE_HEADERS.has(key)) continue;
     } else if (key === 'set-cookie') {
       const safe = filterMode5ASetCookie(val);
       if (safe !== undefined) out[key] = safe;

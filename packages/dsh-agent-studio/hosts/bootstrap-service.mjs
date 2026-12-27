@@ -313,6 +313,12 @@ function respondError(res, err) {
   res.end(JSON.stringify({ ok: false, error: { code: `agent-studio/${code}`, message } }));
 }
 
+function extractBootstrapToken(req) {
+  const auth = String(req?.headers?.authorization ?? '').trim();
+  if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
+  return new URL(req.url ?? '/', 'http://localhost').searchParams.get('token');
+}
+
 export function installBootstrapRoutes({ webServer, bootstrap }) {
   // Machine requests cannot carry a browser session. Each handler verifies its own bootstrap token.
   const disposers = [];
@@ -321,7 +327,7 @@ export function installBootstrapRoutes({ webServer, bootstrap }) {
     handler: (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
       try {
-        const script = bootstrap.renderScript(new URL(req.url ?? '/', 'http://localhost').searchParams.get('token'));
+        const script = bootstrap.renderScript(extractBootstrapToken(req));
         res.statusCode = 200; res.setHeader('content-type', 'text/x-shellscript; charset=utf-8'); res.setHeader('cache-control', 'no-store');
         res.end(req.method === 'HEAD' ? undefined : script);
       } catch (err) { respondError(res, err); }
@@ -333,7 +339,7 @@ export function installBootstrapRoutes({ webServer, bootstrap }) {
       handler: (req, res) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
         try {
-          const { fullPath } = bootstrap.binaryForToken(new URL(req.url ?? '/', 'http://localhost').searchParams.get('token'), arch);
+          const { fullPath } = bootstrap.binaryForToken(extractBootstrapToken(req), arch);
           const stat = statSync(fullPath);
           res.statusCode = 200; res.setHeader('content-type', 'application/octet-stream'); res.setHeader('content-length', String(stat.size)); res.setHeader('cache-control', 'no-store');
           if (req.method === 'HEAD') { res.end(); return; }

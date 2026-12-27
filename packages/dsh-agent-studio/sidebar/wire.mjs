@@ -123,3 +123,20 @@ export function isChannelFailure(failure) {
   return CONFLICT_LIFECYCLE.has(code) || GONE_LIFECYCLE.has(code) || UNAVAILABLE_LIFECYCLE.has(code)
     || code.startsWith('environment-') || code==='workspace-not-found' || code==='channel-disconnected' || code.startsWith('ssh-');
 }
+
+/** Reject cross-site/same-site Fetch Metadata and cross-origin POST requests against raw Sidebar write/upload endpoints. */
+export function isTrustedSidebarOrigin(req) {
+  const h=req?.headers ?? {};
+  const fetchSite=String(h['sec-fetch-site'] ?? '').trim().toLowerCase();
+  if(fetchSite==='cross-site' || fetchSite==='same-site') return false;
+  const origin=String(h.origin ?? '').trim();
+  if(!origin) return true;
+  try {
+    const u=new URL(origin);
+    if(u.protocol!=='http:' && u.protocol!=='https:') return false;
+    const host=String(h.host ?? '').trim();
+    return Boolean(host) && new URL(`${u.protocol}//${host}`).host===u.host;
+  } catch {
+    return false;
+  }
+}

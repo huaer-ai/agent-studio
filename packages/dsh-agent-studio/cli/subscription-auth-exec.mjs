@@ -19,7 +19,15 @@ export async function runDaemonExecWithStdin(client, { execId, argv, env = {}, s
       unsub?.();
       if (err) reject(err); else resolve();
     };
-    const timer = setTimeout(() => done(new Error(`${execId} timed out`)), timeoutMs);
+    const killExec = () => {
+      try {
+        const p = typeof client.execKill === 'function'
+          ? client.execKill({ id: execId })
+          : client.call?.('exec.kill', { id: execId });
+        p?.catch?.(() => {});
+      } catch (err) { void err; }
+    };
+    const timer = setTimeout(() => { killExec(); done(new Error(`${execId} timed out`)); }, timeoutMs);
     timer.unref?.();
     const unsub = client.onNotification('exec.event', ev => {
       if (!ev || (ev.id ?? ev.exec_id) !== execId) return;
@@ -64,11 +72,13 @@ export async function refreshAgyViaHostCli({ client, cliPath, proxyEnv = {}, rec
   const execId = `sub-refresh-agy-${randomUUID().slice(0, 8)}`;
   const scriptParts = [
     'set -eu',
-    'T=$(mktemp -d)',
-    'chmod 700 "$T"',
-    'trap \'rm -rf "$T"\' EXIT',
-    'mkdir -p "$T/.gemini/antigravity-cli"',
     'umask 077',
+    'BASE="${HOME:-/tmp}/.agent-studio/tmp"',
+    'mkdir -p "$BASE" && chmod 700 "$BASE"',
+    'T=$(mktemp -d "$BASE/agy-XXXXXX")',
+    'chmod 700 "$T"',
+    'trap \'rm -rf "$T"\' EXIT INT TERM',
+    'mkdir -p "$T/.gemini/antigravity-cli"',
   ];
   if (cleanInstallId) {
     scriptParts.push(`printf '%s' ${shellQuote(cleanInstallId)} > "$T/.gemini/antigravity-cli/installation_id"`);

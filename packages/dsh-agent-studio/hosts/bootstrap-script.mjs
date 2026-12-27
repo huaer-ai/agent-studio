@@ -100,7 +100,7 @@ if [ "$CUR_SHA" != "$EXPECTED_SHA" ]; then
   echo "==> Downloading static Go Host Daemon ($ARCH) from $ORIGIN"
   TMP_BIN="$BIN_PATH.tmp.$$"
   trap 'rm -f "$TMP_BIN"' EXIT
-  HTTP="$(curl -qs --max-time 120 -w '%{http_code}' "$ORIGIN/agent-studio/bin/$BIN_NAME?token=$TOKEN" -o "$TMP_BIN")" || fail 'Daemon download failed; check network, TLS and available disk space.'
+  HTTP="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -qs --max-time 120 -K - -w '%{http_code}' "$ORIGIN/agent-studio/bin/$BIN_NAME" -o "$TMP_BIN")" || fail 'Daemon download failed; check network, TLS and available disk space.'
   case "$HTTP" in
     200) ;;
     401|403) fail ${shellQuote(BOOTSTRAP_HINTS.unauthorized)} ;;
@@ -245,7 +245,7 @@ if [ -f "$PIDFILE" ]; then
   stop_old_daemon
   rm -f "$SOCK_PATH"
 fi
-sd_esc() { printf '%s' "$1" | sed 's/%/%%/g'; }
+sd_esc() { printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g; s/%/%%/g' | tr -d '\\r\\n'; }
 SD_PATH="$(sd_esc "$PATH")"
 SD_HOME="$(sd_esc "$HOME")"
 SD_DOCKER_HOST="$(sd_esc "\${DOCKER_HOST:-}")"
@@ -257,6 +257,7 @@ Description=Agent Studio Host Daemon (Reverse WS)
 After=network-online.target
 
 [Service]
+KillMode=process
 Environment="HOME=$SD_HOME"
 Environment="PATH=$SD_PATH"
 \${SD_DOCKER_HOST:+Environment="DOCKER_HOST=$SD_DOCKER_HOST"}
@@ -279,6 +280,7 @@ Description=Agent Studio Host Daemon (Reverse WS)
 After=network-online.target
 
 [Service]
+KillMode=process
 Environment="HOME=$SD_HOME"
 Environment="PATH=$SD_PATH"
 \${SD_DOCKER_HOST:+Environment="DOCKER_HOST=$SD_DOCKER_HOST"}
