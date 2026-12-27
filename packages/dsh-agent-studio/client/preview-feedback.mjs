@@ -234,11 +234,17 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       }
       const prompt = pvfFormatPreviewPrompt({ preview, path, viewport, inspect: latestInspect, snapshot, clientErrors, note });
       if (!prompt) return;
+      const imgMatch = typeof snapshot?.dataUrl === 'string'
+        ? /^data:(image\/(?:png|jpeg|webp|gif));base64,([a-z0-9+/=]+)$/i.exec(snapshot.dataUrl.trim())
+        : null;
+      const imageBlocks = imgMatch
+        ? [{ type: 'image', mediaType: imgMatch[1].toLowerCase(), data: imgMatch[2], name: `preview-${preview?.target_port ?? 'shot'}.${imgMatch[1].toLowerCase().includes('jpeg') ? 'jpg' : imgMatch[1].toLowerCase().split('/')[1]}` }]
+        : null;
       setSending(true);
       setError(null);
       setFeedback(null);
       try {
-        const out = await cdrDeliverPrompt(onSendPrompt, prompt, t);
+        const out = await cdrDeliverPrompt(onSendPrompt, prompt, t, imageBlocks);
         if (!aliveRef.current || inspectSeqRef.current !== seq) return;
         if (out?.message) setFeedback(out.message);
         setNote('');

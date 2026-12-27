@@ -10,7 +10,7 @@ import {
   buildMinimalPushPayload, generateVapidKeyPair, sendWebPush, validatePushEndpoint,
 } from './webpush-crypto.mjs';
 import {
-  assessApprovalRisk, formatImCardPayload, sendImCard, sendImTextReply, verifyImCallbackRequest,
+  answerTelegramCallback, assessApprovalRisk, formatImCardPayload, sendImCard, sendImTextReply, verifyImCallbackRequest,
 } from './im-adapters.mjs';
 import { IM_COMMAND_LIMITS, claimDurableReplayKey, executeImCommand, parseImCommand, pruneDurableReplayKeys } from './im-commands.mjs';
 
@@ -24,15 +24,52 @@ export class NotifyService {
   #seenCmdIds = new Map(); // dedup `${channelId}:${messageId}` -> expiresAtMs
   #telegramOffset = new Map();
   #pruneTimer = null;
+  #pollTimer = null;
+  #pollInFlight = false;
+  #pollFailStreak = 0;
+  #telegramPollIntervalMs = 3000;
   #disposed = false;
 
   constructor({
     store, coordinator, credentials, getCentralOrigin = () => '', getDesktopClientCount = () => 0,
     fetchImpl = globalThis.fetch, endpointValidator = validatePushEndpoint, commandHost = null, logger = console,
+    telegramPollIntervalMs = 3000,
   }) {
     this.#store = store; this.#coordinator = coordinator; this.#credentials = credentials;
     this.#getCentralOrigin = getCentralOrigin; this.#getDesktopClientCount = getDesktopClientCount;
     this.#fetchImpl = fetchImpl; this.#endpointValidator = endpointValidator; this.#commandHost = commandHost; this.#logger = logger;
+    this.#telegramPollIntervalMs = Math.max(25, Number(telegramPollIntervalMs) || 3000);
+  }
+
+  #evictSentKeys() {
+    while (this.#sentKeys.size > 2000) this.#sentKeys.delete(this.#sentKeys.values().next().value);
+  }
+
+  #scheduleTelegramPoll(delayMs = this.#telegramPollIntervalMs) {
+    if (this.#disposed || this.#pollTimer) return;
+    this.#pollTimer = setTimeout(() => { this.#pollTimer = null; void this.#tickTelegramPolling(); }, delayMs);
+    this.#pollTimer.unref?.();
+  }
+
+  async #tickTelegramPolling() {
+    if (this.#disposed || this.#pollInFlight) return;
+    this.#pollInFlight = true;
+    let hadError = false, activeCount = 0;
+    try {
+      const rows = this.#store.db.prepare('SELECT principal_id, channel_id, config_json FROM notification_channels WHERE kind=? AND state=?').all(NotificationChannelKind.telegram, NotificationChannelState.enabled);
+      for (const row of rows) {
+        if (this.#disposed || parseJsonSafe(row.config_json, {})?.telegram_polling !== true) continue;
+        activeCount += 1;
+        try { await this.pollTelegramUpdatesOnce(row.principal_id, row.channel_id); }
+        catch (err) { hadError = true; if (!this.#disposed) this.#logger?.warn?.('telegram polling failed for %s: %s', row.channel_id, err?.message ?? err); }
+      }
+    } catch (err) { hadError = true; if (!this.#disposed) this.#logger?.warn?.('telegram polling scan failed: %s', err?.message ?? err); }
+    finally {
+      this.#pollInFlight = false;
+      this.#pollFailStreak = hadError ? Math.min(this.#pollFailStreak + 1, 5) : 0;
+      const nextDelay = hadError ? Math.min(30_000, this.#telegramPollIntervalMs * (2 ** this.#pollFailStreak)) : (activeCount > 0 ? this.#telegramPollIntervalMs : Math.max(this.#telegramPollIntervalMs, 5000));
+      if (!this.#disposed) this.#scheduleTelegramPoll(nextDelay);
+    }
   }
 
   start() {
@@ -40,16 +77,18 @@ export class NotifyService {
     const runPrune = () => {
       if (this.#disposed) return;
       try { this.pruneExpiredNonces(); } catch (err) { this.#logger?.warn?.('notify pruneExpiredNonces failed: %s', err?.message ?? err); }
-      if (this.#sentKeys.size > 2000) this.#sentKeys.clear();
+      this.#evictSentKeys();
     };
     runPrune();
     this.#pruneTimer = setInterval(runPrune, 3_600_000);
     this.#pruneTimer.unref?.();
+    this.#scheduleTelegramPoll(this.#telegramPollIntervalMs);
   }
 
   dispose() {
     this.#disposed = true;
     if (this.#pruneTimer) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
+    if (this.#pollTimer) { clearTimeout(this.#pollTimer); this.#pollTimer = null; }
     for (const timers of this.#pendingTimers.values()) for (const t of timers) clearTimeout(t);
     this.#pendingTimers.clear();
   }
@@ -160,28 +199,10 @@ export class NotifyService {
     return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
   }
 
-  listChannels(principal) {
-    const origin = this.#getCentralOrigin();
-    return this.#store.db.prepare('SELECT * FROM notification_channels WHERE principal_id=? AND state!=? ORDER BY created_at DESC').all(principal, NotificationChannelState.removed).map(r => formatChannelRow(r, origin));
-  }
-  pauseChannel(principal, channelId) {
-    this.#rawChannel(principal, channelId);
-    this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.paused, now(), channelId);
-    this.#store.audit(principal, 'notify.channel.pause', channelId, NotificationChannelState.paused, {});
-    return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
-  }
-  resumeChannel(principal, channelId) {
-    this.#rawChannel(principal, channelId);
-    this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.enabled, now(), channelId);
-    this.#store.audit(principal, 'notify.channel.resume', channelId, NotificationChannelState.enabled, {});
-    return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
-  }
-  removeChannel(principal, channelId) {
-    this.#rawChannel(principal, channelId);
-    this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.removed, now(), channelId);
-    this.#store.audit(principal, 'notify.channel.remove', channelId, NotificationChannelState.removed, {});
-    return { channel_id: channelId, removed: true };
-  }
+  listChannels(principal) { const o = this.#getCentralOrigin(); return this.#store.db.prepare('SELECT * FROM notification_channels WHERE principal_id=? AND state!=? ORDER BY created_at DESC').all(principal, NotificationChannelState.removed).map(r => formatChannelRow(r, o)); }
+  pauseChannel(principal, channelId) { this.#rawChannel(principal, channelId); this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.paused, now(), channelId); this.#store.audit(principal, 'notify.channel.pause', channelId, NotificationChannelState.paused, {}); return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin()); }
+  resumeChannel(principal, channelId) { this.#rawChannel(principal, channelId); this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.enabled, now(), channelId); this.#store.audit(principal, 'notify.channel.resume', channelId, NotificationChannelState.enabled, {}); return formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin()); }
+  removeChannel(principal, channelId) { this.#rawChannel(principal, channelId); this.#store.db.prepare('UPDATE notification_channels SET state=?, updated_at=? WHERE channel_id=?').run(NotificationChannelState.removed, now(), channelId); this.#store.audit(principal, 'notify.channel.remove', channelId, NotificationChannelState.removed, {}); return { channel_id: channelId, removed: true }; }
 
   async #resolveSecret(ref) {
     if (!ref) return null;
@@ -272,7 +293,7 @@ export class NotifyService {
         });
       }));
     }
-    if (this.#sentKeys.size > 2000) this.#sentKeys.clear();
+    this.#evictSentKeys();
     if (desktopActive && !bypassDelay) return { scheduled: promises.length };
     const results = await Promise.all(promises);
     return { delivered: results.filter(r => r?.ok).length, total: results.length };
@@ -396,7 +417,11 @@ export class NotifyService {
       }
       return this.#handleImCommand({ channel, actorUserId: verified.actorUserId, messageText: verified.messageText, messageId: verified.messageId, chatId: verified.chatId, isBotMessage: verified.isBotMessage, signingSecret, nowMs });
     }
-    return this.#consumeNonceAndApprove({ channel, actorUserId: verified.actorUserId, actionNonce: verified.actionNonce });
+    const res = await this.#consumeNonceAndApprove({ channel, actorUserId: verified.actorUserId, actionNonce: verified.actionNonce });
+    if (channel.kind === NotificationChannelKind.telegram && verified.callbackQueryId) {
+      await answerTelegramCallback({ secret: await this.#resolveSecret(channel.secret_ref), callbackQueryId: verified.callbackQueryId, res, fetchImpl: this.#fetchImpl, logger: this.#logger });
+    }
+    return res;
   }
 
   /** Optional NAT-friendly outbound Telegram Long-Polling (`getUpdates`) handler (M7-D3, M7.2). */
@@ -416,7 +441,8 @@ export class NotifyService {
       if (Number.isInteger(upd.update_id) && upd.update_id >= offset) this.#telegramOffset.set(channelId, upd.update_id + 1);
       const cq = upd?.callback_query;
       if (cq && typeof cq.data === 'string' && cq.data.startsWith('as:') && ch.callback_mode === ApprovalCallbackMode.interactiveCallback) {
-        await this.#consumeNonceAndApprove({ channel: ch, actorUserId: String(cq.from?.id ?? ''), actionNonce: cq.data.slice(3) });
+        const outcome = await this.#consumeNonceAndApprove({ channel: ch, actorUserId: String(cq.from?.id ?? ''), actionNonce: cq.data.slice(3) });
+        if (cq.id) await answerTelegramCallback({ secret, callbackQueryId: cq.id, res: outcome, fetchImpl: this.#fetchImpl, logger: this.#logger });
         processed += 1;
       } else if (upd?.message?.text && ch.config?.commands_enabled === true) {
         await this.#handleImCommand({

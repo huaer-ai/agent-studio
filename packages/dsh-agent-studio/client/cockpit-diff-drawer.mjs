@@ -191,8 +191,14 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const linesClipped = rawLines.length > CD_MAX_DIFF_LINES || fileDiff?.truncated === true;
 
     const addReviewComment = entry => {
-      const id = `rc-${++commentSeqRef.current}`;
-      setReviewComments(prev => [...prev, { id, ...entry }]);
+      setReviewComments(prev => {
+        const maxExisting = prev.reduce((m, c) => {
+          const n = Number(/^rc-(\d+)$/.exec(String(c?.id ?? ''))?.[1] ?? 0);
+          return n > m ? n : m;
+        }, commentSeqRef.current);
+        commentSeqRef.current = maxExisting + 1;
+        return [...prev, { id: `rc-${commentSeqRef.current}`, ...entry }];
+      });
       setCommentTarget(null);
     };
     const removeReviewComment = id => setReviewComments(prev => prev.filter(c => c.id !== id));
@@ -402,7 +408,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                                 linesClipped ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null))) : null);
               }))),
 
-      tab === 'changes' && isRepo && (files.length > 0 || (branch?.ahead ?? 0) > 0 || (branch?.behind ?? 0) > 0 || (branch?.head && branch.head !== 'HEAD' && !branch?.upstream)) ? h('form', {
+      tab === 'changes' && isRepo ? h('form', {
         className: 'as-row', style: { marginTop: '6px', flexWrap: 'wrap', gap: '4px' }, onSubmit: submitCommit, 'data-testid': 'cockpit-commit-form',
       },
         files.length > 0 || commitAmend ? h(React.Fragment, null,
@@ -425,7 +431,11 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
               : (t.cockpitStageCommitBtn ?? 'Stage & Commit'))),
             small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !commitMsg.trim(),
             testId: 'cockpit-commit-btn',
-          })) : h('span', { className: 'as-grow' }),
+          })) : h(React.Fragment, null,
+            h('label', { className: 'as-row', style: { gap: '3px', fontSize: '11px', cursor: 'pointer', flex: 'none' } },
+              h('input', { type: 'checkbox', checked: commitAmend, disabled: Boolean(busy), onChange: e => setCommitAmend(e.target.checked), 'data-testid': 'cockpit-commit-amend' }),
+              h('span', null, t.cockpitAmendLabel ?? 'Amend')),
+            h('span', { className: 'as-grow' })),
         branch?.behind > 0 ? h(Button, {
           label: busy === 'pull' ? (t.loading ?? '…') : `${t.cockpitPullBtn ?? 'Pull'} ↓${branch.behind}`,
           small: true, disabled: Boolean(busy),

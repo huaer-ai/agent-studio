@@ -127,11 +127,12 @@ export function cdrFormatIssuePrompt(issue) {
 }
 
 /** Deliver a formatted prompt into the active DSH session, falling back cleanly to clipboard copy when unavailable. */
-export async function cdrDeliverPrompt(sendPrompt, promptText, t) {
+export async function cdrDeliverPrompt(sendPrompt, promptText, t, extraBlocks = null) {
   const clean = String(promptText ?? '').trim();
   if (!clean) return { ok: false, delivered: 'none' };
   if (typeof sendPrompt === 'function') {
-    const res = await sendPrompt(clean);
+    const hasExtra = Array.isArray(extraBlocks) && extraBlocks.length > 0;
+    const res = hasExtra ? await sendPrompt(clean, 'queue', extraBlocks) : await sendPrompt(clean);
     if (res?.ok !== false) {
       return { ok: true, delivered: 'session', message: t?.diffReviewSent ?? 'Sent directly to active Agent session.' };
     }

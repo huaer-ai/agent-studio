@@ -7,26 +7,33 @@ function pbeNextMcpId(map, prefix) {
   return `${prefix}-${n}`;
 }
 
-export function pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) {
+export function pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabled, patch, credMap, secretDrafts, setDraftVal, listField, markSaved }) {
+  const bindList = (key, items, opts) => (typeof listField === 'function'
+    ? listField(key, items, opts)
+    : { value: items.join(opts.joiner ?? ', '), onChange: e => opts.onCommit(opts.parse(e.target.value)) });
   return h('div', { className: 'as-section', style: { gap: '8px' } },
     h('div', { className: 'as-grid-2' },
       h('label', { className: 'as-field' },
         h('span', { className: 'as-label' }, t.pbGitHosts ?? 'Git hosts (comma-separated)'),
         h('input', {
-          className: 'as-input as-mono', value: (doc.git?.hosts ?? []).join(', '), placeholder: 'github.com, gitlab.com', disabled,
-          onChange: e => patch(d => {
-            const list = e.target.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-            if (!list.length) { delete d.git; return; }
-            d.git = { hosts: list, credentials: { token: d.git?.credentials?.token ?? 'AGENT_STUDIO_GIT_TOKEN' } };
+          className: 'as-input as-mono', placeholder: 'github.com, gitlab.com', disabled,
+          ...bindList('git:hosts', doc.git?.hosts ?? [], {
+            parse: raw => raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+            onCommit: list => patch(d => {
+              if (!list.length) { delete d.git; return; }
+              d.git = { hosts: list, credentials: { token: d.git?.credentials?.token ?? 'AGENT_STUDIO_GIT_TOKEN' } };
+            }),
           }),
         })),
       h('label', { className: 'as-field' },
         h('span', { className: 'as-label' }, t.pbSkills ?? 'Global skills (comma-separated)'),
         h('input', {
-          className: 'as-input as-mono', value: (doc.skills ?? []).join(', '), placeholder: 'github:org/skills/review', disabled,
-          onChange: e => patch(d => {
-            const list = e.target.value.split(',').map(s => s.trim()).filter(Boolean);
-            if (list.length) d.skills = list; else delete d.skills;
+          className: 'as-input as-mono', placeholder: 'github:org/skills/review', disabled,
+          ...bindList('profile:skills', doc.skills ?? [], {
+            parse: raw => raw.split(',').map(s => s.trim()).filter(Boolean),
+            onCommit: list => patch(d => {
+              if (list.length) d.skills = list; else delete d.skills;
+            }),
           }),
         }))),
     doc.git ? h(SecretRefInput, {
@@ -66,10 +73,13 @@ export function pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabl
               onChange: e => patch(d => { d.mcp_servers[mName].url = e.target.value; }),
             }),
         mSpec.transport === 'stdio' ? h('input', {
-          className: 'as-input as-mono as-grow', value: Array.isArray(mSpec.args) ? mSpec.args.join(' ') : '', placeholder: t.pbMcpArgs ?? 'args…', disabled,
-          onChange: e => patch(d => {
-            const args = e.target.value.split(/\s+/).filter(Boolean);
-            if (args.length) d.mcp_servers[mName].args = args; else delete d.mcp_servers[mName].args;
+          className: 'as-input as-mono as-grow', placeholder: t.pbMcpArgs ?? 'args…', disabled,
+          ...bindList(`mcp:args:${mName}`, Array.isArray(mSpec.args) ? mSpec.args : [], {
+            joiner: ' ',
+            parse: raw => raw.split(/\s+/).filter(Boolean),
+            onCommit: args => patch(d => {
+              if (args.length) d.mcp_servers[mName].args = args; else delete d.mcp_servers[mName].args;
+            }),
           }),
         }) : null,
         h(Button, { label: '✕', small: true, variant: 'ghost', disabled, onClick: () => patch(d => { delete d.mcp_servers[mName]; if (!Object.keys(d.mcp_servers).length) delete d.mcp_servers; }) })),

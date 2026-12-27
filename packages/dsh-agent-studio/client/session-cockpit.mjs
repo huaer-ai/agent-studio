@@ -425,7 +425,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         ? h(AutoCheckFailureStrip, {
             t, result: acState.cfg.last_result, running: Boolean(acState.running),
             onRunNow: acState.runNow,
-            onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode) => sendDshPrompt(sessionId, text, mode) : undefined,
+            onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
             onDismiss: () => setAcDismissedAt(acState.cfg.last_result.ran_at || 'dismissed'),
           }) : null,
 
@@ -438,8 +438,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
 
       drawer && ws ? h(WorkbenchSectionView, {
         section: drawer, t, sessionId, ws, rich, sessionRuns,
-        onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode) => sendDshPrompt(sessionId, text, mode) : undefined,
+        onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
         onOpenPrTab: () => openSection('pr'),
+        onOpenPreviewPort: () => openSection('preview'),
+        onInspectRun: runId => openSection('runs', { runId }),
         onChanged: refreshDiff => refreshCockpitStatus(refreshDiff), onOpenRuns: openRunsPanel,
         onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null),
       }) : null);

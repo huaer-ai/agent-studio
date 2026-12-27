@@ -83,7 +83,14 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       ? rich.code_agents
       : cpFallbackAgentsFromProfile(rich);
     const dshProvider = typeof dshSelection?.provider === 'string' ? dshSelection.provider : '';
-    const dshBackend = dshProvider.startsWith('studio:') ? dshProvider.slice(7) : (dshProvider ? 'dsh' : '');
+    const dshRawModel = typeof dshSelection?.model === 'string' ? dshSelection.model : '';
+    const dshHarnessSep = dshProvider === 'studio:harness' ? dshRawModel.indexOf('::') : -1;
+    const dshBackend = dshProvider === 'studio:harness' && dshHarnessSep > 0
+      ? `harness:${dshRawModel.slice(0, dshHarnessSep)}`
+      : (dshProvider.startsWith('studio:') ? dshProvider.slice(7) : (dshProvider ? 'dsh' : ''));
+    const dshDecodedModel = dshProvider === 'studio:harness' && dshHarnessSep > 0
+      ? dshRawModel.slice(dshHarnessSep + 2)
+      : dshRawModel;
     const dshBackendMissing = Boolean(dshBackend && codeAgents.find(a => a.id === dshBackend)?.workspace_cli_missing);
     const canAutoAdapt = Boolean(
       rawPolicy.auto_adapted_for_sandbox
@@ -95,7 +102,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const policy = {
       ...rawPolicy,
       backend: (dshBackend || rawPolicy.backend) || 'dsh',
-      model: ((typeof dshSelection?.model === 'string' && dshSelection.model) ? dshSelection.model : rawPolicy.model) || '',
+      model: (dshDecodedModel || rawPolicy.model) || '',
       reasoning_effort: ((typeof dshSelection?.reasoningEffort === 'string' && dshSelection.reasoningEffort)
         ? dshSelection.reasoningEffort : rawPolicy.reasoning_effort) || '',
     };

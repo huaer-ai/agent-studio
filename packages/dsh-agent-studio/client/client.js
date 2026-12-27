@@ -38,10 +38,18 @@ function useGlobalEvents() {
 
 // randomUUID requires a secure context; getRandomValues also works on LAN HTTP.
 const requestId=()=>globalThis.crypto.randomUUID?.()??Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,`0`)).join(``);
-const sendDshPrompt=async(sessionId,promptText,mode=`queue`)=>{
+const sendDshPrompt=async(sessionId,promptText,mode=`queue`,extraBlocks=null)=>{
   if(!sessionId||!promptText||typeof activeRemoteSession?.prompt!==`function`) return {ok:false,reason:`unavailable`};
   let tz;try {tz=Intl.DateTimeFormat().resolvedOptions().timeZone;} catch(err) {console.warn(err);}
-  const res=await activeRemoteSession.prompt({requestId:requestId(),sessionId,mode,content:[{type:`text`,text:promptText}],...(tz?{clientTimeZone:tz}:{})});
+  const content=[{type:`text`,text:promptText}];
+  if(Array.isArray(extraBlocks)) {
+    for(const b of extraBlocks) {
+      if(b&&b.type===`image`&&typeof b.data===`string`&&b.data.length>0&&/^(?:image\/(?:png|jpeg|webp|gif))$/.test(String(b.mediaType??``))) {
+        content.push({type:`image`,mediaType:b.mediaType,data:b.data,...(typeof b.name===`string`&&b.name?{name:b.name}:{})});
+      }
+    }
+  }
+  const res=await activeRemoteSession.prompt({requestId:requestId(),sessionId,mode,content,...(tz?{clientTimeZone:tz}:{})});
   return res?.ok===false?{ok:false,error:res.error}:{ok:true};
 };
 

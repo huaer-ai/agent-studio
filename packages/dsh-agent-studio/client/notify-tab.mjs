@@ -12,57 +12,47 @@ const NT_KINDS = [
 
 function ntEmptyChannel() {
   return {
-    channel_id: null,
-    name: '',
-    kind: 'feishu',
-    webhook_url: '',
-    chat_id: '',
-    secret_ref: '',
-    callback_mode: 'pwa_link_only',
-    signing_secret_ref: '',
-    allowed_user_ids: '',
-    high_risk_require_pwa: true,
-    commands_enabled: false,
-    push_delay_sec: '10',
+    channel_id: null, name: '', kind: 'feishu', webhook_url: '', chat_id: '', secret_ref: '',
+    callback_mode: 'pwa_link_only', signing_secret_ref: '', allowed_user_ids: '',
+    high_risk_require_pwa: true, commands_enabled: false, telegram_polling: false, push_delay_sec: '10', extra_config: {},
   };
 }
 
 function ntFormFromChannel(ch) {
+  const { webhook_url, chat_id, commands_enabled, telegram_polling, ...restCfg } = (ch.config && typeof ch.config === 'object') ? ch.config : {};
   return {
-    channel_id: ch.channel_id,
-    name: ch.name ?? '',
-    kind: ch.kind ?? 'feishu',
-    webhook_url: ch.config?.webhook_url ?? '',
-    chat_id: ch.config?.chat_id ?? '',
-    secret_ref: ch.secret_ref ?? '',
-    callback_mode: ch.callback_mode ?? 'pwa_link_only',
-    signing_secret_ref: ch.signing_secret_ref ?? '',
+    channel_id: ch.channel_id, name: ch.name ?? '', kind: ch.kind ?? 'feishu',
+    webhook_url: webhook_url ?? '', chat_id: chat_id ?? '', secret_ref: ch.secret_ref ?? '',
+    callback_mode: ch.callback_mode ?? 'pwa_link_only', signing_secret_ref: ch.signing_secret_ref ?? '',
     allowed_user_ids: Array.isArray(ch.allowed_user_ids) ? ch.allowed_user_ids.join(', ') : '',
     high_risk_require_pwa: ch.high_risk_require_pwa !== false,
-    commands_enabled: ch.config?.commands_enabled === true,
-    push_delay_sec: String(ch.push_delay_sec ?? 10),
+    commands_enabled: commands_enabled === true, telegram_polling: telegram_polling === true,
+    push_delay_sec: String(ch.push_delay_sec ?? 10), extra_config: restCfg,
   };
 }
 
 function ntBuildChannelPayload(form) {
-  const config = form.kind === 'telegram'
-    ? (form.chat_id.trim() ? { chat_id: form.chat_id.trim() } : {})
-    : (form.webhook_url.trim() ? { webhook_url: form.webhook_url.trim() } : {});
-  if (form.callback_mode === 'interactive_callback' && form.commands_enabled === true) {
-    config.commands_enabled = true;
+  const supports7B = form.kind !== 'webhook_notify';
+  const callbackMode = supports7B ? form.callback_mode : 'pwa_link_only';
+  const config = { ...(form.extra_config && typeof form.extra_config === 'object' ? form.extra_config : {}) };
+  if (form.kind === 'telegram') {
+    delete config.webhook_url;
+    if (form.chat_id.trim()) config.chat_id = form.chat_id.trim(); else delete config.chat_id;
+    if (callbackMode === 'interactive_callback' && form.telegram_polling === true) config.telegram_polling = true; else delete config.telegram_polling;
+  } else {
+    delete config.chat_id; delete config.telegram_polling;
+    if (form.webhook_url.trim()) config.webhook_url = form.webhook_url.trim(); else delete config.webhook_url;
   }
+  if (callbackMode === 'interactive_callback' && form.commands_enabled === true) config.commands_enabled = true; else delete config.commands_enabled;
   const allowed = form.allowed_user_ids.split(',').map(s => s.trim()).filter(Boolean);
   const payload = {
-    name: form.name.trim(),
-    kind: form.kind,
-    config,
-    callback_mode: form.callback_mode,
+    name: form.name.trim(), kind: form.kind, config, callback_mode: callbackMode,
     high_risk_require_pwa: form.high_risk_require_pwa !== false,
     push_delay_sec: Number(form.push_delay_sec) >= 0 ? Number(form.push_delay_sec) : 10,
   };
   if (form.channel_id) payload.channel_id = form.channel_id;
   if (form.secret_ref.trim()) payload.secret_ref = form.secret_ref.trim();
-  if (form.callback_mode === 'interactive_callback') {
+  if (callbackMode === 'interactive_callback') {
     if (form.signing_secret_ref.trim()) payload.signing_secret_ref = form.signing_secret_ref.trim();
     payload.allowed_user_ids = allowed;
   }
@@ -122,14 +112,16 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
     const [signingVal, setSigningVal] = useState('');
     const [credMap, setCredMap] = useState({});
     const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
-    const is7B = form.callback_mode === 'interactive_callback';
+    const supports7B = form.kind !== 'webhook_notify';
+    const is7B = supports7B && form.callback_mode === 'interactive_callback';
+    const isTgPolling = form.kind === 'telegram' && is7B && form.telegram_polling === true;
     const defaultTokenRef = `AGENT_STUDIO_${String(form.kind || 'IM').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_TOKEN`;
     const defaultSignRef = `AGENT_STUDIO_${String(form.kind || 'IM').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_SIGN_KEY`;
     const effSecretRef = form.secret_ref.trim() || (secretVal.trim() ? defaultTokenRef : '');
     const effSigningRef = form.signing_secret_ref.trim() || (signingVal.trim() ? defaultSignRef : '');
     const allowedCount = form.allowed_user_ids.split(',').map(s => s.trim()).filter(Boolean).length;
     const canSave = Boolean(form.name.trim())
-      && (!is7B || (Boolean(effSigningRef) && allowedCount > 0));
+      && (!is7B || ((Boolean(effSigningRef) || isTgPolling) && allowedCount > 0));
 
     useEffect(() => {
       const refs = [form.secret_ref.trim() || defaultTokenRef, is7B ? (form.signing_secret_ref.trim() || defaultSignRef) : ''].filter(r => SI_REF_RE.test(r));
@@ -190,9 +182,12 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
             testIdPrefix: 'notify-inline-secret',
           }))),
         h(Field, { label: t.notifyCallbackMode, wide: true },
-          h('select', { className: 'as-input', value: form.callback_mode, 'data-testid': 'notify-callback-mode', onChange: e => set('callback_mode', e.target.value) },
+          h('select', { className: 'as-input', value: supports7B ? form.callback_mode : 'pwa_link_only', 'data-testid': 'notify-callback-mode', onChange: e => set('callback_mode', e.target.value) },
             h('option', { value: 'pwa_link_only' }, t.notifyMode7A),
-            h('option', { value: 'interactive_callback' }, t.notifyMode7B))),
+            supports7B ? h('option', { value: 'interactive_callback' }, t.notifyMode7B) : null)),
+        is7B && form.kind === 'telegram' ? h('label', { className: 'as-row as-wide', style: { gap: '8px' } },
+          h('input', { type: 'checkbox', checked: form.telegram_polling, 'data-testid': 'notify-telegram-polling', onChange: e => set('telegram_polling', e.target.checked) }),
+          h('span', null, t.notifyTelegramPolling ?? 'Use outbound Telegram polling (getUpdates — no inbound HTTPS webhook required)')) : null,
         is7B ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.notifySigningRef },
             h(TextInput, { value: form.signing_secret_ref, onChange: v => set('signing_secret_ref', v.toUpperCase()), placeholder: defaultSignRef, mono: true, testId: 'notify-signing-ref' })),

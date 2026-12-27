@@ -136,6 +136,12 @@ export function createCoordinatorEnvResolver({ workspaces, daemons, profiles, ds
 
 /** Enumerate protocol-compatible, routable models across profiles + DSH Single Source of Truth + subscription catalogs (#59). */
 export function listCatalogModelsForBackend(profiles, principal, backend, { hostId, hostIds, dshModelSync = null, codeAgents = null } = {}) {
+  if (backend === 'harness:*') {
+    const baseModels = listCatalogModelsForBackend(profiles, principal, 'opencode', { hostId, hostIds, dshModelSync, codeAgents: null });
+    const hids = new Set(['grok-build', 'muse-code', 'cursor-cli', 'kimi-cli', 'pi-cli']);
+    for (const prof of profiles.list(principal)) for (const hid of Object.keys(prof.content?.harnesses ?? {})) hids.add(hid);
+    return [...hids].flatMap(hid => [{ id: `${hid}::default`, name: `${hid} (Default)` }, ...baseModels.map(m => ({ ...m, id: `${hid}::${m.id}`, name: `${hid}: ${m.name || m.id}` }))]);
+  }
   const allowed = BACKEND_PROTOCOLS[backend] ?? [];
   const items = [], seen = new Set();
   const push = item => { if (item?.id && !seen.has(item.id)) { seen.add(item.id); items.push(item); } };

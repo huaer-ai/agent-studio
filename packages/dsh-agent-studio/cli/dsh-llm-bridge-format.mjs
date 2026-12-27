@@ -29,6 +29,9 @@ export function extractConciseStderrError(raw) {
   return joined.length > 600 ? `${joined.slice(0, 600)}…` : joined;
 }
 
+export const HARNESS_PROVIDER_ID = 'studio:harness';
+const HARNESS_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
 export const PROVIDER_TO_BACKEND = Object.freeze({
   'studio:claude-code': AgentBackend.claudeCode,
   'studio:codex': AgentBackend.codex,
@@ -41,7 +44,21 @@ export const PROVIDER_LABELS = Object.freeze({
   'studio:codex': 'Codex (Remote Sandbox)',
   'studio:agy': 'Agy (Remote Sandbox)',
   'studio:opencode': 'OpenCode (Remote Sandbox)',
+  'studio:harness': 'Declarative CLI Harness (Remote Sandbox)',
 });
+
+/** Resolve a DSH provider + model pair to `{ backend, model }` including dynamic `studio:harness` (`<hid>::<model>`). */
+export function resolveProviderAndModel(provider, model = '') {
+  if (provider === HARNESS_PROVIDER_ID) {
+    const raw = String(model ?? '').trim();
+    const sep = raw.indexOf('::');
+    const hid = (sep >= 0 ? raw.slice(0, sep) : raw).trim().toLowerCase();
+    if (!HARNESS_ID_RE.test(hid)) return { backend: undefined, model: '' };
+    const bare = sep >= 0 ? raw.slice(sep + 2).trim() : '';
+    return { backend: `harness:${hid}`, model: bare === 'default' ? '' : bare };
+  }
+  return { backend: PROVIDER_TO_BACKEND[provider], model: String(model ?? '') };
+}
 
 export function resolveGapReplayPolicy({
   maxBufferedGapEvents = 2048,

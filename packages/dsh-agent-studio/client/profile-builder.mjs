@@ -84,6 +84,7 @@ export function createVisualProfileBuilder({ React, call, Button }) {
     const [sec, setSec] = useState('providers');
     const [credMap, setCredMap] = useState({});
     const [secretDrafts, setSecretDrafts] = useState({});
+    const [listDrafts, setListDrafts] = useState({});
     const doc = pbSafeParse(jsonText);
     const refKey = doc ? pbCollectRefs(doc).sort().join('|') : '';
 
@@ -105,6 +106,20 @@ export function createVisualProfileBuilder({ React, call, Button }) {
     };
 
     const setDraftVal = (k, v) => setSecretDrafts(prev => ({ ...prev, [k]: v }));
+    const listField = (fieldKey, items, { joiner = ', ', parse, onCommit }) => ({
+      value: Object.hasOwn(listDrafts, fieldKey) ? listDrafts[fieldKey] : items.join(joiner),
+      onChange: e => {
+        const raw = e.target.value;
+        setListDrafts(prev => ({ ...prev, [fieldKey]: raw }));
+        onCommit(parse(raw));
+      },
+      onBlur: () => setListDrafts(prev => {
+        if (!Object.hasOwn(prev, fieldKey)) return prev;
+        const next = { ...prev };
+        delete next[fieldKey];
+        return next;
+      }),
+    });
     const dropPluginDraft = dropIdx => setSecretDrafts(prev => {
       const next = {};
       for (const [k, v] of Object.entries(prev)) {
@@ -194,9 +209,11 @@ export function createVisualProfileBuilder({ React, call, Button }) {
           }),
           h('input', {
             className: 'as-input as-mono',
-            value: (spec.models ?? []).map(m => (typeof m === 'string' ? m : m?.id ?? '')).join(', '),
+            ...listField(`models:${rKey}`, (spec.models ?? []).map(m => (typeof m === 'string' ? m : m?.id ?? '')).filter(Boolean), {
+              parse: raw => raw.split(',').map(s => s.trim()).filter(Boolean),
+              onCommit: models => patch(d => { d.model_config.providers[rKey].models = models; }),
+            }),
             placeholder: t.quickSetupModels ?? 'model-1, model-2', disabled,
-            onChange: e => patch(d => { d.model_config.providers[rKey].models = e.target.value.split(',').map(s => s.trim()).filter(Boolean); }),
           }),
           h(SecretRefInput, {
             t, compact: true, disabled,
@@ -333,7 +350,7 @@ export function createVisualProfileBuilder({ React, call, Button }) {
               }),
             }) : null;
           })()),
-        ...egress.map((rule, idx) => h('div', { key: `${idx}:${rule.match}`, className: 'as-list-row' },
+        ...egress.map((rule, idx) => h('div', { key: idx, className: 'as-list-row' },
           h('input', {
             className: 'as-input as-mono as-grow', value: rule.match ?? '', placeholder: 'api.openai.com or *', disabled,
             onChange: e => patch(d => { d.egress_rules[idx].match = e.target.value; }),
@@ -391,7 +408,7 @@ export function createVisualProfileBuilder({ React, call, Button }) {
               }));
           }))) : null,
 
-      sec === 'gitmcp' ? pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null,
+      sec === 'gitmcp' ? pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabled, patch, credMap, secretDrafts, setDraftVal, listField, markSaved }) : null,
       sec === 'plugins' ? pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabled, patch, credMap, secretDrafts, setDraftVal, dropPluginDraft, markSaved }) : null,
       sec === 'sandbox' ? pbeRenderSandbox({ h, SecretRefInput, t, sandbox, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null);
   };

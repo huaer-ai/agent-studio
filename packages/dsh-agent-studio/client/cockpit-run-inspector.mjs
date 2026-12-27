@@ -224,6 +224,7 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
     const aliveRef = useRef(true);
     const patchSeqRef = useRef(0);
     const loadedRunIdRef = useRef(null);
+    const retryOpIdsRef = useRef(new Map());
     const isLive = run?.state === 'running' || run?.state === 'starting';
 
     useEffect(() => {
@@ -317,8 +318,12 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
     const sendControl = async (key, payload, okMsg) => {
       if (busy) return false;
       setBusy(key); setError(null); setNotice(null);
+      const opScope = `${key}:${run.run_id}:${payload.approval_id ?? ''}:${payload.decision ?? ''}`;
+      let opId = retryOpIdsRef.current.get(opScope);
+      if (!opId) { opId = riOpId(key); retryOpIdsRef.current.set(opScope, opId); }
       try {
-        await call('agent.control', { op_id: riOpId(key), run_id: run.run_id, ...payload });
+        await call('agent.control', { op_id: opId, run_id: run.run_id, ...payload });
+        retryOpIdsRef.current.delete(opScope);
         if (aliveRef.current && okMsg) setNotice(okMsg);
         await onActionDone?.();
         return true;
