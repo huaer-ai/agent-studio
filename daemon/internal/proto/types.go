@@ -28,9 +28,13 @@ func (s WireRunStatus) IsTerminal() bool {
 
 // BackendName enumerates supported backend names validated against contract.Loaded.Enums.AgentBackend.
 type BackendName string
+
 const (
-	BackendDsh BackendName = "dsh"; BackendClaudeCode BackendName = "claude-code"
-	BackendCodex BackendName = "codex"; BackendAgy BackendName = "agy"; BackendOpencode BackendName = "opencode"
+	BackendDsh        BackendName = "dsh"
+	BackendClaudeCode BackendName = "claude-code"
+	BackendCodex      BackendName = "codex"
+	BackendAgy        BackendName = "agy"
+	BackendOpencode   BackendName = "opencode"
 )
 
 // ValidBackend reports whether b is listed in daemon-rpc.v1.json AgentBackend (or legacy alias "claude").
@@ -88,26 +92,26 @@ type DockerInfo struct {
 
 // DaemonInfoResult is the response of daemon.info.
 type DaemonInfoResult struct {
-	Version          string            `json:"version"`
-	ProtocolVersion  string            `json:"protocol_version"`
-	SHA256           string            `json:"sha256,omitempty"`
-	OS               string            `json:"os"`
-	Arch             string            `json:"arch"`
-	PID              int               `json:"pid"`
-	Identity         string            `json:"identity,omitempty"`
-	Hostname         string            `json:"hostname,omitempty"`
-	Tools            map[string]string `json:"tools,omitempty"`
-	Docker           DockerInfo        `json:"docker"`
-	DockerReady      bool              `json:"docker_ready,omitempty"`
-	DockerRootless   bool              `json:"docker_rootless,omitempty"`
-	ManagedConfigDir       string            `json:"managed_config_dir"`
-	SandboxRootGuard       bool              `json:"sandbox_root_guard,omitempty"`
-	SandboxReadOnlySupport bool              `json:"sandbox_read_only_support,omitempty"`
+	Version                  string            `json:"version"`
+	ProtocolVersion          string            `json:"protocol_version"`
+	SHA256                   string            `json:"sha256,omitempty"`
+	OS                       string            `json:"os"`
+	Arch                     string            `json:"arch"`
+	PID                      int               `json:"pid"`
+	Identity                 string            `json:"identity,omitempty"`
+	Hostname                 string            `json:"hostname,omitempty"`
+	Tools                    map[string]string `json:"tools,omitempty"`
+	Docker                   DockerInfo        `json:"docker"`
+	DockerReady              bool              `json:"docker_ready"`
+	DockerRootless           bool              `json:"docker_rootless"`
+	ManagedConfigDir         string            `json:"managed_config_dir"`
+	SandboxRootGuard         bool              `json:"sandbox_root_guard,omitempty"`
+	SandboxReadOnlySupport   bool              `json:"sandbox_read_only_support,omitempty"`
 	HarnessSupport           bool              `json:"harness_support,omitempty"`
 	SubscriptionProxySupport bool              `json:"subscription_proxy_support,omitempty"`
 	AgySandboxTokenSupport   bool              `json:"agy_sandbox_token_support,omitempty"`
 	PermissionModeSupport    bool              `json:"permission_mode_support,omitempty"`
-	EgressSocket           string            `json:"egress_socket"`
+	EgressSocket             string            `json:"egress_socket"`
 }
 
 // EgressRule defines one container-external egress routing rule.
@@ -120,11 +124,11 @@ type EgressRule struct {
 
 // ModelProviderSpec mirrors dsh-llm-pi-ai configurable provider schema.
 type ModelProviderSpec struct {
-	API        string            `json:"api"`
-	BaseURL    string            `json:"baseURL"`
-	APIKeyRef  string            `json:"apiKeyRef,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	Models     []any             `json:"models,omitempty"`
+	API       string            `json:"api"`
+	BaseURL   string            `json:"baseURL"`
+	APIKeyRef string            `json:"apiKeyRef,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Models    []any             `json:"models,omitempty"`
 }
 
 // ModelConfig holds provider routes and backend bindings.
@@ -239,12 +243,13 @@ type RegistryAuth struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
+
 // SandboxCreateParams is the request of sandbox.create.
 type SandboxCreateParams struct {
-	EnvID           string        `json:"env_id"`
-	Owner           string        `json:"owner,omitempty"`
-	Generation      int           `json:"generation,omitempty"`
-	Name            string        `json:"name,omitempty"`
+	EnvID             string        `json:"env_id"`
+	Owner             string        `json:"owner,omitempty"`
+	Generation        int           `json:"generation,omitempty"`
+	Name              string        `json:"name,omitempty"`
 	WorkspaceRoot     string        `json:"workspace_root"`
 	WorkspaceReadOnly bool          `json:"workspace_read_only,omitempty"`
 	VerifySourceEnvID string        `json:"verify_source_env_id,omitempty"`
@@ -400,7 +405,6 @@ type AgentInputResult struct {
 	Accepted bool   `json:"accepted"`
 }
 
-// AgentApproveParams resolves a pending approval card.
 type AgentApproveParams struct {
 	RunID      string `json:"run_id"`
 	ApprovalID string `json:"approval_id"`
@@ -413,8 +417,6 @@ type AgentApproveResult struct {
 	Decision   string `json:"decision"`
 	Applied    bool   `json:"applied"`
 }
-
-// AgentSwitchModelParams switches model within the same backend (T3 Code style).
 type AgentSwitchModelParams struct {
 	RunID           string `json:"run_id"`
 	Model           string `json:"model"`
@@ -428,8 +430,6 @@ type AgentSwitchModelResult struct {
 	UnappliedReasoningEffort string      `json:"unapplied_reasoning_effort,omitempty"`
 	Seq                      uint64      `json:"seq"`
 }
-
-// AgentCancelParams cancels a managed run.
 type AgentCancelParams struct {
 	RunID string `json:"run_id"`
 	Force bool   `json:"force,omitempty"`
@@ -438,8 +438,6 @@ type AgentCancelResult struct {
 	RunID string        `json:"run_id"`
 	State WireRunStatus `json:"state"`
 }
-
-// AgentListParams / AgentListResult list managed runs.
 type AgentListParams struct {
 	EnvID string `json:"env_id,omitempty"`
 }

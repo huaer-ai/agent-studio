@@ -55,6 +55,8 @@ type MuxSession struct {
 	mu      sync.Mutex
 	streams map[uint32]*Stream
 	nextID  uint32
+	pingSeq uint64
+	pings   map[uint64]chan struct{}
 	closed  bool
 	closeCh chan struct{}
 	ctx     context.Context
@@ -73,6 +75,10 @@ func NewMuxSession(parent context.Context, rw io.ReadWriteCloser, isClient bool,
 	if !isClient {
 		startID = 2
 	}
+	ctrlCap := maxStreams * 4
+	if ctrlCap < 256 {
+		ctrlCap = 256
+	}
 	s := &MuxSession{
 		rw:         rw,
 		isClient:   isClient,
@@ -80,7 +86,8 @@ func NewMuxSession(parent context.Context, rw io.ReadWriteCloser, isClient bool,
 		onOpen:     onOpen,
 		streams:    make(map[uint32]*Stream),
 		nextID:     startID,
-		ctrlCh:     make(chan muxCtrlFrame, 64),
+		pings:      make(map[uint64]chan struct{}),
+		ctrlCh:     make(chan muxCtrlFrame, ctrlCap),
 		closeCh:    make(chan struct{}),
 		ctx:        ctx,
 		cancel:     cancel,
@@ -126,6 +133,7 @@ func (s *MuxSession) Close() error {
 		active = append(active, st)
 	}
 	s.streams = make(map[uint32]*Stream)
+	s.pings = nil
 	s.mu.Unlock()
 
 	s.cancel()
@@ -145,20 +153,18 @@ func (s *MuxSession) writeFrame(typ byte, streamID uint32, payload []byte) error
 	if len(payload) > MaxFramePayload {
 		return fmt.Errorf("mux frame too large: %d", len(payload))
 	}
-	var hdr [muxHeaderSize]byte
-	hdr[0] = typ
-	binary.BigEndian.PutUint32(hdr[1:5], streamID)
-	binary.BigEndian.PutUint32(hdr[5:9], uint32(len(payload)))
+	frame := make([]byte, muxHeaderSize+len(payload))
+	frame[0] = typ
+	binary.BigEndian.PutUint32(frame[1:5], streamID)
+	binary.BigEndian.PutUint32(frame[5:9], uint32(len(payload)))
+	copy(frame[muxHeaderSize:], payload)
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	s.touch()
-	if _, err := s.rw.Write(hdr[:]); err != nil {
+	_, err := s.rw.Write(frame)
+	s.writeMu.Unlock()
+	if err != nil {
+		_ = s.Close()
 		return err
-	}
-	if len(payload) > 0 {
-		if _, err := s.rw.Write(payload); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -215,8 +221,51 @@ func (s *MuxSession) Open(ctx context.Context, meta []byte) (*Stream, error) {
 	}
 }
 
-// Ping sends a keepalive FramePing.
-func (s *MuxSession) Ping() error { return s.writeFrame(FramePing, 0, nil) }
+// Ping sends a keepalive FramePing and waits up to 3s for the peer's matching FramePong (D2-P1-6).
+func (s *MuxSession) Ping() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return s.PingContext(ctx)
+}
+
+// PingContext sends a FramePing with a unique nonce and waits for the matching FramePong round-trip.
+func (s *MuxSession) PingContext(ctx context.Context) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	s.pingSeq++
+	nonce := s.pingSeq
+	ch := make(chan struct{})
+	if s.pings == nil {
+		s.pings = make(map[uint64]chan struct{})
+	}
+	s.pings[nonce] = ch
+	s.mu.Unlock()
+
+	cleanup := func() {
+		s.mu.Lock()
+		delete(s.pings, nonce)
+		s.mu.Unlock()
+	}
+	var payload [8]byte
+	binary.BigEndian.PutUint64(payload[:], nonce)
+	if err := s.writeFrame(FramePing, 0, payload[:]); err != nil {
+		cleanup()
+		return err
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-s.closeCh:
+		cleanup()
+		return io.ErrClosedPipe
+	case <-ctx.Done():
+		cleanup()
+		return ctx.Err()
+	}
+}
 
 func (s *MuxSession) ctrlWriteLoop() {
 	for {
@@ -237,6 +286,9 @@ func (s *MuxSession) enqueueControl(typ byte, streamID uint32, payload []byte) {
 	case s.ctrlCh <- muxCtrlFrame{typ: typ, streamID: streamID, payload: payload}:
 	case <-s.closeCh:
 	default:
+		if typ == FramePong {
+			return
+		}
 		_ = s.Close()
 	}
 }
@@ -278,6 +330,16 @@ func (s *MuxSession) readLoop() {
 		case FramePing:
 			s.enqueueControl(FramePong, 0, payload)
 		case FramePong:
+			if len(payload) == 8 {
+				nonce := binary.BigEndian.Uint64(payload)
+				s.mu.Lock()
+				ch := s.pings[nonce]
+				delete(s.pings, nonce)
+				s.mu.Unlock()
+				if ch != nil {
+					close(ch)
+				}
+			}
 		case FrameOpen:
 			s.handleIncomingOpen(id, payload)
 		case FrameOpenOK:

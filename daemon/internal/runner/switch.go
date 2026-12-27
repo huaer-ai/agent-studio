@@ -22,14 +22,14 @@ type switchAck struct {
 }
 
 type pendingSwitch struct {
-	ch             chan switchAck
-	timedOut       bool
-	kind           string // "rpc" | "model" | "effort"
-	isACP          bool
-	modelChanged   bool
-	opGen          uint64
-	modelGen       uint64
-	effortGen      uint64
+	ch              chan switchAck
+	timedOut        bool
+	kind            string // "rpc" | "model" | "effort"
+	isACP           bool
+	modelChanged    bool
+	opGen           uint64
+	modelGen        uint64
+	effortGen       uint64
 	prevModel       string
 	upstreamModel   string
 	effectiveModel  string
@@ -231,9 +231,14 @@ func (r *ManagedProcess) sendSwitchAndWait(reqID string, payload []byte, meta *p
 		if r.pendingSwitches[reqID] == meta {
 			delete(r.pendingSwitches, reqID)
 		}
+		stdinToClose := r.stdin
+		r.stdin = nil
 		r.stdinClosed = true
-		r.closeInputQueue()
+		r.abortInputQueue()
 		r.mu.Unlock()
+		if stdinToClose != nil {
+			_ = stdinToClose.Close()
+		}
 		return switchAck{}, false, fmt.Errorf("model-switch-write-failed: %w", werr)
 	}
 

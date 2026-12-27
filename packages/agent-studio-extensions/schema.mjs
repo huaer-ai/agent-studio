@@ -45,8 +45,6 @@ export const EXTENSION_TABLES = Object.freeze({
   push_subscriptions: 'push_subscriptions',
   notification_channels: 'notification_channels',
   approval_nonces: 'approval_nonces',
-  run_history: 'run_history',
-  run_events: 'run_events',
 });
 
 export const autopilot_rules = EXTENSION_TABLES.autopilot_rules;
@@ -55,7 +53,9 @@ export const push_subscriptions = EXTENSION_TABLES.push_subscriptions;
 export const notification_channels = EXTENSION_TABLES.notification_channels;
 
 export function applyPhaseBMigrations(store, version, now) {
+  const curVer = () => store.db.prepare('PRAGMA user_version').get().user_version;
   if (version < 16) store.transaction(() => {
+    if (curVer() >= 16) return;
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS pr_bindings(
         binding_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL,
@@ -84,6 +84,7 @@ export function applyPhaseBMigrations(store, version, now) {
   });
 
   if (version < 17) store.transaction(() => {
+    if (curVer() >= 17) return;
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS autopilot_rules(
         rule_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL,
@@ -122,6 +123,7 @@ export function applyPhaseBMigrations(store, version, now) {
   });
 
   if (version < 18) store.transaction(() => {
+    if (curVer() >= 18) return;
     store.db.exec(`
       CREATE TABLE IF NOT EXISTS push_subscriptions(
         sub_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, label TEXT NOT NULL,

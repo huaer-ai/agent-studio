@@ -29,7 +29,7 @@ func TestDaemonInfoAgySupportAndProfileSyncSubTokens(t *testing.T) {
 	}
 
 	// 1. daemon.info advertises agy_sandbox_token_support: true.
-	infoRes, rpcErr := srv.dispatch(context.Background(), "c1", proto.Request{Method: "daemon.info"}, nil, nil, nil, nil, nil)
+	infoRes, rpcErr := srv.dispatch(context.Background(), "c1", proto.Request{Method: "daemon.info"}, nil, nil, nil)
 	if rpcErr != nil {
 		t.Fatalf("daemon.info error: %+v", rpcErr)
 	}

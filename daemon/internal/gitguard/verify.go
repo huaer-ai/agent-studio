@@ -66,7 +66,9 @@ func VerifyCopyGitDir(worktreesRoot, copyDir string) ([]string, error) {
 	}
 	for _, forbidden := range []string{
 		filepath.Join(gitDir, "commondir"),
+		filepath.Join(gitDir, "config.worktree"),
 		filepath.Join(gitDir, "objects", "info", "alternates"),
+		filepath.Join(gitDir, "objects", "info", "http-alternates"),
 	} {
 		if _, ferr := os.Lstat(forbidden); ferr == nil {
 			return nil, fmt.Errorf("%w: forbidden git metadata file %s", ErrTamperedGitDir, filepath.Base(forbidden))
@@ -81,6 +83,7 @@ func VerifyCopyGitDir(worktreesRoot, copyDir string) ([]string, error) {
 		filepath.Join(gitDir, "refs", "heads"),
 		filepath.Join(gitDir, "refs", "tags"),
 		filepath.Join(gitDir, "info"),
+		filepath.Join(gitDir, "info", "attributes"),
 		filepath.Join(gitDir, "logs"),
 		filepath.Join(gitDir, "packed-refs"),
 		filepath.Join(gitDir, "index"),

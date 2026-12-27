@@ -68,14 +68,20 @@ type envEndpoint struct {
 	closed bool
 }
 
+type envOpLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Manager coordinates per-sandbox preview.sock listeners, bare-host loopback dials, and /agent-studio/preview-ws.
 type Manager struct {
 	cfg    ManagerConfig
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	channelOpMu sync.Mutex
 	mu          sync.Mutex
-	envOpMu     map[string]*sync.Mutex
+	envOpMu     map[string]*envOpLock
 	envs        map[string]*envEndpoint
 	envStreams  map[string]map[io.Closer]struct{}
 	channel     *MuxSession
@@ -93,21 +99,31 @@ func NewManager(parent context.Context, cfg ManagerConfig) *Manager {
 		cfg:        cfg,
 		ctx:        ctx,
 		cancel:     cancel,
-		envOpMu:    make(map[string]*sync.Mutex),
+		envOpMu:    make(map[string]*envOpLock),
 		envs:       make(map[string]*envEndpoint),
 		envStreams: make(map[string]map[io.Closer]struct{}),
 	}
 }
 
-func (m *Manager) envLock(envID string) *sync.Mutex {
+func (m *Manager) lockEnv(envID string) func() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	el := m.envOpMu[envID]
 	if el == nil {
-		el = &sync.Mutex{}
+		el = &envOpLock{}
 		m.envOpMu[envID] = el
 	}
-	return el
+	el.refs++
+	m.mu.Unlock()
+	el.mu.Lock()
+	return func() {
+		el.mu.Unlock()
+		m.mu.Lock()
+		el.refs--
+		if el.refs == 0 && m.envOpMu[envID] == el {
+			delete(m.envOpMu, envID)
+		}
+		m.mu.Unlock()
+	}
 }
 
 // EnsureEnvListener creates and starts the per-env preview.sock listener (auto-shortening if >100 bytes for Linux sockaddr_un).
@@ -119,9 +135,8 @@ func (m *Manager) EnsureEnvListener(envID string) (string, error) {
 	if m.cfg.StateRoot == "" {
 		return "", errors.New("preview state root not configured")
 	}
-	el := m.envLock(envID)
-	el.Lock()
-	defer el.Unlock()
+	unlock := m.lockEnv(envID)
+	defer unlock()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -237,9 +252,8 @@ func (m *Manager) CloseEnv(envID string) {
 }
 
 func (m *Manager) closeEnv(envID string, removeTempDir bool) {
-	el := m.envLock(envID)
-	el.Lock()
-	defer el.Unlock()
+	unlock := m.lockEnv(envID)
+	defer unlock()
 	m.mu.Lock()
 	ep := m.envs[envID]
 	delete(m.envs, envID)
@@ -286,6 +300,13 @@ func (m *Manager) Close() {
 	for id := range m.envs {
 		envIDs = append(envIDs, id)
 	}
+	var allStreams []io.Closer
+	for id, set := range m.envStreams {
+		for c := range set {
+			allStreams = append(allStreams, c)
+		}
+		delete(m.envStreams, id)
+	}
 	ch := m.channel
 	m.channel = nil
 	m.mu.Unlock()
@@ -293,6 +314,9 @@ func (m *Manager) Close() {
 	m.cancel()
 	if ch != nil {
 		_ = ch.Close()
+	}
+	for _, c := range allStreams {
+		_ = c.Close()
 	}
 	for _, id := range envIDs {
 		m.closeEnv(id, false)
@@ -306,8 +330,12 @@ func (m *Manager) blockedPorts() []int {
 	return m.cfg.BlockedPorts()
 }
 
-func (m *Manager) trackEnvStream(envID string, c io.Closer) func() {
+func (m *Manager) trackEnvStream(envID string, c io.Closer) (func(), bool) {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return func() {}, false
+	}
 	if m.envStreams[envID] == nil {
 		m.envStreams[envID] = make(map[io.Closer]struct{})
 	}
@@ -322,7 +350,7 @@ func (m *Manager) trackEnvStream(envID string, c io.Closer) func() {
 			}
 		}
 		m.mu.Unlock()
-	}
+	}, true
 }
 
 // OpenStream dials a validated preview target port either inside a sandbox (via per-env preview.sock)

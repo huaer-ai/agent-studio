@@ -194,9 +194,10 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 	run.mu.Lock()
 	run.handshakePending = false
 	run.preStartEvents = nil
-	run.closeInputQueue()
+	run.abortInputQueue()
 	if run.stdin != nil {
 		_ = run.stdin.Close()
+		run.stdin = nil
 		run.stdinClosed = true
 	}
 	if run.cmd != nil && run.cmd.Process != nil {
@@ -305,27 +306,20 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 		run.pendingApprovalID = ""
 		run.pendingApprovalQueue = nil
 		run.failPendingSwitchesLocked("run canceled")
-		if run.stdin != nil && !run.stdinClosed {
-			run.stdinClosed, stdinToClose = true, run.stdin
-			run.closeInputQueue()
+		if run.stdin != nil {
+			run.stdinClosed, stdinToClose, run.stdin = true, run.stdin, nil
 		}
+		run.abortInputQueue()
 		if run.cmd != nil && run.cmd.Process != nil && !run.processWaitDone.Load() {
 			if p.Force {
 				run.dispatchForceKillLocked(sigFn)
-			} else if run.inContainer {
-				// Send SIGTERM only to the container process tree so host `docker exec` stays alive
-				// until the container process exits (or until the grace timer escalates to SIGKILL).
-				go sigFn(run.dockerHost, run.containerID, run.containerPGIDFile, "TERM", false)
-				go func(r *ManagedProcess) {
-					time.Sleep(grace)
-					r.mu.Lock()
-					if !r.forceKillSent && !r.processWaitDone.Load() {
-						r.dispatchForceKillLocked(sigFn)
-					}
-					r.mu.Unlock()
-				}(run)
 			} else {
-				signalHostProcessGroup(run.pid, syscall.SIGTERM)
+				if run.inContainer {
+					// Send SIGTERM only to the container process tree so host `docker exec` stays alive until exit or grace SIGKILL.
+					go sigFn(run.dockerHost, run.containerID, run.containerPGIDFile, "TERM", false)
+				} else {
+					signalHostProcessGroup(run.pid, syscall.SIGTERM)
+				}
 				go func(r *ManagedProcess) {
 					time.Sleep(grace)
 					r.mu.Lock()
@@ -341,7 +335,9 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 	}
 	status := run.status
 	run.mu.Unlock()
-	if stdinToClose != nil { _ = stdinToClose.Close() }
+	if stdinToClose != nil {
+		_ = stdinToClose.Close()
+	}
 	return proto.AgentCancelResult{RunID: p.RunID, State: status}, nil
 }
 
@@ -391,10 +387,10 @@ func (s *Supervisor) AttachPaged(runID string, lastSeq uint64, maxBytes int, sub
 	}
 	s.mu.Unlock()
 	var unsub func()
-	if subFn != nil && !replayOnly {
+	run.mu.Lock()
+	if subFn != nil && !replayOnly && !run.exitedEmitted {
 		unsub = run.buf.Subscribe(subFn)
 	}
-	run.mu.Lock()
 	events, currentLast, truncated, hasMore, nextSeq := run.buf.ReplayBounded(lastSeq, maxBytes)
 	summary := run.summaryLocked()
 	run.mu.Unlock()
@@ -409,7 +405,7 @@ func (s *Supervisor) AttachPaged(runID string, lastSeq uint64, maxBytes int, sub
 		PendingApprovalID:        summary.PendingApprovalID,
 		ApprovalSeq:              summary.ApprovalSeq,
 		ExitSeq:                  summary.ExitSeq,
-		ExitCode: summary.ExitCode, Error: summary.Error,
+		ExitCode:                 summary.ExitCode, Error: summary.Error,
 		LastSeq: currentLast, Truncated: truncated, HasMore: hasMore, NextSeq: nextSeq, Events: events,
 	}, unsub, nil
 }

@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
+
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,19 +38,20 @@ var safeIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 
 // Manager drives Docker container lifecycle on the execution host.
 type Manager struct {
-	dockerBin        string
-	managedConfigDir string
-	egressSocketDir  string
-	stateRoot        string
+	dockerBin             string
+	managedConfigDir      string
+	egressSocketDir       string
+	stateRoot             string
 	installDir            string
 	protectedPaths        []string
 	managedWorktreeLookup func(envID string) (string, bool)
 	previewPrepare        func(envID string) (string, error)
 	previewRemove         func(envID string)
 	runner                CommandRunner
-	mu               sync.Mutex
-	dockerHost       string
-	hostResolved     bool
+	mu                    sync.Mutex
+	envOpMu               map[string]*sandboxEnvLock
+	dockerHost            string
+	hostResolved          bool
 }
 
 // NewManager creates a Docker sandbox manager.
@@ -311,9 +312,19 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := writeContainerIdentityFiles(identityDir, uid, gid); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
+	unlockEnv := m.lockSandboxEnv(p.EnvID)
+	defer unlockEnv()
 	if m.previewPrepare != nil {
 		if _, pErr := m.previewPrepare(p.EnvID); pErr != nil {
 			return proto.SandboxCreateResult{}, fmt.Errorf("prepare preview socket failed: %w", pErr)
+		}
+	}
+	cleanupPreviewIfUnused := func() {
+		if m.previewRemove == nil {
+			return
+		}
+		if has, psErr := m.hasManagedContainerForEnv(ctx, host, p.EnvID); psErr == nil && !has {
+			m.previewRemove(p.EnvID)
 		}
 	}
 	var tmpCfgDir string
@@ -322,14 +333,14 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 		var cfgErr error
 		tmpCfgDir, cleanup, cfgErr = writeEphemeralDockerConfig(p.RegistryAuth)
 		if cfgErr != nil {
-			if m.previewRemove != nil { m.previewRemove(p.EnvID) }
+			cleanupPreviewIfUnused()
 			return proto.SandboxCreateResult{}, cfgErr
 		}
 		defer cleanup()
 	}
 	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, tmpCfgDir, args...)...)
 	if err != nil {
-		if m.previewRemove != nil { m.previewRemove(p.EnvID) }
+		cleanupPreviewIfUnused()
 		return proto.SandboxCreateResult{}, fmt.Errorf("docker run failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
 	cid := strings.TrimSpace(out)
@@ -388,25 +399,16 @@ func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (p
 	return m.RemoveEnv(ctx, containerID, "", force)
 }
 
-func (m *Manager) cleanupEnvState(envID string) {
-	envID = strings.TrimSpace(envID)
-	if !safeIDRe.MatchString(envID) { return }
-	if m.previewRemove != nil { m.previewRemove(envID) }
-	if m.stateRoot != "" {
-		base := filepath.Clean(filepath.Join(m.stateRoot, "sandboxes"))
-		target := filepath.Clean(filepath.Join(base, envID))
-		if strings.HasPrefix(target, base+string(filepath.Separator)) { removeSandboxStateDir(target) }
-	}
-}
-
 func (m *Manager) RemoveEnv(ctx context.Context, containerID, fallbackEnvID string, force bool) (proto.SandboxRemoveResult, error) {
 	id, err := validateContainerID(containerID)
-	if err != nil { return proto.SandboxRemoveResult{}, err }
+	if err != nil {
+		return proto.SandboxRemoveResult{}, err
+	}
 	host, _ := m.resolveDockerHost(ctx)
 	labelOut, labelErr, lerr := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", `{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}`, "--", id)...)
 	if lerr != nil {
-		if strings.Contains(strings.ToLower(labelErr), "no such") {
-			m.cleanupEnvState(fallbackEnvID)
+		if isDockerNotFoundError(labelErr) {
+			m.cleanupEnvStateIfUnused(ctx, host, fallbackEnvID)
 			return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil
 		}
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker inspect failed before remove: %s (%w)", strings.TrimSpace(labelErr), lerr)
@@ -415,31 +417,21 @@ func (m *Manager) RemoveEnv(ctx context.Context, containerID, fallbackEnvID stri
 	if strings.TrimSpace(parts[0]) != "true" {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("container-not-managed: refusing to remove container %s without agent-studio.managed=true label", id)
 	}
+	envID := fallbackEnvID
+	if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+		envID = parts[1]
+	}
+	unlockEnv := m.lockSandboxEnv(envID)
+	defer unlockEnv()
 	args := []string{"rm"}
-	if force { args = append(args, "-f") }
-	if _, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", append(args, "--", id)...)...); err != nil && !strings.Contains(strings.ToLower(stderr), "no such container") {
+	if force {
+		args = append(args, "-f")
+	}
+	if _, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", append(args, "--", id)...)...); err != nil && !isDockerNotFoundError(stderr) {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker rm failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	envID := fallbackEnvID
-	if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" { envID = parts[1] }
-	m.cleanupEnvState(envID)
+	if has, psErr := m.hasManagedContainerForEnv(ctx, host, envID); psErr == nil && !has {
+		m.cleanupEnvState(envID)
+	}
 	return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil
-}
-
-// removeSandboxStateDir relaxes read-only directory modes (such as 0555/0500 Go module caches)
-// without ever following symlinks so non-root daemons can cleanly reclaim sandbox state trees (#225).
-func removeSandboxStateDir(target string) {
-	_ = filepath.WalkDir(target, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
-			_ = os.Chmod(path, 0o700)
-		}
-		return nil
-	})
-	_ = os.RemoveAll(target)
 }

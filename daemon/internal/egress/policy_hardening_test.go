@@ -311,8 +311,10 @@ func TestUpstreamProxySSRFBufferedConnectAndGit443Normalization(t *testing.T) {
 	}
 	proxyClient := &http.Client{
 		Transport: &http.Transport{
-			Proxy:       func(*http.Request) (*url.URL, error) { return url.Parse("http://proxy.local:80") },
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return (&net.Dialer{}).DialContext(ctx, "unix", sock) },
+			Proxy: func(*http.Request) (*url.URL, error) { return url.Parse("http://proxy.local:80") },
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+			},
 		},
 	}
 	for _, rawURL := range []string{"http://169.254.169.254/latest/meta-data/", "http://localhost.:8080/secret"} {
@@ -362,6 +364,14 @@ func TestUpstreamProxySSRFBufferedConnectAndGit443Normalization(t *testing.T) {
 		}
 		_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\nEARLY-BANNER-PAYLOAD\n")
 	}()
+	origLookup := upstreamLookupIPAddr
+	upstreamLookupIPAddr = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		if host == "example.com" {
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		return origLookup(context.Background(), host)
+	}
+	t.Cleanup(func() { upstreamLookupIPAddr = origLookup })
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
 		EgressRules: []proto.EgressRule{
 			{Match: "example.com", Action: "upstream_proxy", Upstream: "http://" + bannerLn.Addr().String()},

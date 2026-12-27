@@ -300,13 +300,16 @@ export function buildRunPropsFromBinding(binding, environment_id) {
 export async function probeCandidateAttach({ daemon, binding, candidate, publishRun, consumeAttached, applyAttachMeta, markEvicted, onEvicted }) {
   try {
     if (typeof daemon.attachAndReplay === 'function') {
-      return await daemon.attachAndReplay(binding.run_id, 0, {
+      const att = await daemon.attachAndReplay(binding.run_id, 0, {
         onAttached: (a, ord) => publishRun(binding.principal_id, candidate).resetContiguousBaseline(a, ord?.length ? ord : a?.events),
         onFlushed: a => applyAttachMeta(publishRun(binding.principal_id, candidate), a),
       });
+      daemon.onAttachedRun?.(binding.run_id, att);
+      return att;
     }
     const att = await daemon.attachAgent(binding.run_id, 0);
     consumeAttached(publishRun(binding.principal_id, candidate), att);
+    daemon.onAttachedRun?.(binding.run_id, att);
     return att;
   } catch (err) {
     if (isRunNotFoundRpcError(err) && markEvicted) onEvicted();

@@ -149,6 +149,8 @@ func TestR4SandboxRemoveReclaimsReadOnlyDirsWithoutFollowingSymlinks(t *testing.
 				return "true|ws-ro-cache\n", "", nil
 			case "rm":
 				return "cid-ro\n", "", nil
+			case "ps":
+				return "", "", nil
 			default:
 				return "", "unexpected", errors.New("unexpected")
 			}

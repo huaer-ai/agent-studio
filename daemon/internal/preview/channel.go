@@ -43,6 +43,8 @@ func DerivePreviewWSURL(daemonURL, overrideURL string) (string, error) {
 
 // ChannelOpen ensures the dedicated outbound /agent-studio/preview-ws binary WebSocket tunnel is connected (M5-D3).
 func (m *Manager) ChannelOpen(ctx context.Context, overrideURL string, idleTimeoutSec int) (ChannelStatus, error) {
+	m.channelOpMu.Lock()
+	defer m.channelOpMu.Unlock()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -51,15 +53,13 @@ func (m *Manager) ChannelOpen(ctx context.Context, overrideURL string, idleTimeo
 	existing := m.channel
 	m.mu.Unlock()
 	if existing != nil && !existing.IsClosed() {
-		pingErrCh := make(chan error, 1)
-		go func() { pingErrCh <- existing.Ping() }()
-		select {
-		case perr := <-pingErrCh:
-			if perr == nil && !existing.IsClosed() {
-				return m.Status(), nil
-			}
-		case <-time.After(3 * time.Second):
-		case <-ctx.Done():
+		pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		perr := existing.PingContext(pingCtx)
+		cancel()
+		if perr == nil && !existing.IsClosed() {
+			return m.Status(), nil
+		}
+		if ctx.Err() != nil {
 			return ChannelStatus{}, ctx.Err()
 		}
 		_ = existing.Close()
@@ -109,7 +109,29 @@ func (m *Manager) ChannelOpen(ctx context.Context, overrideURL string, idleTimeo
 	m.mu.Unlock()
 
 	go m.watchChannelIdle(sess, idle)
+	if dialCfg.PingPeriod > 0 {
+		go m.keepaliveChannel(sess, dialCfg.PingPeriod)
+	}
 	return m.Status(), nil
+}
+
+func (m *Manager) keepaliveChannel(sess *MuxSession, period time.Duration) {
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sess.Done():
+			return
+		case <-ticker.C:
+			pctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+			err := sess.PingContext(pctx)
+			cancel()
+			if err != nil {
+				_ = sess.Close()
+				return
+			}
+		}
+	}
 }
 
 func (m *Manager) watchChannelIdle(sess *MuxSession, idle time.Duration) {
@@ -153,8 +175,17 @@ func (m *Manager) handleCentralOpen(ctx context.Context, st *Stream, meta []byte
 		_ = target.Close()
 		return err
 	}
-	untrackSt := m.trackEnvStream(req.EnvID, st)
-	untrackTarget := m.trackEnvStream(req.EnvID, target)
+	untrackSt, okSt := m.trackEnvStream(req.EnvID, st)
+	if !okSt {
+		_ = target.Close()
+		return errors.New("preview manager closed")
+	}
+	untrackTarget, okTarget := m.trackEnvStream(req.EnvID, target)
+	if !okTarget {
+		untrackSt()
+		_ = target.Close()
+		return errors.New("preview manager closed")
+	}
 	go func() {
 		defer untrackSt()
 		defer untrackTarget()
@@ -168,14 +199,25 @@ func pumpRW(a *Stream, b io.ReadWriteCloser) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(b, a)
+		if _, err := io.Copy(b, a); err != nil {
+			_ = b.Close()
+			_ = a.Close()
+			return
+		}
 		if cw, ok := b.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+		}
+		if rd, ok := b.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = rd.SetReadDeadline(time.Now().Add(bridgeHalfCloseGrace))
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(a, b)
+		if _, err := io.Copy(a, b); err != nil {
+			_ = a.Close()
+			_ = b.Close()
+			return
+		}
 		_ = a.CloseWrite()
 	}()
 	wg.Wait()

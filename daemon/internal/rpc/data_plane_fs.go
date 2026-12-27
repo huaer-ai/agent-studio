@@ -1,11 +1,13 @@
 package rpc
 
 import (
+	"context"
+
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostfs"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
-func (s *Server) dispatchFSWritePlane(connID string, req proto.Request) (bool, any, *proto.RPCError) {
+func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req proto.Request) (bool, any, *proto.RPCError) {
 	switch req.Method {
 	case "fs.write":
 		var p struct {
@@ -230,7 +232,7 @@ func (s *Server) dispatchFSWritePlane(connID string, req proto.Request) (bool, a
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		id, err := s.uploadManager().BeginStrict(connID, p.Root, p.Dir, p.Name, p.Size, p.MaxBytes, p.Overwrite, p.StrictRoot)
+		id, err := s.uploadManager().BeginStrictContext(ctx, connID, p.Root, p.Dir, p.Name, p.Size, p.MaxBytes, p.Overwrite, p.StrictRoot)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}

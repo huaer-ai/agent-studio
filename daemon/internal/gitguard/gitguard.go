@@ -26,13 +26,14 @@ var (
 var (
 	filterCmdRe      = regexp.MustCompile(`^filter\..+\.(?:clean|smudge|process)$`)
 	diffTextconvRe   = regexp.MustCompile(`^diff\..+\.(?:textconv|command|driver)$`)
-	alwaysUnsafeRe   = regexp.MustCompile(`^(?:include\.path|includeif\..+\.path|core\.(?:worktree|alternaterefscommand|hookspath|fsmonitor|pager|editor|sshcommand|gitproxy|askpass)|merge\..+\.driver|extensions\.partialclone|remote\..+\.(?:promisor|partialclonefilter|uploadpack|receivepack|vcs|proxy)|ssh\.variant|gpg(?:\.(?:openpgp|x509|ssh))?\.program|gpg\.ssh\.defaultkeycommand|submodule\.recurse|submodule\..+\.update|diff\.external|alias\..+)$`)
+	extensionsKeyRe  = regexp.MustCompile(`^extensions\..+$`)
+	alwaysUnsafeRe   = regexp.MustCompile(`^(?:include\.path|includeif\..+\.path|core\.(?:worktree|alternaterefscommand|hookspath|fsmonitor|pager|editor|sshcommand|gitproxy|askpass)|merge\..+\.driver|remote\..+\.(?:promisor|partialclonefilter|uploadpack|receivepack|vcs|proxy)|ssh\.variant|gpg(?:\.(?:openpgp|x509|ssh))?\.program|gpg\.ssh\.defaultkeycommand|submodule\.recurse|submodule\..+\.update|diff\.external|alias\..+)$`)
 	strictNetworkRe  = regexp.MustCompile(`^(?:credential\.(?:.+\.)?helper|protocol\..+\.allow|http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects)|url\..+\.(?:push)?insteadof)$`)
 	allowedLFSFilter = map[string]struct{}{
-		"git-lfs clean -- %f":          {},
-		"git-lfs smudge -- %f":         {},
-		"git-lfs smudge --skip -- %f":  {},
-		"git-lfs filter-process":       {},
+		"git-lfs clean -- %f":           {},
+		"git-lfs smudge -- %f":          {},
+		"git-lfs smudge --skip -- %f":   {},
+		"git-lfs filter-process":        {},
 		"git-lfs filter-process --skip": {},
 	}
 )
@@ -132,9 +133,17 @@ func RunGit(ctx context.Context, dir string, allowLocalFile bool, extraEnv []str
 	return stdout.String(), stderr.String(), err
 }
 
-// CheckUnsafeRepoConfig parses <gitDir>/config with --no-includes and rejects dangerous keys (M2 §3.3, #54).
+// CheckUnsafeRepoConfig parses <gitDir>/config and <gitDir>/config.worktree with --no-includes and rejects dangerous keys (M2 §3.3, #54, S2-P0-1).
 func CheckUnsafeRepoConfig(ctx context.Context, gitDir string, strictNetwork bool) error {
-	cfgPath := filepath.Join(gitDir, "config")
+	for _, name := range []string{"config", "config.worktree"} {
+		if err := checkUnsafeConfigFile(ctx, filepath.Join(gitDir, name), strictNetwork); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkUnsafeConfigFile(ctx context.Context, cfgPath string, strictNetwork bool) error {
 	fi, err := os.Lstat(cfgPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -161,13 +170,23 @@ func CheckUnsafeRepoConfig(ctx context.Context, gitDir string, strictNetwork boo
 		}
 		key, val, _ := strings.Cut(entry, "\n")
 		keyLower := strings.ToLower(strings.TrimSpace(key))
+		valTrim := strings.TrimSpace(val)
 		if keyLower == "" {
 			continue
 		}
 		unsafe := false
 		switch {
+		case keyLower == "core.repositoryformatversion":
+			if valTrim != "0" && valTrim != "1" {
+				unsafe = true
+			}
+		case extensionsKeyRe.MatchString(keyLower):
+			valLower := strings.ToLower(valTrim)
+			if keyLower != "extensions.objectformat" || (valLower != "sha1" && valLower != "sha256") {
+				unsafe = true
+			}
 		case filterCmdRe.MatchString(keyLower):
-			if _, ok := allowedLFSFilter[strings.TrimSpace(val)]; !ok {
+			if _, ok := allowedLFSFilter[valTrim]; !ok {
 				unsafe = true
 			}
 		case diffTextconvRe.MatchString(keyLower):

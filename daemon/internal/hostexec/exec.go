@@ -306,6 +306,15 @@ func (m *Manager) RunReservedContext(ctx context.Context, res *StartReservation,
 		return 0, nil, errors.New("exec-killed-before-start")
 	}
 
+	if ctx != nil && ctx.Err() != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+		releaseEntry()
+		return 0, nil, ctx.Err()
+	}
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -415,4 +424,3 @@ func (m *Manager) Kill(id string, graceMs int) error {
 	m.killEntry(entry, graceMs)
 	return nil
 }
-

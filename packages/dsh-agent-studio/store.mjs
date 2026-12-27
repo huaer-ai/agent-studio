@@ -226,10 +226,12 @@ export class Store {
   #init() {
     chmodSync(this.path, 0o600);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-    const version = this.db.prepare('PRAGMA user_version').get().user_version;
+    const curVer = () => this.db.prepare('PRAGMA user_version').get().user_version;
+    const version = curVer();
     requireThat(version <= CURRENT_SCHEMA_VERSION, 'newer-database');
 
     if (version === 0) this.transaction(() => {
+      if (curVer() >= 10) return;
       this.db.exec(BASE_SCHEMA);
       const at = now();
       const record = this.db.prepare('INSERT INTO schema_migrations VALUES(?,?)');
@@ -239,6 +241,7 @@ export class Store {
     });
 
     if (version < 11) this.transaction(() => {
+      if (curVer() >= 11) return;
       // Host inventory (FR-02): registered machines, their verified daemon/helper and stable identity.
       this.db.exec(`CREATE TABLE hosts(
           host_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL,
@@ -255,6 +258,7 @@ export class Store {
     });
 
     if (version < 12) this.transaction(() => {
+      if (curVer() >= 12) return;
       // Workspaces / environments: remote directory or sandbox bound to a central empty anchor.
       this.db.exec(`CREATE TABLE workspaces(
           workspace_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL,
@@ -268,6 +272,7 @@ export class Store {
     });
 
     if (version < 13) this.transaction(() => {
+      if (curVer() >= 13) return;
       this.db.exec(`CREATE TABLE environment_profiles(
           profile_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
           state TEXT NOT NULL CHECK(state IN ('ready','removed')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -282,6 +287,7 @@ export class Store {
     });
 
     if (version < 14) this.transaction(() => {
+      if (curVer() >= 14) return;
       // Kernel v2 migration (Q2=B, Q3=B, Q5=C, Q9=A, Q10=A, Q11=B):
       // 1) Extend hosts with arch (linux/amd64|linux/arm64), Go daemon digest, docker_ready and managed_config_dir.
       const hostCols = new Set(this.db.prepare('PRAGMA table_info(hosts)').all().map(col => col.name));
@@ -358,6 +364,7 @@ export class Store {
     });
 
     if (version < 15) this.transaction(() => {
+      if (curVer() >= 15) return;
       // Phase A M2: persist optional managed worktree metadata JSON on workspaces.
       const cols = new Set(this.db.prepare('PRAGMA table_info(workspaces)').all().map(col => col.name));
       if (!cols.has('worktree_meta')) this.db.exec('ALTER TABLE workspaces ADD COLUMN worktree_meta TEXT');

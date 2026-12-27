@@ -207,7 +207,7 @@ export class AgentRunCoordinator {
     for (const run of envRuns) {
       const found = attachedById.get(run.id);
       if (found) { if (typeof daemon.attachAndReplay !== 'function') this.#applyAttachMeta(run, found); }
-      else if ((!TERMINAL_RUN_STATES.has(run.state) || run.replayPending) && canAttach && !this.startingRuns.has(run.id)) {
+      else if ((!TERMINAL_RUN_STATES.has(run.state) || run.replayPending || !run.exitEventDelivered) && canAttach && !this.startingRuns.has(run.id)) {
         try { replayed.push(await this.#attachAndConsume(daemon, run, run.contiguous_seq)); }
         catch (err) {
           if (isRunNotFoundRpcError(err)) { if (!this.#isStartPending(run)) this.#markRunNotFound(run); }
