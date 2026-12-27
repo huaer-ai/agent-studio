@@ -181,6 +181,7 @@ export class OwnerEventHub {
     this.disposed = false;
     this._coalesceTimer = null;
     this._coalescedPayload = null;
+    this._lastPublishMs = 0;
   }
 
   get clientCount() {
@@ -247,23 +248,30 @@ export class OwnerEventHub {
     if (this.buffer.length > this.maxBufferSize) {
       this.buffer.splice(0, this.buffer.length - this.maxBufferSize);
     }
+    this._lastPublishMs = Date.now();
     const frame = formatSseFrame('change', event, event.event_id);
     for (const client of [...this.clients]) client.write(frame);
     return event;
   }
 
-  /** Coalesce bursty low-priority change events (e.g. step/tool_call updates) into one snapshot build (DistSys-P0-10). */
+  /** Leading + trailing coalesce for bursty low-priority change events (e.g. step/tool_call updates, DistSys-P0-10). */
   publishCoalesced(payload, delayMs = 150) {
     if (this.disposed) return;
+    const wait = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 150;
+    const elapsed = Date.now() - this._lastPublishMs;
+    if (!this._coalesceTimer && elapsed >= wait) {
+      this.publish(payload);
+      return;
+    }
     this._coalescedPayload = payload;
     if (this._coalesceTimer) return;
-    const wait = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 150;
+    const remaining = Math.max(1, wait - Math.max(0, elapsed));
     this._coalesceTimer = setTimeout(() => {
       const next = this._coalescedPayload;
       this._coalesceTimer = null;
       this._coalescedPayload = null;
       if (!this.disposed && next) this.publish(next);
-    }, wait);
+    }, remaining);
     this._coalesceTimer.unref?.();
   }
 

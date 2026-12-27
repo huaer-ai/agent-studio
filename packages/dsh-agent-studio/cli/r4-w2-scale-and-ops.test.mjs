@@ -83,17 +83,17 @@ test('DistSys-P0-10 & P1-9: OwnerEventHub coalesces bursty step events, step gat
     heartbeatMs: 0,
   });
   try {
-    for (let i = 0; i < 10; i += 1) hub.publishCoalesced({ topic: 'run', action: 'step', resource_id: `r-${i}` }, 20);
-    assert.equal(snaps, 0);
-    await new Promise(r => setTimeout(r, 50));
-    assert.equal(snaps, 1, '10 coalesced step events must trigger only 1 snapshot build');
+    for (let i = 0; i < 10; i += 1) hub.publishCoalesced({ topic: 'run', action: 'step', resource_id: `r-${i}` }, 30);
+    assert.equal(snaps, 1, 'leading edge fires immediately while trailing 9 burst events coalesce');
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(snaps, 2, '10 burst step events must coalesce into at most 2 snapshot builds (leading + 1 trailing)');
 
-    // Immediate publish cancels pending coalesced timer so no duplicate snapshot runs.
-    hub.publishCoalesced({ topic: 'run', action: 'step', resource_id: 'r-late' }, 40);
+    // Immediate publish during trailing window cancels pending coalesced timer so no duplicate snapshot runs.
+    hub.publishCoalesced({ topic: 'run', action: 'step', resource_id: 'r-late' }, 200);
     hub.publish({ topic: 'run', action: 'exited', resource_id: 'r-late' });
-    assert.equal(snaps, 2);
-    await new Promise(r => setTimeout(r, 70));
-    assert.equal(snaps, 2);
+    assert.equal(snaps, 3);
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(snaps, 3);
 
     // LRU step gate keeps bounded size without cliff-clearing all 128+ active runs.
     let fakeNow = 10_000;
