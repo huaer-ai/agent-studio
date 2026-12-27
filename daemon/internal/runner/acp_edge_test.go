@@ -21,7 +21,7 @@ func TestPhase2ProcessExitFailsClosedAndPhase2ModelMismatchAdoptsConfirmedModel(
 	// MODE=late_mismatch: Phase 1 confirms oaic/second + low, Phase 2 effort=high replies late with model=oaic/third!
 	shim := `#!/bin/sh
 while IFS= read -r line; do
-  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  rid=${line#*"\"id\":\""}; rid=${rid%%\"*}
   case "$line" in
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
@@ -125,7 +125,7 @@ func TestStaleLateAckDoesNotPoisonConfigIDsAndLateModelAckClearsMatchingUnapplie
 	metaShim := `#!/bin/sh
 LOG="` + effortIDLog + `"
 while IFS= read -r line; do
-  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  rid=${line#*"\"id\":\""}; rid=${rid%%\"*}
   case "$line" in
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
@@ -136,7 +136,7 @@ while IFS= read -r line; do
     *'"configId":"model"'*'"value":"oaic/third"'*|*'"value":"oaic/third"'*'"configId":"model"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"new-effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
     *'"method":"session/set_config_option"'*)
-      cid=$(printf '%s' "$line" | sed -n 's/.*"configId":"\([^"]*\)".*/\1/p')
+      cid=${line#*"\"configId\":\""}; cid=${cid%%\"*}
       printf '%s\n' "$cid" >> "$LOG"
       printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"%s","category":"thought_level","currentValue":"high"}]}}\n' "$rid" "$cid" ;;
   esac
@@ -158,6 +158,7 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-meta-1", Model: "oaic/second"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
 		t.Fatalf("expected timeout on B, got: %v", err)
 	}
+	sup.switchTimeout = 800 * time.Millisecond
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-meta-1", Model: "oaic/third"}); err != nil {
 		t.Fatalf("switch to C failed: %v", err)
 	}
@@ -165,9 +166,32 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-meta-1", Model: "oaic/third", ReasoningEffort: "high"}); err != nil {
 		t.Fatalf("C/high failed: %v", err)
 	}
+	sup.switchTimeout = 150 * time.Millisecond
 	rawCID, _ := os.ReadFile(effortIDLog)
 	if strings.TrimSpace(string(rawCID)) != "new-effort" {
 		t.Fatalf("stale late ACK poisoned effort configId: expected new-effort, sent %q", strings.TrimSpace(string(rawCID)))
+	}
+
+	// 1b. Production Race B (DistSys-P1-1): late effort ACK confirming oaic/third advances effortConfirmedModelGen
+	//     so an older timed-out model switch (opGen=1) CANNOT roll back model to oaic/second!
+	{
+		r := &ManagedProcess{
+			backend: proto.BackendOpencode, model: "oaic/corp-r1", reasoningEffort: "low",
+			modelSwitchGen: 1, committedModelGen: 0, effortSwitchGen: 1, committedEffortGen: 0,
+		}
+		_, _, okEff, _ := r.tryCommitEffortLocked("sw-eff", "oaic/third", "oaic", "high", "", 0, 1, 1, true)
+		if !okEff || r.model != "oaic/third" {
+			t.Fatalf("expected effort ACK to adopt oaic/third, got ok=%v model=%q", okEff, r.model)
+		}
+		_, _, okStaleModel, activeModel := r.tryCommitModelLocked("sw-old-m", "oaic/corp-r1", "oaic/second", "oaic", "low", "", 1, 0, true)
+		if okStaleModel || activeModel != "oaic/third" || r.model != "oaic/third" {
+			t.Fatalf("older model ACK must be superseded by effort-confirmed model: ok=%v active=%q cur=%q", okStaleModel, activeModel, r.model)
+		}
+		// Newer model switch (modelGen=2) still commits cleanly!
+		_, _, okNewModel, _ := r.tryCommitModelLocked("sw-new-m", "oaic/third", "oaic/second", "oaic", "low", "", 2, 0, false)
+		if !okNewModel || r.model != "oaic/second" {
+			t.Fatalf("newer model switch after effort-confirmed model must succeed, got ok=%v model=%q", okNewModel, r.model)
+		}
 	}
 
 	// 2. Finding 5b: request B/high times out -> late model ACK itself confirms B/high -> ReasoningEffort=high AND UnappliedReasoningEffort=""!

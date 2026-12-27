@@ -102,6 +102,14 @@ func TestReadOnlyVerifierMountAndCrossEnvGuard_M6(t *testing.T) {
 	if !slices.Contains(args, "agent-studio.read_only=true") || !slices.Contains(args, "agent-studio.verify_source_env_id=env-coder") {
 		t.Fatalf("expected read_only & verify_source_env_id labels in args: %v", args)
 	}
+	// SEC-P1-2: :ro Verifier MUST mount read-only egress dir (ro/) instead of writable egress/ dir.
+	wantROEgress := filepath.Join(root, "ro") + ":/run/agent-studio:ro"
+	if !slices.Contains(args, wantROEgress) {
+		t.Fatalf("expected :ro Verifier to mount %q, got args: %v", wantROEgress, args)
+	}
+	if slices.Contains(args, filepath.Join(root, "egress")+":/run/agent-studio:ro") {
+		t.Fatalf(":ro Verifier must never mount writable egress dir: %v", args)
+	}
 }
 
 func TestInspectWithGuardRejectsTamperedWritableMountOnReadOnlyVerifier_M6(t *testing.T) {

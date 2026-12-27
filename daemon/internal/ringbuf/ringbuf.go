@@ -13,6 +13,7 @@ import (
 const (
 	DefaultAttachMaxBytes = 4 * 1024 * 1024
 	defaultMaxRingBytes   = 32 * 1024 * 1024
+	maxSubscriberQueue    = 512
 	maxEstimateDepth      = 16
 	eventOverheadBytes    = 128
 )
@@ -86,9 +87,34 @@ type subscriber struct {
 	fn     func(proto.AgentEvent)
 }
 
+func isCriticalLiveEvent(kind string) bool {
+	switch kind {
+	case "exited", "approval_request", "approval_resolved", "error", "model_switched":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *subscriber) enqueue(ev proto.AgentEvent) {
 	s.qmu.Lock()
 	if !s.closed {
+		if len(s.queue) >= maxSubscriberQueue {
+			dropped := false
+			for i := range s.queue {
+				if !isCriticalLiveEvent(s.queue[i].Kind) {
+					copy(s.queue[i:], s.queue[i+1:])
+					s.queue[len(s.queue)-1] = proto.AgentEvent{}
+					s.queue = s.queue[:len(s.queue)-1]
+					dropped = true
+					break
+				}
+			}
+			if !dropped && !isCriticalLiveEvent(ev.Kind) {
+				s.qmu.Unlock()
+				return
+			}
+		}
 		s.queue = append(s.queue, ev)
 	}
 	s.qmu.Unlock()

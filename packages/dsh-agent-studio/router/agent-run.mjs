@@ -26,6 +26,7 @@ import {
 export const RunState = Object.freeze({ running: 'running', completed: 'completed', interrupted: 'interrupted', failed: 'failed' });
 const TERMINAL_RUN_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
 const CONTROL_COMMANDS = new Set(['attach', 'input', 'approve', 'interrupt']);
+const MAX_RETAINED_TERMINAL_RUNS = 512;
 /** Control-plane representation of one Go Host Daemon supervised AgentRun (I11). */
 export class AgentRun {
   constructor({ id, environment_id, session_id, backend, model = '', reasoning_effort = '', unapplied_reasoning_effort = '', native_session_id = '', dispatch_seq = 0 }) {
@@ -133,7 +134,8 @@ export class AgentRunCoordinator {
     if (binding.created_at) run.created_at = binding.created_at;
     return run;
   }
-  #publishRun(principal, run) { if (!this.runs.has(run.id)) { this.runs.set(run.id, run); this.owners.set(run.id, principal); } return this.runs.get(run.id); }
+  #evictTerminalRuns(keepId = null) { let excess = this.runs.size - MAX_RETAINED_TERMINAL_RUNS; if (excess <= 0) return; for (const [rid, r] of this.runs) { if (excess <= 0) break; if (rid === keepId || !TERMINAL_RUN_STATES.has(r.state) || this.listeners.has(rid)) continue; this.runs.delete(rid); this.owners.delete(rid); excess -= 1; } }
+  #publishRun(principal, run) { if (!this.runs.has(run.id)) { this.runs.set(run.id, run); this.owners.set(run.id, principal); this.#evictTerminalRuns(run.id); } return this.runs.get(run.id); }
   #rehydrateRun(run_id, environment_id, summary) {
     if (typeof summary?.env_id === 'string' && summary.env_id && summary.env_id !== environment_id) return null;
     const existing = this.runs.get(run_id);
@@ -307,7 +309,7 @@ export class AgentRunCoordinator {
         if (claim.claimed) {
           run.dispatch_seq = claim.dispatchSeq;
           this.startingRuns.add(run_id);
-          this.runs.set(run_id, run); this.owners.set(run_id, principal);
+          this.runs.set(run_id, run); this.owners.set(run_id, principal); this.#evictTerminalRuns(run_id);
           this.dispatchOps.set(opKey, { fp: claim.fp, claim_id: claim.claim_id, run_id, environment_id, status: 'pending' });
           notifyReg(run_id);
         }
