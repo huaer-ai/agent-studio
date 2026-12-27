@@ -170,7 +170,8 @@ class Target:
         counts = {lv: sum(1 for f in findings if f["level"] == lv) for lv in ("错误", "缺口", "提示")}
         return {"findings": findings, "dims": dims, "refs": refs, "ports": ports, "counts": counts, "guards": guards,
                 "flow": flow, "context": context,
-                "kernel_paths": M.kernel_paths(), "open": M.open_decisions()}
+                "kernel_paths": M.kernel_paths(), "kernel_test_only_paths": M.acceptance_test_only_paths(),
+                "open": M.open_decisions()}
 
     def preview(self, data):
         src = self.locate()[0]
@@ -392,8 +393,11 @@ class Studio:
             open_q = km.Model(copy.deepcopy(data), src).open_decisions()
         except Exception:
             pass
+        kp, ktp = [], []
         try:
-            findings += km.SystemMap(self.root, data, src).validate()      # the map file's own rules and the S rules
+            sm = km.SystemMap(self.root, data, src)
+            findings += sm.validate()      # the map file's own rules and the S rules
+            kp, ktp = sm.kernel_paths(), sm.acceptance_test_only_paths()
         except Exception as e:
             findings.append(km.find("错误", "M0 无法校验", "systems", f"校验时出错：{type(e).__name__}: {e}"))
         if not data.get("systems"):
@@ -402,7 +406,8 @@ class Studio:
         counts = {lv: sum(1 for f in findings if f["level"] == lv) for lv in ("错误", "缺口", "提示")}
         return {"findings": findings, "dims": {}, "refs": [], "ports": {}, "counts": counts, "guards": {},
                 "flow": {"lanes": [], "nodes": [], "edges": [], "scenarios": []},
-                "context": {"roles": [], "modules": [], "outside": [], "edges": []}, "kernel_paths": [], "open": open_q}
+                "context": {"roles": [], "modules": [], "outside": [], "edges": []},
+                "kernel_paths": kp, "kernel_test_only_paths": ktp, "open": open_q}
 
     def dirs(self, limit=300):
         """Directories to offer for a system's path: two levels under the root, no hidden or vendored ones."""

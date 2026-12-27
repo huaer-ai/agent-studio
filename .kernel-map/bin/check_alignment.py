@@ -14,7 +14,7 @@ in KERNEL.md) is still read as is.
 
 Usage:
   python3 check_alignment.py [--root DIR] [--spec FILE] [--base REF] [--scope all|changed]
-                             [--no-commands] [--strict] [--json] [--out FILE]
+                             [--no-commands | --commands none|fast|stop|ci|all] [--strict] [--json] [--out FILE]
   python3 check_alignment.py --hook post --agent A   # after each edit: check the files just edited
   python3 check_alignment.py --hook stop --agent A   # before the agent finishes: full check, keep it going while misaligned
 
@@ -40,6 +40,7 @@ and kernel_yaml.py next to this file.
 import argparse
 import fnmatch
 import json
+import math
 import os
 import posixpath
 import re
@@ -117,14 +118,7 @@ def validate(spec, where):
 # ---------------------------------------------------------------- helpers
 
 def path_match(rel, pat):
-    pat = pat[2:] if pat.startswith("./") else pat
-    if pat.endswith("/"):
-        return rel.startswith(pat)
-    if fnmatch.fnmatch(rel, pat):
-        return True
-    if pat.endswith("/**"):
-        return rel.startswith(pat[:-2])
-    return rel == pat or rel.startswith(pat.rstrip("/") + "/")
+    return km.path_match(rel, pat)
 
 
 def any_match(rel, pats):
@@ -175,6 +169,7 @@ class Ctx:
         self.spec = spec
         self.model = model
         self.kernel_paths = list(spec.get("kernel", {}).get("paths", [])) + ["KERNEL.md"] + list(km.SPEC_FILES)
+        self.kernel_test_only_paths = list(spec.get("kernel", {}).get("test_only_paths", []))
         self.modules = spec.get("modules", [])
         self.mod_by_name = {m["name"]: m for m in self.modules}
         self.states = spec.get("states", [])
@@ -219,7 +214,11 @@ class Ctx:
         return best
 
     def is_kernel(self, rel):
-        return any_match(rel, self.kernel_paths)
+        if any_match(rel, self.kernel_paths):
+            return True
+        if self.kernel_test_only_paths and any_match(rel, self.kernel_test_only_paths):
+            return km.is_test_path(rel)
+        return False
 
 
 def finding(sev, code, file, line, msg, fix=""):
@@ -695,7 +694,25 @@ def check_invariants(ctx):
     return out
 
 
-def check_kernel_gaps(ctx):
+def has_acceptance_or_stop_cmd(chk_or_spec, acceptance_cmd=None):
+    """True when `acceptance_cmd` or at least one `stop`/`ci` command is wired (`when: fast` alone does not count)."""
+    if isinstance(acceptance_cmd, dict) and isinstance(acceptance_cmd.get("run"), str) and acceptance_cmd["run"].strip():
+        return True
+    if isinstance(acceptance_cmd, str) and acceptance_cmd.strip():
+        return True
+    if not isinstance(chk_or_spec, dict):
+        return False
+    cmds = chk_or_spec.get("commands")
+    if not isinstance(cmds, (list, tuple)):
+        return False
+    for c in cmds:
+        nc = km.normalize_command(c, allow_str=False)
+        if nc and nc.get("when", "stop") in ("stop", "ci"):
+            return True
+    return False
+
+
+def check_kernel_gaps(ctx, parent_has_acceptance_cmd=False):
     out = check_constants(ctx) + check_triggers(ctx) + check_invariants(ctx)
     for invt in ctx.spec.get("invariants", []):
         refs = invt.get("enforced_by", [])
@@ -751,14 +768,38 @@ def check_kernel_gaps(ctx):
     acc = ctx.spec.get("acceptance", {})
     if acc.get("ids"):
         adir = acc.get("dir", "tests/acceptance/")
-        texts = [read(ctx.root, r) for r in ctx.files if path_match(r, adir)]
-        texts += [read(ctx.root, r) for r in inv.list_files(ctx.root)[0]
-                  if path_match(r, adir) and r not in ctx.files and r.endswith(".feature")]
+        test_only = bool(acc.get("test_only", False))
+        acc_files = [r for r in ctx.files if path_match(r, adir)
+                     and (not test_only or ctx.files[r][0] == "test" or km.is_test_path(r))]
+        feat_files = [r for r in inv.list_files(ctx.root)[0]
+                      if path_match(r, adir) and r not in ctx.files and not ctx.ignored(r) and r.endswith(".feature")]
+        acc_texts = {r: read(ctx.root, r) for r in acc_files}
+        texts = list(acc_texts.values()) + [read(ctx.root, r) for r in feat_files]
         blob = "\n".join(texts)
         for i in acc["ids"]:
             if not re.search(r"(?<![A-Za-z0-9])" + re.escape(i) + r"(?![A-Za-z0-9])", blob):   # E5 in test_E5_x, "E5 ...", E5:
                 out.append(finding("内核缺口", "验收无测试", adir, 0, f"验收例子 {i} 在 `{adir}` 里没有对应的测试",
                                    "由人批准一个以该编号标记的验收测试"))
+        if not parent_has_acceptance_cmd and not has_acceptance_or_stop_cmd(ctx.spec, acc.get("cmd")):
+            out.append(finding("提示", "验收未接线命令", adir, 0,
+                               f"已声明 {len(acc['ids'])} 条验收例子，但未配置 `check.acceptance_cmd` 或 `when: stop|ci` 验收命令：当前只检查编号文本存在，未实际执行验收测试",
+                               "在 `check` 中配置 `acceptance_cmd`（或在 `check.commands` 中加入 `stop`/`ci` 验收命令），让检查器真正运行验收测试"))
+        max_mocks = ctx.spec.get("limits", {}).get("max_acceptance_mocks", 5)
+        if isinstance(max_mocks, int) and not isinstance(max_mocks, bool) and max_mocks >= 0:
+            acc_id_re = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(re.escape(i) for i in acc["ids"]) + r")(?![A-Za-z0-9])")
+            for r in acc_files:
+                cat, lang = ctx.files.get(r, ("", ""))
+                if cat != "test" and not km.is_test_path(r):
+                    continue
+                raw_text = acc_texts[r]
+                if test_only and not acc_id_re.search(raw_text):
+                    continue
+                masked = inv.mask_code(raw_text, lang, strings="sql")
+                mc = sum(1 for ln in masked.splitlines() if inv.RE_MOCK.search(ln))
+                if mc > max_mocks:
+                    out.append(finding("提示", "验收高Mock", r, 1,
+                                       f"验收测试里有 {mc} 行出现 mock/stub（超过提示阈值 {max_mocks}）：可能测的是假桩而不是真实系统行为",
+                                       "验收例子（E*）应优先走真实边界与真实组件串联；仅在外部网络/第三方 API 边界打桩，内部核心组件不要用假 Mock 替代"))
     return out
 
 
@@ -861,19 +902,68 @@ def check_diff(ctx, base, hook_mode, status=None):
     return out, set(status)
 
 
-def run_commands(ctx):
+def command_stages_for(stage):
+    """Map bool or stage string to the set of command `when` stages eligible to execute."""
+    if not stage or stage == "none":
+        return set()
+    if stage == "fast":
+        return {"fast"}
+    if stage == "stop":
+        return {"fast", "stop"}
+    return {"fast", "stop", "ci"}
+
+
+def stop_command_stage(val):
+    """Map `check.loop.run_commands` (bool or stage name) to the command stage for `--hook stop`.
+    `True` (or omitted/None) runs fast + stop commands while leaving heavy `when: ci` commands for CLI/CI."""
+    if val is None or val is True or val == "stop":
+        return "stop"
+    if not val or val == "none":
+        return "none"
+    if val == "fast":
+        return "fast"
+    if val in ("all", "ci"):
+        return "all"
+    return "stop"
+
+
+def run_command_list(root, cmds, stage="all", default_when="stop",
+                     default_fix="修好它；如果失败的是验收测试，说明行为与内核不符", allow_str=False):
+    if not isinstance(cmds, (list, tuple)):
+        return []
+    allowed = command_stages_for(stage)
+    if not allowed:
+        return []
     out = []
-    for c in ctx.spec.get("commands", []):
+    for raw in cmds:
+        c = km.normalize_command(raw, default_when=default_when, allow_str=allow_str)
+        if not c:
+            continue
+        when = c["when"]
+        if when not in allowed:
+            continue
+        to = c.get("timeout")
+        timeout = to if (isinstance(to, (int, float)) and not isinstance(to, bool) and math.isfinite(to) and to > 0) else 900
         try:
-            r = subprocess.run(c["run"], shell=True, cwd=ctx.root, capture_output=True, text=True,
-                               timeout=c.get("timeout", 900))
+            r = subprocess.run(c["run"], shell=True, cwd=root, capture_output=True, text=True, timeout=timeout)
             code, text = r.returncode, (r.stdout + r.stderr)
         except subprocess.TimeoutExpired:
             code, text = -1, "超时"
         if code != 0:
             tail = "\n".join(text.strip().splitlines()[-25:])
-            out.append(finding("违规", "命令", "", 0, f"`{c.get('name', c['run'])}` 失败（退出码 {code}）：\n{tail}",
-                               "修好它；如果失败的是验收测试，说明行为与内核不符"))
+            out.append(finding("违规", "命令", "", 0, f"`{c['name']}` 失败（退出码 {code}）：\n{tail}", default_fix))
+    return out
+
+
+ACCEPTANCE_CMD_FIX = "验收测试失败：实现行为未满足内核验收例子；请修正实现，不要修改或删除验收测试"
+
+
+def run_commands(ctx, stage="all"):
+    out = run_command_list(ctx.root, ctx.spec.get("commands"), stage=stage, allow_str=False)
+    acmd = ctx.spec.get("acceptance", {}).get("cmd")
+    if acmd:
+        out += run_command_list(ctx.root, [acmd], stage=stage, default_when="ci",
+                                default_fix=ACCEPTANCE_CMD_FIX, allow_str=True)
     return out
 
 
@@ -891,7 +981,7 @@ def module_edges(ctx, rel, text, edges_out):
             edges_out.setdefault(src_mod, {}).setdefault(tmod, set()).add(rel)
 
 
-def full_check(ctx, base=None, commands=True, hook_mode=False, scope="all"):
+def full_check(ctx, base=None, commands=True, hook_mode=False, scope="all", parent_has_acceptance_cmd=False):
     findings, edges = [], {}
     status = changed_files(ctx.root, base) if base else None
     only = set(status) if scope == "changed" and status is not None else None   # ratchet: scan just the changed files
@@ -915,7 +1005,7 @@ def full_check(ctx, base=None, commands=True, hook_mode=False, scope="all"):
         findings.append(finding("提示", "无主代码", unowned[0], 0,
                                 f"{len(unowned)} 个代码文件不属于任何模块，例如 {', '.join(unowned[:4])}",
                                 "把它们归入模块，或在规格里补上模块"))
-    findings += check_kernel_gaps(ctx)
+    findings += check_kernel_gaps(ctx, parent_has_acceptance_cmd=parent_has_acceptance_cmd)
     changed = None
     if base:
         diff_findings, changed = check_diff(ctx, base, hook_mode, status)
@@ -923,9 +1013,9 @@ def full_check(ctx, base=None, commands=True, hook_mode=False, scope="all"):
     if scope == "changed" and changed is not None:
         # Ratchet: report flesh findings only in files touched since the base.
         findings = [f for f in findings if f["severity"] not in ("违规", "提示")
-                    or not f["file"] or f["file"] in changed or f["check"] == "命令"]
-    if commands:
-        findings += run_commands(ctx)
+                    or not f["file"] or f["file"] in changed or f["check"] in ("命令", "验收未接线命令")]
+    if command_stages_for(commands):
+        findings += run_commands(ctx, stage=commands)
     return dedupe(findings)
 
 
@@ -1100,12 +1190,16 @@ def map_check(SM, base=None, commands=True, hook_mode=False, scope="all", only_t
     status = changed_files(SM.root, base) if base else None
     only = set(status) if scope == "changed" and status is not None else None
     touched = {SM.system_of(r)[0] for r in status} if status is not None else None
+    mchk = SM.data.get("check") if isinstance(SM.data.get("check"), dict) else {}
+    macmd = km.normalize_command(mchk.get("acceptance_cmd"), default_name="验收测试", default_when="ci")
+    root_has_acc = has_acceptance_or_stop_cmd(mchk, macmd)
     ctxs = {}
     for sid in SM.systems:
         if only_touched and touched is not None and sid not in touched:
             continue
         ctx, _ = ctxs[sid] = system_ctx(SM, sid)
-        findings += tag(full_check(ctx, base=base, commands=commands, hook_mode=hook_mode, scope=scope), SM, sid)
+        findings += tag(full_check(ctx, base=base, commands=commands, hook_mode=hook_mode, scope=scope,
+                                   parent_has_acceptance_cmd=root_has_acc), SM, sid)
     idx = RepoIndex(SM)
     in_scope = [r for r in idx.surveyed if only is None or r in only]
     in_scope = [r for r in in_scope if SM.system_of(r)[0] in ctxs or SM.system_of(r)[0] is None]
@@ -1123,6 +1217,11 @@ def map_check(SM, base=None, commands=True, hook_mode=False, scope="all", only_t
                                         "AI 不应修改内核：撤销这处改动，在回复里提出建议，由人修改" if hook_mode else
                                         "确认这是人有意的内核变更；再用本检查列出受影响的系统"))
         findings += outside_findings(SM, idx, [r for r in owned if status[r] == "A"], new_only=True)
+    if command_stages_for(commands):
+        findings += run_command_list(SM.root, mchk.get("commands"), stage=commands, allow_str=False)
+        if macmd:
+            findings += run_command_list(SM.root, [macmd], stage=commands, default_when="ci",
+                                         default_fix=ACCEPTANCE_CMD_FIX, allow_str=True)
     return dedupe(findings)
 
 
@@ -1233,13 +1332,13 @@ def hook_stop(agent, spec_path, root=None):
             loop = (SM.data.get("check") or {}).get("loop") or {}
             systems = {s: v["path"] for s, v in SM.systems.items()}
             src = SM.src
-            fs = map_check(SM, base=loop.get("base", "HEAD"), commands=loop.get("run_commands", True), hook_mode=True,
-                           scope=loop.get("scope", "all"), only_touched=True)
+            fs = map_check(SM, base=loop.get("base", "HEAD"), commands=stop_command_stage(loop.get("run_commands", True)),
+                           hook_mode=True, scope=loop.get("scope", "all"), only_touched=True)
         else:
             spec, src, model = load_spec(root, spec_path)
             loop, systems = spec.get("loop", {}), None
             ctx = Ctx(root, spec, model)
-            fs = full_check(ctx, base=loop.get("base", "HEAD"), commands=loop.get("run_commands", True),
+            fs = full_check(ctx, base=loop.get("base", "HEAD"), commands=stop_command_stage(loop.get("run_commands", True)),
                             hook_mode=True, scope=loop.get("scope", "all"))
     except SpecError:
         return agent_io.stop_allow(ev)
@@ -1280,6 +1379,8 @@ def main():
     ap.add_argument("--spec")
     ap.add_argument("--base", help="git 基线（如 HEAD、origin/main），用于检查本次改动")
     ap.add_argument("--no-commands", action="store_true")
+    ap.add_argument("--commands", choices=["none", "fast", "stop", "ci", "all"], default="all",
+                    help="要运行的 check.commands 级别：none 不运行 · fast 仅秒级快检 · stop 含收工检查 · ci/all 全部（含 ci 与 acceptance_cmd）")
     ap.add_argument("--strict", action="store_true", help="内核缺口与需人审也算失败")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--out")
@@ -1296,17 +1397,18 @@ def main():
         ap.error("--scope changed 需要 --base")
     root = os.path.abspath(args.root) if args.root else agent_io.find_spec_dir(os.getcwd())
     systems = None
+    cmd_stage = "none" if args.no_commands else args.commands
     try:
         SM = load_system_map(root)
         if SM:
             systems = {s: v["path"] for s, v in SM.systems.items()}
             src = SM.src
-            fs = map_check(SM, base=args.base, commands=not args.no_commands, scope=args.scope,
+            fs = map_check(SM, base=args.base, commands=cmd_stage, scope=args.scope,
                            only_touched=args.scope == "changed")
         else:
             spec, src, model = load_spec(root, args.spec)
             ctx = Ctx(root, spec, model)
-            fs = full_check(ctx, base=args.base, commands=not args.no_commands, scope=args.scope)
+            fs = full_check(ctx, base=args.base, commands=cmd_stage, scope=args.scope)
     except SpecError as e:
         sys.stderr.write(f"规格错误：{e}\n")
         sys.exit(3)

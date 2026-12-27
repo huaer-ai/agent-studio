@@ -40,6 +40,7 @@ import datetime
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -449,6 +450,8 @@ ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 CRON_FIELD = re.compile(r"^[\d*,/\-]+$")
 CRON_LIMITS = (("分钟", 0, 59), ("小时", 0, 23), ("日", 1, 31), ("月", 1, 12), ("星期", 0, 7))
 TOP_LEVEL = {"metamodel", "kernel", "dimensions", "log", "check"}
+COMMAND_STAGES = ("fast", "stop", "ci")
+LOOP_RUN_COMMANDS = ("none", "fast", "stop", "ci", "all")
 # the checker settings (`check`) are not part of the model; the ones that decide what the model's own tools write
 CHECK_FIELDS = {"view": F("enum", choices=("full", "compact"),
                           desc="KERNEL.md 写成哪一种：full 完整（默认）· compact 紧凑（去掉来源列、重复的术语、流程图、变更记录；"
@@ -457,15 +460,211 @@ CHECK_FIELDS = {"view": F("enum", choices=("full", "compact"),
 # ================================================================ helpers
 
 
-def path_match(rel, pat):
-    rel, pat = norm_path(rel), norm_path(pat)
-    if pat.endswith("/"):
-        return rel.startswith(pat)
+def _dir_prefix(p):
+    """Normalize a repo-relative path or glob to its static directory prefix ('.' for repo root, '' for empty)."""
+    raw = str(p if p is not None else "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    if raw in (".", "./"):
+        return "."
+    s = norm_path(raw)
+    if not s:
+        return ""
+    if s == ".":
+        return "."
+    parts = [seg for seg in s.rstrip("/").split("/") if seg and seg != "."]
+    static = []
+    for seg in parts:
+        if any(ch in seg for ch in "*?["):
+            break
+        static.append(seg)
+    return "/".join(static) if static else "."
+
+
+def dirs_overlap(a, b):
+    """Do two repo-relative paths (or directory globs like `internal/**`) overlap by path segment?"""
+    pa, pb = _dir_prefix(a), _dir_prefix(b)
+    if not pa or not pb:
+        return False
+    if pa == "." or pb == ".":
+        return True
+    return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+
+
+def _is_valid_timeout(v):
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+
+
+def normalize_command(raw, default_name="", default_when="stop", allow_str=True):
+    """Normalize a command entry (string when `allow_str`, or {name, run, when, timeout}) into a command dict, or None."""
+    if allow_str and isinstance(raw, str):
+        run = raw.strip()
+        return {"name": default_name or run, "run": run, "when": default_when} if run else None
+    if isinstance(raw, dict):
+        run = raw.get("run")
+        if not isinstance(run, str) or not run.strip():
+            return None
+        run = run.strip()
+        nm = raw.get("name")
+        name = nm.strip() if isinstance(nm, str) and nm.strip() else (default_name or run)
+        when = raw.get("when")
+        when = when if isinstance(when, str) and when in COMMAND_STAGES else default_when
+        out = {"name": name, "run": run, "when": when}
+        to = raw.get("timeout")
+        if _is_valid_timeout(to):
+            out["timeout"] = to
+        return out
+    return None
+
+
+def _validate_command_fields(item, where, out):
+    nm = item.get("name")
+    if nm is not None and (not isinstance(nm, str) or not nm.strip()):
+        out.append(find("错误", "M4 类型不符", f"{where}.name", "`name` 应是非空字符串"))
+    when = item.get("when")
+    if when is not None and (not isinstance(when, str) or when not in COMMAND_STAGES):
+        out.append(find("错误", "M5 取值越界", f"{where}.when", f"`when` = {when!r} 不在 {' | '.join(COMMAND_STAGES)} 里"))
+    to = item.get("timeout")
+    if to is not None and not _is_valid_timeout(to):
+        out.append(find("错误", "M4 类型不符", f"{where}.timeout", "`timeout` 应是有限正数（秒）"))
+
+
+def validate_check_section(chk, out, check_ignore_escape=False):
+    """Validate optional `check` settings shared by single-kernel files and system maps."""
+    ign = chk.get("ignore")
+    if ign is not None and not (isinstance(ign, (str, list)) and all(isinstance(x, str) and x.strip() for x in as_list(ign))):
+        out.append(find("错误", "M4 类型不符", "check.ignore", "`check.ignore` 应是一个路径或路径列表"))
+    elif check_ignore_escape and any(path_escapes(x) for x in as_list(ign)):
+        out.append(find("错误", "M4 类型不符", "check.ignore", "`check.ignore` 应是仓库内的相对路径"))
+    view = chk.get("view")
+    if view is not None and not isinstance(view, str):
+        out.append(find("错误", "M4 类型不符", "check.view", "`check.view` 应是 full 或 compact"))
+    elif view is not None and view not in CHECK_FIELDS["view"]["choices"]:
+        out.append(find("错误", "M5 取值越界", "check.view", f"`check.view` = {view!r} 不在 {' | '.join(CHECK_FIELDS['view']['choices'])} 里"))
+    cmds = chk.get("commands")
+    if cmds is not None:
+        if not isinstance(cmds, list):
+            out.append(find("错误", "M4 类型不符", "check.commands", "`check.commands` 应是命令列表（每项为 {name, run, when?}）"))
+        else:
+            for idx, item in enumerate(cmds):
+                where = f"check.commands[{idx}]"
+                if not isinstance(item, dict) or not isinstance(item.get("run"), str) or not item["run"].strip():
+                    out.append(find("错误", "M4 类型不符", where, "每条命令应是包含非空字符串 `run` 的表"))
+                    continue
+                _validate_command_fields(item, where, out)
+    acmd = chk.get("acceptance_cmd")
+    if acmd is not None:
+        if isinstance(acmd, str):
+            if not acmd.strip():
+                out.append(find("错误", "M4 类型不符", "check.acceptance_cmd", "`check.acceptance_cmd` 不能为空字符串"))
+        elif isinstance(acmd, dict):
+            if not isinstance(acmd.get("run"), str) or not acmd["run"].strip():
+                out.append(find("错误", "M4 类型不符", "check.acceptance_cmd", "`check.acceptance_cmd` 表必须包含非空字符串 `run`"))
+            _validate_command_fields(acmd, "check.acceptance_cmd", out)
+        else:
+            out.append(find("错误", "M4 类型不符", "check.acceptance_cmd", "`check.acceptance_cmd` 应是命令字符串或 {run, name?, when?, timeout?} 表"))
+    loop = chk.get("loop")
+    if loop is not None:
+        if not isinstance(loop, dict):
+            out.append(find("错误", "M4 类型不符", "check.loop", "`check.loop` 应是表"))
+        else:
+            rc = loop.get("run_commands")
+            if rc is not None and not isinstance(rc, bool):
+                if not isinstance(rc, str) or rc not in LOOP_RUN_COMMANDS:
+                    out.append(find("错误", "M5 取值越界", "check.loop.run_commands",
+                                    f"`run_commands` = {rc!r} 应是布尔值或 {' | '.join(LOOP_RUN_COMMANDS)}"))
+            scope = loop.get("scope")
+            if scope is not None and (not isinstance(scope, str) or scope not in ("all", "changed")):
+                out.append(find("错误", "M5 取值越界", "check.loop.scope", f"`scope` = {scope!r} 应是 all 或 changed"))
+            mr = loop.get("max_rounds")
+            if mr is not None and (isinstance(mr, bool) or not isinstance(mr, int) or mr < 0):
+                out.append(find("错误", "M4 类型不符", "check.loop.max_rounds", "`max_rounds` 应是非负整数"))
+            base = loop.get("base")
+            if base is not None and (not isinstance(base, str) or not base.strip()):
+                out.append(find("错误", "M4 类型不符", "check.loop.base", "`base` 应是非空字符串"))
+    limits = chk.get("limits")
+    if limits is not None:
+        if not isinstance(limits, dict):
+            out.append(find("错误", "M4 类型不符", "check.limits", "`check.limits` 应是表"))
+        else:
+            mfl = limits.get("max_file_lines")
+            if mfl is not None and (isinstance(mfl, bool) or not isinstance(mfl, int) or mfl < 1):
+                out.append(find("错误", "M4 类型不符", "check.limits.max_file_lines", "`max_file_lines` 应是正整数"))
+            exc = limits.get("exclude")
+            if exc is not None and not (isinstance(exc, (str, list)) and all(isinstance(x, str) and x.strip() for x in as_list(exc))):
+                out.append(find("错误", "M4 类型不符", "check.limits.exclude", "`exclude` 应是一个路径或路径列表"))
+            mm = limits.get("max_acceptance_mocks")
+            if mm is not None and mm is not False and (isinstance(mm, bool) or not isinstance(mm, int) or mm < 0):
+                out.append(find("错误", "M4 类型不符", "check.limits.max_acceptance_mocks", "`max_acceptance_mocks` 应是非负整数或 false"))
+    guards = chk.get("guards")
+    if guards is not None:
+        if not isinstance(guards, dict):
+            out.append(find("错误", "M4 类型不符", "check.guards", "`check.guards` 应是表"))
+        else:
+            forbid = guards.get("forbid")
+            if forbid is not None and not (isinstance(forbid, list) and all(isinstance(x, str) and x.strip() for x in forbid)):
+                out.append(find("错误", "M4 类型不符", "check.guards.forbid", "`forbid` 应是非空字符串列表"))
+            custom = guards.get("custom")
+            if custom is not None:
+                if not isinstance(custom, list):
+                    out.append(find("错误", "M4 类型不符", "check.guards.custom", "`custom` 应是 {name, pattern} 列表"))
+                else:
+                    for idx, item in enumerate(custom):
+                        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip() \
+                                or not isinstance(item.get("pattern"), str) or not item["pattern"].strip():
+                            out.append(find("错误", "M4 类型不符", f"check.guards.custom[{idx}]", "每条自定义守卫应包含非空字符串 `name` 和 `pattern`"))
+    ct = chk.get("check_tests")
+    if ct is not None and not isinstance(ct, bool):
+        out.append(find("错误", "M4 类型不符", "check.check_tests", "`check.check_tests` 应是布尔值"))
+
+
+def _norm_pat(p):
+    """Normalize a match pattern, keeping '.' and './' as repo-root sentinel '.'."""
+    raw = str(p if p is not None else "").strip().replace("\\", "/")
+    if raw in (".", "./"):
+        return "."
+    return norm_path(raw)
+
+
+def _glob_match(rel, pat):
+    """Match normalized posix path `rel` against glob `pat` where `**` matches 0+ path segments."""
     if fnmatch.fnmatch(rel, pat):
         return True
-    if pat.endswith("/**"):
-        return rel.startswith(pat[:-2])
-    return rel == pat or rel.startswith(pat.rstrip("/") + "/")
+    trailing_dir = pat.endswith("/")
+    pparts = [seg for seg in pat.rstrip("/").split("/") if seg]
+    if trailing_dir:
+        pparts += ["*", "**"]
+    rparts = rel.split("/")
+
+    def expand(st):
+        out = set(st)
+        changed = True
+        while changed:
+            changed = False
+            for i in list(out):
+                if i < len(pparts) and pparts[i] == "**" and (i + 1) not in out:
+                    out.add(i + 1)
+                    changed = True
+        return out
+
+    states = expand({0})
+    for seg in rparts:
+        nxt = set()
+        for i in states:
+            if i >= len(pparts):
+                continue
+            if pparts[i] == "**":
+                nxt.add(i)
+            elif fnmatch.fnmatchcase(seg, pparts[i]):
+                nxt.add(i + 1)
+        states = expand(nxt)
+        if not states:
+            return False
+    return len(pparts) in states
+
+
+def path_match(rel, pat):
+    return path_matches(rel, pat)
 
 
 def any_match(rel, pats):
@@ -490,11 +689,15 @@ def norm_path(p):
 
 
 def path_matches(rel, pattern):
-    """Is `rel` the file `pattern` names, or inside the directory it names? Both sides are normalized and the
-    match is by path segment: `gen` matches `gen/a.ts` but not `generator.ts`."""
-    rel, pat = norm_path(rel), norm_path(pattern)
-    if not pat:
+    """Is `rel` the file `pattern` names, inside the directory it names (by path segment), or matched by its glob?
+    Both sides are normalized and the match is by path segment: `gen` matches `gen/a.ts` but not `generator.ts`."""
+    rel, pat = norm_path(rel), _norm_pat(pattern)
+    if not rel or not pat:
         return False
+    if pat == ".":
+        return rel != ".." and not rel.startswith("../")
+    if any(ch in pat for ch in "*?["):
+        return _glob_match(rel, pat)
     return rel == pat or rel.startswith(pat.rstrip("/") + "/")
 
 
@@ -848,21 +1051,52 @@ class Model:
         return body.get("source", "inferred")
 
     def acceptance_dir(self):
-        return self.kernel.get("acceptance", "tests/acceptance/")
+        val = self.kernel.get("acceptance")
+        if not isinstance(val, str) or not val.strip():
+            return "tests/acceptance/"
+        raw = val.strip().replace("\\", "/")
+        return "." if raw in (".", "./") else val.strip()
+
+    def acceptance_overlap_modules(self):
+        """Non-kernel module ids whose paths overlap `kernel.acceptance` (e.g. Go `acceptance: internal/`)."""
+        acc = self.acceptance_dir()
+        if not _dir_prefix(acc):
+            return []
+        hits = []
+        for mid, m in self.of["module"].items():
+            if m.get("kind") == "kernel":
+                continue
+            for p in as_list(m.get("paths")):
+                if isinstance(p, str) and dirs_overlap(acc, p):
+                    hits.append(mid)
+                    break
+        return hits
+
+    def acceptance_test_only_paths(self):
+        """When `kernel.acceptance` overlaps non-kernel modules, only test files inside it are kernel-owned."""
+        acc = _norm_pat(self.acceptance_dir())
+        return [acc] if acc and self.acceptance_overlap_modules() else []
+
+    def acceptance_cmd(self):
+        """Normalized optional `check.acceptance_cmd` (default stage: ci), or None."""
+        return normalize_command(self.check.get("acceptance_cmd"), default_name="验收测试", default_when="ci")
 
     def kernel_paths(self):
-        """Human-owned paths (normalized): kernel modules, [kernel] guard, the acceptance tests, contract sources.
+        """Human-owned paths (normalized): kernel modules, [kernel] guard, dedicated acceptance dirs, contract sources.
+        When `kernel.acceptance` overlaps non-kernel modules (co-located tests such as Go `internal/`), it is moved to
+        `acceptance_test_only_paths()` so only test files inside it are locked, not co-located business code.
         A contract source inside a non-kernel module (branch or shared) is flesh and stays open, unless the
         contract says `locked: true`; `locked: false` never locks."""
         out = []
         flesh = []
         for mid, m in self.of["module"].items():
             if m.get("kind") == "kernel":
-                out += [norm_path(x) for x in as_list(m.get("paths")) if isinstance(x, str)]
+                out += [_norm_pat(x) for x in as_list(m.get("paths")) if isinstance(x, str)]
             else:
-                flesh += [norm_path(x) for x in as_list(m.get("paths")) if isinstance(x, str)]
-        out += [norm_path(x) for x in as_list(self.kernel.get("guard")) if isinstance(x, str)]
-        out.append(norm_path(self.acceptance_dir()))
+                flesh += [_norm_pat(x) for x in as_list(m.get("paths")) if isinstance(x, str)]
+        out += [_norm_pat(x) for x in as_list(self.kernel.get("guard")) if isinstance(x, str)]
+        if not self.acceptance_overlap_modules():
+            out.append(_norm_pat(self.acceptance_dir()))
         for c in self.of["contract"].values():
             if c.get("spec"):
                 sp = anchor_path(c["spec"])
@@ -879,7 +1113,7 @@ class Model:
     def check_ignore(self):
         """check.ignore: a path or a list of paths the checkers skip everywhere (archive/, fixtures/, generated
         dirs), normalized. Anything else yields nothing (validate reports it as M4)."""
-        return [norm_path(x) for x in as_list(self.check.get("ignore")) if isinstance(x, str) and norm_path(x)]
+        return [_norm_pat(x) for x in as_list(self.check.get("ignore")) if isinstance(x, str) and _norm_pat(x)]
 
     def ignored(self, rel):
         """Does a check.ignore pattern name this file or a directory holding it (by path segment)?"""
@@ -1056,14 +1290,7 @@ def validate(model):
     for k in ("kernel", "dimensions", "check"):
         if k in data and not isinstance(data[k], dict):
             out.append(find("错误", "M4 类型不符", k, f"`{k}` 应是表"))
-    ign = M.check.get("ignore")
-    if ign is not None and not (isinstance(ign, (str, list)) and all(isinstance(x, str) and x.strip() for x in as_list(ign))):
-        out.append(find("错误", "M4 类型不符", "check.ignore", "`check.ignore` 应是一个路径或路径列表"))
-    view = M.check.get("view")
-    if view is not None and not isinstance(view, str):
-        out.append(find("错误", "M4 类型不符", "check.view", "`check.view` 应是 full 或 compact"))
-    elif view is not None and view not in CHECK_FIELDS["view"]["choices"]:
-        out.append(find("错误", "M5 取值越界", "check.view", f"`check.view` = {view!r} 不在 {' | '.join(CHECK_FIELDS['view']['choices'])} 里"))
+    validate_check_section(M.check, out)
     for fname, f in HEADER.items():
         if fname in M.kernel:
             nv = check_value(f, M.kernel[fname], f"kernel.{fname}", out, fname)
@@ -1655,6 +1882,11 @@ def validate(model):
     if n > 80:
         out.append(find("提示", "C18 超出视界", "kernel", f"内核有 {n} 个元素，超出一个人能握住的量",
                         "按子系统拆成几份内核文件，再加一页顶层地图说明子系统之间的契约"))
+    overlap = M.acceptance_overlap_modules()
+    if overlap:
+        out.append(find("提示", "C32 验收与肉体重叠", "kernel.acceptance",
+                        f"验收目录 `{M.acceptance_dir()}` 与非内核模块（{'、'.join(overlap)}）路径重叠：守卫与检查器仅锁定其中的测试文件，不会锁死同目录业务源码",
+                        "建议把验收测试放到独立目录（如 acceptance/ 或 tests/acceptance/），与业务实现物理分家"))
     return out
 
 
@@ -2340,8 +2572,12 @@ def check_link_via(M, where, card, side, owner, via, other, out):
                         "基数按 from:to 读：1:n 表示一个 from 对应多个 to"))
 
 
-TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e", "acceptance", "testing", "cypress", "playwright"}
-TEST_FILE = re.compile(r"(^test_|_test\.|\.(test|spec)\.|Tests?\.\w+$|_spec\.rb$|\.feature$)")
+TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "e2e", "acceptance",
+             "integration", "testing", "testdata", "fixtures", "__mocks__", "cypress", "playwright"}
+TEST_FILE = re.compile(
+    r"(^test_.*\.py$|_test\.(py|go|rs|dart|rb|c|cc|cpp|cxx)$|"
+    r"\.(test|spec)\.(?:[cm]?[jt]sx?|py|rb|php|cs|java|kt|kts|scala|go|rs|swift|dart)$|"
+    r"Tests?\.(java|kt|kts|scala|php|cs|swift)$|_spec\.rb$|\.feature$)")
 
 
 def is_test_path(path):
@@ -2639,13 +2875,14 @@ def compile_check(M):
     chk = M.check
     return {
         "version": METAMODEL,
-        "kernel": {"paths": M.kernel_paths()},
+        "kernel": {"paths": M.kernel_paths(), "test_only_paths": M.acceptance_test_only_paths()},
         "modules": [{"name": mid, "paths": as_list(m.get("paths")), "may_depend_on": as_list(m.get("depends_on"))}
                     for mid, m in M.of["module"].items()],
         "states": states,
         "concepts": {"names": list(concepts), "homes": concepts},
         "invariants": enforced,
-        "acceptance": {"dir": M.acceptance_dir(), "ids": sorted(M.of["example"], key=natural_key)},
+        "acceptance": {"dir": M.acceptance_dir(), "ids": sorted(M.of["example"], key=natural_key),
+                       "test_only": bool(M.acceptance_overlap_modules()), "cmd": M.acceptance_cmd()},
         "anchors": anchors,
         "dependencies": [{"name": did, "packages": as_list(d.get("packages")), "port": as_list(d.get("port"))}
                          for did, d in M.of["dependency"].items() if as_list(d.get("packages"))],
@@ -3607,7 +3844,30 @@ def json_schema():
                                                   "required": [k for k, f in SYSTEM_FIELDS.items() if f["req"]],
                                                   "properties": {k: dict(fs(f), description=f["desc"]) for k, f in SYSTEM_FIELDS.items()}}},
              "log": {"type": "array", "items": {"type": "object"}},
-             "check": {"type": "object", "properties": {k: dict(fs(f), description=f["desc"]) for k, f in CHECK_FIELDS.items()}}}
+             "check": {"type": "object", "properties": {
+                 **{k: dict(fs(f), description=f["desc"]) for k, f in CHECK_FIELDS.items()},
+                 "ignore": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "array", "items": {"type": "string", "minLength": 1}}]},
+                 "commands": {"type": "array", "items": {"type": "object", "required": ["run"], "properties": {
+                     "name": {"type": "string", "minLength": 1}, "run": {"type": "string", "minLength": 1},
+                     "when": {"enum": list(COMMAND_STAGES)}, "timeout": {"type": "number", "exclusiveMinimum": 0}}}},
+                 "acceptance_cmd": {"anyOf": [
+                     {"type": "string", "minLength": 1},
+                     {"type": "object", "required": ["run"], "properties": {
+                         "name": {"type": "string", "minLength": 1}, "run": {"type": "string", "minLength": 1},
+                         "when": {"enum": list(COMMAND_STAGES)}, "timeout": {"type": "number", "exclusiveMinimum": 0}}}]},
+                 "loop": {"type": "object", "properties": {
+                     "max_rounds": {"type": "integer", "minimum": 0}, "base": {"type": "string", "minLength": 1},
+                     "scope": {"enum": ["all", "changed"]},
+                     "run_commands": {"anyOf": [{"type": "boolean"}, {"enum": list(LOOP_RUN_COMMANDS)}]}}},
+                 "limits": {"type": "object", "properties": {
+                     "max_file_lines": {"type": "integer", "minimum": 1},
+                     "exclude": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "array", "items": {"type": "string", "minLength": 1}}]},
+                     "max_acceptance_mocks": {"anyOf": [{"type": "integer", "minimum": 0}, {"const": False}]}}},
+                 "guards": {"type": "object", "properties": {
+                     "forbid": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                     "custom": {"type": "array", "items": {"type": "object", "required": ["name", "pattern"], "properties": {
+                         "name": {"type": "string", "minLength": 1}, "pattern": {"type": "string", "minLength": 1}}}}}},
+                 "check_tests": {"type": "boolean"}}}}
     for kind, spec in KINDS.items():
         fields = fields_of(kind)
         props[kind] = {"type": "object", "description": spec["label"] + "：" + spec["doc"],
@@ -4475,17 +4735,8 @@ def validate_map(M):
             out.append(find("错误", "M4 类型不符", k, f"`{k}` 应是表"))
     if "log" in data and not isinstance(data["log"], list):
         out.append(find("错误", "M4 类型不符", "log", "`log` 应是列表"))
-    if isinstance(data.get("check"), dict):          # `ignore` and `view`, checked as in a kernel (other checker settings are free)
-        ign = data["check"].get("ignore")
-        if ign is not None and not (isinstance(ign, (str, list)) and all(isinstance(x, str) and x.strip() for x in as_list(ign))):
-            out.append(find("错误", "M4 类型不符", "check.ignore", "`check.ignore` 应是一个路径或路径列表"))
-        elif any(path_escapes(x) for x in as_list(ign)):
-            out.append(find("错误", "M4 类型不符", "check.ignore", "`check.ignore` 应是仓库内的相对路径"))
-        view = data["check"].get("view")
-        if view is not None and not isinstance(view, str):
-            out.append(find("错误", "M4 类型不符", "check.view", "`check.view` 应是 full 或 compact"))
-        elif view is not None and view not in CHECK_FIELDS["view"]["choices"]:
-            out.append(find("错误", "M5 取值越界", "check.view", f"`check.view` = {view!r} 不在 {' | '.join(CHECK_FIELDS['view']['choices'])} 里"))
+    if isinstance(data.get("check"), dict):          # checker settings validated like a kernel
+        validate_check_section(data["check"], out, check_ignore_escape=True)
     if isinstance(data.get("kernel"), dict):
         for fname, f in HEADER.items():
             if fname in M.kernel:
@@ -4642,8 +4893,38 @@ class SystemMap:
                 src = found[0] if len(found) == 1 else None
             out += [pre + src] if src else []
             out.append(pre + VIEW_FILE)
-            m = self.model(sid)
-            out += [pre + p for p in (m.kernel_paths() if m else []) if p]
+            try:
+                m = self.model(sid)
+                kpaths = m.kernel_paths() if m else []
+            except Exception:
+                kpaths = []
+            for p in kpaths:
+                if not p:
+                    continue
+                out.append((pre if pre else ".") if p == "." else pre + p)
+        seen, res = set(), []
+        for p in out:
+            if p not in seen:
+                seen.add(p)
+                res.append(p)
+        return res
+
+    def acceptance_test_only_paths(self):
+        """Repo-relative acceptance dirs that overlap non-kernel modules (only test files inside them are locked)."""
+        out = []
+        for sid, s in self.systems.items():
+            if self._bad_path(sid):
+                continue
+            pre = s["path"] + "/" if s["path"] else ""
+            try:
+                m = self.model(sid)
+                paths = m.acceptance_test_only_paths() if m else []
+            except Exception:
+                paths = []
+            for p in paths:
+                if not p:
+                    continue
+                out.append((pre if pre else ".") if p == "." else pre + p)
         seen, res = set(), []
         for p in out:
             if p not in seen:
