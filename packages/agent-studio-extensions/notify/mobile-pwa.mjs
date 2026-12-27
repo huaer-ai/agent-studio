@@ -123,7 +123,7 @@ async function decide(runId, approvalId, command, decision, card) {
     await load();
   } catch (err) {
     inFlightApprovals.delete(approvalId);
-    statusEl.textContent = c.errPrefix(err.message);
+    if (sseMode !== 'unauthorized') statusEl.textContent = c.errPrefix(err.message);
     setCardDisabled(card, false);
   }
 }
@@ -284,7 +284,7 @@ pushBtn.onclick = async () => {
     if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) throw new Error('Incomplete PushSubscription keys');
     await rpc('notify.push.subscribe', { endpoint: json.endpoint, p256dh: json.keys.p256dh, auth_secret: json.keys.auth, label: navigator.platform || 'Mobile' });
     statusEl.textContent = c.pushEnabled;
-  } catch (err) { statusEl.textContent = c.pushErr(err.message); } finally { pushBtn.disabled = false; }
+  } catch (err) { if (sseMode !== 'unauthorized') statusEl.textContent = c.pushErr(err.message); } finally { pushBtn.disabled = false; }
 };
 
 refreshBtn.onclick = () => { if (sseMode === 'unauthorized') location.reload(); else void load(); };

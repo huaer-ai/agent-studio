@@ -223,7 +223,13 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
             if (prov?.route && modelId) targetSel = { provider: prov.route, model: modelId };
           } catch (err) { console.warn('agent-studio: super-agent native model lookup skipped', err); }
           let openedSessionId = null;
-          await uiWs.openWorkspace(centralId, sid => { openedSessionId = sid; }, { agentPreset: 'super-agent' });
+          try {
+            await uiWs.openWorkspace(centralId, sid => { openedSessionId = sid; }, { agentPreset: 'super-agent' });
+          } catch (err) {
+            console.warn('agent-studio: super-agent openWorkspace failed, falling back to runs tab', err);
+            openStudioTab?.('runs');
+            return;
+          }
           if (openedSessionId && targetSel) {
             await selectDshModel({ sessionId: openedSessionId, ...targetSel }).catch(err => console.warn('agent-studio: super-agent model select skipped', err));
           }
@@ -233,10 +239,6 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
         return;
       }
       // Never pass undefined if every known workspace is a Studio anchor (would trigger I5 forbidden-in-workspace-session).
-      if (snapItems.length === 0) {
-        openStudioTab?.('runs');
-        return;
-      }
       openStudioTab?.('runs');
     },
     openTab: (name, nextIntent = null) => openStudioTab?.(name, nextIntent),

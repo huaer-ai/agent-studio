@@ -47,11 +47,9 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
-    const diffSeqRef = useRef(0);
-    const statusSeqRef = useRef(0);
-    const cpSeqRef = useRef(0);
-    const branchSeqRef = useRef(0);
-    const commentSeqRef = useRef(0);
+    const wsIdRef = useRef(workspaceId);
+    wsIdRef.current = workspaceId;
+    const diffSeqRef = useRef(0), statusSeqRef = useRef(0), cpSeqRef = useRef(0), branchSeqRef = useRef(0), commentSeqRef = useRef(0);
 
     const loadCheckpoints = async () => {
       if (!workspaceId) return;
@@ -78,13 +76,14 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const toggleBranches = () => { const next = !branchOpen; setBranchOpen(next); if (next) void loadBranches(); };
 
     const suggestCommit = async () => {
-      if (busy || !workspaceId) return;
+      const targetWs = workspaceId;
+      if (busy || !targetWs) return;
       setBusy('suggest'); setError(null);
       try {
-        const res = await call('git.suggest_commit', { workspace_id: workspaceId });
-        if (aliveRef.current && res?.message) setCommitMsg(res.message);
-      } catch (err) { if (aliveRef.current) setError(err); }
-      finally { if (aliveRef.current) setBusy(null); }
+        const res = await call('git.suggest_commit', { workspace_id: targetWs });
+        if (aliveRef.current && wsIdRef.current === targetWs && res?.message) setCommitMsg(res.message);
+      } catch (err) { if (aliveRef.current && wsIdRef.current === targetWs) setError(err); }
+      finally { if (aliveRef.current && wsIdRef.current === targetWs) setBusy(null); }
     };
 
     const loadStatus = async (notifyParent = false) => {
@@ -118,6 +117,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       aliveRef.current = true;
       diffSeqRef.current += 1; branchSeqRef.current += 1;
+      setBusy(null); setSendingReview(false);
       setStatus(null); setSelectedPath(null); setFileDiff(null); setCheckpoints([]); setBranches([]);
       setBranchOpen(false); setCommitMsg(''); setCommitAmend(false); setConfirmDiscard(null); setConfirmHunkRevert(null);
       setCommentTarget(null); setFeedback(null); setError(null);
@@ -147,12 +147,14 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     };
 
     const runGitAction = async (key, fn, okMsg) => {
-      if (busy) return;
+      const targetWs = workspaceId;
+      if (busy || !targetWs) return;
       setBusy(key); setError(null); setFeedback(null);
       try {
         const res = await fn();
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || wsIdRef.current !== targetWs) return;
         const latestStatus = (res && typeof res.repository === 'boolean') ? res : await loadStatus(false);
+        if (!aliveRef.current || wsIdRef.current !== targetWs) return;
         if (res && typeof res.repository === 'boolean') setStatus(res);
         if (selectedPath) {
           const updated = cghMergeFileList(latestStatus ?? status, initialDiff).find(f => f.path === selectedPath);
@@ -164,20 +166,21 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
         }
         if (okMsg) setFeedback(typeof okMsg === 'function' ? okMsg(res) : okMsg);
         await onChanged?.(true);
-      } catch (err) { if (aliveRef.current) setError(err); }
-      finally { if (aliveRef.current) setBusy(null); }
+      } catch (err) { if (aliveRef.current && wsIdRef.current === targetWs) setError(err); }
+      finally { if (aliveRef.current && wsIdRef.current === targetWs) setBusy(null); }
     };
 
     const submitCommit = async ev => {
       ev?.preventDefault?.();
+      const targetWs = workspaceId;
       const msg = commitMsg.trim();
       if (!msg || busy || (files.length === 0 && !commitAmend)) return;
       await runGitAction('commit', async () => {
         if (stagedFiles.length === 0 && unstagedFiles.length > 0) {
-          await call('git.stage', { workspace_id: workspaceId, paths: unstagedFiles.map(f => f.path) });
+          await call('git.stage', { workspace_id: targetWs, paths: unstagedFiles.map(f => f.path) });
         }
-        const res = await call('git.commit', { workspace_id: workspaceId, message: msg, ...(commitAmend ? { amend: true } : {}) });
-        if (aliveRef.current) { setCommitMsg(''); setCommitAmend(false); }
+        const res = await call('git.commit', { workspace_id: targetWs, message: msg, ...(commitAmend ? { amend: true } : {}) });
+        if (aliveRef.current && wsIdRef.current === targetWs) { setCommitMsg(''); setCommitAmend(false); }
         return res;
       }, res => { const sha = String(res?.commit?.hash ?? '').slice(0, 7); return t.cockpitCommitDone ? t.cockpitCommitDone(sha) : `Committed ${sha}.`; });
     };
@@ -194,23 +197,18 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     };
     const removeReviewComment = id => setReviewComments(prev => prev.filter(c => c.id !== id));
     const sendReviewToAgent = async () => {
+      const targetWs = workspaceId;
       if (sendingReview || reviewComments.length === 0) return;
       const prompt = cdrFormatReviewPrompt(reviewComments);
       if (!prompt) return;
-      setSendingReview(true);
-      setError(null);
-      setFeedback(null);
+      setSendingReview(true); setError(null); setFeedback(null);
       try {
         const out = await cdrDeliverPrompt(onSendPrompt, prompt, t);
-        if (!aliveRef.current) return;
-        setReviewComments([]);
-        setCommentTarget(null);
+        if (!aliveRef.current || wsIdRef.current !== targetWs) return;
+        setReviewComments([]); setCommentTarget(null);
         if (out?.message) setFeedback(out.message);
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-      } finally {
-        if (aliveRef.current) setSendingReview(false);
-      }
+      } catch (err) { if (aliveRef.current && wsIdRef.current === targetWs) setError(err); }
+      finally { if (aliveRef.current && wsIdRef.current === targetWs) setSendingReview(false); }
     };
     const jumpToCommentFile = path => {
       const match = files.find(it => it.path === path);

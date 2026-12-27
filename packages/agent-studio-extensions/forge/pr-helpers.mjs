@@ -177,11 +177,12 @@ export function lookupCoordinatorRun(coordinator, principal, runId) {
 }
 
 /** Reconcile stuck `reacting` bindings across restarts or missed run exits (C-P1-7). */
-export function reconcileReactingBindings({ store, workspaces, coordinator, runUnsubs, watchRun, onComplete, setBindingState }) {
+export function reconcileReactingBindings({ store, workspaces, coordinator, runUnsubs, settlingBindings, watchRun, onComplete, setBindingState }) {
   if (!store?.db) return 0;
   const rows = store.db.prepare('SELECT binding_id, principal_id, environment_id, active_run_id FROM pr_bindings WHERE state=?').all(PrBindingState.reacting);
   let recovered = 0;
   for (const r of rows) {
+    if (settlingBindings?.has(r.binding_id)) continue;
     if (!r.active_run_id) {
       setBindingState(r.binding_id, PrBindingState.awaitingHuman, { errorCode: 'pr-reaction-interrupted', activeRunId: null });
       recovered += 1;
@@ -224,25 +225,30 @@ export function updatePrBindingState(db, bindingId, state, patch = {}) {
   for (const [k, col] of Object.entries(BINDING_COL_MAP)) {
     if (patch[k] !== undefined) { sets.push(`${col}=?`); args.push(patch[k]); }
   }
+  const where = ['binding_id=?'];
   args.push(bindingId);
-  const guard = state === PrBindingState.closed ? '' : ' AND state!=?';
-  if (guard) args.push(PrBindingState.closed);
-  const upd = db.prepare(`UPDATE pr_bindings SET ${sets.join(', ')} WHERE binding_id=?${guard}`).run(...args);
+  if (state !== PrBindingState.closed) { where.push('state!=?'); args.push(PrBindingState.closed); }
+  if (patch.expectedState !== undefined) { where.push('state=?'); args.push(patch.expectedState); }
+  if (patch.expectedActiveRunId !== undefined) { where.push('active_run_id=?'); args.push(patch.expectedActiveRunId); }
+  const upd = db.prepare(`UPDATE pr_bindings SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`).run(...args);
   if (upd.changes === 0) return null;
   const updated = db.prepare('SELECT * FROM pr_bindings WHERE binding_id=?').get(bindingId);
   return updated ? formatBindingView(updated) : null;
 }
 
 export function applySettledReactionOutcome({ settled, bindingId, principal, runId, store, nowFn, setBindingState }) {
+  const cas = { expectedState: PrBindingState.reacting, expectedActiveRunId: runId };
   if (settled.outcome === 'protected_blocked') {
-    setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-protected-path-modified', activeRunId: null });
-    store.audit(principal, 'pr.protected_path_blocked', bindingId, PrBindingState.awaitingHuman, { run_id: runId, files: settled.files });
+    if (setBindingState(bindingId, PrBindingState.awaitingHuman, { ...cas, errorCode: 'pr-protected-path-modified', activeRunId: null })) {
+      store.audit(principal, 'pr.protected_path_blocked', bindingId, PrBindingState.awaitingHuman, { run_id: runId, files: settled.files });
+    }
   } else if (settled.outcome === 'pushed') {
-    setBindingState(bindingId, PrBindingState.watching, { headSha: settled.head, activeRunId: null, errorCode: null, nextPollAt: nowFn() + 15000 });
-    store.audit(principal, 'pr.auto_pushed', bindingId, PrBindingState.watching, { run_id: runId, head: settled.head });
+    if (setBindingState(bindingId, PrBindingState.watching, { ...cas, headSha: settled.head, activeRunId: null, errorCode: null, nextPollAt: nowFn() + 15000 })) {
+      store.audit(principal, 'pr.auto_pushed', bindingId, PrBindingState.watching, { run_id: runId, head: settled.head });
+    }
   } else if (settled.outcome === 'push_failed') {
-    setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: settled.code, activeRunId: null });
+    setBindingState(bindingId, PrBindingState.awaitingHuman, { ...cas, errorCode: settled.code, activeRunId: null });
   } else {
-    setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-round-ready-to-push', activeRunId: null });
+    setBindingState(bindingId, PrBindingState.awaitingHuman, { ...cas, errorCode: 'pr-round-ready-to-push', activeRunId: null });
   }
 }

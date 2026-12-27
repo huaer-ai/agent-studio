@@ -36,7 +36,7 @@ export class PrReactionService {
     Object.assign(this, { store, workspaces, profiles, daemons, git, coordinator, credentials, dispatchRun, adapterFactory, pollTickMs, nowFn });
     this.requester = requester ?? createForgeRequester({ daemons, profiles, credentials });
     this.listeners = new Set(); this.inFlight = new Map(); this.firstFailureSeen = new Map();
-    this.lastDispatchAt = new Map(); this.runUnsubs = new Map();
+    this.lastDispatchAt = new Map(); this.runUnsubs = new Map(); this.settlingBindings = new Set();
     this.timer = null; this.lastPruneAt = 0; this.disposed = false;
   }
 
@@ -57,7 +57,7 @@ export class PrReactionService {
 
   #reconcileReacting() {
     if (this.disposed) return 0;
-    return reconcileReactingBindings({ store: this.store, workspaces: this.workspaces, coordinator: this.coordinator, runUnsubs: this.runUnsubs, watchRun: (p, b, r) => this.#watchRunCompletion(p, b, r), onComplete: (p, b, r, ev) => this.#onReactionRunComplete(p, b, r, ev), setBindingState: (b, st, patch) => this.#setBindingState(b, st, patch) });
+    return reconcileReactingBindings({ store: this.store, workspaces: this.workspaces, coordinator: this.coordinator, runUnsubs: this.runUnsubs, settlingBindings: this.settlingBindings, watchRun: (p, b, r) => this.#watchRunCompletion(p, b, r), onComplete: (p, b, r, ev) => this.#onReactionRunComplete(p, b, r, ev), setBindingState: (b, st, patch) => this.#setBindingState(b, st, patch) });
   }
 
   async #tick() {
@@ -401,7 +401,9 @@ export class PrReactionService {
   }
 
   async #onReactionRunComplete(principal, bindingId, runId, exitEvent) {
-    if (this.disposed) return;
+    if (this.disposed || this.settlingBindings.has(bindingId)) return;
+    this.settlingBindings.add(bindingId);
+    const cas = { expectedState: PrBindingState.reacting, expectedActiveRunId: runId };
     try {
       let row;
       try { row = this.#row(principal, bindingId); } catch (err) { console.warn('pr completion row gone:', err?.message ?? err); return; }
@@ -409,27 +411,18 @@ export class PrReactionService {
       const policy = JSON.parse(row.auto_policy_json);
       const exitState = exitEvent?.data?.state ?? exitEvent?.state;
       const exitCode = exitEvent?.data?.exit_code ?? exitEvent?.exit_code;
-      if (exitState !== RunState.completed && exitCode !== 0) {
-        this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-fix-run-failed', activeRunId: null });
-        return;
-      }
+      if (exitState !== RunState.completed && exitCode !== 0) { this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { ...cas, errorCode: 'pr-fix-run-failed', activeRunId: null }); return; }
       const ws = this.#loadLiveWorkspace(principal, row.environment_id);
-      if (!ws || ws.connection?.state !== ChannelState.connected || !this.git) {
-        this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-round-ready-to-push', activeRunId: null });
-        return;
-      }
+      if (!ws || ws.connection?.state !== ChannelState.connected || !this.git) { this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { ...cas, errorCode: 'pr-round-ready-to-push', activeRunId: null }); return; }
       const settled = await settleCompletedReactionRun({ ws, row, policy, targetGit: this.git.for(ws.anchor_path), profiles: this.profiles });
       if (this.disposed) return;
-      applySettledReactionOutcome({
-        settled, bindingId, principal, runId, store: this.store, nowFn: this.nowFn,
-        setBindingState: (bId, st, patch) => this.#setBindingState(bId, st, patch),
-      });
+      applySettledReactionOutcome({ settled, bindingId, principal, runId, store: this.store, nowFn: this.nowFn, setBindingState: (bId, st, patch) => this.#setBindingState(bId, st, patch) });
     } catch (err) {
       if (!this.disposed) {
         console.warn('prReactions completion error:', err?.message ?? err);
-        this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: err?.code ?? 'pr-settle-failed', activeRunId: null });
+        this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { ...cas, errorCode: err?.code ?? 'pr-settle-failed', activeRunId: null });
       }
-    }
+    } finally { this.settlingBindings.delete(bindingId); }
   }
 
   #loadLiveWorkspace(principal, envId) { try { return this.workspaces.get(principal, envId); } catch { return null; } }
@@ -442,8 +435,9 @@ export class PrReactionService {
   }
   #recordEvent(bindingId, ev, disposition, summary) { return recordPrReactionEvent(this.store.db, bindingId, ev, disposition, summary); }
   #setBindingState(bindingId, state, patch = {}) {
-    if (this.disposed) return;
+    if (this.disposed) return null;
     const binding = updatePrBindingState(this.store.db, bindingId, state, patch);
     if (binding) this.#emit({ type: 'pr.updated', binding_id: bindingId, binding });
+    return binding;
   }
 }

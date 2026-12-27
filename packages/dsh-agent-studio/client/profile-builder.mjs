@@ -9,9 +9,9 @@ import { edApplyEgressRule, edCanQuickAllow, edDetectProfileProxy } from './egre
 const PB_BACKEND_COMPAT = Object.freeze({
   'claude-code': ['anthropic-messages'],
   codex: ['openai-responses'],
-  opencode: ['anthropic-messages', 'openai-responses', 'openai-completions'],
-  agy: ['anthropic-messages', 'openai-responses', 'openai-completions'],
-  dsh: ['anthropic-messages', 'openai-responses', 'openai-completions'],
+  opencode: ['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'],
+  agy: ['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'],
+  dsh: ['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'],
 });
 
 const PB_HARNESSES = Object.freeze([
@@ -105,6 +105,17 @@ export function createVisualProfileBuilder({ React, call, Button }) {
     };
 
     const setDraftVal = (k, v) => setSecretDrafts(prev => ({ ...prev, [k]: v }));
+    const dropPluginDraft = dropIdx => setSecretDrafts(prev => {
+      const next = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const m = /^pl:(\d+)$/.exec(k);
+        if (!m) { next[k] = v; continue; }
+        const n = Number(m[1]);
+        if (n < dropIdx) next[k] = v;
+        else if (n > dropIdx) next[`pl:${n - 1}`] = v;
+      }
+      return next;
+    });
     const markSaved = ref => {
       setCredMap(prev => ({ ...prev, [ref]: { configured: true, writable: true } }));
       onCredChanged?.();
@@ -167,7 +178,8 @@ export function createVisualProfileBuilder({ React, call, Button }) {
             },
               h('option', { value: 'anthropic-messages' }, 'anthropic-messages'),
               h('option', { value: 'openai-responses' }, 'openai-responses'),
-              h('option', { value: 'openai-completions' }, 'openai-completions')),
+              h('option', { value: 'openai-completions' }, 'openai-completions'),
+              h('option', { value: 'google-generative-ai' }, 'google-generative-ai')),
             h('span', { className: 'as-grow' }),
             h(Button, {
               label: '✕', small: true, variant: 'danger', disabled,
@@ -380,7 +392,7 @@ export function createVisualProfileBuilder({ React, call, Button }) {
           }))) : null,
 
       sec === 'gitmcp' ? pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null,
-      sec === 'plugins' ? pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null,
+      sec === 'plugins' ? pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabled, patch, credMap, secretDrafts, setDraftVal, dropPluginDraft, markSaved }) : null,
       sec === 'sandbox' ? pbeRenderSandbox({ h, SecretRefInput, t, sandbox, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null);
   };
 }

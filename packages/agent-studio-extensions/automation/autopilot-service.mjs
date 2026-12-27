@@ -380,7 +380,7 @@ export class AutopilotService {
     requireThat(Boolean(row), 'autopilot-run-not-found', `autopilot run ${apRunId} not found`);
     this.#activeTasks.get(apRunId)?.abort();
     if (row.coder_run_id && this.#coordinator?.controlAgentRun) {
-      await this.#coordinator.controlAgentRun(principal, { op_id: `ap-cancel:${apRunId}`, run_id: row.coder_run_id, command: 'interrupt' })
+      await this.#coordinator.controlAgentRun(principal, { op_id: `ap-cancel:${apRunId}:${row.coder_run_id}`, run_id: row.coder_run_id, command: 'interrupt' })
         .catch(err => this.#logger?.warn?.('autopilot cancel interrupt failed for %s: %s', apRunId, err?.message ?? err));
     }
     const upd = this.#store.db.prepare('UPDATE autopilot_runs SET state=?, finished_at=? WHERE ap_run_id=? AND state IN (?,?,?,?)').run(

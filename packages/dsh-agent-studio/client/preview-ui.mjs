@@ -71,7 +71,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       alive.current = true;
-      setItems([]); setDetectedPorts([]); setEmbedId(null); setError(null); setNotice(null);
+      setItems([]); setDetectedPorts([]); setEmbedId(null); setBusy(null); setError(null); setNotice(null);
       const p = Number(initialPort);
       const wantAuto = Number.isInteger(p) && p >= 1024 && p <= 65535;
       if (wantAuto) setPort(String(p));
@@ -153,19 +153,23 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
 
     const runAction = async (key, method, payload, okMsg = null) => {
       if (busy) return;
+      const targetWsId = workspace.workspace_id;
       setBusy(key);
       setError(null);
       setNotice(null);
       try {
         await call(method, payload);
-        if (alive.current) {
+        if (alive.current && wsIdRef.current === targetWsId) {
           await loadList();
-          if (okMsg) { setNotice(okMsg); setTimeout(() => { if (alive.current) setNotice(null); }, 2000); }
+          if (alive.current && wsIdRef.current === targetWsId && okMsg) {
+            setNotice(okMsg);
+            setTimeout(() => { if (alive.current && wsIdRef.current === targetWsId) setNotice(null); }, 2000);
+          }
         }
       } catch (err) {
-        if (alive.current) setError(err);
+        if (alive.current && wsIdRef.current === targetWsId) setError(err);
       } finally {
-        if (alive.current) setBusy(null);
+        if (alive.current && wsIdRef.current === targetWsId) setBusy(null);
       }
     };
 

@@ -376,17 +376,19 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
         if (failId && runLineage) {
           let liveView = null;
           try { liveView = coordinator.get(principal, failId); } catch { /* run may not be published */ }
+          const nextState = liveView?.state ?? (err?.code === 'dispatch-result-unknown' ? RunState.running : RunState.failed);
+          const isTerminal = nextState !== RunState.running;
           runLineage.recordDispatched(principal, {
             run_id: failId,
             environment_id: liveView?.environment_id ?? input.environment_id,
             session_id: liveView?.session_id ?? input.session_id,
             backend: liveView?.backend ?? input.backend,
             model: liveView?.model ?? input.model ?? '',
-            state: RunState.failed,
+            state: nextState,
             exit_code: liveView?.exit_code ?? null,
             error: liveView?.error ?? err?.message ?? err?.code ?? 'dispatch-failed',
             last_seq: liveView?.last_seq ?? 0,
-            finished_at: liveView?.updated_at ?? new Date().toISOString(),
+            ...(isTerminal ? { finished_at: liveView?.updated_at ?? new Date().toISOString() } : {}),
           }, meta);
         }
         throw err;

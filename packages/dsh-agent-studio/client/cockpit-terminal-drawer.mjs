@@ -104,30 +104,32 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     };
 
     const closeShell = async termId => {
-      if (!termId || busy) return;
+      const targetWsId = workspace?.workspace_id;
+      if (!termId || busy || !targetWsId) return;
       setBusy(`close:${termId}`); setError(null);
       try {
         await call('terminal.close', { term_id: termId });
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || wsIdRef.current !== targetWsId) return;
         buffersRef.current.delete(termId);
         const nextList = termsRef.current.filter(x => x.term_id !== termId);
         setTerms(nextList);
         if (activeIdRef.current === termId) setActiveId(nextList[0]?.term_id ?? null);
-      } catch (err) { if (aliveRef.current) setError(err); }
-      finally { if (aliveRef.current) setBusy(null); }
+      } catch (err) { if (aliveRef.current && wsIdRef.current === targetWsId) setError(err); }
+      finally { if (aliveRef.current && wsIdRef.current === targetWsId) setBusy(null); }
     };
 
     const sendSigint = async () => {
+      const targetWsId = workspace?.workspace_id;
       const tid = activeIdRef.current;
-      if (!tid) return;
+      if (!tid || !targetWsId) return;
       setError(null);
       try { await call('terminal.signal', { term_id: tid, signal: 'SIGINT' }); }
-      catch (err) { if (aliveRef.current) setError(err); }
+      catch (err) { if (aliveRef.current && wsIdRef.current === targetWsId) setError(err); }
     };
 
     // Load existing shells for workspace on mount/workspace change; auto-open Shell 1 when none running.
     useEffect(() => {
-      aliveRef.current = true; setLoading(true); setError(null); setTerms([]); setActiveId(null);
+      aliveRef.current = true; setLoading(true); setBusy(null); setError(null); setTerms([]); setActiveId(null);
       buffersRef.current.clear(); writeQueueRef.current = [];
       let cancelled = false;
       (async () => {
