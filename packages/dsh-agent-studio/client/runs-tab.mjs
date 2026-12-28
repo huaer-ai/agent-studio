@@ -8,6 +8,7 @@ import { createRunDiffPanel, createRunHistoryPanel } from './run-review-card.mjs
 import { createFleetUsageBar, createRunsBoard, formatRunDisplayTitle, formatUsagePill, loadRunsViewMode, saveRunsViewMode } from './runs-board.mjs';
 import { createCockpitRunInspector, riBuildTimeline, riRenderTimelineItems } from './cockpit-run-inspector.mjs';
 import { createRunsAnalyticsPanel } from './runs-analytics-ui.mjs';
+import { createRunsTreePanel } from './runs-tree-ui.mjs';
 import { createEgressGatewayCard } from './egress-denied-card.mjs';
 
 const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
@@ -22,6 +23,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   const FleetUsageBar = createFleetUsageBar({ React });
   const RunsBoard = createRunsBoard({ React, Badge, Button, RunDiffPanel, RunInspector });
   const RunsAnalyticsPanel = createRunsAnalyticsPanel({ React, call, Button, Problem });
+  const RunsTreePanel = createRunsTreePanel({ React, call, Badge, Button, Problem });
   const EgressGatewayCard = createEgressGatewayCard({ React, call, Badge, Button, Problem });
 
   function RunRow({
@@ -249,7 +251,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const tabAliveRef = useRef(true);
     useEffect(() => { tabAliveRef.current = true; return () => { tabAliveRef.current = false; }; }, []);
     useEffect(() => {
-      if (intent?.view === 'board' || intent?.view === 'list' || intent?.view === 'analytics') {
+      if (intent?.view === 'board' || intent?.view === 'list' || intent?.view === 'analytics' || intent?.view === 'tree') {
         setViewMode(intent.view); saveRunsViewMode(intent.view); consumeIntent?.();
       }
     }, [intent, consumeIntent]);
@@ -357,6 +359,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const viewToggle = h('div', { className: 'as-actions as-seg', role: 'group', 'aria-label': 'Runs view' },
       h(Button, { label: t.runsViewList ?? 'List', small: true, pressed: viewMode === 'list', onClick: () => switchView('list'), testId: 'runs-view-list' }),
       h(Button, { label: t.runsViewBoard ?? 'Kanban board', small: true, pressed: viewMode === 'board', onClick: () => switchView('board'), testId: 'runs-view-board' }),
+      h(Button, { label: `🌳 ${t.runsViewTree ?? 'Tree'}`, small: true, pressed: viewMode === 'tree', onClick: () => switchView('tree'), testId: 'runs-view-tree' }),
       h(Button, { label: `📊 ${t.runsViewAnalytics ?? 'Analytics'}`, small: true, pressed: viewMode === 'analytics', onClick: () => switchView('analytics'), testId: 'runs-view-analytics' }));
 
     const profileModels = [...new Set((data.profiles ?? []).flatMap(p =>
@@ -392,6 +395,8 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         })) : null,
       viewMode === 'analytics'
         ? h(RunsAnalyticsPanel, { t })
+        : viewMode === 'tree'
+          ? h(RunsTreePanel, { t, runs: scopedRuns, workspaceLabelFor, canOpenFor, onOpenSession: openRunSession, onDone: load })
         : runs.length === 0
         ? h(Empty, { text: t.noRuns })
         : viewMode === 'board'

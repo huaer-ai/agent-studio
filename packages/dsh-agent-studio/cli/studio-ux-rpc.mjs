@@ -451,7 +451,7 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
       fields(input, ['days', 'workspace_id', 'host_id'], []);
       return buildUsageAnalytics(principal, input, deps);
     case 'usage.budget.set':
-      fields(input, ['daily_usd', 'monthly_usd'], []);
+      fields(input, ['daily_usd', 'monthly_usd', 'hard_daily_usd', 'hard_monthly_usd', 'enforce_hard_limit'], []);
       return saveUsageBudget(principal, input, deps);
     default:
       if (TERMINAL_METHOD_SET.has(method)) return dispatchTerminalRpc(method, input, principal, deps);

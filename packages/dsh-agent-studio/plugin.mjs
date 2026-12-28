@@ -42,6 +42,8 @@ import { consumeSessionForkCarry, consumeWorkspaceHandoff } from './cli/worktree
 import { attachCheckpointRunId, createWorkspaceCheckpoint } from './git/checkpoint-ops.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { OPS_PRUNE_INTERVAL_MS, installHealthRoutes, isVerboseErrorsEnabled } from './cli/health-routes.mjs';
+import { execDaemonCommand } from './cli/fleet-ops.mjs';
+import { triggerAutoPrewarmForHost } from './cli/sandbox-prewarm.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -150,6 +152,7 @@ export async function apply(ctx, config = {}) {
       if (disposed) return;
       daemons.markHostReconciled(host_id);
       ownerEvents?.publish({ topic: 'host', action: 'synced', resource_id: host_id, detail: { host_id } });
+      void triggerAutoPrewarmForHost(store.principal, host_id, { hosts, profiles, daemons, store }, execDaemonCommand);
     },
     onHostOffline: host_id => {
       daemons.clearHostReconciled(host_id);

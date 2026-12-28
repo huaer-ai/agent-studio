@@ -8,6 +8,7 @@ import { resolveDispatchHarness } from './v07-rpc.mjs';
 import { saveRunPromptDigest } from './collab-rpc.mjs';
 import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
 import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
+import { checkBudgetCircuitBreaker } from './usage-analytics.mjs';
 
 export const ALLOWED_WAIT_EVENTS = Object.freeze(['approval_request', 'exited']);
 const ALLOWED_EVENT_SET = new Set(ALLOWED_WAIT_EVENTS);
@@ -318,7 +319,7 @@ export async function waitForAgentRuns(principal, input, { coordinator, runLinea
   });
 }
 
-const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env', 'parent_session_id', 'parent_run_id', 'label'];
+const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env', 'parent_session_id', 'parent_run_id', 'label', 'bypass_budget'];
 const CONTROL_FIELDS = ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'];
 
 /** Unified agent.* RPC dispatcher supporting D6-A/B parent-child lineage, M8 declarative harnesses, and M3 studio_agent_wait. */
@@ -329,6 +330,18 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       validateDispatchArgs(input);
       if (input.backend === 'dsh' && !Array.isArray(input.argv)) {
         throw new StudioError('invalid-backend', 'backend "dsh" runs only in the central DSH session and cannot be dispatched as a remote/sandbox CLI; use "codex", "claude-code", "opencode", "agy", or a harness:<id>');
+      }
+      const budgetStore = store ?? runLineage?.store;
+      if (budgetStore?.db) {
+        const verdict = checkBudgetCircuitBreaker(principal, { store: budgetStore, runLineage, coordinator, daemons });
+        if (verdict.blocked) {
+          if (input.bypass_budget === true) {
+            budgetStore.audit?.(principal, 'agent.dispatch.budget_bypassed', input.environment_id, 'bypassed', { period: verdict.period, spent_usd: verdict.spent_usd, limit_usd: verdict.limit_usd });
+          } else {
+            budgetStore.audit?.(principal, 'agent.dispatch.budget_blocked', input.environment_id, 'blocked', { period: verdict.period, spent_usd: verdict.spent_usd, limit_usd: verdict.limit_usd });
+            throw new StudioError('budget-limit-exceeded', `${verdict.period} hard budget cap reached ($${verdict.spent_usd.toFixed(2)} / $${verdict.limit_usd.toFixed(2)}); raise cap or pass bypass_budget: true`);
+          }
+        }
       }
       const harness = resolveDispatchHarness(principal, input, { workspaces, profiles, daemons });
       let effectiveModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;

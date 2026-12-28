@@ -32,6 +32,9 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
     const [loading, setLoading] = useState(true);
     const [dailyInput, setDailyInput] = useState('');
     const [monthlyInput, setMonthlyInput] = useState('');
+    const [hardDailyInput, setHardDailyInput] = useState('');
+    const [hardMonthlyInput, setHardMonthlyInput] = useState('');
+    const [enforceHard, setEnforceHard] = useState(false);
     const [saving, setSaving] = useState(false);
     const [notice, setNotice] = useState(null);
     const [error, setError] = useState(null);
@@ -51,6 +54,9 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
           budgetInitRef.current = true;
           setDailyInput(res?.budget?.daily_usd > 0 ? String(res.budget.daily_usd) : '');
           setMonthlyInput(res?.budget?.monthly_usd > 0 ? String(res.budget.monthly_usd) : '');
+          setHardDailyInput(res?.budget?.hard_daily_usd > 0 ? String(res.budget.hard_daily_usd) : '');
+          setHardMonthlyInput(res?.budget?.hard_monthly_usd > 0 ? String(res.budget.hard_monthly_usd) : '');
+          setEnforceHard(Boolean(res?.budget?.enforce_hard_limit));
         }
       } catch (err) {
         if (aliveRef.current && seqRef.current === seq) setError(err);
@@ -74,9 +80,11 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
       try {
         const d = dailyInput.trim() ? Number(dailyInput.trim()) : 0;
         const m = monthlyInput.trim() ? Number(monthlyInput.trim()) : 0;
-        await call('usage.budget.set', { daily_usd: d, monthly_usd: m });
+        const hd = hardDailyInput.trim() ? Number(hardDailyInput.trim()) : 0;
+        const hm = hardMonthlyInput.trim() ? Number(hardMonthlyInput.trim()) : 0;
+        await call('usage.budget.set', { daily_usd: d, monthly_usd: m, hard_daily_usd: hd, hard_monthly_usd: hm, enforce_hard_limit: enforceHard });
         if (!aliveRef.current) return;
-        setNotice(t.analyticsBudgetSaved ?? 'Soft budget alert thresholds saved.');
+        setNotice(t.analyticsBudgetSaved ?? 'Budget thresholds saved.');
         await loadAnalytics(days, true);
       } catch (err) {
         if (aliveRef.current) setError(err);
@@ -114,6 +122,12 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
 
       error ? h(Problem, { t, error, className: 'as-note', testId: 'analytics-error' }) : null,
       notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'analytics-notice' }, notice) : null,
+
+      budget.circuit_tripped ? h('div', {
+        className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'analytics-circuit-tripped',
+      }, t.analyticsCircuitTripped
+        ? t.analyticsCircuitTripped(budget.circuit_period, ranFmtUsd(sum.today_cost_usd), ranFmtUsd(sum.month_cost_usd))
+        : `Hard budget circuit-breaker active (${budget.circuit_period}): new agent dispatches are paused until limit is raised (Today ${ranFmtUsd(sum.today_cost_usd)} / Month ${ranFmtUsd(sum.month_cost_usd)}).`) : null,
 
       budget.status === 'over' || budget.status === 'warn' ? h('div', {
         className: 'as-note', 'data-tone': budget.status === 'over' ? 'bad' : 'warn', role: 'status', 'data-testid': 'analytics-budget-alert',
@@ -161,19 +175,37 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
           }))),
 
       h('div', { className: 'as-card' },
-        h('form', { className: 'as-row', style: { gap: '8px', flexWrap: 'wrap' }, onSubmit: saveBudget },
-          h('strong', { style: { fontSize: '12.5px' } }, t.analyticsBudgetTitle ?? 'Soft Budget Alert (USD)'),
-          h('input', {
-            className: 'as-input as-mono', type: 'number', step: '0.5', min: '0', style: { width: '155px' },
-            value: dailyInput, placeholder: t.analyticsDailyLimitPh ?? 'Daily $ (0=off)',
-            onChange: e => setDailyInput(e.target.value), 'data-testid': 'usage-budget-daily',
-          }),
-          h('input', {
-            className: 'as-input as-mono', type: 'number', step: '1', min: '0', style: { width: '165px' },
-            value: monthlyInput, placeholder: t.analyticsMonthlyLimitPh ?? 'Monthly $ (0=off)',
-            onChange: e => setMonthlyInput(e.target.value), 'data-testid': 'usage-budget-monthly',
-          }),
-          h(Button, { label: saving ? (t.loading ?? '…') : (t.save ?? 'Save'), small: true, variant: 'primary', submit: true, disabled: saving, testId: 'usage-budget-save' }))),
+        h('form', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, onSubmit: saveBudget },
+          h('div', { className: 'as-row', style: { gap: '8px', flexWrap: 'wrap' } },
+            h('strong', { style: { fontSize: '12.5px' } }, t.analyticsBudgetTitle ?? 'Soft Budget Alert (USD)'),
+            h('input', {
+              className: 'as-input as-mono', type: 'number', step: '0.5', min: '0', style: { width: '150px' },
+              value: dailyInput, placeholder: t.analyticsDailyLimitPh ?? 'Daily $ (0=off)',
+              onChange: e => setDailyInput(e.target.value), 'data-testid': 'usage-budget-daily',
+            }),
+            h('input', {
+              className: 'as-input as-mono', type: 'number', step: '1', min: '0', style: { width: '160px' },
+              value: monthlyInput, placeholder: t.analyticsMonthlyLimitPh ?? 'Monthly $ (0=off)',
+              onChange: e => setMonthlyInput(e.target.value), 'data-testid': 'usage-budget-monthly',
+            }),
+            h(Button, { label: saving ? (t.loading ?? '…') : (t.save ?? 'Save'), small: true, variant: 'primary', submit: true, disabled: saving, testId: 'usage-budget-save' })),
+          h('div', { className: 'as-row', style: { gap: '8px', flexWrap: 'wrap' } },
+            h('label', { className: 'as-row', style: { gap: '5px', fontSize: '12px', cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox', checked: enforceHard,
+                onChange: e => setEnforceHard(Boolean(e.target.checked)), 'data-testid': 'usage-budget-enforce',
+              }),
+              h('span', null, t.analyticsEnforceHard ?? 'Hard circuit-breaker (auto-block dispatches)')),
+            h('input', {
+              className: 'as-input as-mono', type: 'number', step: '1', min: '0', style: { width: '155px' },
+              value: hardDailyInput, placeholder: t.analyticsHardDailyPh ?? 'Hard daily $ (0=off)',
+              onChange: e => setHardDailyInput(e.target.value), 'data-testid': 'usage-budget-hard-daily',
+            }),
+            h('input', {
+              className: 'as-input as-mono', type: 'number', step: '5', min: '0', style: { width: '165px' },
+              value: hardMonthlyInput, placeholder: t.analyticsHardMonthlyPh ?? 'Hard monthly $ (0=off)',
+              onChange: e => setHardMonthlyInput(e.target.value), 'data-testid': 'usage-budget-hard-monthly',
+            })))),
 
       h('div', { className: 'as-form-grid' },
         h('div', { className: 'as-card', 'data-testid': 'analytics-by-workspace' },

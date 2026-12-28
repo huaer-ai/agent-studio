@@ -323,6 +323,12 @@ button.as-chip[data-tone=bad]{background:color-mix(in srgb,var(--as-danger) 14%,
 .as-bar-fill[data-empty=true]{background:var(--as-soft)}
 .as-bar-fill[data-warn=true]{background:var(--as-warn)}
 .as-bar-lbl{font-size:10px;color:var(--as-muted);line-height:1}
+.as-tree-root{display:flex;flex-direction:column;gap:8px}
+.as-tree-branch{display:flex;flex-direction:column;gap:6px}
+.as-tree-children{display:flex;flex-direction:column;gap:6px;padding-left:10px;border-left:2px solid var(--as-soft)}
+.as-tree-node{border:1px solid var(--as-border);border-radius:8px;padding:8px 10px;background:var(--as-layer)}
+.as-tree-node[data-tone=warn]{border-left:3px solid var(--as-warn)}
+.as-tree-node[data-tone=bad]{border-left:3px solid var(--as-danger)}
 .as-race-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:8px;min-width:0}
 .as-race-card{border:1px solid var(--as-border);border-radius:8px;padding:9px 10px;background:var(--as-layer);display:flex;flex-direction:column;gap:6px;min-width:0}
 .as-race-card[data-winner=true]{border-color:color-mix(in srgb,var(--as-ok) 55%,var(--as-border));background:color-mix(in srgb,var(--as-ok) 5%,var(--as-layer))}
