@@ -10,9 +10,10 @@ const HIGH_RISK_CMD_PATTERNS = [
   /\bchmod\s+[^\n]*(?:0?777\b|a\+rwx\b|[ug]?\+s\b)/,
   /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh)\b/,
   /\bgit\s+push\b[^\n]*(?:\s-f\b|--force(?:-with-lease)?\b)/,
+  /\bgit\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*f)/,
   /\bfind\b[^\n]*\s-delete\b/,
   /\b(?:sh|bash|zsh|python3?|perl|ruby)\s+-c\b|\bnode\s+-e\b/,
-  /\b(?:mkfs|dd\s+if=|shutdown|reboot)\b/,
+  /\b(?:mkfs|dd\s+if=|shutdown|reboot|kubectl\s+delete)\b/,
   /(?:\.github\/workflows\/|\.gitlab-ci\.yml|kernel\.yaml|KERNEL\.md|\.ssh\/|\.env\b)/,
 ];
 
@@ -259,7 +260,10 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
       const actorUserId = String(cq?.from?.id ?? '').trim();
       const data = String(cq?.data ?? '').trim();
       const actionNonce = data.startsWith('as:') ? data.slice(3) : '';
-      return { ok: true, actorUserId, actionNonce, callbackQueryId: String(cq?.id ?? '') };
+      return {
+        ok: true, actorUserId, actionNonce, callbackQueryId: String(cq?.id ?? ''),
+        ...(Number.isInteger(payload?.update_id) ? { updateId: payload.update_id } : {}),
+      };
     }
     const msg = payload?.message;
     if (msg && typeof msg.text === 'string') {

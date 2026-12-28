@@ -13,6 +13,8 @@ export const MANIFEST_JSON = JSON.stringify({
   theme_color: '#0f172a',
   icons: [
     { src: `${MOBILE_PWA_PREFIX}/icon.svg`, sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' },
+    { src: `${MOBILE_PWA_PREFIX}/icon-192.png`, sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
+    { src: `${MOBILE_PWA_PREFIX}/icon-512.png`, sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
   ],
 }, null, 2);
 
@@ -51,9 +53,13 @@ export const MOBILE_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#0f172a" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>Agent Studio · Mobile Approvals</title>
 <link rel="manifest" href="${MOBILE_PWA_PREFIX}/manifest.json" />
 <link rel="icon" type="image/svg+xml" href="${MOBILE_PWA_PREFIX}/icon.svg" />
+<link rel="apple-touch-icon" sizes="180x180" href="${MOBILE_PWA_PREFIX}/apple-touch-icon.png" />
 <style>
   :root {
     color-scheme: dark light;
@@ -70,19 +76,31 @@ export const MOBILE_HTML = `<!doctype html>
       --err-bg: #fef2f2; --err-border: #fecaca; --row-sep: #e2e8f0;
     }
   }
-  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); padding: 16px; max-width: 640px; margin-inline: auto; }
-  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); max-width: 640px; margin-inline: auto; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
   h1 { font-size: 18px; margin: 0; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 8px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+  .tab-btn { flex: 1 1 0; min-height: 38px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer; }
+  .tab-btn[data-active="1"] { color: var(--ink); border-color: #38bdf8; box-shadow: inset 0 0 0 1px #38bdf866; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-  .meta { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
-  pre { background: var(--pre-bg); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border); }
+  .card[data-focused="1"] { border-color: #38bdf8; box-shadow: 0 0 0 2px #38bdf855; }
+  .meta { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .ap-head { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+  .ap-reason { font-size: 13.5px; line-height: 1.45; margin-bottom: 6px; }
+  .ap-raw { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .ap-raw summary { cursor: pointer; user-select: none; }
+  pre { background: var(--pre-bg); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border); margin: 6px 0; }
+  .tail-pre { max-height: 240px; overflow-y: auto; font-size: 11.5px; line-height: 1.45; }
+  .steer-form { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  .steer-form input { flex: 1 1 180px; min-height: 40px; border-radius: 10px; border: 1px solid var(--border); background: var(--pre-bg); color: var(--ink); padding: 0 10px; font-size: 14px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
   .hdr-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   button, a.pill { min-height: 36px; border-radius: 10px; border: 1px solid var(--btn-border); background: var(--btn-bg); color: var(--btn-ink); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; padding: 0 11px; box-sizing: border-box; }
   .row button { flex: 1 1 90px; min-height: 44px; font-size: 15px; }
   button.allow { background: #16a34a; border-color: #22c55e; color: #ffffff; }
   button.deny { background: #dc2626; border-color: #ef4444; color: #ffffff; }
+  button.warn-confirm { background: #b45309; border-color: #f59e0b; color: #ffffff; }
   button:disabled { opacity: 0.5; }
   .muted { color: var(--muted); font-size: 14px; }
   .stat-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
@@ -90,8 +108,10 @@ export const MOBILE_HTML = `<!doctype html>
   .chip.ok { border-color: #22c55e66; color: var(--ok-ink); }
   .chip.bad { border-color: #ef444466; color: var(--bad-ink); }
   .chip.warn { border-color: #eab30866; color: var(--warn-ink); }
-  .run-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--row-sep); font-size: 13px; }
-  .run-item:first-child { border-top: 0; padding-top: 0; }
+  .run-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 6px; border-top: 1px solid var(--row-sep); font-size: 13px; border-radius: 6px; }
+  .run-item:first-child { border-top: 0; padding-top: 2px; }
+  .run-clickable { cursor: pointer; }
+  .run-clickable[data-selected="1"] { background: #38bdf81a; }
   .run-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .run-main { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .run-err { font-size: 11.5px; color: var(--bad-ink); background: var(--err-bg); border: 1px solid var(--err-border); border-radius: 6px; padding: 4px 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -108,9 +128,19 @@ export const MOBILE_HTML = `<!doctype html>
     <button id="refresh-btn" type="button">Refresh</button>
   </div>
 </header>
+<nav id="mobile-tabs" class="tabs" data-testid="mobile-tabs">
+  <button type="button" class="tab-btn" data-tab="approvals" data-active="1" data-testid="mobile-tab-approvals">Approvals</button>
+  <button type="button" class="tab-btn" data-tab="runs" data-active="0" data-testid="mobile-tab-runs">Remote Runs</button>
+</nav>
 <div id="status" class="muted" role="status" aria-live="polite" style="margin-bottom:12px;">Loading pending approvals…</div>
-<main id="list"></main>
-<section id="overview"></section>
+<section id="run-drawer" hidden></section>
+<div id="approvals-pane">
+  <main id="list"></main>
+  <section id="overview"></section>
+</div>
+<div id="runs-pane" hidden>
+  <section id="runs-list"></section>
+</div>
 <script type="module" src="${MOBILE_PWA_PREFIX}/app.mjs"></script>
 </body>
 </html>`;
@@ -134,7 +164,12 @@ const COPY = {
     rel: (n, u) => n + u,
     fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
     runningRuns: n => n + ' running', failedRuns: n => n + ' failed',
-    noRecentRuns: 'No recent agent runs.', desktopTip: 'Open Desktop Console above to start tasks or edit profiles.',
+    noRecentRuns: 'No recent agent runs.', desktopTip: 'Tap any run to inspect output/diff or steer; open Desktop Console above for full controls.',
+    tabApprovals: 'Approvals', tabRuns: 'Remote Runs', highRiskTag: 'High Risk', confirmHighRisk: 'Tap again to confirm Allow',
+    rawPayload: 'Raw approval JSON', diffLabel: 'Changed files', diffFiles: n => n + ' file(s)', noDiff: 'No workspace diff summary yet.',
+    tailLabel: 'Live output tail', loadingTail: 'Loading run output & diff…', noTail: 'No output events recorded yet.',
+    steerPlaceholder: 'Send follow-up instruction to this run…', steerSend: 'Steer', steerSent: 'Follow-up instruction sent.',
+    steerBlockedApproval: 'Resolve the pending approval above before sending follow-up input.',
     state: { running: 'running', starting: 'starting', queued: 'queued', completed: 'done', failed: 'failed', interrupted: 'stopped' },
   },
   zh: {
@@ -154,7 +189,12 @@ const COPY = {
     rel: (n, u) => n + ({ s: '秒前', m: '分钟前', h: '小时前', d: '天前' }[u] || u),
     fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
     runningRuns: n => '运行中 ' + n, failedRuns: n => '失败 ' + n,
-    noRecentRuns: '暂无近期运行记录。', desktopTip: '如需新建会话或调整档案，可随时点击上方「桌面端」进入完整控制台。',
+    noRecentRuns: '暂无近期运行记录。', desktopTip: '点击任意运行可实时查看输出/Diff 或远程 Steer；如需新建会话或调整档案，可点击上方「桌面端」。',
+    tabApprovals: '待审批', tabRuns: '远程运行', highRiskTag: '高危操作', confirmHighRisk: '再次点击确认批准',
+    rawPayload: '查看原始审批 JSON', diffLabel: '代码改动摘要', diffFiles: n => n + ' 个改动文件', noDiff: '暂无工作区 Diff 摘要。',
+    tailLabel: '实时输出尾部', loadingTail: '正在加载输出与改动摘要…', noTail: '暂无输出事件。',
+    steerPlaceholder: '向运行中的 Agent 发送追加指令…', steerSend: '发送指令', steerSent: '已发送追加指令。',
+    steerBlockedApproval: '当前任务正等待审批，请先在待审批卡片完成裁决。',
     state: { running: '运行中', starting: '启动中', queued: '排队中', completed: '已完成', failed: '失败', interrupted: '已中止' },
   },
 };

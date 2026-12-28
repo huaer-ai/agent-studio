@@ -413,7 +413,9 @@ export class NotifyService {
     if (!verified.actionNonce && (verified.messageText || verified.isBotMessage)) {
       if (channel.kind === NotificationChannelKind.telegram && verified.updateId !== undefined) {
         const minNext = this.#telegramOffset.get(channel.channel_id) ?? 0;
-        if (verified.updateId < minNext) return { status: 200, body: { ok: true, deduplicated: true } };
+        if (verified.updateId < minNext || !this.#claimReplay('tg_upd', channel.channel_id, String(verified.updateId), IM_COMMAND_LIMITS.dedupTtlMs, nowMs)) {
+          return { status: 200, body: { ok: true, deduplicated: true } };
+        }
         this.#telegramOffset.set(channel.channel_id, verified.updateId + 1);
       }
       if (!verified.messageId && verified.replayNonce && !this.#claimReplay('feishu_nonce', channel.channel_id, verified.replayNonce, NOTIFY_LIMITS.callbackSkewSec * 2 * 1000, nowMs)) {

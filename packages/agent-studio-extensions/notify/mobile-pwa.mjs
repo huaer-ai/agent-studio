@@ -1,6 +1,14 @@
-// Mobile-first Authenticated Approval PWA (/agent-studio-mobile/*) & Mode 7B IM Callback HTTP router (M7, I5, I17).
+// Mobile-first Authenticated Approval & Remote Control PWA (/agent-studio-mobile/*) & Mode 7B IM Callback HTTP router (M7, I5, I17).
 import { IM_CALLBACK_PREFIX, MOBILE_PWA_PREFIX, NOTIFY_LIMITS } from './constants.mjs';
 import { ICON_SVG, MANIFEST_JSON, MOBILE_COPY_JS, MOBILE_HTML, SERVICE_WORKER_JS } from './mobile-pwa-assets.mjs';
+import { ICON_PNG_180, ICON_PNG_192, ICON_PNG_512 } from './mobile-pwa-icons.mjs';
+import { MOBILE_REMOTE_JS } from './mobile-pwa-remote.mjs';
+
+const PNG_ICONS = new Map([
+  [`${MOBILE_PWA_PREFIX}/icon-192.png`, ICON_PNG_192],
+  [`${MOBILE_PWA_PREFIX}/icon-512.png`, ICON_PNG_512],
+  [`${MOBILE_PWA_PREFIX}/apple-touch-icon.png`, ICON_PNG_180],
+]);
 
 const MOBILE_APP_JS = `
 const statusEl = document.getElementById('status');
@@ -83,24 +91,6 @@ function getStableOpId(runId, approvalId, command, decision) {
   return id;
 }
 
-function setCardDisabled(card, disabled) {
-  if (!card) return;
-  card.querySelectorAll('button').forEach(b => { b.disabled = disabled; });
-}
-
-function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
-
-function relTime(iso) {
-  const ts = Date.parse(iso || '');
-  if (!Number.isFinite(ts)) return '';
-  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  const fmt = tr().rel || ((n, u) => n + u);
-  if (sec < 60) return fmt(sec, 's');
-  if (sec < 3600) return fmt(Math.floor(sec / 60), 'm');
-  if (sec < 86400) return fmt(Math.floor(sec / 3600), 'h');
-  return fmt(Math.floor(sec / 86400), 'd');
-}
-
 async function decide(runId, approvalId, command, decision, card) {
   if (inFlightApprovals.has(approvalId)) return;
   const opId = getStableOpId(runId, approvalId, command, decision);
@@ -128,57 +118,10 @@ async function decide(runId, approvalId, command, decision, card) {
   }
 }
 
-function renderOverview(hosts, runs, wsNames) {
-  const c = tr();
-  const hostList = Array.isArray(hosts) ? hosts : [];
-  const onlineHosts = hostList.filter(h => h && h.state === 'ready' && !h.error_code && h.daemon_online !== false).length;
-  const runList = Array.isArray(runs) ? runs : [];
-  const runningCount = runList.filter(r => r.state === 'running').length;
-  const failedCount = runList.filter(r => r.state === 'failed').length;
-  const recent = runList.slice().sort((a, b) => String(b.updated_at || b.started_at || '').localeCompare(String(a.updated_at || a.started_at || ''))).slice(0, 6);
-  const rowsHtml = recent.length
-    ? recent.map(r => {
-        const tone = r.state === 'failed' ? 'bad' : (r.state === 'running' ? 'warn' : 'ok');
-        const mod = r.model ? String(r.model).split('/').pop() : c.defaultModel;
-        const wsLbl = wsNames.get(r.environment_id);
-        const stLbl = (c.state && c.state[r.state]) || r.state || '';
-        const errLine = r.state === 'failed' && r.error
-          ? '<div class="run-err" title="' + esc(r.error) + '">⚠ ' + esc(String(r.error).slice(0, 140)) + '</div>'
-          : '';
-        return '<div class="run-item"><div class="run-top"><div class="run-main"><strong>' + esc(r.backend || 'agent') + '</strong> <span class="muted">· ' + esc(mod) + (wsLbl ? ' · ' + esc(wsLbl) : '') + '</span></div>'
-          + '<span class="chip ' + tone + '">' + esc(stLbl) + '</span>'
-          + '<span class="muted" style="font-size:12px;flex:none;">' + esc(relTime(r.finished_at || r.updated_at || r.started_at)) + '</span></div>' + errLine + '</div>';
-      }).join('')
-    : '<div class="muted">' + esc(c.noRecentRuns) + '</div>';
-  overviewEl.innerHTML = '<h2>' + esc(c.fleetTitle) + '</h2>'
-    + '<div class="card" data-testid="mobile-overview-card">'
-    + '<div class="stat-row">'
-    + (hostList.length ? '<span class="chip ' + (onlineHosts === hostList.length ? 'ok' : 'warn') + '">' + esc(c.hostsOnline(onlineHosts, hostList.length)) + '</span>' : '')
-    + (runningCount > 0 ? '<span class="chip warn">' + esc(c.runningRuns(runningCount)) + '</span>' : '')
-    + (failedCount > 0 ? '<span class="chip bad">' + esc(c.failedRuns(failedCount)) + '</span>' : '')
-    + '</div>' + rowsHtml
-    + '<div class="muted" style="font-size:12px;margin-top:10px;">' + esc(c.desktopTip) + '</div></div>';
-}
-
 function scheduleLoad(delayMs = 200) {
   if (sseMode === 'unauthorized') return;
   if (changeDebounce) clearTimeout(changeDebounce);
   changeDebounce = setTimeout(() => { changeDebounce = null; void load(); }, delayMs);
-}
-
-async function waitForActiveSw(reg) {
-  if (reg?.active?.state === 'activated') return reg;
-  const sw = reg?.installing || reg?.waiting || reg?.active;
-  if (!sw || typeof sw.addEventListener !== 'function') return reg;
-  await new Promise((resolve, reject) => {
-    const done = () => {
-      if (sw.state === 'activated') { sw.removeEventListener?.('statechange', done); resolve(); }
-      else if (sw.state === 'redundant') { sw.removeEventListener?.('statechange', done); reject(new Error('Service worker failed to activate')); }
-    };
-    sw.addEventListener('statechange', done);
-    done();
-  });
-  return reg;
 }
 
 async function load() {
@@ -207,6 +150,8 @@ async function load() {
     const activeIds = new Set(pending.map(r => r.pending_approval_id));
     for (const [aid, el] of existing) if (!activeIds.has(aid)) el.remove();
     const toHydrate = [];
+    const deep = readDeepLinkParams();
+    let matchedApprovalCard = null;
     for (const run of pending) {
       const aid = run.pending_approval_id;
       const wsLabel = wsNames.get(run.environment_id) || run.environment_id;
@@ -216,36 +161,71 @@ async function load() {
         card.className = 'card';
         card.dataset.testid = 'mobile-approval-card';
         card.dataset.approvalId = aid;
-        card.innerHTML = '<div class="meta"></div><pre></pre><div class="row">'
+        card.dataset.runId = run.run_id;
+        card.innerHTML = '<div class="meta"></div><div class="ap-body"><pre></pre></div><div class="row">'
           + '<button class="allow" data-act="allow"></button><button class="deny" data-act="deny"></button><button data-act="interrupt"></button></div>';
         card.querySelector('pre').textContent = c.fetchingPreview;
         listEl.appendChild(card);
+      }
+      if (deep.approvalId && deep.approvalId === aid) {
+        card.dataset.focused = '1';
+        matchedApprovalCard = card;
       }
       card.querySelector('.meta').textContent = (run.backend || '') + ' · ' + wsLabel + ' · ' + aid;
       const bAllow = card.querySelector('[data-act=allow]');
       const bDeny = card.querySelector('[data-act=deny]');
       const bInt = card.querySelector('[data-act=interrupt]');
-      bAllow.textContent = c.allow; bDeny.textContent = c.deny; bInt.textContent = c.interrupt;
-      bAllow.onclick = () => decide(run.run_id, aid, 'approve', 'allow', card);
+      const arming = card.dataset.highRiskArmed === '1';
+      bAllow.textContent = arming ? c.confirmHighRisk : c.allow;
+      bAllow.className = arming ? 'warn-confirm' : 'allow';
+      bDeny.textContent = c.deny; bInt.textContent = c.interrupt;
+      bAllow.onclick = () => {
+        if (card.dataset.highRisk === '1' && card.dataset.highRiskArmed !== '1') {
+          card.dataset.highRiskArmed = '1';
+          bAllow.textContent = c.confirmHighRisk;
+          bAllow.className = 'warn-confirm';
+          return;
+        }
+        delete card.dataset.highRiskArmed;
+        void decide(run.run_id, aid, 'approve', 'allow', card);
+      };
       bDeny.onclick = () => decide(run.run_id, aid, 'approve', 'deny', card);
       bInt.onclick = () => decide(run.run_id, aid, 'interrupt', null, card);
       setCardDisabled(card, inFlightApprovals.has(aid));
-      if (card.dataset.hydrated !== '1') toHydrate.push({ run, card, pre: card.querySelector('pre') });
+      if (card.dataset.hydrated !== '1') toHydrate.push({ run, card, body: card.querySelector('.ap-body') });
     }
     const mergedMap = new Map();
     for (const r of (hist?.runs ?? [])) if (r?.run_id) mergedMap.set(r.run_id, r);
     for (const r of liveRuns) if (r?.run_id) mergedMap.set(r.run_id, { ...(mergedMap.get(r.run_id) || {}), ...r });
-    renderOverview(hosts, [...mergedMap.values()], wsNames);
-    await Promise.all(toHydrate.map(async ({ run, card, pre }) => {
+    const allRuns = [...mergedMap.values()];
+    remoteState.runsCache = mergedMap;
+    remoteState.wsNames = wsNames;
+    renderTabs(pending.length, allRuns.filter(r => r.state === 'running').length);
+    renderOverview(hosts, allRuns, wsNames);
+    renderRunsPane(allRuns, wsNames);
+    if (!remoteState.deepLinkApplied) {
+      if (matchedApprovalCard) {
+        remoteState.deepLinkApplied = true;
+        matchedApprovalCard.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      } else if (deep.runId && mergedMap.has(deep.runId)) {
+        remoteState.deepLinkApplied = true;
+        void openRemoteRun(deep.runId, { switchTab: true });
+      }
+    } else if (remoteState.selectedRunId && mergedMap.has(remoteState.selectedRunId)) {
+      renderRemoteDrawer();
+    }
+    await Promise.all(toHydrate.map(async ({ run, card, body }) => {
       try {
         const attached = await rpc('agent.control', { op_id: getStableOpId(run.run_id, run.pending_approval_id, 'attach', ''), run_id: run.run_id, command: 'attach', last_seq: 0 });
         if (seq !== loadSeq || sseMode === 'unauthorized') return;
         const reqEv = (attached?.events ?? []).slice().reverse().find(e => e.kind === 'approval_request' && (e.approval_id ?? e.data?.approval_id) === run.pending_approval_id);
-        pre.textContent = reqEv ? JSON.stringify(reqEv.detail ?? reqEv.data ?? reqEv, null, 2) : ('Approval ID: ' + run.pending_approval_id);
-        card.dataset.hydrated = '1';
+        const fields = extractApprovalFields(reqEv, run.pending_approval_id);
+        renderApprovalBody(body, fields, c);
+        if (fields.highRisk) card.dataset.highRisk = '1';
+        if (reqEv) card.dataset.hydrated = '1';
       } catch (e) {
         if (seq !== loadSeq || sseMode === 'unauthorized') return;
-        pre.textContent = c.previewErr(e.message);
+        body.innerHTML = '<pre>' + esc(c.previewErr(e.message)) + '</pre>';
       }
     }));
   } catch (err) {
@@ -287,7 +267,23 @@ pushBtn.onclick = async () => {
   } catch (err) { if (sseMode !== 'unauthorized') statusEl.textContent = c.pushErr(err.message); } finally { pushBtn.disabled = false; }
 };
 
-refreshBtn.onclick = () => { if (sseMode === 'unauthorized') location.reload(); else void load(); };
+refreshBtn.onclick = () => {
+  if (sseMode === 'unauthorized') location.reload();
+  else {
+    void load();
+    if (remoteState.selectedRunId) void openRemoteRun(remoteState.selectedRunId, { switchTab: false });
+  }
+};
+const tabsNav = document.getElementById('mobile-tabs');
+if (tabsNav) {
+  tabsNav.querySelectorAll('[data-tab]').forEach(btn => {
+    btn.onclick = () => {
+      remoteState.tab = btn.dataset.tab || 'approvals';
+      const vals = [...remoteState.runsCache.values()];
+      renderTabs(vals.filter(r => r.state === 'running' && r.pending_approval_id).length, vals.filter(r => r.state === 'running').length);
+    };
+  });
+}
 applyChromeCopy();
 void load();
 function setPolling(on) {
@@ -301,6 +297,9 @@ function markUnauthorized() {
   if (changeDebounce) { clearTimeout(changeDebounce); changeDebounce = null; }
   if (actionBannerTimer) { clearTimeout(actionBannerTimer); actionBannerTimer = null; }
   if (es) { try { es.close(); } catch (err) { console.warn('[agent-studio-pwa] close skipped', err); } es = null; }
+  remoteState.selectedRunId = '';
+  renderRemoteDrawer();
+  const rl = document.getElementById('runs-list'); if (rl) rl.innerHTML = '';
   listEl.innerHTML = ''; overviewEl.innerHTML = '';
   statusEl.setAttribute('role', 'alert'); statusEl.textContent = tr().authExpired; renderSsePill();
 }
@@ -396,6 +395,11 @@ export function createMobileApprovalHttp({ notifyService, admit }) {
       sendStatic(req, res, 'image/svg+xml; charset=utf-8', ICON_SVG, { 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' });
       return;
     }
+    const pngIcon = PNG_ICONS.get(pathname);
+    if (pngIcon) {
+      sendStatic(req, res, 'image/png', pngIcon, { 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' });
+      return;
+    }
     const verdict = admit?.(req);
     if (!verdict || typeof verdict !== 'object' || 'rejection' in verdict) {
       const status = typeof verdict?.rejection === 'number' ? verdict.rejection : 403;
@@ -409,7 +413,7 @@ export function createMobileApprovalHttp({ notifyService, admit }) {
       return;
     }
     if (pathname === `${MOBILE_PWA_PREFIX}/app.mjs`) {
-      sendStatic(req, res, 'text/javascript; charset=utf-8', `${MOBILE_COPY_JS}\n${MOBILE_APP_JS}`, base);
+      sendStatic(req, res, 'text/javascript; charset=utf-8', `${MOBILE_COPY_JS}\n${MOBILE_REMOTE_JS}\n${MOBILE_APP_JS}`, base);
       return;
     }
     sendStatic(req, res, 'text/html; charset=utf-8', MOBILE_HTML, {
@@ -435,11 +439,14 @@ export function createMobileApprovalHttp({ notifyService, admit }) {
   }
 
   function mount(webServer) {
-    const d0 = webServer.register({ kind: 'exact', path: `${MOBILE_PWA_PREFIX}/manifest.json`, auth: 'anonymous', handler: handlePwa });
-    const d0i = webServer.register({ kind: 'exact', path: `${MOBILE_PWA_PREFIX}/icon.svg`, auth: 'anonymous', handler: handlePwa });
-    const d1 = webServer.register({ kind: 'prefix', path: MOBILE_PWA_PREFIX, handler: handlePwa });
-    const d2 = webServer.register({ kind: 'prefix', path: IM_CALLBACK_PREFIX, auth: 'anonymous', handler: handleImCallback });
-    return () => { d2?.(); d1?.(); d0i?.(); d0?.(); };
+    const disposers = [
+      webServer.register({ kind: 'exact', path: `${MOBILE_PWA_PREFIX}/manifest.json`, auth: 'anonymous', handler: handlePwa }),
+      webServer.register({ kind: 'exact', path: `${MOBILE_PWA_PREFIX}/icon.svg`, auth: 'anonymous', handler: handlePwa }),
+      ...[...PNG_ICONS.keys()].map(p => webServer.register({ kind: 'exact', path: p, auth: 'anonymous', handler: handlePwa })),
+      webServer.register({ kind: 'prefix', path: MOBILE_PWA_PREFIX, handler: handlePwa }),
+      webServer.register({ kind: 'prefix', path: IM_CALLBACK_PREFIX, auth: 'anonymous', handler: handleImCallback }),
+    ];
+    return () => { for (let i = disposers.length - 1; i >= 0; i -= 1) disposers[i]?.(); };
   }
 
   return { handlePwa, handleImCallback, mount };
