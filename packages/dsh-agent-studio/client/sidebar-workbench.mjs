@@ -18,6 +18,10 @@ export const WB_TAB_KIND = 'agent-studio-workbench';
 export const WB_SECTIONS = Object.freeze(['inbox', 'diff', 'pr', 'terminal', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
 
 let wbActiveSidebar = null;
+// With Better Sidebar installed its bottom workbench already offers a terminal (routed to the same host/sandbox),
+// so ours moves under 'More' instead of sitting next to Git/PR/Preview. It stays reachable (Scripts/Preview jump to it).
+let wbTerminalDemoted = false;
+export const wbSetTerminalDemoted = value => { wbTerminalDemoted = Boolean(value); };
 let wbPendingJump = null;
 const wbSectionBySession = new Map();
 const wbSectionListeners = new Set();
@@ -347,6 +351,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       title: inboxTipParts.length > 0 ? inboxTipParts.join(' · ') : undefined,
       warn: globalApprovals > 0 || inboxUrgent > 0 || inboxFailedUnread > 0,
     };
+    const terminalTab = { id: 'terminal', label: `>_ ${t.wbTabShell ?? 'Shell'}` };
     const primaryTabs = isOrchOnly
       ? [inboxTab, { id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
       : !ws
@@ -355,11 +360,12 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
             inboxTab,
             { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
             { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' || prBinding?.ci_state === 'failing' },
-            { id: 'terminal', label: `>_ ${t.wbTabShell ?? 'Shell'}` },
+            ...(wbTerminalDemoted ? [] : [terminalTab]),
             { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
             { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
           ];
     const secondaryTabs = !ws || isOrchOnly ? [] : [
+      ...(wbTerminalDemoted ? [terminalTab] : []),
       { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
       { id: 'race', label: `🏁 ${t.wbTabRace ?? 'Race'}` },
       { id: 'worktree', label: `🌿 ${ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree')}` },

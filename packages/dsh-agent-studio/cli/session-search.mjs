@@ -2,9 +2,11 @@
 // Zero kernel edits; persists pinned sessions in SQLite deployment KV table.
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { defaultContextWindowForModel } from './dsh-llm-bridge-format.mjs';
+import { inspectSession } from './session-inspect.mjs';
 
 export const SESSION_SEARCH_RPC_METHODS = Object.freeze([
   'session.search',
+  'session.inspect',
   'session.pin',
 ]);
 
@@ -136,7 +138,7 @@ function isoMs(val) {
   return 0;
 }
 
-function extractTitleText(raw) {
+export function extractTitleText(raw) {
   if (typeof raw === 'string' && raw.trim()) return raw.trim().slice(0, 140);
   if (raw && typeof raw === 'object') {
     for (const k of ['title', 'text', 'value', 'name']) {
@@ -362,6 +364,7 @@ export async function searchCrossHostSessions(principal, input, {
 export async function dispatchSessionSearchRpc(method, input, principal, deps) {
   switch (method) {
     case 'session.search': return searchCrossHostSessions(principal, input, deps);
+    case 'session.inspect': return inspectSession(principal, input, deps);
     case 'session.pin': return toggleSessionPin(principal, input, deps);
     default: throw new StudioError('unknown-method');
   }

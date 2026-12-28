@@ -14,6 +14,13 @@ test('#119: an unrelated session does not receive a Studio setup action', async 
   assert.deepEqual(requests, ['workspace.list']);
 });
 
+test('a Studio remote model chosen on a plain local workspace is explained before the first send', async () => {
+  const call = async method => { assert.equal(method, 'workspace.list'); return [workspace]; };
+  assert.equal(await modelSetupHint(call, 'local', 'studio:claude-code'), 'notRemoteWorkspace');
+  assert.equal(await modelSetupHint(call, 'local', 'anthropic'), null, 'native dsh models are never nagged');
+  for (const lang of ['en', 'zh']) { assert.ok(TEXT[lang].notRemoteWorkspace); assert.ok(TEXT[lang].addRemoteWorkspace); }
+});
+
 test('#119: model menu guidance follows the exact host, catalog protocol, example endpoint and model credentials', async () => {
   let profile_id = null, provider = specs;
   const check = { credentials: [{ ref: 'AGENT_STUDIO_MODEL', configured: false }] };

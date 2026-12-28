@@ -5,6 +5,7 @@ import { HARNESS_BACKEND_RE } from '../profiles/harness-presets.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
 import { isPlainObject, isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { PHASE_B_TOOL_SPECS } from './phase-b-tools.mjs';
+import { studioPresenters } from './tool-presentation.mjs';
 import {
   VALID_BACKENDS, assertExpectedRun, checkRouteCredential, latestHistoricalSessionRun,
   normalizeBackend, resolveModelRoute, validateBackendModel,
@@ -167,6 +168,7 @@ const wrapTool = ({ name, description, parameters, method, map = args => args },
   description,
   parameters: { type: 'object', additionalProperties: false, ...parameters },
   output: jsonOutput,
+  ...studioPresenters(name),
   async execute(args, exec) {
     const raw = args === undefined ? {} : args;
     requireThat(isPlainObject(raw), 'invalid-input', `${name} arguments must be a plain object`);
@@ -314,6 +316,18 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     description: 'Inspect live Docker sandbox container status on a host.',
     parameters: { required: ['host_id', 'container_id'], properties: { host_id: { type: 'string' }, container_id: { type: 'string' } } },
     method: 'sandbox.inspect',
+  },
+  {
+    name: 'studio_session_list',
+    description: 'List dsh sessions across hosts and workspaces (title, workspace, host, latest backend/model, run state, pending approval, pinned). Use it first to survey what is going on before inspecting or steering anything. query matches title, workspace, host, branch and labels.',
+    parameters: { properties: { query: { type: 'string' }, host_id: { type: 'string' }, workspace_id: { type: 'string' }, pinned_only: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 60 } } },
+    method: 'session.search',
+  },
+  {
+    name: 'studio_session_inspect',
+    description: 'Read one session without opening it: its title and its most recent Studio runs (what each was asked, state, error, usage, diff summary and the tail of what the agent said). Read-only; pair with studio_session_list.',
+    parameters: { required: ['session_id'], properties: { session_id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 10 } } },
+    method: 'session.inspect',
   },
   {
     name: 'studio_agent_dispatch',

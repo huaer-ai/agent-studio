@@ -29,6 +29,8 @@ export async function modelSetupHint(call, workspaceId, provider, opts) {
   if (!workspaceId) return null;
   const workspaces = await call('workspace.list', {}, opts);
   const matches = workspaces.filter(ws => ws.dsh_workspace_id === workspaceId);
+  // A Studio remote model on a plain local workspace can never run (the bridge refuses it): say so before the first send.
+  if (matches.length === 0 && provider?.startsWith?.('studio:')) return 'notRemoteWorkspace';
   if (matches.length !== 1) return null;
   const ws = matches[0];
   const host = await call('host.get', { host_id: ws.host_id }, opts);
@@ -63,12 +65,12 @@ export function installModelSetup(slots, deps) {
   return () => { for (const fn of disposers.splice(0)) fn(); };
 }
 
-function createModelSetup({ React, call, openProfiles, timeoutMs }) {
+function createModelSetup({ React, call, openProfiles, openAddWorkspace, timeoutMs }) {
   const { createElement: h, useEffect, useState } = React;
   return function ModelSetup({ sessionId, useWorkspaces, useProjection, dismiss, locked }) {
     const id = useWorkspaces?.(state => state.items.find(ws => ws.sessionIds.includes(sessionId))?.workspaceId);
     const provider = useProjection?.('modelSelection')?.next?.provider;
-    const visible = Boolean(dismiss) || !provider;
+    const visible = Boolean(dismiss) || !provider || provider.startsWith('studio:');
     const [hint, setHint] = useState(null);
     const [recheckSeq, setRecheckSeq] = useState(0);
     useEffect(() => {
@@ -89,15 +91,17 @@ function createModelSetup({ React, call, openProfiles, timeoutMs }) {
     const t = dictionary();
     const button = { background: 'transparent', color: 'inherit', border: 0, borderRadius: 6, font: 'inherit', cursor: 'pointer' };
     const isDshKeyMissing = hint.reason === 'dshModelKeyMissing';
+    const isLocal = hint.reason === 'notRemoteWorkspace';
     const configure = h('button', {
       type: 'button', role: dismiss ? 'menuitem' : undefined, 'data-testid': 'studio-model-setup', disabled: locked,
       style: { ...button, flex: '1 1 auto', textAlign: 'start', whiteSpace: 'normal', minWidth: 0, padding: '6px 8px', fontSize: '13px', lineHeight: 1.5, overflowWrap: 'anywhere' },
       onClick: () => {
         dismiss?.();
-        if (isDshKeyMissing) openQuickModelSetup({ hostId: hint.hostId || '', targetMode: 'dsh' });
+        if (isLocal) (openAddWorkspace ?? openProfiles)();
+        else if (isDshKeyMissing) openQuickModelSetup({ hostId: hint.hostId || '', targetMode: 'dsh' });
         else openProfiles();
       },
-    }, t[hint.reason], ' ', h('strong', { style: { whiteSpace: 'nowrap', textDecoration: 'underline', textUnderlineOffset: 3 } }, isDshKeyMissing ? (t.agentsSetKeyBtn ?? t.setUpModels) : t.setUpModels));
+    }, t[hint.reason], ' ', h('strong', { style: { whiteSpace: 'nowrap', textDecoration: 'underline', textUnderlineOffset: 3 } }, isLocal ? t.addRemoteWorkspace : isDshKeyMissing ? (t.agentsSetKeyBtn ?? t.setUpModels) : t.setUpModels));
     if (dismiss) return configure;
     // The dock can render before the panel stylesheet. Follow the composer's own bounds and theme.
     return h('div', { style: {
