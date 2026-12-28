@@ -165,7 +165,7 @@ export const HANDLERS=Object.freeze({
   'fs.createFile':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'createFile',path:optionalPath(session,payload) ?? '',name:text(payload,'name')},{signal})).path)}),
   'fs.remove':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'remove',path:requiredPath(session,payload)},{signal})).path)}),
 
-  'git.worktrees':()=>[],
+  'git.worktrees':async({git,signal})=>(typeof git.worktrees==='function'?await git.worktrees(signal):[]),
   'git.repositories':async({session,git,signal})=>{
     const root=session.workspace.remote_root,cleanRoot=root.replace(/\/+$/,'') || '/';
     const displayName=posix.basename(cleanRoot) || session.workspace.name || cleanRoot;
@@ -213,8 +213,11 @@ export const HANDLERS=Object.freeze({
   'git.diff-head':async({payload,session,git,signal})=>({diff:(await git.diffHead({path:requiredGitPath(session,payload)},signal)).diff}),
   'git.commit-diff':async({payload,git,signal})=>({diff:(await git.commitDiff({hash:text(payload,'hash')},signal)).diff}),
   'git.show':async({payload,git,signal})=>({content:(await git.show({rev:text(payload,'rev'),path:text(payload,'path')},signal)).content}),
-  // The editor's hover blame: an empty list is the documented answer when there is nothing to say.
-  'git.blame':()=>({lines:[]}),
+  'git.blame':async({payload,session,git,signal})=>{
+    if(typeof git.blame!=='function') return {lines:[]};
+    const res=await git.blame({path:requiredGitPath(session,payload),startLine:payload.startLine,endLine:payload.endLine},signal);
+    return {lines:Array.isArray(res?.lines)?res.lines:[]};
+  },
 
   'git.stage':async({payload,session,git,signal})=>{
     const path=optionalGitPath(session,payload);

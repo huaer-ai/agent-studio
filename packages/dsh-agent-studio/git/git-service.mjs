@@ -24,6 +24,7 @@ import {
   authorRegexPattern, buildRepositorySummary, credentialConfig, decodeCursor, encodeCursor, gatewayGitConfig, graphFailure, literalPath, literalPaths,
   parseAuthorIdentity, parseConfigList, parseGraphBranches, parseGraphRecords, parseGraphTags, parseLog, parseNumstat, parseShortlogAuthors, parseStatus, redact, unsafeConfigKeys,
 } from './git-parse.mjs';
+import { runBlame, runWorktrees } from './git-extra.mjs';
 
 export {
   LIMITS, NETWORK_TIMEOUT_MS, literalPath, parseNumstat, parseStatus, parseLog,
@@ -142,6 +143,9 @@ export class GitService {
       :'';
     return [buildRepositorySummary({root:this.root,branch,tag,rawRemotes:rawRemotes.stdout,rawDirs:rawDirs.stdout})];
   }
+
+  worktrees(signal) { return runWorktrees(s => this.repository(s), (a, o) => this.#git(a, o), signal); }
+  blame({path,startLine,endLine}={},signal) { return runBlame(s => this.repository(s), (a, o) => this.#git(a, o), literalPath(path), { startLine, endLine, maxBytes: LIMITS.diff, signal }); }
 
   /** Validate an untracked diff path via Git's symlink-aware pathspec resolution inside the repository (#238). */
   async #assertUntrackedPath(target,signal) {

@@ -201,7 +201,11 @@ export function createTopologySection({ React, call, Button, hostAvailability })
                       className: `as-topo-ws-pill${ws.kind === 'sandbox' ? ' is-sandbox' : ''}`,
                       disabled: !wsOk || !openSession,
                       title: `${ws.name} (${ws.remote_root})`,
-                      onClick: () => { if (wsOk && openSession) openSession(ws); },
+                      onClick: () => {
+                        if (wsOk && openSession) {
+                          Promise.resolve(openSession(ws)).catch(err => setProbeNote({ tone: 'bad', text: err?.message ?? String(err) }));
+                        }
+                      },
                       'data-testid': `topo-ws-${ws.name}`,
                     },
                       h('span', { className: 'as-dot', 'data-tone': running ? 'ok' : wsOk ? 'ok' : 'warn' }),
