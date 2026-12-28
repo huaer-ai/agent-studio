@@ -136,16 +136,22 @@ test('#194: SessionFolder React.lazy catches asset import failure and renders fa
     slots,
     inject: (deps, fn) => {
       if (deps.includes('remote')) fn({ remote: { $host: {} }, on: () => () => {}, slots });
+      if (deps.includes('uiWorkspace')) fn({ get: () => ({ editProject: () => {} }), slots });
     },
   });
-  assert.equal(lazyLoaders.length, 1);
-  const resolved = await lazyLoaders[0]();
+  assert.equal(lazyLoaders.length, 2);
+  const envResolved = await lazyLoaders[0]();
+  assert.equal(typeof envResolved?.default, 'function', 'environment row lazy loader must resolve to fail-closed null fallback');
+  assert.equal(envResolved.default({}), null);
+  const resolved = await lazyLoaders[1]();
   assert.equal(typeof resolved?.default, 'function', 'lazy loader must resolve to fallback component instead of rejecting');
   const el = resolved.default({});
   assert.equal(el.props['data-session-panel-row'], '');
   assert.equal(el.props['data-testid'], 'studio-session-folder-fallback');
-  const folderSlot = registeredSlots.find(s => s.meta.name === 'conversation.session.panel.environment.row');
+  const folderSlot = registeredSlots.find(s => s.meta.name === 'conversation.session.panel.environment.row' && s.meta.id === 'project');
+  const envSlot = registeredSlots.find(s => s.meta.name === 'conversation.session.panel.environment.row' && s.meta.id === 'environment');
   assert.equal(folderSlot.meta.priority, -1);
+  assert.equal(envSlot.meta.priority, -1);
 });
 
 test('#195 (1): Panel.run blocks same-name synchronous double submit & keeps busy until slowest op finishes', async () => {

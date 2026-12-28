@@ -198,6 +198,8 @@ test('0.3 token sign-in never publishes a foreign URL, a non-token entry or an u
   assert.equal(studioLoginUrl(ctx, origin), entries.at(-1).url);
 });
 
+const localScope = (sessionId, rootDir) => ({ sessionId, roots: [{ host: { kind: 'local' }, rootDir }] });
+
 test('#96: live WorkspaceFiles scopes use immutable cwd, never /workspace as local or cross-session identity', async t => {
   const router = new SessionRouter();
   const sessions = new Map();
@@ -207,12 +209,12 @@ test('#96: live WorkspaceFiles scopes use immutable cwd, never /workspace as loc
   }
   const service = { ctx: { fs: { id: 'central' } } };
   for (const method of WORKSPACE_FILE_METHODS) service[method] = async function () { return this.ctx.fs.id; };
-  service.stat = async function (scope) { return [this.ctx.fs.id, scope.workspaceRoot]; };
+  service.stat = async function (scope) { return [this.ctx.fs.id, scope.roots?.[0]?.rootDir ?? scope.workspaceRoot]; };
   const scopes = workspaceFileScopes(sessions, router);
   const routing = routeWorkspaceFiles(service, scopes);
   t.after(() => routing.dispose());
   sessions.set('nested', { header: { cwd: '/anchors/a/apps/shop' } });
-  const stat = () => service.stat({ sessionId: 'nested', workspaceRoot: '/workspace' });
+  const stat = () => service.stat(localScope('nested', '/workspace'), { path: '/workspace/a.txt' });
   assert.deepEqual(await stat(), ['a', '/workspace/apps/shop']);
   assert.equal(scopes.services('nested'), scopes.services('nested'));
   router.suspendWorkspace('/anchors/a', 'channel-disconnected');
@@ -221,16 +223,16 @@ test('#96: live WorkspaceFiles scopes use immutable cwd, never /workspace as loc
   assert.deepEqual(await stat(), ['restored', '/workspace/apps/shop']);
   router.bind('direct', { key: 'explicit', root: '/explicit', fs: { id: 'direct' }, subprocess: {}, accelerate: false });
   sessions.set('direct', { header: { cwd: '/anchors/b' } });
-  assert.deepEqual(await service.stat({ sessionId: 'direct' }), ['direct', '/explicit']);
+  assert.deepEqual(await service.stat(localScope('direct', '/explicit'), { path: '/explicit/a.txt' }), ['direct', '/explicit']);
   router.suspend('direct');
-  await assert.rejects(service.stat({ sessionId: 'direct' }), { code: 'environment-unavailable' });
-  const read = (sessionId, workspaceRoot = '/workspace') => service.read({ sessionId, workspaceRoot });
+  await assert.rejects(service.stat(localScope('direct', '/explicit'), { path: '/explicit/a.txt' }), { code: 'environment-unavailable' });
+  const read = (sessionId, rootDir = '/workspace') => service.read(localScope(sessionId, rootDir), { path: `${rootDir}/a.txt` });
   assert.equal(await read('a'), 'restored');
   assert.equal(await read('b'), 'b');
   assert.equal(await read('local', '/local'), 'central');
   router.suspendWorkspace('/anchors/a', 'workspace-removed');
   await assert.rejects(read('a'), { code: 'workspace-removed' });
-  assert.throws(() => service.changes({ sessionId: 'a', workspaceRoot: '/workspace' }), { code: 'workspace-removed' });
+  assert.throws(() => service.changes(localScope('a', '/workspace'), { path: '/workspace' }), { code: 'workspace-removed' });
   assert.equal(await read('b'), 'b');
   sessions.clear();
   await assert.rejects(read('a', '/anchors/a'), { code: 'workspace-removed' });
@@ -245,11 +247,11 @@ test('#165: native file paths use only the selected binding, including nested an
     id,
     async resolve(path, options) {
       assert.equal(options.signal, signal);
-      return { id: this.id, path, cwd: options.cwd };
+      return { id: this.id, path };
     },
-    async lstat(path, options, cancellation) {
+    async lstat(path, _options, cancellation) {
       assert.equal(cancellation, signal);
-      return { id: this.id, path, cwd: options.cwd };
+      return { id: this.id, path };
     },
   });
   const bind = (name, id) => router.bindWorkspace(`/anchors/${name}`, {
@@ -262,35 +264,35 @@ test('#165: native file paths use only the selected binding, including nested an
   sessions.set('live', { header: { cwd: '/anchors/a' } });
   sessions.set('nested', { header: { cwd: '/anchors/a/src' } });
   const service = { ctx: { fs: provider('central') } };
-  for (const name of WORKSPACE_FILE_METHODS) service[name] = async function (scope, path) {
-    const cwd = scope.workspaceRoot;
-    const entry = await this.ctx.fs.lstat(path, { cwd }, signal);
-    const target = await this.ctx.fs.resolve(path, { cwd, signal });
+  for (const name of WORKSPACE_FILE_METHODS) service[name] = async function (scope, location) {
+    const rootDir = scope.roots?.[0]?.rootDir ?? scope.workspaceRoot;
+    const entry = await this.ctx.fs.lstat(location.path, undefined, signal);
+    const target = await this.ctx.fs.resolve(location.path, { signal });
     assert.deepEqual(target, entry);
-    return target;
+    return { ...target, rootDir };
   };
   const scopes = workspaceFileScopes(sessions, router);
   const routing = routeWorkspaceFiles(service, scopes);
   context.after(() => routing.dispose());
-  const live = { sessionId: 'live', workspaceRoot: '/workspace' };
-  const nested = { sessionId: 'nested', workspaceRoot: '/workspace' };
-  const cold = { sessionId: 'cold', workspaceRoot: '/anchors/b/src' };
-  assert.deepEqual(await service.list({ sessionId: 'direct' }, '/anchors/direct'), { id: 'direct', path: '/project', cwd: '/project' });
-  assert.deepEqual(await service.list(live, '/anchors/a'), { id: 'first', path: '/workspace', cwd: '/workspace' });
-  assert.deepEqual(await service.stat(nested, '/anchors/a/src/资料.txt'), { id: 'first', path: '/workspace/src/资料.txt', cwd: '/workspace/src' });
-  assert.deepEqual(await service.read(cold, '/anchors/b/src/file'), { id: 'second', path: '/workspace/src/file', cwd: '/workspace/src' });
+  const live = localScope('live', '/workspace');
+  const nested = localScope('nested', '/workspace');
+  const cold = localScope('cold', '/anchors/b/src');
+  assert.deepEqual(await service.list(localScope('direct', '/anchors/direct'), { path: '/anchors/direct' }), { id: 'direct', path: '/project', rootDir: '/project' });
+  assert.deepEqual(await service.list(live, { path: '/anchors/a' }), { id: 'first', path: '/workspace', rootDir: '/workspace' });
+  assert.deepEqual(await service.stat(nested, { path: '/anchors/a/src/资料.txt' }), { id: 'first', path: '/workspace/src/资料.txt', rootDir: '/workspace/src' });
+  assert.deepEqual(await service.read(cold, { path: '/anchors/b/src/file' }), { id: 'second', path: '/workspace/src/file', rootDir: '/workspace/src' });
   for (const path of ['file', '/workspace/src/file', '/anchors/b/src/file', '/anchors/a/src2/file', '/anchors/a/src/../file']) {
-    assert.deepEqual(await service.read(nested, path), { id: 'first', path, cwd: '/workspace/src' });
+    assert.deepEqual(await service.read(nested, { path }), { id: 'first', path, rootDir: '/workspace/src' });
   }
-  assert.equal((await service.list({ sessionId: 'local', workspaceRoot: '/local' }, '/anchors/a')).id, 'central');
-  assert.equal((await original.fs.resolve('/anchors/a', { cwd: '/workspace', signal })).path, '/anchors/a');
+  assert.equal((await service.list(localScope('local', '/local'), { path: '/anchors/a' })).id, 'central');
+  assert.equal((await original.fs.resolve('/anchors/a', { signal })).path, '/anchors/a');
   assert.equal(scopes.services('live'), scopes.forCwd('/anchors/a').entry);
   router.suspendWorkspace('/anchors/a', 'channel-disconnected');
-  await assert.rejects(service.list(live, '/anchors/a'), { code: 'channel-disconnected' });
+  await assert.rejects(service.list(live, { path: '/anchors/a' }), { code: 'channel-disconnected' });
   bind('a', 'new');
-  assert.deepEqual(await service.list(nested, '/anchors/a/src'), { id: 'new', path: '/workspace/src', cwd: '/workspace/src' });
+  assert.deepEqual(await service.list(nested, { path: '/anchors/a/src' }), { id: 'new', path: '/workspace/src', rootDir: '/workspace/src' });
   router.suspendWorkspace('/anchors/b', 'workspace-removed');
-  assert.throws(() => service.changes(cold, '/anchors/b/src'), { code: 'workspace-removed' });
+  assert.throws(() => service.changes(cold, { path: '/anchors/b/src' }), { code: 'workspace-removed' });
 });
 
 test('stored sessions resolve the header supplied by the 0.3 persistence provider', async () => {

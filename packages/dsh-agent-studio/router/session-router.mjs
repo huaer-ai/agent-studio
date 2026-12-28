@@ -261,13 +261,71 @@ function sessionContext(hostCtx,entry) {
  * Route the live native workspaceFiles service per session. The Gateway
  * resolves methods on the live instance at call time, so instance-method
  * wrappers are the supported seam. Native method bodies, caps and error codes
- * are reused unchanged: only `ctx.fs`, `ctx.get('subprocess')` and the scope's
- * workspaceRoot are swapped for the session's environment.
+ * are reused unchanged: only `ctx.fs`, `ctx.get('subprocess')`, the scope's
+ * authorized roots (DSH 0.4 `roots: [{ host, rootDir }]` + legacy `workspaceRoot`),
+ * and anchor-namespaced `location.path` / `readBytes` `options.baseFile` are
+ * translated to the session's environment.
  */
 // Cordis hands out traceable proxies: through one, `this.ctx` inside a method
 // always resolves to the CALLER's context, which would defeat a per-session ctx.
 // The instance behind the proxy is a plain object, so views derive from that.
 const CORDIS_ORIGINAL=Symbol.for('cordis.original');
+
+function scopeLocalRoots(scope) {
+  if(Array.isArray(scope?.roots)) {
+    const dirs=[];
+    for(const binding of scope.roots) {
+      if(binding?.host?.kind==='local' && typeof binding.rootDir==='string') dirs.push(binding.rootDir);
+    }
+    return dirs;
+  }
+  return typeof scope?.workspaceRoot==='string'?[scope.workspaceRoot]:[];
+}
+
+function effectiveAnchorFor(entry,root) {
+  if(!entry?.anchor || typeof entry.anchor!=='string') return undefined;
+  if(!root || !entry.root || root===entry.root) return entry.anchor;
+  const rel=posix.relative(entry.root,root);
+  if(!rel || rel==='.' || rel==='..' || rel.startsWith('../') || posix.isAbsolute(rel)) return entry.anchor;
+  return posix.join(entry.anchor,rel);
+}
+
+function mapAnchorPath(anchor,root,path) {
+  if(!anchor || !root || typeof path!=='string' || !path.startsWith('/')) return path;
+  const base=anchor.length>1 && anchor.endsWith('/')?anchor.slice(0,-1):anchor;
+  if(path!==base && !path.startsWith(`${base}/`)) return path;
+  const rel=posix.relative(base,path);
+  if(rel==='..' || rel.startsWith('../')) return path;
+  return rel?posix.join(root,rel):root;
+}
+
+function rewriteScope(scope,entry,root) {
+  const next={...scope};
+  if(Array.isArray(scope?.roots)) {
+    const mappedRoots=[];
+    for(const binding of scope.roots) {
+      if(binding?.host?.kind!=='local' || typeof binding.rootDir!=='string') continue;
+      const mapped=mapAnchorPath(entry?.anchor,entry?.root,binding.rootDir);
+      if(mapped!==binding.rootDir) mappedRoots.push({...binding,rootDir:mapped});
+    }
+    next.roots=mappedRoots.length>0?mappedRoots:[{host:{kind:'local'},rootDir:root}];
+  }
+  if(scope?.workspaceRoot!==undefined) next.workspaceRoot=root;
+  return next;
+}
+
+function rewriteWorkspaceArgs(name,rest,anchor,root) {
+  if(!anchor || !root || rest.length===0) return rest;
+  const location=rest[0];
+  if(!location || typeof location!=='object' || typeof location.path!=='string') return rest;
+  const mappedPath=mapAnchorPath(anchor,root,location.path);
+  let nextArgs=mappedPath===location.path?rest:[{...location,path:mappedPath},...rest.slice(1)];
+  if(name==='readBytes' && rest[1] && typeof rest[1]==='object' && typeof rest[1].baseFile==='string') {
+    const mappedBase=mapAnchorPath(anchor,root,rest[1].baseFile);
+    if(mappedBase!==rest[1].baseFile) nextArgs=[nextArgs[0],{...rest[1],baseFile:mappedBase},...nextArgs.slice(2)];
+  }
+  return nextArgs;
+}
 
 export function routeWorkspaceFiles(service,router) {
   const views=new WeakMap(),saved=new Map();
@@ -295,13 +353,27 @@ export function routeWorkspaceFiles(service,router) {
       let root=entry?.root;
       if(entry===undefined) {
         // No per-session binding: a session whose cwd lies in a bound workspace is served by it.
-        let hit;
-        try {hit=router.forCwd(scope?.workspaceRoot);}
-        catch(error) {if(name==='changes') throw error;return Promise.reject(error);}
-        if(hit===undefined) return original.call(service,scope,...rest);
-        entry=hit.entry;root=hit.cwd;
+        let matched;
+        for(const dir of scopeLocalRoots(scope)) {
+          let hit;
+          try {hit=router.forCwd(dir);}
+          catch(error) {if(name==='changes') throw error;return Promise.reject(error);}
+          if(hit!==undefined) {
+            if(matched!==undefined && matched.entry!==hit.entry) {
+              const conflict=new StudioError('workspace-ambiguous','scope spans multiple routed environments');
+              if(name==='changes') throw conflict;
+              return Promise.reject(conflict);
+            }
+            matched=hit;
+          }
+        }
+        if(matched===undefined) return original.call(service,scope,...rest);
+        entry=matched.entry;root=matched.cwd;
       }
-      return direct.call(viewFor(entry),{...scope,workspaceRoot:root},...rest);
+      const anchor=effectiveAnchorFor(entry,root);
+      const routedScope=rewriteScope(scope,entry,root);
+      const routedRest=rewriteWorkspaceArgs(name,rest,anchor,root);
+      return direct.call(viewFor(entry),routedScope,...routedRest);
     }});
   }
   return {dispose() {

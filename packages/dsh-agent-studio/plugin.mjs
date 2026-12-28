@@ -235,7 +235,7 @@ export async function apply(ctx, config = {}) {
   });
 
   let authConnection;
-  ctx.inject(['connection.authentication'], scope => {
+  ctx.inject(['connection:authentication'], scope => {
     authConnection = scope.connection;
     scope.effect(() => () => { authConnection = undefined; });
   });

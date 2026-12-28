@@ -30,18 +30,20 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 
 ## 3. 升级
 
-### 从 DSH `0.2.2-rc.5` / `0.3.0-rc.2` / `0.3.0-rc.4` 切换到 `0.3.0-rc.5`
+### 从 DSH `0.2.2-rc.5` / `0.3.0-rc.*` 切换到 `0.4.0-rc.1`
+
+> **重要不可逆存储变更提示（DSH 0.4）**：DSH `0.4.0-rc.1` 首次启动时会自动将 `<DSH_HOME>/storages/workspace.json` 与 `schedule.json` 升级到 **version 3**（工作区改为通过 `defaultEnvironmentId` 关联环境资源），并在工作区会话首次运行回合时写入新的 `environment/change` 会话事件。旧版 DSH `0.3.x` 会以 `version-mismatch` 拒绝加载 v3 存储文件，也无法打开已写入 `environment/change` 事件的会话。**若可能回滚到 `0.3.x`，升级前务必先完整停服备份 `<DSH_HOME>` 与 Studio 状态库。**
 
 1. **留好退路**。记录旧版源码目录、实际启动命令、`DSH_HOME`、Profile 名、状态目录和自定义安装选项。保留旧版 `.deps/`、`daemon/dist/` 和原路径；新版本使用另一份独立检出。中央机的 Node.js 需满足 `^24.22.3 || >=26.13.1`（不包括 25.x），启动服务的用户也要用这个版本。
-2. **停写并备份**。等任务完成，保存编辑器草稿，停掉共用这份状态的实例。用旧版 CLI 执行第 2 节的 `state backup` 和 `state verify`，另行安全备份整个 dsh 主目录（保留权限和符号链接）。二者应来自同一个停机点。项目文件不在这两份备份里，按项目自己的方式留存。
-3. **成套安装**。确认新检出的[依赖锁](../scripts/ci/deps.lock.json)是 `0.3.0-rc.5`。沿用原账号、主目录、Profile 名和本地 Documents 设置；默认安装不要继承旧的 `AGENT_STUDIO_SDK`。在新检出的根目录执行：
+2. **停写并备份**。等任务完成，保存编辑器草稿，停掉共用这份状态的实例。用旧版 CLI 执行第 2 节的 `state backup` 和 `state verify`，另行安全备份整个 dsh 主目录（特别是 `storages/workspace.json`、`storages/schedule.json` 与会话日志，保留权限和符号链接）。二者应来自同一个停机点。项目文件不在这两份备份里，按项目自己的方式留存。
+3. **成套安装**。确认新检出的[依赖锁](../scripts/ci/deps.lock.json)是 `0.4.0-rc.1`（可选侧栏 `dsh-better-sidebar` `0.37.0`）。沿用原账号、主目录、Profile 名和本地 Documents 设置；默认安装不要继承旧的 `AGENT_STUDIO_SDK`。在新检出的根目录执行：
 
    ```bash
    bash scripts/deploy/install-and-test.sh --install-only
    node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --version
    ```
 
-   应显示 `0.3.0-rc.5`。自管 SDK 用安装输出里的实际入口核对。安装会替换受管的插件副本和依赖链接，不会启动服务。只换全局 `dsh`、只拷插件或混用两套依赖均不等价。
+   应显示 `0.4.0-rc.1`。自管 SDK 用安装输出里的实际入口核对。安装会替换受管的插件副本和依赖链接，不会启动服务。只换全局 `dsh`、只拷插件或混用两套依赖均不等价。
 4. **启动与核对**。用新安装输出的 `Launch command` 启动，另开终端按输出设置 CLI。核对 `agent-studio host list`、`agent-studio workspace list` 和 `agent-studio files list <工作区 ID>`；等连接回到 `connected`，确认档案绑定不变。在**原会话**打开已知的非空文件，再在**新会话**用 `pwd` 核对项目位置。若不符，停止写入并检查启动路径，不要靠删除、重建工作区来修复。
 5. **仅 SSH 回退主机**：用 `agent-studio host refresh <主机 ID>` 校验并安装同版 helper；使用自定义 Node 或安装根时沿用 `--node`、`--install-root`。执行 `agent-studio workspace reconnect <工作区 ID>` 后复查原文件。新旧 helper 分目录保留。反向连接的 Go Daemon 不需要 SSH helper。
 

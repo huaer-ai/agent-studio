@@ -89,19 +89,19 @@ test('native workspaceFiles read, stat and list each session\'s own host over SS
   s.provider.attach(s.router,'s1',envOne,{anchor:s.anchors.s1,env:{PROFILE_MARK:'one'}});
   s.provider.attach(s.router,'s2',envTwo,{anchor:s.anchors.s2});
   s.envs={envOne,envTwo};
-  const scope=id=>({sessionId:id,workspaceRoot:s.anchors[id]});
-  const [a,b]=await Promise.all([s.service.read(scope('s1'),'a.txt',{}),s.service.read(scope('s2'),'a.txt',{})]);
+  const scope=id=>({sessionId:id,roots:[{host:{kind:'local'},rootDir:s.anchors[id]}]});
+  const [a,b]=await Promise.all([s.service.read(scope('s1'),{path:join(s.anchors.s1,'a.txt')},{}),s.service.read(scope('s2'),{path:join(s.anchors.s2,'a.txt')},{})]);
   assert.equal(a.text,'bytes on host one');
   assert.equal(b.text,'bytes on host two');
-  assert.equal((await s.service.stat(scope('s1'),'notes.md')).absolutePath,join(s.one.workspace,'app/notes.md'));
-  assert.deepEqual((await s.service.list(scope('s2'),'.')).entries.map(entry=>entry.name).sort(),['a.txt','notes.md']);
+  assert.equal((await s.service.stat(scope('s1'),{path:join(s.anchors.s1,'notes.md')})).absolutePath,join(s.one.workspace,'app/notes.md'));
+  assert.deepEqual((await s.service.list(scope('s2'),{path:s.anchors.s2})).entries.map(entry=>entry.name).sort(),['a.txt','notes.md']);
   assert.deepEqual(s.provider.list(s.principal).map(host=>host.open_environments),[1,1]);
 });
 
 test('native search runs the host\'s ripgrep in the session root',{skip,timeout:120000},async()=>{
   const s=await setup();
-  const result=await s.service.search({sessionId:'s1',workspaceRoot:s.anchors.s1},
-    {query:'notes',excludedPaths:[],includeHidden:false,respectGitignore:true},AbortSignal.timeout(30000));
+  const result=await s.service.search({sessionId:'s1',roots:[{host:{kind:'local'},rootDir:s.anchors.s1}]},
+    {path:s.anchors.s1},{query:'notes',excludedPaths:[],includeHidden:false,respectGitignore:true},AbortSignal.timeout(30000));
   assert.match(JSON.stringify(result),/notes\.md/);
 });
 
@@ -130,8 +130,9 @@ test('losing the SSH connection suspends the session instead of falling back',{s
   execFileSync('ssh',['-S',connection.controlPath(),'-O','exit',s.two.alias],{stdio:'ignore',timeout:10000});
   const lost=await s.envs.envTwo.lost;
   assert.equal(lost.code,'channel-disconnected');
-  await assert.rejects(s.service.read({sessionId:'s2',workspaceRoot:s.anchors.s2},'a.txt',{}),error=>error.code==='channel-disconnected');
+  const s2Scope={sessionId:'s2',roots:[{host:{kind:'local'},rootDir:s.anchors.s2}]};
+  await assert.rejects(s.service.read(s2Scope,{path:join(s.anchors.s2,'a.txt')},{}),error=>error.code==='channel-disconnected');
   const reopened=await s.provider.openEnvironment(s.principal,{host_id:s.envs.envTwo.host_id,root:s.envs.envTwo.root});
   s.provider.attach(s.router,'s2',reopened,{anchor:s.anchors.s2});
-  assert.equal((await s.service.read({sessionId:'s2',workspaceRoot:s.anchors.s2},'a.txt',{})).text,'bytes on host two');
+  assert.equal((await s.service.read(s2Scope,{path:join(s.anchors.s2,'a.txt')},{})).text,'bytes on host two');
 });

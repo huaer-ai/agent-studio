@@ -8,7 +8,7 @@ export { watchEditorGeneration } from './editor-warning.mjs';
 export { installAgentCardBadges, formatAgentCardBadge } from './sidebar-agent-badge.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
-export { createSessionFolder } from './session-folder.mjs';
+export { createSessionFolder, createSessionEnvironmentRow } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState, classifyRunBucket } from './runs-tab.mjs';
 export { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
 export { buildPaletteCommands, filterPaletteCommands, triggerCommandPalette } from './command-palette.mjs';

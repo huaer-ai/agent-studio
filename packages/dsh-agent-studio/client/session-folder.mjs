@@ -65,3 +65,58 @@ export function createSessionFolder({ React, call, isZh, timeoutMs, pollMs }) {
         detail && h('span', { 'data-row-part': 'detail', tabIndex: 0, style: { userSelect: 'all' } }, detail))));
   };
 }
+
+// DSH 0.4 adds `conversation.session.panel.environment.row` id=`environment` (ProjectEnvironmentRow)
+// with an Edit workspace button that exposes and edits the Workspace's directories. Suppress it for
+// managed host/sandbox sessions (and fail closed while resolving) so the central anchor_path is never exposed.
+export function createSessionEnvironmentRow({ React, call, timeoutMs, pollMs }) {
+  const { createElement: h, useState, useEffect, useCallback } = React;
+  return function ManagedEnvironmentRow({ sessionId, useWorkspaces, useWorkspaceAccess, editProject, t }) {
+    const workspace = useWorkspaces?.(snapshot => snapshot.items.find(item => item.sessionIds.includes(sessionId)));
+    const workspaceId = workspace?.workspaceId;
+    const title = workspace?.title;
+    const [result, setResult] = useState(null);
+    useEffect(() => {
+      if (!sessionId) return undefined;
+      const ctrl = new AbortController();
+      let timer, pending = false, stopped = false;
+      const update = async () => {
+        if (stopped || pending || document.hidden) return;
+        clearTimeout(timer);
+        pending = true;
+        try {
+          const folder = await call('session.folder.get', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs });
+          if (ctrl.signal.aborted) return;
+          stopped = Boolean(folder.local || folder.removed || folder.name);
+          setResult({ sessionId, local: folder.local === true });
+        } catch (error) {
+          if (ctrl.signal.aborted) return;
+          stopped = ['http-401', 'http-403', 'unauthorized'].includes(error.code);
+          setResult({ sessionId, local: false });
+        } finally {
+          pending = false;
+          if (!stopped && !ctrl.signal.aborted) timer = setTimeout(update, pollMs);
+        }
+      };
+      document.addEventListener('visibilitychange', update);
+      void update();
+      return () => { ctrl.abort(); clearTimeout(timer); document.removeEventListener('visibilitychange', update); };
+    }, [sessionId]);
+    const editable = useWorkspaceAccess?.(workspaceId, 'workspace/rename') === true;
+    const onEdit = useCallback(() => { if (workspaceId) editProject?.(workspaceId); }, [editProject, workspaceId]);
+    if (!workspaceId || !result || result.sessionId !== sessionId || !result.local) return null;
+    const name = !title || title === 'default-workspace' ? (t?.('workspace.defaultName') || 'Workspace') : title;
+    const cube = h('span', { 'data-row-part': 'icon', 'aria-hidden': true },
+      h('svg', { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.2 },
+        h('path', { d: 'M8 1.75 13.5 4.8v6.4L8 14.25 2.5 11.2V4.8L8 1.75Z' }),
+        h('path', { d: 'M2.5 4.8 8 7.85l5.5-3.05M8 7.85v6.4' })));
+    const gear = h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: 'none', stroke: 'currentColor', strokeWidth: 1.2 },
+      h('circle', { cx: 8, cy: 8, r: 2.2 }),
+      h('path', { d: 'M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9 11 5M5 11l-1.1 1.1' }));
+    return h('div', { 'data-session-panel-row': '', 'data-session-panel-environment': '' },
+      h('span', { 'data-row-part': 'body' }, cube,
+        h('span', { 'data-row-part': 'content', tabIndex: 0, title: `${t?.('environment.label') ?? 'Environment'}\n${name}` }, name)),
+      editable && h('span', { 'data-row-part': 'menu' },
+        h('button', { type: 'button', 'aria-label': t?.('project.edit') ?? 'Edit workspace', title: t?.('project.edit') ?? 'Edit workspace', onClick: onEdit }, gear)));
+  };
+}

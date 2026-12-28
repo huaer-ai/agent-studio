@@ -42,9 +42,9 @@ test('#154: native SSH text reads preserve versions, file checks, paging and can
   const helper = await provisionHelper(host.alias, { version, expectedSha256: sha256, node: process.execPath,
     installRoot: join(host.workspace, '..', 'helper'), upload: modules });
   environment = await openSshEnvironment({ alias: host.alias, workspace: project.path, modules, helper });
-  const scope = { sessionId: 'read', workspaceRoot: anchor.path };
+  const scope = { sessionId: 'read', roots: [{ host: { kind: 'local' }, rootDir: anchor.path }] };
   router.bind(scope.sessionId, { key: host.alias, anchor: anchor.path, root: project.path, fs: environment.fs, subprocess: environment.subprocess });
-  const read = (path, range = {}, signal) => service.read(scope, path, range, signal);
+  const read = (path, range = {}, signal) => service.read(scope, { path: join(anchor.path, path) }, range, signal);
   const note = join(project.path, 'note.txt');
   writeFileSync(note, 'original');
   const original = await read('note.txt');

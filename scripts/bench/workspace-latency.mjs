@@ -105,17 +105,17 @@ for(const rtt of rtts) {
   const search=resident?new ResidentSearch({subprocess:environment.subprocess,node:helper.node ?? process.execPath,cwd:root}):undefined;
   if(search && !await search.warm()) throw new Error('the resident search worker did not start');
   router.bind('bench',{key:`bench-${rtt}`,root,anchor,fs:environment.fs,subprocess:environment.subprocess,search,accelerate});
-  const scope={sessionId:'bench',workspaceRoot:anchor};
+  const scope={sessionId:'bench',roots:[{host:{kind:'local'},rootDir:anchor}]};
   const fsTarget=await environment.fs.resolve('a.txt',{cwd:root});
   const ops={
-    list:()=>service.list(scope,'src'),
-    stat:()=>service.stat(scope,'a.txt'),
-    read:()=>service.read(scope,'a.txt',{}),
+    list:()=>service.list(scope,{path:join(anchor,'src')}),
+    stat:()=>service.stat(scope,{path:join(anchor,'a.txt')}),
+    read:()=>service.read(scope,{path:join(anchor,'a.txt')},{}),
     save:async()=>{
       const before=await environment.fs.stat(fsTarget);
       return {measure:()=>environment.fs.writeText(fsTarget,`saved ${Date.now()}\n`,{kind:'replaceIfVersion',version:before.version})};
     },
-    search:()=>service.search(scope,{query:'file-3',excludedPaths:[],includeHidden:false,respectGitignore:true},AbortSignal.timeout(30000)),
+    search:()=>service.search(scope,{path:anchor},{query:'file-3',excludedPaths:[],includeHidden:false,respectGitignore:true},AbortSignal.timeout(30000)),
     spawn:async()=>{
       const handle=environment.subprocess.spawn({argv:['/bin/true'],cwd:root,graceMs:1000,env:{},stdio:{stdin:'ignore',stdout:'pipe',stderr:'pipe'}});
       handle.stdout.resume();handle.stderr.resume();await handle.done;

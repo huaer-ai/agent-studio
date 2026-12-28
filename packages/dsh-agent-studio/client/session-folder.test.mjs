@@ -71,9 +71,11 @@ test('#151: one RC2 project row follows the session without exposing a managed p
   await row.getByText('Sandbox · builder / receipts', {exact: true}).waitFor();
   assert.equal(await row.count(), 1);
   assert.equal(await row.getByRole('button').count(), 0);
+  assert.equal(await page.locator('[data-session-panel-environment]').count(), 0);
   assert.ok(!(await row.innerText()).includes(root));
   await open('Second invoice');
   await row.getByText('Sandbox · builder / orders', {exact: true}).waitFor();
+  assert.equal(await page.locator('[data-session-panel-environment]').count(), 0);
   assert.doesNotMatch(await row.innerText(), /receipts/);
   await row.getByText('/workspace', {exact: true}).waitFor();
   await page.setViewportSize({width: 390, height: 844});
@@ -94,8 +96,9 @@ test('#151: one RC2 project row follows the session without exposing a managed p
   assert.doesNotMatch(await row.innerText(), /orders|\/workspace/);
   await open('Local notes');
   await row.getByText('cwd', {exact: true}).waitFor();
+  await page.locator('[data-session-panel-environment]').waitFor();
   await row.hover();
-  await row.getByRole('button', {name: 'Working folder actions'}).click();
+  await row.getByRole('button', {name: 'Main folder actions'}).click();
   await page.getByRole('menu').waitFor();
   assert.deepEqual(errors, []);
 });

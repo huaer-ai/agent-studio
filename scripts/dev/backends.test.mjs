@@ -1,9 +1,10 @@
 // Claude Code and Codex session backends in a host workspace.
 //
-// The plugins are third-party and unmodified (installed by scripts/ci/setup-deps.sh); the real
-// dsh loads them. The CLIs they launch are tiny scripts of ours on the host that record how they
-// were started, so what is checked is the environment around a model call (where the CLI runs, with
-// what environment, which executable) and not any model: a real turn needs the host's own login.
+// In-repo session-backend fixture plugins register `claude-code` and `codex` on the real dsh
+// `llm` service and spawn the central placeholder executables via `ctx.subprocess`. The CLIs on
+// the host are tiny scripts of ours that record how they were started, so what is checked is the
+// environment around a model call (where the CLI runs, with what environment, which executable)
+// and not any model: a real turn needs the host's own login.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
@@ -51,14 +52,13 @@ test('the central placeholders forward to a real CLI when there is one and other
   } finally {rmSync(root,{recursive:true,force:true});}
 });
 
-// The session plugins are installed by setup-deps.sh; without them, or without the SSH fixture, the real-dsh test skips.
+// Without the locked SDK, SSH packages, or the SSH fixture, the real-dsh test skips.
 const fixturePath=process.env.AGENT_STUDIO_SSH_FIXTURE ?? join(REPO,'.fixtures/ssh/fixture.json');
 const modules=process.env.AGENT_STUDIO_SSH_MODULES ?? join(REPO,'.deps/ssh/node_modules');
 const SDK=process.env.AGENT_STUDIO_SDK ?? join(REPO,'.deps/lib/node_modules/@deepseek-ai/dsh');
 function reason() {
   if(!existsSync(join(SDK,'node_modules/@deepseek-ai/dsh-web-app/package.json'))) return `dsh SDK not found at ${SDK}; run scripts/ci/setup-deps.sh`;
   if(!existsSync(join(modules,'@deepseek-ai/dsh-ssh/lib/helper.js'))) return `dsh SSH packages not found in ${modules}`;
-  for(const plugin of ['dsh-plugin-claude','dsh-plugin-codex-app-server']) if(!existsSync(join(REPO,'.deps/plugins/node_modules',plugin,'package.json'))) return `${plugin} not installed; run scripts/ci/setup-deps.sh`;
   if(!existsSync(fixturePath)) return `SSH host fixture not found at ${fixturePath}; run scripts/ci/ssh-host-fixture.sh`;
   const fixture=JSON.parse(readFileSync(fixturePath,'utf8'));
   try {execFileSync(join(fixture.bin,'ssh'),[fixture.hosts[0].alias,'true'],{timeout:10000,stdio:'ignore'});}
@@ -108,7 +108,7 @@ test('Claude Code and Codex run on the host, in the project, with nothing from t
 
   // Both plugins load in the real dsh and offer their models.
   const catalog=await dsh.rpc('diag.native',{namespace:'models',method:'catalog',args:{}});
-  assert.deepEqual([...catalog.routableProviders].sort(),['claude-code','codex']);
+  assert.deepEqual([...catalog.routableProviders].filter(id=>!id.startsWith('studio:')).sort(),['claude-code','codex']);
   assert.deepEqual(catalog.failures,[]);
 
   for(const [provider,name,pattern] of [['claude-code','claude',/stream-json/],['codex','codex',/app-server/]]) {
