@@ -288,13 +288,15 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
         wrap(call('workspace.list', { include_failed: true }, opts)),
         wrap(call('agent.list', {}, opts).then(r => r?.runs ?? [])),
         wrap(call('session.search', { limit: 25 }, opts).then(r => r?.sessions ?? [])),
-      ]).then(([hostsRes, wsRes, runsRes, sessRes]) => {
+        wrap(call('agent.history', { limit: 20 }, opts).then(r => r?.runs ?? [])),
+      ]).then(([hostsRes, wsRes, runsRes, sessRes, histRes]) => {
         if (cancelled) return;
         setFetchedData(prev => ({
           hosts: hostsRes.ok ? hostsRes.value : (prev?.hosts ?? []),
           workspaces: wsRes.ok ? wsRes.value : (prev?.workspaces ?? []),
           runs: runsRes.ok ? runsRes.value : (prev?.runs ?? []),
           sessions: sessRes.ok ? sessRes.value : (prev?.sessions ?? []),
+          historyRuns: histRes.ok ? histRes.value : (prev?.historyRuns ?? []),
         }));
         setFetchError(!hostsRes.ok && !wsRes.ok && !runsRes.ok);
         setLoading(false);

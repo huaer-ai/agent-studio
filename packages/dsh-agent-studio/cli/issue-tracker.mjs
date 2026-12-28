@@ -4,6 +4,7 @@ import { ChannelState, EnvironmentState, StudioError, requireThat, text } from '
 import { pinnedCentralFetch } from '../profiles/pinned-fetch.mjs';
 import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { parseForgeRemote, resolveForgeToken, resolveProfileHostSpec } from './pr-delivery.mjs';
+import { hostEgressGetJson, shouldUseHostEgress } from './forge-egress.mjs';
 import { getWorkspaceLinkedIssue, linkWorkspaceIssue, saveWorkspaceHandoff } from './worktree-handoff.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 
@@ -141,9 +142,9 @@ export function buildIssueHandoffDigest(issue, { repo, branch, comments = [] } =
   return lines.join('\n').slice(0, 5800);
 }
 
-/** List GitHub or GitLab Issues for a workspace's origin remote (PRs excluded; works with or without token on public repos). */
+/** List GitHub or GitLab Issues for a workspace's origin remote (PRs excluded; works via host_egress or central_direct). */
 export async function listWorkspaceIssues(principal, input, {
-  workspaces, profiles, git, store, getCredentialProvider, fetchImpl = globalThis.fetch, signal,
+  workspaces, profiles, git, store, daemons, getCredentialProvider, fetchImpl = globalThis.fetch, signal,
 }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const ws = workspaces.get(principal, wsId);
@@ -171,7 +172,8 @@ export async function listWorkspaceIssues(principal, input, {
 
   const { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy } = resolveProfileHostSpec(principal, ws.host_id, parsed.host, profiles);
   requireThat(!hasConfiguredPolicy || hostAllowed, 'forge-egress-denied', `forge host ${parsed.host} is not allowed by host profile egress policy`);
-  const cred = await resolveForgeToken({
+  const useEgress = shouldUseHostEgress({ hostSpec, hostId: ws.host_id, daemons, fetchImpl });
+  const cred = useEgress ? null : await resolveForgeToken({
     host: parsed.host, hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy,
     provider: parsed.provider, getCredentialProvider,
   });
@@ -180,13 +182,15 @@ export async function listWorkspaceIssues(principal, input, {
     ? `/api/v4/projects/${encodeURIComponent(parsed.repo)}/issues?state=${state === 'open' ? 'opened' : state}&per_page=${limit}&order_by=updated_at&sort=desc${query ? `&search=${encodeURIComponent(query)}` : ''}`
     : `/repos/${parsed.repo}/issues?state=${state}&per_page=${Math.min(100, limit * 2)}&sort=updated&direction=desc`;
 
-  const res = await forgeReadJson({
-    provider: parsed.provider, host: parsed.host, hostSpec, path: apiPath, token: cred?.token ?? '', fetchImpl, signal,
-  });
+  const res = useEgress
+    ? await hostEgressGetJson({ daemons, hostId: ws.host_id, provider: parsed.provider, host: parsed.host, path: apiPath, signal })
+    : await forgeReadJson({
+      provider: parsed.provider, host: parsed.host, hostSpec, path: apiPath, token: cred?.token ?? '', fetchImpl, signal,
+    });
   if (res.status !== 200 || !Array.isArray(res.data)) {
     const msg = res.data?.message || `forge returned HTTP ${res.status}`;
     const code = res.status === 401 || res.status === 403 || res.status === 404
-      ? (cred ? 'forge-unavailable' : 'credential-missing')
+      ? (cred || useEgress ? 'forge-unavailable' : 'credential-missing')
       : 'forge-unavailable';
     throw new StudioError(code, String(msg).slice(0, 300));
   }
@@ -201,15 +205,15 @@ export async function listWorkspaceIssues(principal, input, {
     provider: parsed.provider,
     host: parsed.host,
     repo: parsed.repo,
-    token_configured: Boolean(cred),
+    token_configured: Boolean(cred || hostSpec?.token_ref),
     linked_issue: linkedIssue,
     issues: filtered,
   };
 }
 
-/** Fetch one Issue's full body and bounded recent comments from GitHub or GitLab. */
+/** Fetch one Issue's full body and bounded recent comments from GitHub or GitLab (supports host_egress and central_direct). */
 export async function getWorkspaceIssue(principal, input, {
-  workspaces, profiles, git, getCredentialProvider, fetchImpl = globalThis.fetch, signal,
+  workspaces, profiles, git, daemons, getCredentialProvider, fetchImpl = globalThis.fetch, signal,
 }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const num = Number(input.issue_number);
@@ -221,7 +225,8 @@ export async function getWorkspaceIssue(principal, input, {
 
   const { hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy } = resolveProfileHostSpec(principal, ws.host_id, parsed.host, profiles);
   requireThat(!hasConfiguredPolicy || hostAllowed, 'forge-egress-denied', `forge host ${parsed.host} is not allowed by host profile egress policy`);
-  const cred = await resolveForgeToken({
+  const useEgress = shouldUseHostEgress({ hostSpec, hostId: ws.host_id, daemons, fetchImpl });
+  const cred = useEgress ? null : await resolveForgeToken({
     host: parsed.host, hostSpec, gitTokenRef, hostAllowed, hasConfiguredPolicy,
     provider: parsed.provider, getCredentialProvider,
   });
@@ -233,9 +238,11 @@ export async function getWorkspaceIssue(principal, input, {
     ? `/api/v4/projects/${encodeURIComponent(parsed.repo)}/issues/${num}/notes?per_page=10&sort=asc`
     : `/repos/${parsed.repo}/issues/${num}/comments?per_page=10`;
 
-  const issueRes = await forgeReadJson({
-    provider: parsed.provider, host: parsed.host, hostSpec, path: issuePath, token: cred?.token ?? '', fetchImpl, signal,
-  });
+  const issueRes = useEgress
+    ? await hostEgressGetJson({ daemons, hostId: ws.host_id, provider: parsed.provider, host: parsed.host, path: issuePath, signal })
+    : await forgeReadJson({
+      provider: parsed.provider, host: parsed.host, hostSpec, path: issuePath, token: cred?.token ?? '', fetchImpl, signal,
+    });
   if (issueRes.status !== 200 || !issueRes.data || issueRes.data.pull_request) {
     const msg = issueRes.data?.message || `issue #${num} not found (HTTP ${issueRes.status})`;
     throw new StudioError(issueRes.status === 401 || issueRes.status === 403 ? 'credential-missing' : 'forge-unavailable', String(msg).slice(0, 300));
@@ -244,9 +251,11 @@ export async function getWorkspaceIssue(principal, input, {
 
   let comments = [];
   try {
-    const cRes = await forgeReadJson({
-      provider: parsed.provider, host: parsed.host, hostSpec, path: commentsPath, token: cred?.token ?? '', fetchImpl, signal,
-    });
+    const cRes = useEgress
+      ? await hostEgressGetJson({ daemons, hostId: ws.host_id, provider: parsed.provider, host: parsed.host, path: commentsPath, signal })
+      : await forgeReadJson({
+        provider: parsed.provider, host: parsed.host, hostSpec, path: commentsPath, token: cred?.token ?? '', fetchImpl, signal,
+      });
     if (cRes.status === 200 && Array.isArray(cRes.data)) {
       comments = cRes.data.filter(c => !c?.system).slice(-10).map(c => ({
         author: isGitLab ? String(c.author?.username ?? '') : String(c.user?.login ?? ''),

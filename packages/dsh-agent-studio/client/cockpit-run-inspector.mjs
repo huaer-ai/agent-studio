@@ -308,7 +308,15 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
       if (!onSendPrompt || busy) return;
       setBusy('send-agent'); setError(null);
       try {
-        const res = await onSendPrompt(riFormatRunSummaryPrompt(run, timeline, diffData), 'queue');
+        let effectiveDiff = diffData;
+        if (!effectiveDiff && run?.run_id) {
+          try {
+            const loaded = await call('agent.diff', { run_id: run.run_id });
+            effectiveDiff = loaded?.diff_summary ?? null;
+            if (aliveRef.current && effectiveDiff) setDiffData(effectiveDiff);
+          } catch { /* best-effort diff summary */ }
+        }
+        const res = await onSendPrompt(riFormatRunSummaryPrompt(run, timeline, effectiveDiff), 'queue');
         if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to send summary to Agent');
         if (aliveRef.current) setNotice(t.riSentToAgent ?? 'Sent run summary to Agent.');
       } catch (err) { if (aliveRef.current) setError(err); }

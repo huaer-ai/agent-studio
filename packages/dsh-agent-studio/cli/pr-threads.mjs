@@ -5,6 +5,7 @@ import { assertSafeCentralUrl } from '../profiles/host-guard.mjs';
 import { pinnedCentralFetch } from '../profiles/pinned-fetch.mjs';
 import { applyWorkspaceHunk, listWorkspaceCommits, showWorkspaceCommit } from '../git/hunk-ops.mjs';
 import { resolveForgeToken, resolveProfileHostSpec } from './pr-delivery.mjs';
+import { explainHostEgressWriteError, groupGitHubPullCommentsToThreads, hostEgressGetJson, shouldUseHostEgress } from './forge-egress.mjs';
 
 export const GIT_PR_EXT_RPC_METHODS = Object.freeze([
   'git.hunk.apply',
@@ -121,7 +122,7 @@ async function resolveScopedThreadAuth(principal, binding, { workspaces, profile
     provider: binding.provider,
     getCredentialProvider,
   });
-  return { token: cred?.token ?? '', hostSpec: spec.hostSpec };
+  return { token: cred?.token ?? '', hostSpec: spec.hostSpec, hostId };
 }
 
 async function forgeJson(fetchFn, url, { method = 'GET', headers = {}, body, signal, returnHeaders = false, allowPrivate = false } = {}) {
@@ -159,87 +160,87 @@ function splitOwnerRepo(repo) {
   return { owner: parts[0], name: parts[1] };
 }
 
-/** List inline review threads for a bound PR/MR (supports GitHub GraphQL and GitLab MR discussions with pagination). */
+function parseGitLabDiscussions(items) {
+  const out = [];
+  for (const d of Array.isArray(items) ? items : []) {
+    const notes = (Array.isArray(d?.notes) ? d.notes : []).filter(n => !n?.system);
+    if (notes.length === 0) continue;
+    const resolvable = notes.some(n => n?.resolvable === true);
+    if (!resolvable && !notes[0]?.position?.new_path) continue;
+    const isResolved = resolvable && notes.every(n => !n.resolvable || n.resolved === true);
+    const pos = notes[0]?.position ?? {};
+    out.push({
+      id: String(d.id), is_resolved: isResolved, is_outdated: false,
+      path: pos.new_path || pos.old_path || '', line: pos.new_line ?? pos.old_line ?? null,
+      comments: notes.map(n => ({ id: String(n.id), author: n.author?.username || n.author?.name || 'reviewer', body: String(n.body ?? '').slice(0, 4000), created_at: n.created_at || '', url: '' })),
+    });
+  }
+  return out;
+}
+
+/** List inline review threads for a bound PR/MR (supports host_egress for private forges & central_direct GraphQL/REST). */
 export async function listPrReviewThreads(principal, input, {
-  prReactions, workspaces, profiles, getCredentialProvider, fetchImpl = globalThis.fetch, signal,
+  prReactions, workspaces, profiles, daemons, getCredentialProvider, fetchImpl = globalThis.fetch, signal,
 } = {}) {
   requireThat(Boolean(prReactions), 'pr-reactions-unavailable', 'PR reaction service is not mounted');
   const bindingId = text(input.binding_id, 'binding_id');
   const includeResolved = input.include_resolved === true;
   const binding = prReactions.get(principal, bindingId);
-  const { token, hostSpec } = await resolveScopedThreadAuth(principal, binding, { workspaces, profiles, getCredentialProvider });
-  // Validate static host/IP SSRF guard upfront; perform DNS lookup only when actually fetching with a token.
-  const endpoint = binding.provider === 'gitlab'
-    ? await gitlabDiscussionsBase(binding.host, hostSpec, binding.repo, binding.pr_number, fetchImpl, { skipDns: !token })
-    : await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl, { skipDns: !token });
-  if (!token) {
-    return { binding_id: bindingId, needs_token: true, threads: [], unresolved_count: 0, total_count: 0 };
-  }
+  const { token, hostSpec, hostId } = await resolveScopedThreadAuth(principal, binding, { workspaces, profiles, getCredentialProvider });
+  const useEgress = shouldUseHostEgress({ hostSpec, hostId, daemons, fetchImpl });
 
   let threads = [];
-  if (binding.provider === 'gitlab') {
-    for (let page = 1; page <= MAX_THREAD_PAGES; page += 1) {
-      const url = `${endpoint}?per_page=50&page=${page}`;
-      const { data: list, headers } = await forgeJson(fetchImpl, url, { headers: { 'PRIVATE-TOKEN': token }, signal, returnHeaders: true, allowPrivate: true });
-      const items = Array.isArray(list) ? list : [];
-      for (const d of items) {
-        const notes = (Array.isArray(d?.notes) ? d.notes : []).filter(n => !n?.system);
-        if (notes.length === 0) continue;
-        const resolvable = notes.some(n => n?.resolvable === true);
-        if (!resolvable && !notes[0]?.position?.new_path) continue;
-        const isResolved = resolvable && notes.every(n => !n.resolvable || n.resolved === true);
-        const pos = notes[0]?.position ?? {};
-        threads.push({
-          id: String(d.id),
-          is_resolved: isResolved,
-          is_outdated: false,
-          path: pos.new_path || pos.old_path || '',
-          line: pos.new_line ?? pos.old_line ?? null,
-          comments: notes.map(n => ({
-            id: String(n.id),
-            author: n.author?.username || n.author?.name || 'reviewer',
-            body: String(n.body ?? '').slice(0, 4000),
-            created_at: n.created_at || '',
-            url: '',
-          })),
-        });
-      }
-      const nextPage = Number(headers?.get?.('x-next-page') || 0);
-      if (!nextPage || nextPage <= page) break;
+  if (useEgress) {
+    const isGitLab = binding.provider === 'gitlab';
+    const path = isGitLab
+      ? `/api/v4/projects/${encodeURIComponent(binding.repo)}/merge_requests/${encodeURIComponent(String(binding.pr_number))}/discussions`
+      : `/repos/${binding.repo}/pulls/${encodeURIComponent(String(binding.pr_number))}/comments`;
+    const res = await hostEgressGetJson({ daemons, hostId, provider: binding.provider, host: binding.host, path, query: 'per_page=100', signal });
+    if (res.status !== 200 || !Array.isArray(res.data)) {
+      const detail = res.data?.message || res.data?.error || `HTTP ${res.status}`;
+      throw new StudioError('forge-api-error', `Forge API ${res.status}: ${String(detail).slice(0, 220)}`);
     }
+    threads = isGitLab ? parseGitLabDiscussions(res.data) : groupGitHubPullCommentsToThreads(res.data);
   } else {
-    const { owner, name } = splitOwnerRepo(binding.repo);
-    let after = null;
-    for (let page = 0; page < MAX_THREAD_PAGES; page += 1) {
-      const data = await forgeJson(fetchImpl, endpoint, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: { query: GITHUB_THREADS_QUERY, variables: { owner, name, number: Number(binding.pr_number), after } },
-        signal,
-      });
-      const conn = data?.data?.repository?.pullRequest?.reviewThreads;
-      const nodes = conn?.nodes ?? [];
-      for (const th of nodes.filter(Boolean)) {
-        const commentNodes = (th.comments?.nodes ?? []).filter(Boolean);
-        const rawHunk = commentNodes.find(c => typeof c.diffHunk === 'string' && c.diffHunk.trim())?.diffHunk ?? '';
-        threads.push({
-          id: String(th.id),
-          is_resolved: Boolean(th.isResolved),
-          is_outdated: Boolean(th.isOutdated),
-          path: th.path || '',
-          line: th.line ?? th.originalLine ?? null,
-          ...(rawHunk ? { diff_hunk: rawHunk.slice(-1200) } : {}),
-          comments: commentNodes.map(c => ({
-            id: String(c.id),
-            author: c.author?.login || 'reviewer',
-            body: String(c.body ?? '').slice(0, 4000),
-            created_at: c.createdAt || '',
-            url: c.url || '',
-          })),
-        });
+    // Validate static host/IP SSRF guard upfront; perform DNS lookup only when actually fetching with a token.
+    const endpoint = binding.provider === 'gitlab'
+      ? await gitlabDiscussionsBase(binding.host, hostSpec, binding.repo, binding.pr_number, fetchImpl, { skipDns: !token })
+      : await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl, { skipDns: !token });
+    if (!token) {
+      return { binding_id: bindingId, needs_token: true, threads: [], unresolved_count: 0, total_count: 0 };
+    }
+    if (binding.provider === 'gitlab') {
+      for (let page = 1; page <= MAX_THREAD_PAGES; page += 1) {
+        const url = `${endpoint}?per_page=50&page=${page}`;
+        const { data: list, headers } = await forgeJson(fetchImpl, url, { headers: { 'PRIVATE-TOKEN': token }, signal, returnHeaders: true, allowPrivate: true });
+        threads.push(...parseGitLabDiscussions(list));
+        const nextPage = Number(headers?.get?.('x-next-page') || 0);
+        if (!nextPage || nextPage <= page) break;
       }
-      if (!conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor) break;
-      after = conn.pageInfo.endCursor;
+    } else {
+      const { owner, name } = splitOwnerRepo(binding.repo);
+      let after = null;
+      for (let page = 0; page < MAX_THREAD_PAGES; page += 1) {
+        const data = await forgeJson(fetchImpl, endpoint, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: { query: GITHUB_THREADS_QUERY, variables: { owner, name, number: Number(binding.pr_number), after } },
+          signal,
+        });
+        const conn = data?.data?.repository?.pullRequest?.reviewThreads;
+        for (const th of (conn?.nodes ?? []).filter(Boolean)) {
+          const commentNodes = (th.comments?.nodes ?? []).filter(Boolean);
+          const rawHunk = commentNodes.find(c => typeof c.diffHunk === 'string' && c.diffHunk.trim())?.diffHunk ?? '';
+          threads.push({
+            id: String(th.id), is_resolved: Boolean(th.isResolved), is_outdated: Boolean(th.isOutdated),
+            path: th.path || '', line: th.line ?? th.originalLine ?? null,
+            ...(rawHunk ? { diff_hunk: rawHunk.slice(-1200) } : {}),
+            comments: commentNodes.map(c => ({ id: String(c.id), author: c.author?.login || 'reviewer', body: String(c.body ?? '').slice(0, 4000), created_at: c.createdAt || '', url: c.url || '' })),
+          });
+        }
+        if (!conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor) break;
+        after = conn.pageInfo.endCursor;
+      }
     }
   }
 
@@ -268,38 +269,20 @@ export async function replyToPrReviewThread(principal, input, {
   requireThat(Boolean(token), 'git-token-missing', 'AGENT_STUDIO_GIT_TOKEN is required to reply to PR review threads');
 
   let comment;
-  if (binding.provider === 'gitlab') {
-    const base = await gitlabDiscussionsBase(binding.host, hostSpec, binding.repo, binding.pr_number, fetchImpl);
-    const url = `${base}/${encodeURIComponent(threadId)}/notes`;
-    const created = await forgeJson(fetchImpl, url, {
-      method: 'POST',
-      headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' },
-      body: { body },
-      signal,
-      allowPrivate: true,
-    });
-    comment = {
-      id: String(created?.id ?? ''),
-      author: created?.author?.username || 'you',
-      body: String(created?.body ?? body),
-      created_at: created?.created_at || new Date().toISOString(),
-    };
-  } else {
-    const endpoint = await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl);
-    const data = await forgeJson(fetchImpl, endpoint, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: { query: GITHUB_REPLY_MUTATION, variables: { threadId, body } },
-      signal,
-    });
-    const c = data?.data?.addPullRequestReviewThreadReply?.comment ?? {};
-    comment = {
-      id: String(c.id ?? ''),
-      author: c.author?.login || 'you',
-      body: String(c.body ?? body),
-      created_at: c.createdAt || new Date().toISOString(),
-      url: c.url || '',
-    };
+  try {
+    if (binding.provider === 'gitlab') {
+      const base = await gitlabDiscussionsBase(binding.host, hostSpec, binding.repo, binding.pr_number, fetchImpl);
+      const url = `${base}/${encodeURIComponent(threadId)}/notes`;
+      const created = await forgeJson(fetchImpl, url, { method: 'POST', headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' }, body: { body }, signal, allowPrivate: true });
+      comment = { id: String(created?.id ?? ''), author: created?.author?.username || 'you', body: String(created?.body ?? body), created_at: created?.created_at || new Date().toISOString() };
+    } else {
+      const endpoint = await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl);
+      const data = await forgeJson(fetchImpl, endpoint, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: { query: GITHUB_REPLY_MUTATION, variables: { threadId, body } }, signal });
+      const c = data?.data?.addPullRequestReviewThreadReply?.comment ?? {};
+      comment = { id: String(c.id ?? ''), author: c.author?.login || 'you', body: String(c.body ?? body), created_at: c.createdAt || new Date().toISOString(), url: c.url || '' };
+    }
+  } catch (err) {
+    throw explainHostEgressWriteError(err, { hostSpec, host: binding.host, action: 'Replying to PR review thread' });
   }
   store?.audit?.(principal, 'pr.thread.reply', bindingId, 'replied', { thread_id: threadId });
   return { binding_id: bindingId, thread_id: threadId, comment };
@@ -317,24 +300,17 @@ export async function setPrReviewThreadResolved(principal, input, {
   const { token, hostSpec } = await resolveScopedThreadAuth(principal, binding, { workspaces, profiles, getCredentialProvider });
   requireThat(Boolean(token), 'git-token-missing', 'AGENT_STUDIO_GIT_TOKEN is required to resolve PR review threads');
 
-  if (binding.provider === 'gitlab') {
-    const base = await gitlabDiscussionsBase(binding.host, hostSpec, binding.repo, binding.pr_number, fetchImpl);
-    const url = `${base}/${encodeURIComponent(threadId)}`;
-    await forgeJson(fetchImpl, url, {
-      method: 'PUT',
-      headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' },
-      body: { resolved },
-      signal,
-      allowPrivate: true,
-    });
-  } else {
-    const endpoint = await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl);
-    await forgeJson(fetchImpl, endpoint, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: { query: resolved ? GITHUB_RESOLVE_MUTATION : GITHUB_UNRESOLVE_MUTATION, variables: { threadId } },
-      signal,
-    });
+  try {
+    if (binding.provider === 'gitlab') {
+      const base = await gitlabDiscussionsBase(binding.host, hostSpec, binding.repo, binding.pr_number, fetchImpl);
+      const url = `${base}/${encodeURIComponent(threadId)}`;
+      await forgeJson(fetchImpl, url, { method: 'PUT', headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' }, body: { resolved }, signal, allowPrivate: true });
+    } else {
+      const endpoint = await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl);
+      await forgeJson(fetchImpl, endpoint, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: { query: resolved ? GITHUB_RESOLVE_MUTATION : GITHUB_UNRESOLVE_MUTATION, variables: { threadId } }, signal });
+    }
+  } catch (err) {
+    throw explainHostEgressWriteError(err, { hostSpec, host: binding.host, action: 'Resolving PR review thread' });
   }
   store?.audit?.(principal, 'pr.thread.resolve', bindingId, resolved ? 'resolved' : 'reopened', { thread_id: threadId });
   return { binding_id: bindingId, thread_id: threadId, resolved };

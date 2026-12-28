@@ -403,7 +403,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               pinned: Boolean(rich?.pinned),
               onPinnedChange: nextPinned => setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, pinned: nextPinned } } : prev)),
               onCompact: typeof sendDshPrompt === 'function' ? () => sendDshPrompt(sessionId, '/compact', 'queue') : null,
-              onOpenUsage: openRunsPanel,
+              onOpenUsage: () => (typeof openStudioTab === 'function' ? openStudioTab('runs', { view: 'analytics' }) : openRunsPanel?.()),
             })),
           h(CockpitModelPicker, {
             key: sessionId, t, sessionId, rich, dshSelection, dshTurnOpen, dshHasTurns, openTick: pickerOpenTick, compact: true,

@@ -42,12 +42,13 @@ var (
 var (
 	ghPullsListRe   = regexp.MustCompile(`^/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls$`)
 	ghPullDetailRe  = regexp.MustCompile(`^/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls/[0-9]+(?:/(?:reviews|comments))?$`)
-	ghIssueCommRe   = regexp.MustCompile(`^/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/issues/[0-9]+/comments$`)
+	ghIssuesRe      = regexp.MustCompile(`^/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/issues(?:/[0-9]+(?:/comments)?)?$`)
 	ghCommitCheckRe = regexp.MustCompile(`^/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/commits/[0-9a-fA-F]{7,64}/(?:check-runs|status)$`)
 	ghJobLogsRe     = regexp.MustCompile(`^/repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/jobs/[0-9]+/logs$`)
 
 	glMRListRe       = regexp.MustCompile(`^/api/v4/projects/[A-Za-z0-9._%-]+/merge_requests$`)
 	glMRDetailRe     = regexp.MustCompile(`^/api/v4/projects/[A-Za-z0-9._%-]+/merge_requests/[0-9]+(?:/(?:discussions|pipelines))?$`)
+	glIssuesRe       = regexp.MustCompile(`^/api/v4/projects/[A-Za-z0-9._%-]+/issues(?:/[0-9]+(?:/notes)?)?$`)
 	glPipelineJobsRe = regexp.MustCompile(`^/api/v4/projects/[A-Za-z0-9._%-]+/pipelines/[0-9]+/jobs$`)
 	glJobTraceRe     = regexp.MustCompile(`^/api/v4/projects/[A-Za-z0-9._%-]+/jobs/[0-9]+/trace$`)
 )
@@ -55,6 +56,7 @@ var (
 var allowedForgeQueryKeys = map[string]struct{}{
 	"state": {}, "head": {}, "per_page": {}, "page": {},
 	"sort": {}, "direction": {}, "since": {}, "source_branch": {}, "scope": {},
+	"labels": {}, "search": {}, "milestone": {}, "order_by": {},
 }
 
 // ForgeRoute maps one Profile-declared forge host to its resolved HTTPS API base and memory-only auth headers.
@@ -158,7 +160,7 @@ func validateForgePath(provider, rawPath, rawQuery string) (cleanPath, cleanQuer
 		switch {
 		case ghJobLogsRe.MatchString(rawPath):
 			isLogs = true
-		case ghPullsListRe.MatchString(rawPath), ghPullDetailRe.MatchString(rawPath), ghIssueCommRe.MatchString(rawPath), ghCommitCheckRe.MatchString(rawPath):
+		case ghPullsListRe.MatchString(rawPath), ghPullDetailRe.MatchString(rawPath), ghIssuesRe.MatchString(rawPath), ghCommitCheckRe.MatchString(rawPath):
 		default:
 			return "", "", false, fmt.Errorf("%w: github path not allowlisted: %s", ErrForgePathForbidden, rawPath)
 		}
@@ -173,7 +175,7 @@ func validateForgePath(provider, rawPath, rawQuery string) (cleanPath, cleanQuer
 		switch {
 		case glJobTraceRe.MatchString(rawPath):
 			isLogs = true
-		case glMRListRe.MatchString(rawPath), glMRDetailRe.MatchString(rawPath), glPipelineJobsRe.MatchString(rawPath):
+		case glMRListRe.MatchString(rawPath), glMRDetailRe.MatchString(rawPath), glIssuesRe.MatchString(rawPath), glPipelineJobsRe.MatchString(rawPath):
 		default:
 			return "", "", false, fmt.Errorf("%w: gitlab path not allowlisted: %s", ErrForgePathForbidden, rawPath)
 		}

@@ -27,6 +27,7 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
 
   return function RunsAnalyticsPanel({ t }) {
     const [days, setDays] = useState(14);
+    const [chartMetric, setChartMetric] = useState('auto');
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
     const [dailyInput, setDailyInput] = useState('');
@@ -89,8 +90,11 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
     const daily = Array.isArray(data?.daily) ? data.daily : [];
     const byWs = Array.isArray(data?.by_workspace) ? data.by_workspace : [];
     const byModel = Array.isArray(data?.by_model) ? data.by_model : [];
-    const maxMetric = Math.max(1, ...daily.map(d => (d.cost_usd > 0 ? d.cost_usd * 1000 : d.runs)));
-    const useCostBars = daily.some(d => d.cost_usd > 0);
+    const hasAnyCost = daily.some(d => d.cost_usd > 0);
+    const useCostBars = chartMetric === 'cost' ? true : chartMetric === 'runs' ? false : hasAnyCost;
+    const maxMetric = useCostBars
+      ? Math.max(0.0001, ...daily.map(d => Number(d.cost_usd) || 0))
+      : Math.max(1, ...daily.map(d => Number(d.runs) || 0));
     const fmtDaysBtn = d => (t.analyticsDaysBtn ? t.analyticsDaysBtn(d) : `${d}d`);
     const fmtWindow = d => (t.analyticsWindow ? t.analyticsWindow(d) : `${d}d window`);
     const fmtRunsShort = n => (t.analyticsRunsShort ? t.analyticsRunsShort(n) : `${n}r`);
@@ -141,10 +145,12 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
       h('div', { className: 'as-card' },
         h('div', { className: 'as-head' },
           h('strong', { className: 'as-grow' }, t.analyticsDailyTitle ?? 'Daily Activity & Cost Trend'),
-          h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, useCostBars ? (t.analyticsUsdPerDay ?? 'USD / day') : (t.analyticsRunsPerDay ?? 'Runs / day'))),
+          h('div', { className: 'as-seg', role: 'group', 'aria-label': 'Chart metric' },
+            h(Button, { label: t.analyticsRunsPerDay ?? 'Runs / day', small: true, pressed: !useCostBars, onClick: () => setChartMetric('runs'), testId: 'analytics-metric-runs' }),
+            h(Button, { label: t.analyticsUsdPerDay ?? 'USD / day', small: true, pressed: useCostBars, onClick: () => setChartMetric('cost'), testId: 'analytics-metric-cost' }))),
         h('div', { className: 'as-bar-chart', 'data-testid': 'usage-daily-chart' },
           ...daily.map(d => {
-            const val = useCostBars ? d.cost_usd * 1000 : d.runs;
+            const val = useCostBars ? (Number(d.cost_usd) || 0) : (Number(d.runs) || 0);
             const pct = val > 0 ? Math.max(8, Math.round((val / maxMetric) * 100)) : 3;
             return h('div', {
               key: d.date, className: 'as-bar-col',

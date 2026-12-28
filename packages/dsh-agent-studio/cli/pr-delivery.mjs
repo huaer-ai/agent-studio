@@ -4,6 +4,7 @@ import { EnvironmentKind, EnvironmentState, StudioError, requireThat, text } fro
 import { pinnedCentralFetch } from '../profiles/pinned-fetch.mjs';
 import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { suggestCommitMessage } from '../git/commit-suggest.mjs';
+import { explainHostEgressWriteError } from './forge-egress.mjs';
 import { getWorkspaceLinkedIssue } from './worktree-handoff.mjs';
 
 const MERGE_METHODS = new Set(['squash', 'merge', 'rebase']);
@@ -282,10 +283,15 @@ export async function createPullRequest(principal, input, {
     ? { source_branch: branch, target_branch: base, title: mrTitle, description: body }
     : { head: branch, base, title, body, draft: input.draft === true };
 
-  const res = await forgeWriteJson({
-    provider: draftInfo.provider, host: draftInfo.host, hostSpec, path: apiPath,
-    method: 'POST', payload, token: cred.token, fetchImpl, signal,
-  });
+  let res;
+  try {
+    res = await forgeWriteJson({
+      provider: draftInfo.provider, host: draftInfo.host, hostSpec, path: apiPath,
+      method: 'POST', payload, token: cred.token, fetchImpl, signal,
+    });
+  } catch (err) {
+    throw explainHostEgressWriteError(err, { hostSpec, host: draftInfo.host, action: 'Creating PR/MR', compareUrl: buildCompareUrl(draftInfo, branch, base) });
+  }
   if (res.status !== 200 && res.status !== 201) {
     const msg = res.data?.message || res.data?.errors?.[0]?.message || `forge returned HTTP ${res.status}`;
     throw new StudioError(res.status === 401 || res.status === 403 ? 'credential-missing' : 'forge-unavailable', String(msg).slice(0, 300));
@@ -404,10 +410,15 @@ export async function mergePullRequest(principal, input, {
     ? { sha: expectedSha, squash: method === 'squash' }
     : { sha: expectedSha, merge_method: method };
 
-  const res = await forgeWriteJson({
-    provider: binding.provider, host: binding.host, hostSpec, path: apiPath,
-    method: 'PUT', payload, token: cred.token, fetchImpl, signal,
-  });
+  let res;
+  try {
+    res = await forgeWriteJson({
+      provider: binding.provider, host: binding.host, hostSpec, path: apiPath,
+      method: 'PUT', payload, token: cred.token, fetchImpl, signal,
+    });
+  } catch (err) {
+    throw explainHostEgressWriteError(err, { hostSpec, host: binding.host, action: 'Merging PR/MR' });
+  }
   if (res.status !== 200) {
     const msg = res.data?.message || `forge merge returned HTTP ${res.status}`;
     throw new StudioError(res.status === 409 ? 'head-sha-mismatch' : 'forge-unavailable', String(msg).slice(0, 300));
