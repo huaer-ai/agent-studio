@@ -8,6 +8,7 @@ import {
 } from './sandbox-subagent-helpers.mjs';
 import { aggregateBatchTotals, runSandboxDelegationTask } from './sandbox-delegation.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
+import { studioPresenters } from './tool-presentation.mjs';
 
 export const STUDIO_SANDBOX_REVIEW_LOOP_TOOL = 'studio_sandbox_review_loop';
 
@@ -177,6 +178,7 @@ export function createSandboxReviewLoopTool({
       },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
+    ...studioPresenters('studio_sandbox_review_loop'),
     async execute(args, exec) {
       assertNotInWorkspaceSession({
         acts, parent: exec?.agent, router,

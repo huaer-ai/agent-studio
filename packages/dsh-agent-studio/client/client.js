@@ -378,13 +378,14 @@ function apply(ctx) {
   const label=()=>isZh()?`主机`:`Hosts`;
   if(typeof ctx.effect===`function`) {
     ctx.effect(()=>{
-      let closed=false,disposeWidgets=null,runtime=null;
+      let closed=false,disposeWidgets=null,disposeHeader=null,runtime=null;
       import(`/agent-studio-assets/workspaces-tab.mjs`).then(mod=>{
         if(closed) return;
         if(typeof mod.createEventRuntime===`function`) {
           runtime=mod.createEventRuntime({isZh,onOpenRuns:openRunsPanel,onSnapshot:emitEventSnapshot,onChange:emitEventChange});
           activeEventRuntime=runtime;for(const fn of runtimeReadyListeners) fn();runtime.start();
         }
+        disposeHeader=mod.installWorkspaceHeaderAction?.(ctx.slots,{React,isZh,openStudioTab});
         if(typeof mod.installGlobalWidgets===`function`) {
           const selectDshModel=sel=>activeRemoteSession?.selectModel?.(sel);
           const forkDshSession=sid=>activeDshSessions?.fork?.({sessionId:sid,increaseTitle:true});
@@ -393,7 +394,7 @@ function apply(ctx) {
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,openStudioTab,paletteHandlers,selectDshModel,forkDshSession,sendDshPrompt,getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces});
         }
       }).catch(error=>console.warn(`agent-studio: could not initialize global widgets`,error));
-      return ()=>{closed=true;activePaletteHandlers=null;disposeWidgets?.();if(runtime){runtime.stop();if(activeEventRuntime===runtime) activeEventRuntime=null;}};
+      return ()=>{closed=true;activePaletteHandlers=null;disposeWidgets?.();disposeHeader?.();if(runtime){runtime.stop();if(activeEventRuntime===runtime) activeEventRuntime=null;}};
     },`agent-studio: live events and global widgets`);
   }
   ctx.inject?.([`uiWorkspace`],scope=>{
@@ -419,14 +420,15 @@ function apply(ctx) {
   ctx.inject?.([`betterSidebar`,`sidebarRight`],scope=>{
     const sidebar=scope.get(`betterSidebar`),seat=scope.get(`sidebarRight`);
     let closed=false,stopEditor,stopBadges;
-    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchEditorGeneration,installAgentCardBadges})=>{
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchEditorGeneration,installAgentCardBadges,wbSetTerminalDemoted})=>{
       if(closed) return;
+      wbSetTerminalDemoted?.(true);
       stopEditor=watchEditorGeneration({sidebar,seat,call,isZh});
       if(typeof installAgentCardBadges===`function`) {
         stopBadges=installAgentCardBadges({sidebar,React,call,isZh,useGlobalEvents,readTimeoutMs:READ_TIMEOUT_MS});
       }
     }).catch(error=>console.warn(`agent-studio: could not load sidebar integrations`,error));
-    return ()=>{closed=true;stopEditor?.();stopBadges?.();};
+    return ()=>{closed=true;stopEditor?.();stopBadges?.();import(`/agent-studio-assets/workspaces-tab.mjs`).then(m=>m.wbSetTerminalDemoted?.(false)).catch(error=>console.warn(`agent-studio: sidebar terminal restore`,error));};
   });
   ctx.slots.inject(`main`,()=>ctx.slots.register({name:`main`,key:PANEL_ID},Panel));
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
@@ -452,7 +454,7 @@ function apply(ctx) {
     const openProfiles=()=>{remembered.set(`profiles`);layout.selectPanel(PANEL_ID);};
     let closed=false,stopModelSetup=null;
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installModelSetup})=>{
-      if(!closed) stopModelSetup=installModelSetup(scope.slots,{React,call,openProfiles,timeoutMs:READ_TIMEOUT_MS});
+      if(!closed) stopModelSetup=installModelSetup(scope.slots,{React,call,openProfiles,openAddWorkspace:()=>openStudioTab(`workspaces`,{openDirectory:true}),timeoutMs:READ_TIMEOUT_MS});
     }).catch(error=>console.warn(`agent-studio: could not load model setup`,error));
     return ()=>{closed=true;stopModelSetup?.();if(activeLayout===layout) activeLayout=null;};
   });

@@ -8,6 +8,7 @@ import {
 } from './sandbox-subagent-helpers.mjs';
 import { aggregateBatchTotals, runSandboxDelegationTask } from './sandbox-delegation.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
+import { studioPresenters } from './tool-presentation.mjs';
 
 export const STUDIO_SANDBOX_PIPELINE_TOOL = 'studio_sandbox_pipeline';
 const MAX_STAGES = 8;
@@ -105,6 +106,7 @@ export function createSandboxPipelineTool({
       },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
+    ...studioPresenters('studio_sandbox_pipeline'),
     async execute(args, exec) {
       assertNotInWorkspaceSession({
         acts, parent: exec?.agent, router,

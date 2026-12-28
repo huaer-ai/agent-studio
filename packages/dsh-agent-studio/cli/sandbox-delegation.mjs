@@ -8,6 +8,7 @@ import {
   assertNotInWorkspaceSession, redactSubagentDiagnostic, resolveSandboxWorkspace, sanitizeSubagentLabel,
 } from './sandbox-subagent-helpers.mjs';
 import { buildAutoFixPrompt } from './workspace-autocheck.mjs';
+import { studioPresenters } from './tool-presentation.mjs';
 
 export const STUDIO_SANDBOX_DELEGATE_TOOL = 'studio_sandbox_delegate';
 
@@ -395,6 +396,7 @@ export function createSandboxDelegateTool({
       },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
+    ...studioPresenters('studio_sandbox_delegate'),
     async execute(args, exec) {
       assertNotInWorkspaceSession({
         acts, parent: exec?.agent, router,

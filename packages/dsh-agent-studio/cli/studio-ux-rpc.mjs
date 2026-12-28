@@ -22,7 +22,7 @@ import { handoffToWorktree } from './worktree-handoff.mjs';
 import {
   adoptRaceCandidate, cleanupParallelRace, getRaceCandidateDiff, listParallelRaces, startParallelRace,
 } from './parallel-race.mjs';
-import { buildAttentionInbox, settleInboxItems } from './attention-inbox.mjs';
+import { buildAttentionInboxEnriched, settleInboxItems } from './attention-inbox.mjs';
 import {
   getWorkspaceIssue, handleLinkWorkspaceIssue, listWorkspaceIssues, startIssueWorktree,
 } from './issue-tracker.mjs';
@@ -413,7 +413,7 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
       return cleanupParallelRace(principal, input, deps);
     case 'inbox.summary':
       fields(input, ['host_id', 'workspace_id'], []);
-      return buildAttentionInbox(principal, input, deps);
+      return buildAttentionInboxEnriched(principal, input, deps);
     case 'inbox.settle':
       fields(input, ['run_ids', 'all_unread', 'completed_only'], []);
       return settleInboxItems(principal, input, deps);

@@ -8,11 +8,12 @@ export { watchEditorGeneration } from './editor-warning.mjs';
 export { installAgentCardBadges, formatAgentCardBadge } from './sidebar-agent-badge.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
+export { installWorkspaceHeaderAction } from './workspace-header-action.mjs';
 export { createSessionFolder, createSessionEnvironmentRow } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState, classifyRunBucket } from './runs-tab.mjs';
 export { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
 export { buildPaletteCommands, filterPaletteCommands, triggerCommandPalette } from './command-palette.mjs';
-export { installSidebarWorkbench, openSidebarWorkbench, hasSidebarWorkbench, WB_TAB_ID, WB_TAB_KIND } from './sidebar-workbench.mjs';
+export { installSidebarWorkbench, openSidebarWorkbench, hasSidebarWorkbench, wbSetTerminalDemoted, WB_TAB_ID, WB_TAB_KIND } from './sidebar-workbench.mjs';
 export { createEventRuntime, createStudioPaletteHandlers, installGlobalWidgets, openQuickModelSetup } from './event-widgets.mjs';
 
 // The persistent Environment can remain ready while its runtime channel is suspended.

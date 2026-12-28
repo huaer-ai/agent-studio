@@ -5,6 +5,8 @@
 import { HostState, requireThat, text } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
+import { loadRunPromptDigest } from './collab-rpc.mjs';
+import { extractTitleText } from './session-search.mjs';
 
 const TERMINAL_STATES = new Set([RunState.completed, RunState.failed, RunState.interrupted, RunState.cancelled]);
 const ATTENTION_PR_STATES = new Set(['awaiting_human', 'ready_to_merge']);
@@ -46,8 +48,27 @@ function buildRunItem(kind, run, wsById, hostById) {
     diff_summary: run.diff_summary ?? null,
     ...(run.error_code || run.error ? { error: String(run.error_code || run.error).slice(0, 220) } : {}),
     ...(run.exit_code !== undefined && run.exit_code !== null ? { exit_code: run.exit_code } : {}),
+    reason: runReason(kind, run),
+    ...(run.started_at ? { started_at: run.started_at } : {}),
+    ...(run.finished_at ? { finished_at: run.finished_at } : {}),
+    ...(runDurationMs(run) !== undefined ? { duration_ms: runDurationMs(run) } : {}),
     timestamp: runTimestamp(run),
   };
+}
+
+/** Why a run is in the inbox, as a stable code the UI turns into words. */
+function runReason(kind, run) {
+  if (kind === 'approval') return 'approval_pending';
+  if (kind === 'running') return 'running';
+  if (run.state === RunState.failed) return 'failed';
+  if (run.state === RunState.interrupted) return 'interrupted';
+  if (run.state === RunState.cancelled) return 'cancelled';
+  return 'completed_unread';
+}
+
+function runDurationMs(run) {
+  const start = Date.parse(run.started_at ?? run.created_at ?? ''), end = Date.parse(run.finished_at ?? '');
+  return Number.isFinite(start) && Number.isFinite(end) && end >= start ? end - start : undefined;
 }
 
 function buildPrItem(binding, wsById, hostById) {
@@ -201,8 +222,61 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
     prs,
     autopilot: autopilotItems,
     unread: clippedUnread,
+    // The list is capped; the UI must say so instead of presenting 30 as the whole backlog.
+    unread_total: unread.length,
     generated_at: new Date().toISOString(),
   };
+}
+
+const TASK_LINE_MAX = 120;
+
+/**
+ * The inbox plus what a person needs to recognise each run: the session's title and the task it was given.
+ * Both are best effort (a missing title service or digest only leaves the field out).
+ */
+export async function buildAttentionInboxEnriched(principal, input = {}, deps = {}) {
+  const inbox = buildAttentionInbox(principal, input, deps);
+  const items = [...inbox.approvals, ...inbox.running, ...inbox.unread];
+  for (const item of items) {
+    const digest = loadRunPromptDigest(deps.store, principal, item.run_id);
+    const line = typeof digest === 'string' ? digest.split(/\r?\n/).map(l => l.trim()).find(Boolean) : '';
+    if (line) item.task = line.length > TASK_LINE_MAX ? `${line.slice(0, TASK_LINE_MAX)}…` : line;
+  }
+  const bySession = new Map();
+  for (const item of items) {
+    const sid = SYNTHETIC_SESSION.test(item.session_id ?? '') ? (item.parent_session_id ?? item.session_id) : item.session_id;
+    if (sid) (bySession.get(sid) ?? bySession.set(sid, []).get(sid)).push(item);
+  }
+  if (bySession.size > 0) {
+    const titles = await readSessionTitles([...bySession.keys()].slice(0, 80), deps.ctx);
+    for (const [sid, group] of bySession) if (titles.get(sid)) for (const item of group) item.session_title = titles.get(sid);
+  }
+  return inbox;
+}
+
+const SYNTHETIC_SESSION = /^(?:subagent|pr-fix|autopilot|race|verifier)-/;
+
+export async function readSessionTitles(ids, ctx) {
+  const titles = new Map();
+  const service = ctx?.get?.('sessionTitle') ?? ctx?.sessionTitle;
+  for (const id of ids) {
+    const live = ctx?.sessions?.get?.(id);
+    if (!live || typeof service?.get !== 'function') continue;
+    try { const title = extractTitleText(service.get(live)); if (title) titles.set(id, title); } catch (err) { void err; }
+  }
+  const query = ctx?.get?.('sessionQuery') ?? ctx?.sessionQuery;
+  const missing = ids.filter(id => !titles.has(id));
+  if (missing.length > 0 && typeof query?.readTitleSnapshots === 'function') {
+    try {
+      const snaps = await query.readTitleSnapshots(missing);
+      (Array.isArray(snaps) ? snaps : []).forEach((res, index) => {
+        const id = res?.value?.session?.id ?? missing[index];
+        const title = extractTitleText(res?.status === 'fulfilled' ? res.value?.title : res?.title);
+        if (id && title) titles.set(id, title);
+      });
+    } catch (err) { console.warn('agent-studio: inbox title lookup skipped:', err?.message ?? err); }
+  }
+  return titles;
 }
 
 /** Mark one, several, or all unread completed runs as read / settled cleanly. */

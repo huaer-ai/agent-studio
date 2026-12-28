@@ -77,7 +77,7 @@ export class DshLlmBridgeAdapter {
     const sessionId = options.sessionId ?? `ephemeral-${randomUUID()}`;
     const envTarget = await this.resolveSessionEnv(sessionId);
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
-    requireThat(envTarget?.environment_id, 'workspace-not-found', `session ${sessionId} is not bound to a remote environment`);
+    requireThat(envTarget?.environment_id, 'session-not-remote', `session ${sessionId} is not in an Agent Studio host/sandbox workspace: Studio remote models (studio:*) only run in host/sandbox workspaces. Switch to a local model, or create a host/sandbox workspace and start a session there. / 此会话所在的工作区不是 Agent Studio 主机/沙箱工作区：Studio 远程模型（studio:*）只能在主机/沙箱工作区的会话中使用。请改用本地模型，或先新建主机/沙箱工作区并在其中新建会话。`);
 
     const continuationNativeId = this.cursors.readContinuation(sessionId, backend, envTarget);
 
@@ -202,7 +202,7 @@ export class DshLlmBridgeAdapter {
       let wake = null, finished = false, replayedDone = false, deliveredSeq = 0, incompleteAtSeq = null;
       let gapDetected = false, gapDetail = '', tailReplayRunning = false, gapReplayTimer = null, stalledGapReplays = 0;
       const bufferedEvents = new Map();
-      let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '', lastStderrLine = '';
+      let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '', lastStderrLine = '', hadOutput = false;
       const observedTools = new Map();
       const clearGapTimer = () => { if (gapReplayTimer !== null) { clearTimeout(gapReplayTimer); gapReplayTimer = null; } };
       const scheduleGapReplay = () => {
@@ -228,7 +228,7 @@ export class DshLlmBridgeAdapter {
         const nativeId = this.coordinator.get(this.principal, run.run_id)?.native_session_id;
         if (nativeId) recordNative(nativeId);
         return buildTerminalFinishChunk({
-          runId: run.run_id, nativeId, state, exitCode, lastErrorMessage, lastStderrLine,
+          runId: run.run_id, nativeId, state, exitCode, lastErrorMessage, lastStderrLine, hadOutput, backend,
           aborted: Boolean(options.signal?.aborted), confirmedCancelState: interrupt.state.cancelState, lastInterruptError: interrupt.state.lastError,
         });
       };
@@ -250,6 +250,7 @@ export class DshLlmBridgeAdapter {
         if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
         if (obs.stderrError) lastStderrLine = lastStderrLine ? `${lastStderrLine}\n${obs.stderrError}`.slice(0, 600) : obs.stderrError;
         if (obs.text) {
+          if (!obs.quiet && ev.kind !== 'stderr' && ev.kind !== 'error') hadOutput = true;
           const tool = ev.kind === 'tool_call' || ev.kind === 'tool_result';
           emitText(openTextIndex !== null && previousWasTool !== tool ? `\n${obs.text}` : obs.text);
           previousWasTool = tool;

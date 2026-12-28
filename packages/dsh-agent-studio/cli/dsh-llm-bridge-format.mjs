@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { AgentBackend, StudioError } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { formatAgyStreamEvent, silentFailureDetail } from './dsh-llm-bridge-agy.mjs';
 
 const NON_TERMINAL_FINISH_CODES = new Set(['REPLAY_INCOMPLETE', 'ABORT_UNCONFIRMED']);
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -249,8 +250,10 @@ export function withControlReceiptWarning(chunk, err, runId) {
   };
 }
 
-export function buildTerminalFinishChunk({ runId, nativeId, state, exitCode, lastErrorMessage, lastStderrLine, aborted, confirmedCancelState, lastInterruptError }) {
+export function buildTerminalFinishChunk({ runId, nativeId, state, exitCode, lastErrorMessage, lastStderrLine, aborted, confirmedCancelState, lastInterruptError, hadOutput, backend }) {
   if (state === RunState.interrupted) return buildAbortedFinish();
+  const silent = isNormalCompletion(state, exitCode) ? silentFailureDetail({ hadOutput, lastErrorMessage, lastStderrLine, backend }) : undefined;
+  if (silent) return buildProviderErrorFinish(silent);
   if (isNormalCompletion(state, exitCode)) {
     return { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { run_id: runId, native_session_id: nativeId } } };
   }
@@ -302,6 +305,8 @@ const CODEX_STARTUP_PROGRESS = new Set([
 
 /** Format a non-terminal daemon event into observational text / metadata updates (never local tool-call blocks). */
 export function formatEventObservation(ev, observedTools, startupBackend) {
+  const agy = formatAgyStreamEvent(ev, observedTools);
+  if (agy) return agy;
   if (ev.kind === 'native_session' && typeof ev.data?.session_id === 'string' && ev.data.session_id) {
     return { nativeSessionId: ev.data.session_id };
   }
