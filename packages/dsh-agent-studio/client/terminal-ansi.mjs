@@ -1,7 +1,8 @@
-// Zero-dependency VT100/ANSI terminal buffer & keyboard sequence encoder (v2.7 + v3.4 TUI fidelity).
-// Supports 16/256/24-bit TrueColor, italic/underline/inverse/strike, DECSTBM scroll regions,
-// IL/DL/ICH/ECH/DCH/SU/SD/VPA/RI, alt-screen, bracketed paste (2004) & DECCKM app cursor keys.
+// Zero-dependency VT100/ANSI terminal buffer & keyboard sequence encoder (v2.7 + v3.4 + UX-P1-4).
+// Supports 16/256/24-bit TrueColor, italic/underline/inverse/strike, Unicode wide CJK/Emoji cells,
+// DECSTBM scroll regions, >120-line viewport positioning, alt-screen, bracketed paste & DECCKM.
 // Inlined into workspaces-tab.mjs via assets.mjs; all top-level identifiers use `ta` / `TA_` prefix.
+import { tgCodePointWidth, tgPutChar, tgViewportOrigin } from './terminal-grid.mjs';
 
 const TA_MAX_LINES = 800;
 const TA_FG_COLORS = Object.freeze({
@@ -162,6 +163,9 @@ function taEnsureLine(buf, r) {
     const drop = buf.lines.length - TA_MAX_LINES;
     buf.lines.splice(0, drop);
     buf.row = Math.max(0, buf.row - drop);
+    buf.scrollTop = Math.max(0, buf.scrollTop - drop);
+    if (buf.scrollBottom !== null) buf.scrollBottom = Math.max(0, buf.scrollBottom - drop);
+    if (buf.savedCursor) buf.savedCursor = { ...buf.savedCursor, row: Math.max(0, buf.savedCursor.row - drop) };
   }
 }
 
@@ -188,21 +192,8 @@ function taClampCol(buf, col) {
   return buf.cols ? Math.min(buf.cols - 1, c) : c;
 }
 
-function taPutChar(buf, ch) {
-  if (buf.wrapPending) {
-    buf.wrapPending = false;
-    if (buf.autoWrap) { taNewLine(buf); buf.col = 0; }
-  }
-  taEnsureLine(buf, buf.row);
-  const line = buf.lines[buf.row];
-  while (line.length < buf.col) line.push(taBlankCell());
-  line[buf.col] = { ch, ...buf.style };
-  if (buf.cols && buf.col >= buf.cols - 1) {
-    buf.col = buf.cols - 1;
-    if (buf.autoWrap) buf.wrapPending = true;
-  } else {
-    buf.col += 1;
-  }
+function taPutChar(buf, ch, width = 1) {
+  tgPutChar(buf, ch, width, { ensureLine: taEnsureLine, newLine: taNewLine, blankCell: taBlankCell });
 }
 
 function taHandleCsi(buf, params, cmd) {
@@ -242,9 +233,10 @@ function taHandleCsi(buf, params, cmd) {
     const [tStr, bStr] = clean.split(';');
     const top = Number(tStr || 0);
     const bot = Number(bStr || 0);
-    if (top >= 1 && bot > top && bot <= 160) { buf.scrollTop = top - 1; buf.scrollBottom = bot - 1; }
-    else { buf.scrollTop = 0; buf.scrollBottom = null; }
-    buf.row = 0; buf.col = 0; buf.wrapPending = false; taEnsureLine(buf, 0);
+    const origin = tgViewportOrigin(buf);
+    if (top >= 1 && bot > top && bot <= 160) { buf.scrollTop = origin + top - 1; buf.scrollBottom = origin + bot - 1; }
+    else { buf.scrollTop = origin; buf.scrollBottom = null; }
+    buf.row = origin; buf.col = 0; buf.wrapPending = false; taEnsureLine(buf, buf.row);
     return;
   }
   if (cmd === 'K') {
@@ -260,33 +252,47 @@ function taHandleCsi(buf, params, cmd) {
   if (cmd === 'J') {
     buf.wrapPending = false;
     const mode = Number(clean || 0) || 0;
-    if (mode === 2 || mode === 3) { buf.lines = [[]]; buf.row = 0; buf.col = 0; }
-    else if (mode === 0) { taEnsureLine(buf, buf.row); buf.lines[buf.row].length = Math.min(buf.lines[buf.row].length, buf.col); buf.lines.length = buf.row + 1; }
-    else if (mode === 1) {
+    const origin = tgViewportOrigin(buf);
+    if (mode === 3 || (mode === 2 && origin === 0)) { buf.lines = [[]]; buf.row = 0; buf.col = 0; }
+    else if (mode === 2) {
+      for (let r = origin; r < buf.lines.length; r += 1) buf.lines[r] = [];
+      buf.row = origin; buf.col = 0;
+    } else if (mode === 0) {
       taEnsureLine(buf, buf.row);
-      for (let r = 0; r < buf.row; r += 1) buf.lines[r] = [];
+      buf.lines[buf.row].length = Math.min(buf.lines[buf.row].length, buf.col);
+      buf.lines.length = buf.row + 1;
+    } else if (mode === 1) {
+      taEnsureLine(buf, buf.row);
+      for (let r = origin; r < buf.row; r += 1) buf.lines[r] = [];
       for (let k = 0; k <= Math.min(buf.col, buf.lines[buf.row].length - 1); k += 1) buf.lines[buf.row][k] = taBlankCell();
     }
     return;
   }
   if (cmd === 'H' || cmd === 'f') {
     const [rStr, cStr] = clean.split(';');
-    const r = Math.max(1, Number(rStr || 1) || 1) - 1;
+    const origin = tgViewportOrigin(buf);
+    const maxRel = (buf.rows || 160) - 1;
+    const r = Math.min(Math.max(1, Number(rStr || 1) || 1) - 1, maxRel);
     const c = taClampCol(buf, Math.max(1, Number(cStr || 1) || 1) - 1);
     buf.wrapPending = false;
-    if (buf.altActive || buf.lines.length <= 120) { buf.row = Math.min(r, 160); buf.col = c; taEnsureLine(buf, buf.row); }
-    else buf.col = c;
+    buf.row = origin + r;
+    buf.col = c;
+    taEnsureLine(buf, buf.row);
     return;
   }
   buf.wrapPending = false;
   if (cmd === 'C') buf.col = taClampCol(buf, buf.col + firstNum);
   else if (cmd === 'D') buf.col = Math.max(0, buf.col - firstNum);
   else if (cmd === 'G') buf.col = taClampCol(buf, firstNum - 1);
-  else if (cmd === 'A') buf.row = Math.max(0, buf.row - firstNum);
+  else if (cmd === 'A') { const origin = tgViewportOrigin(buf); buf.row = Math.max(buf.row >= origin ? origin : 0, buf.row - firstNum); }
   else if (cmd === 'B') { buf.row += firstNum; taEnsureLine(buf, buf.row); }
   else if (cmd === 'E') { buf.row += firstNum; buf.col = 0; taEnsureLine(buf, buf.row); }
-  else if (cmd === 'F') { buf.row = Math.max(0, buf.row - firstNum); buf.col = 0; }
-  else if (cmd === 'd') { buf.row = Math.min(Math.max(0, firstNum - 1), 160); taEnsureLine(buf, buf.row); }
+  else if (cmd === 'F') { const origin = tgViewportOrigin(buf); buf.row = Math.max(buf.row >= origin ? origin : 0, buf.row - firstNum); buf.col = 0; }
+  else if (cmd === 'd') {
+    const origin = tgViewportOrigin(buf);
+    buf.row = origin + Math.min(Math.max(0, firstNum - 1), (buf.rows || 160) - 1);
+    taEnsureLine(buf, buf.row);
+  }
   else if (cmd === 'P') { taEnsureLine(buf, buf.row); buf.lines[buf.row].splice(buf.col, firstNum); }
   else if (cmd === '@') {
     taEnsureLine(buf, buf.row);
@@ -369,10 +375,22 @@ export function taFeed(buf, rawText) {
       i += 1; continue;
     }
     if (ch === '\x07' || ch === '\x00') { i += 1; continue; }
-    taPutChar(buf, ch);
-    i += 1;
+    const codeUnit = input.charCodeAt(i);
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff && i + 1 === input.length) {
+      buf.pendingEsc = ch;
+      break;
+    }
+    const cp = input.codePointAt(i);
+    const charLen = cp > 0xffff ? 2 : 1;
+    taPutChar(buf, input.slice(i, i + charLen), tgCodePointWidth(cp));
+    i += charLen;
   }
   return buf;
+}
+
+/** Return current cursor position and DECTCEM visibility for terminal rendering. */
+export function taCursorPos(buf) {
+  return { row: buf?.row ?? 0, col: buf?.col ?? 0, hidden: Boolean(buf?.cursorHidden) };
 }
 
 /** Convert buffered cell lines into compact styled spans per line for fast React rendering. */

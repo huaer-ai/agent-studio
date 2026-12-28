@@ -3,7 +3,7 @@ export { PrReactionService } from './forge/pr-reactions.mjs';
 export { PreviewWsHub, PREVIEW_WS_PATH } from './preview/preview-ws-hub.mjs';
 export { PreviewService, PreviewState, PreviewIsolationMode, validatePreviewPort } from './preview/preview-service.mjs';
 export { PreviewMuxSession } from './preview/preview-mux.mjs';
-export { MODE_5A_COOKIE_NAME, MODE_5B_CSP, createPreviewProxy } from './preview/preview-proxy.mjs';
+export { MODE_5A_COOKIE_NAME, MODE_5A_LOCAL_COOKIE_NAME, MODE_5B_CSP, createPreviewProxy } from './preview/preview-proxy.mjs';
 export { AutopilotService } from './automation/autopilot-service.mjs';
 export { createWebhookHttpHandler } from './automation/webhook-guard.mjs';
 export { runReadOnlyVerifier } from './automation/verifier-runner.mjs';

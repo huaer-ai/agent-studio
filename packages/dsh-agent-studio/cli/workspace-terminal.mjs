@@ -36,7 +36,7 @@ function formatSse(event, payload, eventId) {
   return `${head}event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
-function isTrustedOrigin(req) {
+export function isTrustedOrigin(req) {
   const headers = req?.headers ?? {};
   const fetchSite = String(headers['sec-fetch-site'] ?? '').trim().toLowerCase();
   if (fetchSite === 'cross-site' || fetchSite === 'same-site') return false;
@@ -109,15 +109,15 @@ export class WorkspaceTerminalManager {
       const p = m ? Number(m[1]) : 0;
       if (Number.isInteger(p) && p >= 1024 && p <= 65535 && p !== 18080) rec.detected_port = p;
     }
-    const frame = formatSse('chunk', {
+    const payload = {
       term_id: rec.term_id, seq: rec.last_seq, data: chunkText, detected_port: rec.detected_port,
-    }, rec.last_seq);
-    for (const c of [...rec.clients]) c.write(frame);
+    };
+    for (const c of [...rec.clients]) c.emit('chunk', payload, rec.last_seq);
   }
 
   #broadcastState(rec, eventName = 'exit') {
-    const frame = formatSse(eventName, this.#view(rec), rec.last_seq);
-    for (const c of [...rec.clients]) c.write(frame);
+    const payload = this.#view(rec);
+    for (const c of [...rec.clients]) c.emit(eventName, payload, rec.last_seq);
   }
 
   async #destroyRecord(termId, rec, reason = 'closed') {
@@ -125,8 +125,9 @@ export class WorkspaceTerminalManager {
     if (rec.state === 'running') {
       rec.state = 'exited'; rec.ended_at = new Date().toISOString(); rec.signal = rec.signal ?? reason;
     }
+    const payload = { term_id: termId, reason };
     for (const c of [...rec.clients]) {
-      c.write(formatSse('closed', { term_id: termId, reason }, rec.last_seq));
+      c.emit('closed', payload, rec.last_seq);
       c.close();
     }
     rec.clients.clear();
@@ -296,19 +297,15 @@ export class WorkspaceTerminalManager {
     }
   }
 
-  handleStreamRequest(req, res, { admit } = {}) {
-    const method = String(req?.method ?? 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD') {
-      res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' }); res.end('method not allowed'); return;
-    }
-    if (!isTrustedOrigin(req)) { res.writeHead(403, { 'cache-control': 'no-store' }); res.end('forbidden'); return; }
+  attachClient(req, { admit, onEvent, onClose, allowHead = false } = {}) {
+    if (!isTrustedOrigin(req)) return { ok: false, status: 403, message: 'forbidden' };
     const verdict = typeof admit === 'function' ? admit(req) : { rejection: 403 };
     const hasOwnerPeer = verdict?.peer?.principal?.kind === 'owner';
     const hasExplicitPrincipal = typeof verdict?.principal === 'string' && verdict.principal.length > 0;
     const rejected = !verdict || typeof verdict !== 'object' || 'rejection' in verdict || (!hasOwnerPeer && !hasExplicitPrincipal);
     if (rejected) {
       const status = typeof verdict?.rejection === 'number' ? verdict.rejection : 403;
-      res.writeHead(status, { 'cache-control': 'no-store' }); res.end(status === 401 ? 'unauthorized' : 'forbidden'); return;
+      return { ok: false, status, message: status === 401 ? 'unauthorized' : 'forbidden' };
     }
     let termId = '', afterSeq = 0;
     try {
@@ -319,16 +316,70 @@ export class WorkspaceTerminalManager {
     const rec = termId ? this.terms.get(termId) : null;
     const peerPrincipal = verdict.peer?.principal?.id ?? verdict.principal ?? null;
     if (!rec || !rec.principal || (peerPrincipal !== null && rec.principal !== peerPrincipal)) {
-      res.writeHead(404, { 'cache-control': 'no-store' }); res.end('terminal not found'); return;
+      return { ok: false, status: 404, message: 'terminal not found' };
     }
-    if (method === 'HEAD') { res.writeHead(204, { 'cache-control': 'no-store' }); res.end(); return; }
+    if (allowHead && String(req?.method ?? '').toUpperCase() === 'HEAD') return { ok: true, headOnly: true };
     if (rec.clients.size >= MAX_SSE_CLIENTS_PER_TERM) {
-      res.writeHead(429, { 'cache-control': 'no-store' }); res.end('too many terminal stream clients'); return;
+      return { ok: false, status: 429, message: 'too many terminal stream clients' };
     }
     const peerSignal = verdict.peer?.signal;
-    if (peerSignal?.aborted) {
-      res.writeHead(401, { 'cache-control': 'no-store' }); res.end('session revoked'); return;
+    if (peerSignal?.aborted) return { ok: false, status: 401, message: 'session revoked' };
+    const client = {
+      emit(event, payload, eventId) { onEvent?.(event, payload, eventId); },
+      close() { onClose?.(); },
+    };
+    rec.clients.add(client);
+    const missed = rec.chunks.filter(c => c.seq > afterSeq).map(c => ({ seq: c.seq, data: c.data }));
+    return {
+      ok: true,
+      termId: rec.term_id,
+      principal: rec.principal,
+      terminal: this.#view(rec),
+      chunks: missed,
+      lastSeq: rec.last_seq,
+      running: rec.state === 'running',
+      peerSignal,
+      detach: () => { rec.clients.delete(client); },
+    };
+  }
+
+  handleStreamRequest(req, res, { admit } = {}) {
+    const method = String(req?.method ?? 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, { allow: 'GET, HEAD', 'cache-control': 'no-store' }); res.end('method not allowed'); return;
     }
+    let closed = false;
+    let hb = null;
+    let detach = null;
+    let peerSignal = null;
+    const writeRaw = chunk => {
+      if (closed || res.writableEnded || res.destroyed) { cleanup(); return; }
+      try { res.write(chunk); } catch { cleanup(); }
+    };
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (hb !== null) { clearInterval(hb); hb = null; }
+      detach?.();
+      req?.off?.('close', cleanup); res?.off?.('close', cleanup); res?.off?.('error', cleanup);
+      peerSignal?.removeEventListener?.('abort', closeStream);
+    };
+    const closeStream = () => {
+      cleanup();
+      if (!res.writableEnded) { try { res.end(); } catch { /* ignore */ } }
+    };
+    const attached = this.attachClient(req, {
+      admit,
+      allowHead: true,
+      onEvent: (event, payload, eventId) => writeRaw(formatSse(event, payload, eventId)),
+      onClose: closeStream,
+    });
+    if (!attached.ok) {
+      res.writeHead(attached.status, { 'cache-control': 'no-store' }); res.end(attached.message); return;
+    }
+    if (attached.headOnly) { res.writeHead(204, { 'cache-control': 'no-store' }); res.end(); return; }
+    detach = attached.detach;
+    peerSignal = attached.peerSignal;
 
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -337,36 +388,12 @@ export class WorkspaceTerminalManager {
       'x-content-type-options': 'nosniff',
     });
     res.flushHeaders?.();
-
-    let closed = false;
-    let hb = null;
-    const onPeerAbort = () => client.close();
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      if (hb !== null) { clearInterval(hb); hb = null; }
-      rec.clients.delete(client);
-      req?.off?.('close', cleanup); res?.off?.('close', cleanup); res?.off?.('error', cleanup);
-      peerSignal?.removeEventListener?.('abort', onPeerAbort);
-    };
-    const client = {
-      write(chunk) {
-        if (closed || res.writableEnded || res.destroyed) { cleanup(); return; }
-        try { res.write(chunk); } catch { cleanup(); }
-      },
-      close() {
-        cleanup();
-        if (!res.writableEnded) { try { res.end(); } catch { /* ignore */ } }
-      },
-    };
-    rec.clients.add(client);
     req?.on?.('close', cleanup); res?.on?.('close', cleanup); res?.on?.('error', cleanup);
-    peerSignal?.addEventListener?.('abort', onPeerAbort, { once: true });
+    peerSignal?.addEventListener?.('abort', closeStream, { once: true });
 
-    const missed = rec.chunks.filter(c => c.seq > afterSeq).map(c => ({ seq: c.seq, data: c.data }));
-    client.write(formatSse('init', { terminal: this.#view(rec), chunks: missed }, rec.last_seq));
-    if (closed || rec.state !== 'running') { client.close(); return; }
-    hb = setInterval(() => { client.write(': ping\n\n'); }, HEARTBEAT_MS);
+    writeRaw(formatSse('init', { terminal: attached.terminal, chunks: attached.chunks }, attached.lastSeq));
+    if (closed || !attached.running) { closeStream(); return; }
+    hb = setInterval(() => { writeRaw(': ping\n\n'); }, HEARTBEAT_MS);
     hb.unref?.();
   }
 }

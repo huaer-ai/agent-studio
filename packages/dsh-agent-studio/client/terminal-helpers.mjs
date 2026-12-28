@@ -1,4 +1,5 @@
 // Power-user helper utilities for CockpitTerminalDrawer (inlined via assets.mjs; `ctm`/`CTM_` prefix).
+import { tgSplitSpansAtCursor } from './terminal-grid.mjs';
 
 const CTM_LOCAL_URL_RE = /(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:\/[^\s"'<>)\]]*)?)/gi;
 const CTM_CHAR_W = 7.6;
@@ -74,26 +75,43 @@ export function ctmRenderSearchBar({ React, Button, t, query, setQuery, matchCou
     h(Button, { label: '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'terminal-search-close' }));
 }
 
-/** Render ANSI terminal buffer lines with cross-span clickable localhost preview URLs and optional search highlights. */
-export function ctmRenderTerminalLines({ React, lines, taSpanStyle, t, onOpenPreviewPort, searchQuery = '' }) {
+/** Render ANSI terminal buffer lines with cross-span clickable localhost preview URLs, visible cursor & search highlights. */
+export function ctmRenderTerminalLines({ React, lines, taSpanStyle, t, onOpenPreviewPort, searchQuery = '', cursor = null }) {
   const h = React.createElement;
   const lowerQ = String(searchQuery ?? '').trim().toLowerCase();
-  return lines.map((spans, idx) => h('div', { key: idx, className: 'as-term-line' },
-    spans.length === 0 ? '\u00A0'
-      : (onOpenPreviewPort ? ctmLinkifySpans(spans) : spans.map(span => ({ port: null, parts: [{ span, text: span.text }] }))).map((seg, j) => {
-          const kids = seg.parts.flatMap((pt, k) => {
-            const st = taSpanStyle(pt.span);
-            const pieces = ctmHighlightText(h, pt.text, lowerQ, `${idx}-${j}-${k}`);
-            return st ? [h('span', { key: k, style: st }, ...pieces)] : pieces;
-          });
-          if (!seg.port) return h(React.Fragment, { key: j }, ...kids);
-          return h('button', {
-            key: `p-${j}`, type: 'button', 'data-testid': `terminal-port-link-${seg.port}`,
-            title: typeof t?.terminalOpenPortTitle === 'function' ? t.terminalOpenPortTitle(seg.port) : `Open :${seg.port} in Preview`,
-            style: { background: 'transparent', border: 0, padding: 0, font: 'inherit', color: '#58a6ff', textDecoration: 'underline', cursor: 'pointer' },
-            onClick: ev => { ev.stopPropagation(); onOpenPreviewPort(seg.port); },
-          }, ...kids);
-        })));
+  const renderSpans = (spans, keyPrefix) => (onOpenPreviewPort ? ctmLinkifySpans(spans) : spans.map(span => ({ port: null, parts: [{ span, text: span.text }] }))).map((seg, j) => {
+    const kids = seg.parts.flatMap((pt, k) => {
+      const st = taSpanStyle(pt.span);
+      const pieces = ctmHighlightText(h, pt.text, lowerQ, `${keyPrefix}-${j}-${k}`);
+      return st ? [h('span', { key: k, style: st }, ...pieces)] : pieces;
+    });
+    if (!seg.port) return h(React.Fragment, { key: `${keyPrefix}-s${j}` }, ...kids);
+    return h('button', {
+      key: `${keyPrefix}-p${j}`, type: 'button', 'data-testid': `terminal-port-link-${seg.port}`,
+      title: typeof t?.terminalOpenPortTitle === 'function' ? t.terminalOpenPortTitle(seg.port) : `Open :${seg.port} in Preview`,
+      style: { background: 'transparent', border: 0, padding: 0, font: 'inherit', color: '#58a6ff', textDecoration: 'underline', cursor: 'pointer' },
+      onClick: ev => { ev.stopPropagation(); onOpenPreviewPort(seg.port); },
+    }, ...kids);
+  });
+
+  return lines.map((spans, idx) => {
+    const showCursor = Boolean(cursor && !cursor.hidden && idx === cursor.row);
+    if (!showCursor) {
+      return h('div', { key: idx, className: 'as-term-line' }, spans.length === 0 ? '\u00A0' : renderSpans(spans, `${idx}`));
+    }
+    const split = tgSplitSpansAtCursor(spans, cursor.col);
+    const curNode = h('span', {
+      key: `${idx}-cur`,
+      className: 'as-term-cursor',
+      'data-focused': String(Boolean(cursor.focused)),
+      'data-testid': 'terminal-cursor',
+    }, split.cursorCell.text);
+    return h('div', { key: idx, className: 'as-term-line' },
+      ...(split.before.length > 0 ? renderSpans(split.before, `${idx}b`) : []),
+      split.pad ? split.pad : null,
+      curNode,
+      ...(split.after.length > 0 ? renderSpans(split.after, `${idx}a`) : []));
+  });
 }
 
 /**

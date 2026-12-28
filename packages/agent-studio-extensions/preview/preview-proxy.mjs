@@ -10,7 +10,14 @@ const UPGRADE_HANDSHAKE_TIMEOUT_MS = 10_000;
 
 export const PREVIEW_PREFIX = '/__agent-studio-preview';
 export const MODE_5A_COOKIE_NAME = '__Host-as_preview';
+export const MODE_5A_LOCAL_COOKIE_NAME = 'as_preview_local';
 export const MODE_5B_CSP = 'sandbox allow-scripts allow-forms allow-downloads';
+const PREVIEW_COOKIE_NAMES = new Set([MODE_5A_COOKIE_NAME, MODE_5A_LOCAL_COOKIE_NAME]);
+const PREVIEW_COOKIE_NAMES_LOWER = new Set([MODE_5A_COOKIE_NAME.toLowerCase(), MODE_5A_LOCAL_COOKIE_NAME.toLowerCase()]);
+
+function previewCookieName(previewDomain) {
+  return previewDomain === 'localhost' ? MODE_5A_LOCAL_COOKIE_NAME : MODE_5A_COOKIE_NAME;
+}
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -28,7 +35,7 @@ function filterMode5ASetCookie(val) {
     if (!s) continue;
     const eq = s.indexOf('=');
     const cookieName = eq > 0 ? s.slice(0, eq).trim().toLowerCase() : '';
-    if (cookieName === MODE_5A_COOKIE_NAME.toLowerCase()) continue;
+    if (PREVIEW_COOKIE_NAMES_LOWER.has(cookieName)) continue;
     if (/;\s*domain\s*=/i.test(s)) continue;
     kept.push(s);
   }
@@ -47,13 +54,13 @@ function parseCookies(rawHeader) {
   return map;
 }
 
-function stripCookieName(rawHeader, name) {
+function stripCookieNames(rawHeader, names) {
   const kept = [];
   for (const part of String(rawHeader ?? '').split(';')) {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
-    if (k && k !== name) kept.push(part.trim());
+    if (k && !names.has(k)) kept.push(part.trim());
   }
   return kept.join('; ');
 }
@@ -94,7 +101,7 @@ export function sanitizeUpstreamHeaders(reqHeaders, { mode, targetPort, isUpgrad
     if (key === 'authorization' || key === 'proxy-authorization') continue;
     if (key === 'cookie') {
       if (mode === PreviewIsolationMode.cspSandbox) continue; // Mode 5B unconditionally strips ALL cookies
-      const cleaned = stripCookieName(Array.isArray(val) ? val.join('; ') : val, MODE_5A_COOKIE_NAME);
+      const cleaned = stripCookieNames(Array.isArray(val) ? val.join('; ') : val, PREVIEW_COOKIE_NAMES);
       if (cleaned) out.cookie = cleaned;
       continue;
     }
@@ -149,6 +156,15 @@ function isAllowedUpgradeOrigin(req, route, previewDomain) {
   const rawOrigin = String(req.headers.origin ?? '').trim();
   if (!rawOrigin) return true;
   if (route.mode === PreviewIsolationMode.isolatedDomain) {
+    if (previewDomain === 'localhost') {
+      try {
+        const u = new URL(rawOrigin);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+        if (u.hostname.toLowerCase() !== `${route.previewId}.localhost`) return false;
+        const reqHost = String(req.headers.host ?? '').trim().toLowerCase();
+        return !reqHost || u.host.toLowerCase() === reqHost;
+      } catch { return false; }
+    }
     return rawOrigin.toLowerCase() === `https://${route.previewId}.${previewDomain}`;
   }
   if (rawOrigin === 'null') return true;
@@ -173,15 +189,21 @@ export function createPreviewProxy({ previewService, admit }) {
       return;
     }
 
-    // Mode 5A one-time short-TTL handoff exchange -> sets __Host-as_preview HttpOnly Secure cookie and 302s to /.
+    // Mode 5A one-time short-TTL handoff exchange -> sets host-only preview cookie and 302s to safe relative target.
     if (route.mode === PreviewIsolationMode.isolatedDomain && route.upstreamPath.startsWith(`${PREVIEW_PREFIX}/auth`)) {
       const parsed = new URL(route.upstreamPath, 'https://preview.local');
       const code = parsed.searchParams.get('code') ?? '';
+      const rawNext = parsed.searchParams.get('next') ?? '/';
+      const nextLoc = (rawNext.startsWith('/') && !rawNext.startsWith('//') && !/[\r\n]/.test(rawNext)) ? rawNext : '/';
       const cookieTok = previewService.exchangeHandoffCode(route.previewId, code);
       if (!cookieTok) { res.writeHead(401, { 'content-type': 'text/plain' }); res.end('invalid or expired handoff code'); return; }
+      const isLocal = previewService.previewDomain === 'localhost';
+      const setCookie = isLocal
+        ? `${MODE_5A_LOCAL_COOKIE_NAME}=${cookieTok}; HttpOnly; SameSite=Lax; Path=/`
+        : `${MODE_5A_COOKIE_NAME}=${cookieTok}; HttpOnly; Secure; SameSite=Lax; Path=/`;
       res.writeHead(302, {
-        'set-cookie': `${MODE_5A_COOKIE_NAME}=${cookieTok}; HttpOnly; Secure; SameSite=Lax; Path=/`,
-        location: '/',
+        'set-cookie': setCookie,
+        location: nextLoc,
         'cache-control': 'no-store',
         'referrer-policy': 'no-referrer',
       });
@@ -192,7 +214,8 @@ export function createPreviewProxy({ previewService, admit }) {
     // Authenticate caller BEFORE touching target tunnel.
     if (route.mode === PreviewIsolationMode.isolatedDomain) {
       const cookies = parseCookies(req.headers.cookie);
-      if (!previewService.verifyCookie(route.previewId, cookies.get(MODE_5A_COOKIE_NAME))) {
+      const cookieName = previewCookieName(previewService.previewDomain);
+      if (!previewService.verifyCookie(route.previewId, cookies.get(cookieName))) {
         res.writeHead(401, { 'content-type': 'text/plain' }); res.end('preview authentication required'); return;
       }
     } else {
@@ -304,7 +327,8 @@ export function createPreviewProxy({ previewService, admit }) {
     const expectedAccept = createHash('sha1').update(`${wsKey}${WS_GUID}`).digest('base64');
     if (route.mode === PreviewIsolationMode.isolatedDomain) {
       const cookies = parseCookies(req.headers.cookie);
-      if (!previewService.verifyCookie(route.previewId, cookies.get(MODE_5A_COOKIE_NAME))) {
+      const cookieName = previewCookieName(previewService.previewDomain);
+      if (!previewService.verifyCookie(route.previewId, cookies.get(cookieName))) {
         socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
     } else {
@@ -399,7 +423,8 @@ export function createPreviewProxy({ previewService, admit }) {
       webServer.registerUpgrade({ path: PREVIEW_PREFIX, auth: 'anonymous', handler: handleUpgrade }),
     ];
     let standalone = null;
-    const listenSpec = String(listen ?? '').trim();
+    const rawListen = String(listen ?? '').trim();
+    const listenSpec = rawListen || (previewService.previewDomain === 'localhost' ? '127.0.0.1:0' : '');
     if (listenSpec && previewService.previewDomain) {
       const idx = listenSpec.lastIndexOf(':');
       const host = idx > 0 ? listenSpec.slice(0, idx).replace(/^\[|\]$/g, '') : '127.0.0.1';
@@ -407,6 +432,11 @@ export function createPreviewProxy({ previewService, admit }) {
       if (Number.isInteger(port) && port >= 0 && port <= 65535) {
         standalone = http.createServer((req, res) => { void handleHttp(req, res); });
         standalone.on('upgrade', (req, socket, head) => { void handleUpgrade(req, socket, head); });
+        standalone.on('listening', () => {
+          const addr = standalone.address();
+          if (addr && typeof addr === 'object' && addr.port) previewService.setLocalPort?.(addr.port);
+        });
+        standalone.on('error', err => { console.warn('agent-studio preview listener error:', err?.message ?? err); });
         standalone.listen(port, host);
         disposers.push(() => { standalone?.closeAllConnections?.(); standalone?.close(); });
       }
