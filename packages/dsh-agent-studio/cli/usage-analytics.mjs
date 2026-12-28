@@ -30,16 +30,24 @@ function isDefaultOwner(store, principal) {
 }
 
 export function readUsageBudget(store, principal = undefined) {
-  const empty = { daily_usd: 0, monthly_usd: 0, updated_at: null };
+  const empty = { daily_usd: 0, monthly_usd: 0, hard_daily_usd: 0, hard_monthly_usd: 0, enforce_hard_limit: false, updated_at: null };
   if (!store?.db) return empty;
   try {
     const row = (principal ? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(budgetKvKey(principal)) : null)
       ?? (isDefaultOwner(store, principal) ? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(BUDGET_KV_KEY) : null);
     if (!row?.value) return empty;
     const parsed = JSON.parse(row.value);
+    const hardDaily = posNum(Number(parsed?.hard_daily_usd));
+    const hardMonthly = posNum(Number(parsed?.hard_monthly_usd));
+    const enforce = typeof parsed?.enforce_hard_limit === 'boolean'
+      ? parsed.enforce_hard_limit
+      : (hardDaily > 0 || hardMonthly > 0);
     return {
       daily_usd: posNum(Number(parsed?.daily_usd)),
       monthly_usd: posNum(Number(parsed?.monthly_usd)),
+      hard_daily_usd: hardDaily,
+      hard_monthly_usd: hardMonthly,
+      enforce_hard_limit: enforce,
       updated_at: typeof parsed?.updated_at === 'string' ? parsed.updated_at : null,
     };
   } catch (err) {
@@ -53,14 +61,64 @@ export function saveUsageBudget(principal, input, { store }) {
   const prev = readUsageBudget(store, principal);
   const daily = input.daily_usd !== undefined ? Number(input.daily_usd) : prev.daily_usd;
   const monthly = input.monthly_usd !== undefined ? Number(input.monthly_usd) : prev.monthly_usd;
+  const hardDaily = input.hard_daily_usd !== undefined ? Number(input.hard_daily_usd) : prev.hard_daily_usd;
+  const hardMonthly = input.hard_monthly_usd !== undefined ? Number(input.hard_monthly_usd) : prev.hard_monthly_usd;
   requireThat(Number.isFinite(daily) && daily >= 0 && daily <= 100_000, 'invalid-input', 'daily_usd must be between 0 and 100000');
   requireThat(Number.isFinite(monthly) && monthly >= 0 && monthly <= 1_000_000, 'invalid-input', 'monthly_usd must be between 0 and 1000000');
-  const next = { daily_usd: roundUsd(daily), monthly_usd: roundUsd(monthly), updated_at: new Date().toISOString() };
+  requireThat(Number.isFinite(hardDaily) && hardDaily >= 0 && hardDaily <= 100_000, 'invalid-input', 'hard_daily_usd must be between 0 and 100000');
+  requireThat(Number.isFinite(hardMonthly) && hardMonthly >= 0 && hardMonthly <= 1_000_000, 'invalid-input', 'hard_monthly_usd must be between 0 and 1000000');
+  const nextHardDaily = roundUsd(hardDaily);
+  const nextHardMonthly = roundUsd(hardMonthly);
+  const enforce = input.enforce_hard_limit !== undefined
+    ? Boolean(input.enforce_hard_limit)
+    : (input.hard_daily_usd !== undefined || input.hard_monthly_usd !== undefined
+      ? (nextHardDaily > 0 || nextHardMonthly > 0)
+      : prev.enforce_hard_limit);
+  const next = {
+    daily_usd: roundUsd(daily),
+    monthly_usd: roundUsd(monthly),
+    hard_daily_usd: nextHardDaily,
+    hard_monthly_usd: nextHardMonthly,
+    enforce_hard_limit: enforce,
+    updated_at: new Date().toISOString(),
+  };
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(budgetKvKey(principal), JSON.stringify(next));
   if (isDefaultOwner(store, principal)) store.db.prepare('DELETE FROM deployment WHERE key=?').run(BUDGET_KV_KEY);
-  store?.audit?.(principal, 'usage.budget.set', 'global', 'done', { daily_usd: next.daily_usd, monthly_usd: next.monthly_usd });
+  store?.audit?.(principal, 'usage.budget.set', 'global', 'done', {
+    daily_usd: next.daily_usd, monthly_usd: next.monthly_usd,
+    hard_daily_usd: next.hard_daily_usd, hard_monthly_usd: next.hard_monthly_usd, enforce_hard_limit: next.enforce_hard_limit,
+  });
   return { budget: next };
+}
+
+/** Check whether hard daily/monthly USD circuit-breaker should block new agent dispatches. */
+export function checkBudgetCircuitBreaker(principal, { store, runLineage, coordinator, daemons, nowMsFn = () => Date.now() } = {}) {
+  const cfg = readUsageBudget(store, principal);
+  if (!cfg.enforce_hard_limit || (cfg.hard_daily_usd <= 0 && cfg.hard_monthly_usd <= 0)) {
+    return { blocked: false, period: null, spent_usd: 0, limit_usd: 0, today_cost_usd: 0, month_cost_usd: 0, ...cfg };
+  }
+  const nowMs = nowMsFn();
+  const todayKey = utcDayKey(nowMs);
+  const monthPrefix = todayKey.slice(0, 7);
+  const allRuns = collectRuns(principal, { runLineage, coordinator, daemons });
+  let todayCost = 0, monthCost = 0;
+  for (const r of allRuns) {
+    const ts = Date.parse(r.started_at || r.updated_at || r.finished_at || '') || 0;
+    const dayKey = ts > 0 ? utcDayKey(ts) : '';
+    const { cost } = extractUsage(r);
+    if (dayKey === todayKey) todayCost += cost;
+    if (dayKey.startsWith(monthPrefix)) monthCost += cost;
+  }
+  todayCost = roundUsd(todayCost);
+  monthCost = roundUsd(monthCost);
+  if (cfg.hard_daily_usd > 0 && todayCost >= cfg.hard_daily_usd) {
+    return { blocked: true, period: 'daily', spent_usd: todayCost, limit_usd: cfg.hard_daily_usd, today_cost_usd: todayCost, month_cost_usd: monthCost, ...cfg };
+  }
+  if (cfg.hard_monthly_usd > 0 && monthCost >= cfg.hard_monthly_usd) {
+    return { blocked: true, period: 'monthly', spent_usd: monthCost, limit_usd: cfg.hard_monthly_usd, today_cost_usd: todayCost, month_cost_usd: monthCost, ...cfg };
+  }
+  return { blocked: false, period: null, spent_usd: 0, limit_usd: 0, today_cost_usd: todayCost, month_cost_usd: monthCost, ...cfg };
 }
 
 function canonicalModelName(raw) {
@@ -198,6 +256,10 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
   const budgetStatus = (budgetCfg.daily_usd > 0 || budgetCfg.monthly_usd > 0)
     ? (maxPct >= 100 ? 'over' : maxPct >= 80 ? 'warn' : 'ok')
     : 'unset';
+  const circuitDaily = budgetCfg.enforce_hard_limit && budgetCfg.hard_daily_usd > 0 && todayCost >= budgetCfg.hard_daily_usd;
+  const circuitMonthly = budgetCfg.enforce_hard_limit && budgetCfg.hard_monthly_usd > 0 && monthCost >= budgetCfg.hard_monthly_usd;
+  const circuitTripped = circuitDaily || circuitMonthly;
+  const circuitPeriod = circuitDaily ? 'daily' : (circuitMonthly ? 'monthly' : null);
 
   const sortDesc = (a, b) => (b.cost_usd - a.cost_usd) || (b.tokens - a.tokens) || (b.runs - a.runs);
   const finishedCount = completedRuns + failedRuns;
@@ -221,6 +283,8 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
       daily_pct: dailyPct,
       monthly_pct: monthlyPct,
       status: budgetStatus,
+      circuit_tripped: circuitTripped,
+      circuit_period: circuitPeriod,
     },
     daily: [...dailyMap.values()],
     by_workspace: [...wsAgg.values()].sort(sortDesc).slice(0, 12),

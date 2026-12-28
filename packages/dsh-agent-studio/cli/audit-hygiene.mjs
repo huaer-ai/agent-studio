@@ -80,7 +80,7 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['dsh.models.sync_toggle', 'profile'], ['dsh.models.upsert', 'profile'],
   ['agent_auth.logout', 'profile'], ['agent_auth.adopt_cluster', 'profile'], ['agent_auth.refresh_cluster', 'profile'],
   ['agent_auth.pool.save_slot', 'profile'], ['agent_auth.pool.activate', 'profile'], ['agent_auth.pool.failover', 'profile'], ['agent_auth.pool.remove_slot', 'profile'],
-  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.retry', 'run'], ['agent.mark_read', 'run'],
+  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.retry', 'run'], ['agent.mark_read', 'run'], ['agent.cancel_tree', 'run'],
   ['session.switch_model', 'run'], ['session.policy.set', 'run'], ['session.pin', 'run'], ['inbox.settle', 'run'], ['queue.mutate', 'run'],
   ['mission.steer', 'mission'], ['mission.abort', 'mission'],
   ['pr.bind', 'pr'], ['pr.control', 'pr'], ['pr.pause', 'pr'], ['pr.resume', 'pr'], ['pr.reset_budget', 'pr'],
@@ -95,4 +95,5 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['notify.channel.pause', 'notify'], ['notify.channel.resume', 'notify'], ['notify.channel.remove', 'notify'],
   ['skills.save', 'profile'], ['skills.remove', 'profile'], ['skills.sync_workspace', 'workspace'],
   ['usage.budget.set', 'profile'], ['state.backup.run', 'host'], ['state.backup.remove', 'host'], ['state.backup.schedule.set', 'host'],
+  ['host.sandbox.prewarm', 'host'], ['host.sandbox.prewarm_policy', 'host'],
 ]));
