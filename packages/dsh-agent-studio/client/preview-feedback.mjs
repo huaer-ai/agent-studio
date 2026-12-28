@@ -18,6 +18,11 @@ export function pvfBuildFrameUrl(rawBaseUrl, rawPath = '/') {
     const base = new URL(rawBaseUrl, globalThis.location?.origin || 'http://127.0.0.1');
     const target = new URL(normalized, base.origin);
     const baseRoot = base.pathname.replace(/\/+$/, '');
+    if (baseRoot === '/__agent-studio-preview/auth') {
+      const out = new URL(base.href);
+      if (normalized !== '/') out.searchParams.set('next', target.pathname + target.search + target.hash);
+      return /^https?:\/\//i.test(rawBaseUrl) ? out.href : `${out.pathname}${out.search}${out.hash}`;
+    }
     const mergedPath = baseRoot && !target.pathname.startsWith(baseRoot + '/') && target.pathname !== baseRoot
       ? `${baseRoot}${target.pathname}`
       : target.pathname;

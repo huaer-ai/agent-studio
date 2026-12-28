@@ -42,6 +42,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     wsIdRef.current = workspace.workspace_id;
     const iframeRef = useRef(null);
     const autoOpenedPortRef = useRef(null);
+    const authedPreviewsRef = useRef(new Set());
 
     const loadList = async () => {
       const seq = ++loadSeqRef.current;
@@ -270,10 +271,15 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
                 })),
               h('div', { className: 'as-actions' },
                 h(Button, { label: `↻ ${t.refresh ?? 'Reload'}`, small: true, variant: 'ghost', onClick: () => { setClientErrors([]); setReloadKey(k => k + 1); }, testId: 'preview-embed-reload' }),
-                pvSafeHref(pvfBuildFrameUrl(it.url, activeRoute)) ? h('a', { href: pvSafeHref(pvfBuildFrameUrl(it.url, activeRoute)), target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗') : null)),
+                (() => {
+                  const navBase = it.mode === 'isolated_domain' && authedPreviewsRef.current.has(it.preview_id) ? (it.base_url ?? it.url) : it.url;
+                  const extHref = pvSafeHref(pvfBuildFrameUrl(navBase, activeRoute));
+                  return extHref ? h('a', { href: extHref, target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗') : null;
+                })())),
             h('div', { className: 'as-preview-stage' },
               (() => {
-                const safeFrameSrc = pvSafeHref(pvfBuildFrameUrl(it.url, activeRoute));
+                const frameBase = it.mode === 'isolated_domain' && authedPreviewsRef.current.has(it.preview_id) ? (it.base_url ?? it.url) : it.url;
+                const safeFrameSrc = pvSafeHref(pvfBuildFrameUrl(frameBase, activeRoute));
                 if (!safeFrameSrc) return h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert' }, t.previewUnsafeUrl ?? 'Blocked unsafe preview URL.');
                 return h('iframe', {
                   ref: iframeRef,
@@ -285,7 +291,10 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
                   sandbox: it.mode === 'isolated_domain'
                     ? 'allow-scripts allow-forms allow-same-origin allow-popups'
                     : 'allow-scripts allow-forms allow-downloads',
-                  onLoad: attachSameOriginErrorHooks,
+                  onLoad: () => {
+                    if (it.mode === 'isolated_domain') authedPreviewsRef.current.add(it.preview_id);
+                    attachSameOriginErrorHooks();
+                  },
                   'data-testid': 'preview-embed-frame',
                 });
               })()),

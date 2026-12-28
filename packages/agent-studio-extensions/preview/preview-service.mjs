@@ -73,7 +73,7 @@ function registrableRoot(host) {
 }
 
 function assertIsolatedPreviewDomain(previewDomain, centralOrigin) {
-  if (!previewDomain || !centralOrigin) return;
+  if (!previewDomain || previewDomain === 'localhost' || !centralOrigin) return;
   let centralHost = '';
   try { centralHost = new URL(String(centralOrigin)).hostname.toLowerCase().replace(/\.+$/, ''); }
   catch { return; }
@@ -87,9 +87,23 @@ function assertIsolatedPreviewDomain(previewDomain, centralOrigin) {
   }
 }
 
+function normalizeLocalPort(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+}
+
+function parseOriginPort(rawOrigin) {
+  if (!rawOrigin) return null;
+  try {
+    const u = new URL(String(rawOrigin));
+    return normalizeLocalPort(u.port || (u.protocol === 'https:' ? 443 : 80));
+  } catch { return null; }
+}
+
 function normalizePreviewDomain(raw, centralOrigin = '') {
   const clean = String(raw ?? '').trim().toLowerCase().replace(/^\*\.|^\.+|\.+$/g, '');
   if (!clean) return '';
+  if (clean === 'localhost') return 'localhost';
   if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(clean)) {
     throw new StudioError('invalid-input', `invalid previewDomain: ${raw}`);
   }
@@ -100,10 +114,11 @@ function normalizePreviewDomain(raw, centralOrigin = '') {
 export class PreviewService {
   constructor({
     store, workspaces, daemons, daemonHub, wsHub,
-    previewDomain = '', getCentralOrigin = () => '', nowFn = () => Date.now(),
+    previewDomain = '', localPort = null, getCentralOrigin = () => '', nowFn = () => Date.now(),
   }) {
     Object.assign(this, { store, workspaces, daemons, daemonHub, wsHub, getCentralOrigin, nowFn });
     this.previewDomain = normalizePreviewDomain(previewDomain, typeof getCentralOrigin === 'function' ? getCentralOrigin() : '');
+    this.localPort = normalizeLocalPort(localPort);
     this.hmacSecret = randomBytes(32); // process-ephemeral; all preview cookies naturally die on central restart (K11)
     this.sessions = new Map();
     this.handoffs = new Map();
@@ -115,6 +130,22 @@ export class PreviewService {
 
   get isolationMode() {
     return this.previewDomain ? PreviewIsolationMode.isolatedDomain : PreviewIsolationMode.cspSandbox;
+  }
+
+  get isLocalDomain() {
+    return this.previewDomain === 'localhost';
+  }
+
+  setLocalPort(port) {
+    this.localPort = normalizeLocalPort(port);
+  }
+
+  #isolatedOrigin(previewId, centralOrigin) {
+    if (this.isLocalDomain) {
+      const port = this.localPort ?? parseOriginPort(centralOrigin);
+      return `http://${previewId}.localhost${port ? `:${port}` : ''}`;
+    }
+    return `https://${previewId}.${this.previewDomain}`;
   }
 
   onEvent(fn) {
@@ -213,8 +244,9 @@ export class PreviewService {
     const mode = this.isolationMode;
     const centralOrigin = typeof this.getCentralOrigin === 'function' ? String(this.getCentralOrigin() || '') : '';
     if (mode === PreviewIsolationMode.isolatedDomain) assertIsolatedPreviewDomain(this.previewDomain, centralOrigin);
+    const isoOrigin = mode === PreviewIsolationMode.isolatedDomain ? this.#isolatedOrigin(previewId, centralOrigin) : '';
     const baseUrl = mode === PreviewIsolationMode.isolatedDomain
-      ? `https://${previewId}.${this.previewDomain}/`
+      ? `${isoOrigin}/`
       : `${centralOrigin.replace(/\/+$/, '')}/__agent-studio-preview/${previewId}/`;
 
     const session = {
@@ -258,7 +290,7 @@ export class PreviewService {
     }
 
     const handoffUrl = mode === PreviewIsolationMode.isolatedDomain
-      ? `https://${previewId}.${this.previewDomain}/__agent-studio-preview/auth?code=${this.#issueHandoff(previewId)}`
+      ? `${isoOrigin}/__agent-studio-preview/auth?code=${this.#issueHandoff(previewId)}`
       : baseUrl;
 
     this.store?.audit?.(principal, 'preview.open', previewId, PreviewState.active, {

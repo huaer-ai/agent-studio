@@ -2,6 +2,7 @@
 // for central Web panel real-time updates, bounded replay, overflow resync_required, and I5 owner auth.
 export { buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, MUTATING_RPC_TOPIC, publishMutatingRpcEvent, wireOwnerEvents } from './owner-events-wire.mjs';
 import { installTerminalStreamRoute, sharedTerminalManager } from './workspace-terminal.mjs';
+import { installTerminalWsRoute } from './terminal-ws.mjs';
 
 export const EVENT_SCHEMA_VERSION = 1;
 export const OWNER_EVENTS_PATH = '/agent-studio-events';
@@ -382,5 +383,6 @@ export function installOwnerEvents({ webServer, admit, hub, path = OWNER_EVENTS_
     handler: (req, res) => hub.handleRequest(req, res, { admit }),
   });
   const disposeTerminal = installTerminalStreamRoute({ webServer, admit });
-  return () => { disposeTerminal?.(); sharedTerminalManager.dispose(); disposeRoute?.(); hub.dispose(); };
+  const disposeTerminalWs = installTerminalWsRoute({ webServer, admit });
+  return () => { disposeTerminalWs?.(); disposeTerminal?.(); sharedTerminalManager.dispose(); disposeRoute?.(); hub.dispose(); };
 }
