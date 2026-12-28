@@ -162,11 +162,14 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 			return
 		}
 		if kind == "tool_call" || kind == "tool_use" {
-			r.appendOutputEvent("tool_call", extractToolSummary(obj, "", "running"))
+			r.emitToolCall(obj, "", "running")
 			return
 		}
 		if kind == "tool_result" {
-			r.appendOutputEvent("tool_result", extractToolSummary(obj, "", "completed"))
+			r.emitToolResult(obj, "", "completed")
+			return
+		}
+		if r.ingestAgyEvent(kind, obj) {
 			return
 		}
 		r.appendOutputEvent(kind, obj)
@@ -207,7 +210,12 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	case "content_block_delta":
 		if delta, ok := obj["delta"].(map[string]any); ok {
 			if txt, ok := delta["text"].(string); ok && txt != "" {
+				r.markAssistantTextSeen()
 				r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
+				return
+			}
+			if td, ok := delta["thinking"].(string); ok && td != "" {
+				r.appendOutputEvent("reasoning_delta", map[string]any{"text": td})
 				return
 			}
 		}
@@ -231,16 +239,22 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 					switch blk["type"] {
 					case "text":
 						if txt, ok := blk["text"].(string); ok && txt != "" {
+							r.markAssistantTextSeen()
 							r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 						}
+					case "thinking":
+						if td, ok := blk["thinking"].(string); ok && td != "" {
+							r.appendOutputEvent("reasoning_delta", map[string]any{"text": td})
+						}
 					case "tool_use":
-						r.appendOutputEvent("tool_call", extractToolSummary(blk, "", "running"))
+						r.emitToolCall(blk, "", "running")
 					}
 				}
 				return
 			}
 		}
 		if txt, ok := obj["text"].(string); ok && txt != "" {
+			r.markAssistantTextSeen()
 			r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 		}
 		return
@@ -251,7 +265,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 				for _, rawBlock := range blocks {
 					blk, ok := rawBlock.(map[string]any)
 					if ok && blk["type"] == "tool_result" {
-						r.appendOutputEvent("tool_result", extractToolSummary(blk, "", "completed"))
+						r.emitToolResult(blk, "", "completed")
 					}
 				}
 				return
@@ -290,9 +304,15 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 			}
 		case "command_execution", "mcp_tool_call", "function_call":
 			if typ == "item.started" {
-				r.appendOutputEvent("tool_call", extractToolSummary(item, itemType, "running"))
+				r.emitToolCall(item, itemType, "running")
 			} else if typ == "item.completed" {
-				r.appendOutputEvent("tool_result", extractToolSummary(item, itemType, "completed"))
+				r.emitToolResult(item, itemType, "completed")
+			}
+		case "reasoning":
+			if typ == "item.completed" {
+				if txt, ok := item["text"].(string); ok && txt != "" {
+					r.appendOutputEvent("reasoning_delta", map[string]any{"text": txt})
+				}
 			}
 		case "approval_request":
 			aid, rawID := jsonIDToString(item["id"])
@@ -321,11 +341,11 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		return
 
 	case "tool_use", "tool_call":
-		r.appendOutputEvent("tool_call", extractToolSummary(obj, "", "running"))
+		r.emitToolCall(obj, "", "running")
 		return
 
 	case "tool_result":
-		r.appendOutputEvent("tool_result", extractToolSummary(obj, "", "completed"))
+		r.emitToolResult(obj, "", "completed")
 		return
 
 	case "permission", "approval_request":

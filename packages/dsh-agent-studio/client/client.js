@@ -410,6 +410,9 @@ function apply(ctx) {
   });
   ctx.inject?.([`workspaces`],scope=>{activeDshWorkspaces=scope.get(`workspaces`);return ()=>{activeDshWorkspaces=null;};});
   ctx.inject?.([`sessions`],scope=>{activeDshSessions=scope.get(`sessions`);return ()=>{activeDshSessions=null;};});
+  ctx.inject?.([`uiConversation`],scope=>{let closed=false,stop;
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installRemoteToolNodes})=>{if(!closed) stop=installRemoteToolNodes?.(scope.get(`uiConversation`));}).catch(e=>console.warn(`agent-studio: remote tool nodes`,e));
+    return ()=>{closed=true;stop?.();};});
   ctx.inject?.([`sidebarRight`],scope=>{let closed=false,stop;
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{if(!closed) stop=watchSidebarResize(scope.get(`sidebarRight`));}).catch(e=>console.warn(`agent-studio: sidebar resize`,e));
     return ()=>{closed=true;stop?.();};});

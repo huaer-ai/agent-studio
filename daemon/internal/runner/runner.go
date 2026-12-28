@@ -57,6 +57,7 @@ type ManagedProcess struct {
 	preStartEvents           []pendingOutputEvent
 	processExited            bool
 	processWaitDone          atomic.Bool
+	sawAssistantText         atomic.Bool
 	waitDoneOnce             sync.Once
 	waitDoneCh               chan struct{}
 	processExitCode          int
@@ -82,6 +83,7 @@ type ManagedProcess struct {
 	acpModelConfigID         string
 	acpModelAdvertised       bool
 	acpEffortConfigID        string
+	sensitiveToolIDs         map[string]bool
 }
 
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
