@@ -1,5 +1,6 @@
 // Test-only diagnostic RPC handlers (gated behind AGENT_STUDIO_DIAG_RPC === '1' or legacy AGENT_STUDIO_DIAGNOSTICS === '1').
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { isDiagRpcEnabled } from './health-routes.mjs';
 
@@ -46,7 +47,13 @@ export async function dispatchDiagnostic({
     fields(input, ['workspace_id', 'path'], ['workspace_id']);
     const workspace = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
     const controller = new AbortController(), frames = [], watch_id = randomUUID();
-    const feed = ctx.workspaceFiles.changes({ sessionId: `diag-${watch_id}`, workspaceRoot: workspace.anchor_path }, input.path ?? '.', controller.signal);
+    const rawPath = input.path ?? '.';
+    const targetPath = rawPath.startsWith('/') ? rawPath : resolve(workspace.anchor_path, rawPath);
+    const feed = ctx.workspaceFiles.changes(
+      { sessionId: `diag-${watch_id}`, roots: [{ host: { kind: 'local' }, rootDir: workspace.anchor_path }] },
+      { path: targetPath },
+      controller.signal,
+    );
     void (async () => {
       try { for await (const frame of feed) frames.push(frame); }
       catch (error) { frames.push({ kind: 'error', message: String(error?.message ?? error) }); }

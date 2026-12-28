@@ -26,18 +26,18 @@ function workspaceFilePath(entry, path, cwd) {
   return relative === '..' || relative.startsWith('../') ? path : posix.join(cwd, relative);
 }
 
-function workspaceFileFs(entry) {
+function workspaceFileFs(entry, defaultCwd = entry.root) {
   return new Proxy(entry.fs, {
     get(target, method) {
       const value = Reflect.get(target, method, target);
       if (typeof value !== 'function') return value;
       if (method !== 'resolve' && method !== 'lstat') return value.bind(target);
-      return (path, options, ...rest) => value.call(target, workspaceFilePath(entry, path, options?.cwd), options, ...rest);
+      return (path, options, ...rest) => value.call(target, workspaceFilePath(entry, path, options?.cwd ?? defaultCwd), options, ...rest);
     },
   });
 }
 
-// In 0.3 the live WorkspaceFileScope carries the *execution* path from
+// In 0.3/0.4 the live WorkspaceFileScope carries the *execution* path from
 // sandboxPolicy (often just /workspace). That path is neither unique nor a
 // central filesystem path. Recover the canonical cwd from the trusted live
 // Session, not the request. Resolve on every call so suspend/remove take effect
@@ -45,19 +45,24 @@ function workspaceFileFs(entry) {
 // and availability decisions stay in SessionRouter.
 export function workspaceFileScopes(sessions, router) {
   const views = new WeakMap();
-  function viewFor(entry) {
+  function viewFor(entry, cwd = entry?.root) {
     if (!entry?.anchor || entry.local) return entry;
-    if (!views.has(entry)) views.set(entry, Object.freeze({ ...entry, fs: workspaceFileFs(entry) }));
-    return views.get(entry);
+    let byCwd = views.get(entry);
+    if (!byCwd) { byCwd = new Map(); views.set(entry, byCwd); }
+    const key = cwd ?? entry.root;
+    if (!byCwd.has(key)) {
+      if (byCwd.size >= 64) byCwd.delete(byCwd.keys().next().value);
+      const fs = workspaceFileFs(entry, key);
+      const anchor = toAnchorPath(entry, entry, key);
+      byCwd.set(key, Object.freeze({ ...entry, anchor, root: key, fs }));
+    }
+    return byCwd.get(key);
   }
   function forCwd(cwd) {
     const hit = router.forCwd(cwd);
-    return hit && { ...hit, entry: viewFor(hit.entry) };
+    return hit && { ...hit, entry: viewFor(hit.entry, hit.cwd) };
   }
 
-  // Keep a stable feed view for a nested session, but never cache a routing
-  // decision: rebinding a workspace must invalidate the previous view.
-  const nested = new WeakMap();
   return {
     services(sessionId) {
       const bound = router.services(sessionId);
@@ -65,12 +70,7 @@ export function workspaceFileScopes(sessions, router) {
       const session = sessions.get(sessionId);
       if (!session?.header?.cwd) return undefined;
       const hit = forCwd(session.header.cwd);
-      if (!hit || hit.cwd === hit.entry.root) return hit?.entry;
-      const cached = nested.get(session);
-      if (cached?.entry === hit.entry && cached.view.root === hit.cwd) return cached.view;
-      const view = Object.freeze({ ...hit.entry, root: hit.cwd });
-      nested.set(session, { entry: hit.entry, view });
-      return view;
+      return hit?.entry;
     },
     forCwd,
   };

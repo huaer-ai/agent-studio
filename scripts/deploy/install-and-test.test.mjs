@@ -74,11 +74,9 @@ esac\n`, 0o755);
   return { home, repo, dir, sdk, env, install, shell, version };
 }
 
-test('preflight matches both pinned engines, including the unsupported 25.x gap', () => {
-  for (const [tree, pkg] of [['sdk', '@deepseek-ai/dsh'], ['plugins', 'dsh-plugin-codex-app-server']]) {
-    const lock = json(new URL(`../ci/locks/${tree}/package-lock.json`, import.meta.url));
-    assert.equal(runtime.range, lock.packages[`node_modules/${pkg}`].engines.node);
-  }
+test('preflight matches the pinned SDK engine, including the unsupported 25.x gap', () => {
+  const lock = json(new URL('../ci/locks/sdk/package-lock.json', import.meta.url));
+  assert.equal(runtime.range, lock.packages['node_modules/@deepseek-ai/dsh'].engines.node);
   for (const version of ['23.99.0', '24.22.2', '25.0.0', '26.12.9', '26.13.0', '26.13.1-rc.1']) {
     assert.equal(runtime.supported(version), false, version);
   }
@@ -199,14 +197,14 @@ test('#141: required modules follow the checkout lock, not the global SDK or a h
   assert.equal(install().status, 0);
 });
 
-test('#141: a failed profile check cannot switch an existing plugin link to a different SDK', t => {
+test('#141: a failed profile check cannot switch an existing profile link to a different SDK', t => {
   const { home, repo, sdk, dir, env, install } = fixture(t, { realSetup: true });
   // Run both shipped scripts. Provide only package metadata for the real lock, never run npm.
   const ci = join(repo, 'scripts/ci');
   for (const file of ['setup-deps.sh', 'deps.lock.json', 'locks']) {
     cpSync(new URL(`../ci/${file}`, import.meta.url), join(ci, file), { recursive: true });
   }
-  for (const tree of ['sdk', 'ssh', 'sidebar', 'plugins']) {
+  for (const tree of ['sdk', 'ssh', 'sidebar']) {
     const root = join(repo, '.deps', tree === 'sdk' ? 'lib' : tree);
     const { packages } = json(join(ci, 'locks', tree, 'package-lock.json'));
     for (const [path, pkg] of Object.entries(packages)) {
@@ -215,15 +213,16 @@ test('#141: a failed profile check cannot switch an existing plugin link to a di
       write(join(root, path, 'package.json'), { name, version: pkg.version });
     }
   }
-  const previous = join(home, 'previous-sdk'), link = join(repo, '.deps/plugins/node_modules/@deepseek-ai');
+  const previous = join(home, 'previous-sdk'), link = join(dir, 'node_modules/@deepseek-ai');
   write(join(previous, 'dsh-web-app/marker'), 'original');
+  write(join(dir, 'package.json'), { name: 'agent-studio-host-profile' });
+  mkdirSync(join(dir, 'node_modules'), { recursive: true });
   symlinkSync(previous, link);
   env.AGENT_STUDIO_DOCUMENTS_DIR = 'relative';
   const failed = install();
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /AGENT_STUDIO_DOCUMENTS_DIR must be absolute/);
   assert.equal(realpathSync(link), previous);
-  assert.equal(existsSync(dir), false);
   delete env.AGENT_STUDIO_DOCUMENTS_DIR;
   const installed = install();
   assert.equal(installed.status, 0, installed.stderr);

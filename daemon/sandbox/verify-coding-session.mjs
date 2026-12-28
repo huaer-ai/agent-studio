@@ -117,7 +117,7 @@ async function verify() {
   const { rpc } = dsh;
   const native = (method, request) => rpc('diag.native', { namespace: 'session', method, args: { request } });
   const file = session => rpc('diag.native', { namespace: 'workspaceFiles', method: 'read',
-    args: { workspaceFileScopeId: session, path: 'src/project.txt', range: {} } });
+    args: { workspaceFileScopeId: session, location: { path: '/workspace/src/project.txt' }, range: {} } });
   relay = loopbackRelay(dsh.origin);
   relay.server.listen(0, '127.0.0.1');
   await once(relay.server, 'listening');

@@ -1,6 +1,6 @@
-// N4: verify the actual community plugins against the locked dsh without SSH,
-// local CLIs, a model request or a developer's account. The separate host
-// acceptance still has to verify process routing and profile isolation.
+// N4: verify session-backend providers (in-repo fixture + Studio remote bridge adapters)
+// against the locked dsh without SSH, local CLIs, a model request or a developer's account.
+// The separate host acceptance verifies process routing and profile isolation.
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,7 @@ const sdk = process.env.AGENT_STUDIO_SDK ?? join(REPO, '.deps/lib/node_modules/@
 const modules = process.env.AGENT_STUDIO_SSH_MODULES ?? join(REPO, '.deps/ssh/node_modules');
 const skip = !existsSync(join(sdk, 'lib/bin.js')) ? 'install the locked dsh with scripts/ci/setup-deps.sh' : false;
 
-test('#97: both session plugins register selectable defaults through the 0.3 models catalog',
+test('#97: session-backend providers register selectable defaults through the 0.4 models catalog',
   { skip, timeout: 90000 }, async t => {
     const base = realpathSync(tmpdir());
     const root = mkdtempSync(join(base, 'as-session-plugins-'));

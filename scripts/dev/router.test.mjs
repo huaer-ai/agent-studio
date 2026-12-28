@@ -47,26 +47,30 @@ async function fixture() {
   return {service,router,host,anchor,remote,spawned,hostSubprocess,envSubprocess};
 }
 
+const localScope=(sessionId,rootDir)=>({sessionId,roots:[{host:{kind:'local'},rootDir}]});
+
 test('a bound session reads, stats and lists its environment, never the anchor or host',{skip:sdkSkip},async()=>{
   const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
   try {
-    const bound={sessionId:'bound',workspaceRoot:join(f.anchor,'app')};
-    const read=await f.service.read(bound,'a.txt',{});
+    const root=join(f.anchor,'app');
+    const bound=localScope('bound',root);
+    const read=await f.service.read(bound,{path:join(root,'a.txt')},{});
     assert.equal(read.text,'environment bytes');
-    const stat=await f.service.stat(bound,'only-env.txt');
+    const stat=await f.service.stat(bound,{path:join(root,'only-env.txt')});
     assert.equal(stat.absolutePath,join(f.remote,'app/only-env.txt'),'paths are reported in the environment namespace');
     assert.equal(stat.bytes,2);
-    const listing=await f.service.list(bound,'.');
+    const listing=await f.service.list(bound,{path:root});
     assert.deepEqual(listing.entries.map(entry=>entry.name).sort(),['a.txt','only-env.txt']);
-    await assert.rejects(f.service.stat(bound,'only-host.txt'),/not-found|no entry/);
+    await assert.rejects(f.service.stat(bound,{path:join(root,'only-host.txt')}),/not-found|no entry/);
   } finally {routing.dispose();}
 });
 
 test('an unmanaged session keeps the native host behaviour unchanged',{skip:sdkSkip},async()=>{
   const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
   try {
-    const native={sessionId:'native',workspaceRoot:join(f.host,'app')};
-    assert.equal((await f.service.read(native,'a.txt',{})).text,'host bytes');
+    const root=join(f.host,'app');
+    const native=localScope('native',root);
+    assert.equal((await f.service.read(native,{path:join(root,'a.txt')},{})).text,'host bytes');
   } finally {routing.dispose();}
 });
 
@@ -74,8 +78,8 @@ test('same relative path, different environments, different bytes (SC-06)',{skip
   const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
   try {
     const [bound,native]=await Promise.all([
-      f.service.read({sessionId:'bound',workspaceRoot:join(f.anchor,'app')},'a.txt',{}),
-      f.service.read({sessionId:'native',workspaceRoot:join(f.host,'app')},'a.txt',{}),
+      f.service.read(localScope('bound',join(f.anchor,'app')),{path:join(f.anchor,'app/a.txt')},{}),
+      f.service.read(localScope('native',join(f.host,'app')),{path:join(f.host,'app/a.txt')},{}),
     ]);
     assert.notEqual(bound.text,native.text);
     assert.notEqual(bound.version,native.version);
@@ -86,16 +90,17 @@ test('a suspended session fails closed instead of falling back to the host',{ski
   const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
   try {
     f.router.suspend('bound','channel-disconnected');
-    await assert.rejects(f.service.read({sessionId:'bound',workspaceRoot:join(f.host,'app')},'a.txt',{}),error=>error.code==='channel-disconnected');
-    assert.throws(()=>f.service.changes({sessionId:'bound',workspaceRoot:join(f.host,'app')},'.',AbortSignal.timeout(1000)),error=>error.code==='channel-disconnected');
+    await assert.rejects(f.service.read(localScope('bound',join(f.host,'app')),{path:join(f.host,'app/a.txt')},{}),error=>error.code==='channel-disconnected');
+    assert.throws(()=>f.service.changes(localScope('bound',join(f.host,'app')),{path:join(f.host,'app')},AbortSignal.timeout(1000)),error=>error.code==='channel-disconnected');
   } finally {routing.dispose();}
 });
 
 test('native search spawns on the session subprocess with the environment-side cwd',{skip:sdkSkip},async()=>{
   const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
   try {
+    const root=join(f.anchor,'app');
     const request={query:'a',excludedPaths:[],includeHidden:false,respectGitignore:true};
-    const error=await f.service.search({sessionId:'bound',workspaceRoot:join(f.anchor,'app')},request,AbortSignal.timeout(5000)).then(()=>null,e=>e);
+    const error=await f.service.search(localScope('bound',root),{path:root},request,AbortSignal.timeout(5000)).then(()=>null,e=>e);
     assert.equal(error?.cause?.code,'RECORDED','the recorder, not the host, received the spawn');
     assert.equal(f.spawned.host.length,0);
     assert.equal(f.spawned.env.length,1);
@@ -175,16 +180,16 @@ test('every session whose cwd lies in a bound workspace is served by its environ
     const space=join(f.anchor,'ws');mkdirSync(join(space,'sub'),{recursive:true});
     f.router.bindWorkspace(space,{key:'ws-1#1',root:join(f.remote,'app'),fs:f.router.sessions.get('bound').fs,subprocess:f.envSubprocess});
     // Two sessions the router was never told about, one in a subdirectory.
-    const first=await f.service.read({sessionId:'s-new-1',workspaceRoot:space},'a.txt',{});
+    const first=await f.service.read(localScope('s-new-1',space),{path:join(space,'a.txt')},{});
     assert.equal(first.text,'environment bytes');
-    const listing=await f.service.list({sessionId:'s-new-2',workspaceRoot:join(space)},'.');
+    const listing=await f.service.list(localScope('s-new-2',space),{path:space});
     assert.deepEqual(listing.entries.map(entry=>entry.name).sort(),['a.txt','only-env.txt']);
     // A subdirectory cwd maps onto the same relative directory of the environment root.
     mkdirSync(join(f.remote,'app/sub'),{recursive:true});writeFileSync(join(f.remote,'app/sub/b.txt'),'nested\n');
-    const nested=await f.service.read({sessionId:'s-new-3',workspaceRoot:join(space,'sub')},'b.txt',{});
+    const nested=await f.service.read(localScope('s-new-3',join(space,'sub')),{path:join(space,'sub/b.txt')},{});
     assert.equal(nested.text,'nested');
     // A cwd outside every workspace keeps the native host behaviour.
-    assert.equal((await f.service.read({sessionId:'native',workspaceRoot:join(f.host,'app')},'a.txt',{})).text,'host bytes');
+    assert.equal((await f.service.read(localScope('native',join(f.host,'app')),{path:join(f.host,'app/a.txt')},{})).text,'host bytes');
   } finally {routing.dispose();}
 });
 
@@ -195,15 +200,15 @@ test('a workspace that is not serving fails closed for every session in it, incl
     f.router.suspendWorkspace(space,'environment-connecting');
     // The anchor holds a decoy that must never be served.
     writeFileSync(join(space,'a.txt'),'anchor decoy\n');
-    await assert.rejects(f.service.read({sessionId:'brand-new',workspaceRoot:space},'a.txt',{}),error=>error.code==='environment-connecting');
-    await assert.rejects(f.service.list({sessionId:'brand-new',workspaceRoot:space},'.'),error=>error.code==='environment-connecting');
-    assert.throws(()=>f.service.changes({sessionId:'brand-new',workspaceRoot:space},'.',new AbortController().signal),error=>error.code==='environment-connecting');
+    await assert.rejects(f.service.read(localScope('brand-new',space),{path:join(space,'a.txt')},{}),error=>error.code==='environment-connecting');
+    await assert.rejects(f.service.list(localScope('brand-new',space),{path:space}),error=>error.code==='environment-connecting');
+    assert.throws(()=>f.service.changes(localScope('brand-new',space),{path:space},new AbortController().signal),error=>error.code==='environment-connecting');
     f.router.bindWorkspace(space,{key:'ws-1#1',root:join(f.remote,'app'),fs:f.router.sessions.get('bound').fs,subprocess:f.envSubprocess});
-    assert.equal((await f.service.read({sessionId:'brand-new',workspaceRoot:space},'a.txt',{})).text,'environment bytes');
+    assert.equal((await f.service.read(localScope('brand-new',space),{path:join(space,'a.txt')},{})).text,'environment bytes');
     f.router.suspendWorkspace(space,'channel-disconnected');
-    await assert.rejects(f.service.read({sessionId:'brand-new',workspaceRoot:space},'a.txt',{}),error=>error.code==='channel-disconnected');
+    await assert.rejects(f.service.read(localScope('brand-new',space),{path:join(space,'a.txt')},{}),error=>error.code==='channel-disconnected');
     f.router.unbindWorkspace(space);
-    assert.equal((await f.service.read({sessionId:'brand-new',workspaceRoot:space},'a.txt',{})).text,'anchor decoy','an unbound workspace is an ordinary directory again');
+    assert.equal((await f.service.read(localScope('brand-new',space),{path:join(space,'a.txt')},{})).text,'anchor decoy','an unbound workspace is an ordinary directory again');
   } finally {routing.dispose();}
 });
 

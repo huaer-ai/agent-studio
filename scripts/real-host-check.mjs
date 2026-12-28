@@ -240,9 +240,9 @@ try {
   if(session) {
     const native=(method,payload)=>dsh.rpc('diag.native',{namespace:'workspaceFiles',method,args:{workspaceFileScopeId:session.session_id,...payload}});
     for(let i=0;i<20;i++) await upload(`file-${String(i).padStart(2,'0')}.txt`,Buffer.from(`content ${i}\n`),'');
-    await measure('list a directory (native)',()=>native('list',{path:'.'}),{budget:30});
-    await measure('read a small file (native)',()=>native('read',{path:'file-01.txt',range:{}}),{budget:30});
-    await measure('search for a file (native)',()=>native('search',{request:{query:'file-07',excludedPaths:[],includeHidden:false,respectGitignore:true}}),{budget:100});
+    await measure('list a directory (native)',()=>native('list',{location:{path:anchor}}),{budget:30});
+    await measure('read a small file (native)',()=>native('read',{location:{path:join(anchor,'file-01.txt')},range:{}}),{budget:30});
+    await measure('search for a file (native)',()=>native('search',{location:{path:anchor},request:{query:'file-07',excludedPaths:[],includeHidden:false,respectGitignore:true}}),{budget:100});
     if(toolSession) await measure('save a new file (native write tool)',i=>dsh.rpc('diag.tool',{session_id:toolSession,name:'write',args:{file_path:`saved-${i}.txt`,content:'x\n'}}),{budget:30});
     await measure('start a process (routed spawn)',()=>dsh.rpc('diag.spawn',{cwd:anchor,argv:['/bin/sh','-c','true']}));
   }

@@ -62,7 +62,8 @@ test.after(async()=>{
   if(!state) return;
   state.routing.dispose();await state.workspaces.dispose();await state.hosts.dispose();state.store.close();
 });
-const read=(s,session,anchor,path='a.txt')=>s.service.read({sessionId:session,workspaceRoot:anchor},path,{});
+const localScope=(session,anchor)=>({sessionId:session,roots:[{host:{kind:'local'},rootDir:anchor}]});
+const read=(s,session,anchor,path='a.txt')=>s.service.read(localScope(session,anchor),{path:join(anchor,path)},{});
 
 test('a workspace on a registered host is served to sessions dsh knows only by its anchor (E5)',{skip,timeout:300000},async()=>{
   const s=await setup();
@@ -77,9 +78,9 @@ test('a workspace on a registered host is served to sessions dsh knows only by i
   // Sessions the router was never told about: new ids, cwd = anchor or inside it.
   assert.equal((await read(s,'brand-new-1',workspace.anchor_path)).text,'bytes on the host');
   assert.equal((await read(s,'brand-new-2',workspace.anchor_path,'src/b.txt')).text,'nested on the host');
-  const listing=await s.service.list({sessionId:'brand-new-3',workspaceRoot:workspace.anchor_path},'.');
+  const listing=await s.service.list(localScope('brand-new-3',workspace.anchor_path),{path:workspace.anchor_path});
   assert.deepEqual(listing.entries.map(entry=>entry.name).sort(),['a.txt','not-a-dir.txt','src']);
-  const search=await s.service.search({sessionId:'brand-new-1',workspaceRoot:workspace.anchor_path},{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true},AbortSignal.timeout(30000));
+  const search=await s.service.search(localScope('brand-new-1',workspace.anchor_path),{path:workspace.anchor_path},{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true},AbortSignal.timeout(30000));
   assert.ok(JSON.stringify(search).includes('b.txt'),'search runs on the host with its own ripgrep');
   assert.deepEqual(readdirSync(workspace.anchor_path),[],'nothing is ever materialized in the central anchor');
 });

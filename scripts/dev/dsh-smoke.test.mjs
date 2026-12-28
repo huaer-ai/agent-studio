@@ -58,14 +58,14 @@ test('a real dsh serves a host workspace to a new session through its native fil
   state.workspace=workspace;
 
   const {session_id}=await dsh.rpc('diag.session.create',{workspace_id:workspace.workspace_id});
-  const listing=await native(dsh,session_id,'list',{path:'.'});
+  const listing=await native(dsh,session_id,'list',{location:{path:workspace.anchor_path}});
   assert.deepEqual(listing.entries.map(entry=>entry.name).sort(),['a.txt','src']);
-  const read=await native(dsh,session_id,'read',{path:'a.txt',range:{}});
+  const read=await native(dsh,session_id,'read',{location:{path:join(workspace.anchor_path,'a.txt')},range:{}});
   assert.equal(read.text,'bytes on the host');
   assert.equal(read.absolutePath,join(host.workspace,'e2e/a.txt'),'paths are in the host namespace');
-  const nested=await native(dsh,session_id,'read',{path:'src/b.txt',range:{}});
+  const nested=await native(dsh,session_id,'read',{location:{path:join(workspace.anchor_path,'src/b.txt')},range:{}});
   assert.equal(nested.text,'nested on the host');
-  const found=await native(dsh,session_id,'search',{request:{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true}});
+  const found=await native(dsh,session_id,'search',{location:{path:workspace.anchor_path},request:{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true}});
   assert.ok(JSON.stringify(found).includes('b.txt'),'search ran on the host');
   assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor never holds project files');
   // The search ran through the environment's resident worker once it was up: one small program on the host, ripgrep only.
@@ -75,7 +75,7 @@ test('a real dsh serves a host workspace to a new session through its native fil
   }
   assert.deepEqual(await dsh.rpc('diag.search',{}),[{key:`ws:${workspace.workspace_id}`,search:'ready'}],'the worker is up for the open workspace');
   assert.equal(searchWorkers().length,1,'and it runs on the host');
-  const again=await native(dsh,session_id,'search',{request:{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true}});
+  const again=await native(dsh,session_id,'search',{location:{path:workspace.anchor_path},request:{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true}});
   assert.ok(JSON.stringify(again).includes('b.txt'),'a search through the running worker finds the file');
 
   // What a CLI backend plugin (Claude Code, Codex) does: spawn on the HOST service with the session's cwd.
@@ -427,7 +427,8 @@ test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:
   for(let attempt=0;attempt<100 && searchWorkers().length===0;attempt++) await sleep(100);
   assert.equal(searchWorkers().length,1,'the reopened workspace gets a new worker');
   const {session_id}=await dsh.rpc('diag.session.create',{workspace_id:state.workspace.workspace_id});
-  assert.equal((await native(dsh,session_id,'read',{path:'a.txt',range:{}})).text,'bytes on the host');
+  const targetA={location:{path:join(state.workspace.anchor_path,'a.txt')},range:{}};
+  assert.equal((await native(dsh,session_id,'read',targetA)).text,'bytes on the host');
   // Removal follows dsh's own rule (a workspace may be deleted while it lists sessions), but
   // those sessions then fail closed instead of reading the deleted anchor.
   await assert.rejects(dsh.rpc('host.remove',{host_id:state.host_id}),error=>error.code==='agent-studio/host-has-workspaces');
@@ -435,7 +436,7 @@ test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:
   assert.equal(existsSync(state.workspace.anchor_path),false);
   for(let attempt=0;attempt<100 && searchWorkers().length>0;attempt++) await sleep(100);
   assert.deepEqual(searchWorkers(),[],'removing the workspace ends its search worker on the host');
-  await assert.rejects(native(dsh,session_id,'read',{path:'a.txt',range:{}}),error=>/workspace-removed/.test(error.message));
+  await assert.rejects(native(dsh,session_id,'read',targetA),error=>/workspace-removed/.test(error.message));
   // The same holds for native tools: nothing falls back to the central machine.
   const toolSession=await dsh.rpc('diag.tool',{session_id:state.toolSession,name:'bash',args:{description:'must not run',command:'echo ran > should-not-exist.txt'}}).catch(error=>({is_error:true,content:[{text:error.message}]}));
   assert.equal(toolSession.is_error,true,'a removed workspace fails closed for native tools too');

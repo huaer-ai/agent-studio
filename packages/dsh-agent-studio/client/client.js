@@ -396,7 +396,17 @@ function apply(ctx) {
       return ()=>{closed=true;activePaletteHandlers=null;disposeWidgets?.();if(runtime){runtime.stop();if(activeEventRuntime===runtime) activeEventRuntime=null;}};
     },`agent-studio: live events and global widgets`);
   }
-  ctx.inject?.([`uiWorkspace`],scope=>{setUiWorkspace(scope.get(`uiWorkspace`));return ()=>{setUiWorkspace(null);};});
+  ctx.inject?.([`uiWorkspace`],scope=>{
+    const uw=scope.get(`uiWorkspace`);setUiWorkspace(uw);
+    const name=`conversation.session.panel.environment.row`;
+    const EnvFallback=()=>null;
+    const EnvRow=React.lazy(()=>import(`/agent-studio-assets/workspaces-tab.mjs`).then(
+      ({createSessionEnvironmentRow})=>({default:createSessionEnvironmentRow({React,call,timeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS})}),
+      err=>{console.warn(`agent-studio: could not load session environment row`,err);return {default:EnvFallback};}));
+    scope.slots?.inject?.(name,()=>scope.slots.register({name,id:`environment`,order:-10,priority:-1,locale:`sessionPanel`,
+      inject:()=>({editProject:workspaceId=>{uw?.editProject?.(workspaceId);}})},props=>h(React.Suspense,{fallback:null},h(EnvRow,props))));
+    return ()=>{setUiWorkspace(null);};
+  });
   ctx.inject?.([`workspaces`],scope=>{activeDshWorkspaces=scope.get(`workspaces`);return ()=>{activeDshWorkspaces=null;};});
   ctx.inject?.([`sessions`],scope=>{activeDshSessions=scope.get(`sessions`);return ()=>{activeDshSessions=null;};});
   ctx.inject?.([`sidebarRight`],scope=>{let closed=false,stop;
@@ -422,7 +432,7 @@ function apply(ctx) {
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
   // RC2: lower priority wins the same list cell. Register before fetching
   // assets so a restored chat never flashes the anchor or shows two rows.
-  ctx.inject?.([`remote.session`],scope=>{const rs=scope.get(`remote.session`);activeRemoteSession=rs;return ()=>{if(activeRemoteSession===rs) activeRemoteSession=null;};});
+  ctx.inject?.([`remote:session`],scope=>{const rs=scope.get(`remote:session`);activeRemoteSession=rs;return ()=>{if(activeRemoteSession===rs) activeRemoteSession=null;};});
   ctx.inject?.([`remote`],scope=>{
     activeRemote=scope.remote;
     const name=`conversation.session.panel.environment.row`;

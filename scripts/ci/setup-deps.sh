@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 lock=scripts/ci/deps.lock.json
 
-# Verify all 4 committed lockfiles match deps.lock.json and have 100% SHA-512/SHA-256 registry integrity (#75).
+# Verify all 3 committed lockfiles match deps.lock.json and have 100% SHA-512/SHA-256 registry integrity (#75).
 node - "$lock" <<'NODE'
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
@@ -21,7 +21,6 @@ const EXPECTED = {
     '@deepseek-ai/dsh-sandbox-policy': sdkVer, '@deepseek-ai/dsh-session-projection': sdkVer,
     '@deepseek-ai/dsh-session-data-persisted': sdkVer,
   },
-  plugins: { 'dsh-plugin-claude': '0.1.0', 'dsh-plugin-codex-app-server': '0.2.4' },
   sidebar: { 'dsh-better-sidebar': sidebarVer },
 };
 const INT_RE = /^sha(?:512|256)-[A-Za-z0-9+/]+=*$/;
@@ -54,7 +53,7 @@ for (const [name, deps] of Object.entries(EXPECTED)) {
     if (typeof v.resolved !== 'string' || !v.resolved.startsWith('https://registry.npmjs.org/')) { console.error(`${name}: unexpected resolved URL on ${k}`); process.exit(1); }
   }
 }
-console.log(`PASS: verified 4 lockfiles (${count} packages, 100% integrity & registry pinned, sdk=${sdkVer}, sidebar=${sidebarVer})`);
+console.log(`PASS: verified 3 lockfiles (${count} packages, 100% integrity & registry pinned, sdk=${sdkVer}, sidebar=${sidebarVer})`);
 NODE
 if [ "${1:-}" = "--verify-only" ]; then
   exit 0
@@ -131,29 +130,4 @@ fi
 # plugin link. npm ci itself replaces node_modules, so guard the output before it too.
 if [ "${AGENT_STUDIO_CHECK_PROFILE:-0}" = 1 ]; then
   AGENT_STUDIO_SDK="$sdk_root" node packages/dsh-agent-studio/cli/install-profile.mjs --check
-fi
-
-# Session backends that run an agent CLI as a dsh model provider. Their peer dependencies must be the SDK's
-# own modules (one Cordis instance), so the scope is linked to the SDK rather than installed again.
-claude_plugin_version=0.1.0
-codex_plugin_version=0.2.4
-plugins=$prefix/plugins
-if [ -L "$plugins" ] || [ -L "$plugins/node_modules" ]; then
-  echo "Refusing a redirected plugin cache: $plugins" >&2
-  exit 1
-fi
-sdk_scope="$sdk_root/node_modules/@deepseek-ai"
-plugin_scope="$plugins/node_modules/@deepseek-ai"
-if [ -e "$plugin_scope" ] && [ ! -L "$plugin_scope" ]; then
-  echo "Refusing to replace a non-link plugin dependency: $plugin_scope" >&2
-  exit 1
-fi
-if [ "$(installed "$plugins/node_modules/dsh-plugin-claude")" != "$claude_plugin_version" ] || [ "$(installed "$plugins/node_modules/dsh-plugin-codex-app-server")" != "$codex_plugin_version" ]; then
-  echo "Installing the Claude Code and Codex session plugins into .deps/plugins/ via lockfile npm ci"
-  # Scripts stay off: nothing from these packages runs at install time.
-  install_locked_dir plugins "$plugins" "--ignore-scripts --legacy-peer-deps" \
-    "dsh-plugin-claude@$claude_plugin_version" "dsh-plugin-codex-app-server@$codex_plugin_version"
-fi
-if [ ! -L "$plugin_scope" ] || [ "$(readlink "$plugin_scope")" != "$sdk_scope" ]; then
-  ln -sfn "$sdk_scope" "$plugin_scope"
 fi

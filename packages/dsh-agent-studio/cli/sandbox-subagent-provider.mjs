@@ -54,7 +54,7 @@ export function createStudioSandboxSubagentProvider({
   return {
     name: STUDIO_SANDBOX_PROVIDER_NAME,
     inheritsParentContext: false,
-    capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: false },
+    capabilities: { agentOptions: true, agentPreset: false, depthLimit: false },
 
     async start(request) {
       const signal = request?.signal;

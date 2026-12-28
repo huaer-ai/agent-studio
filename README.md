@@ -12,7 +12,7 @@ cd agent-studio
 bash scripts/deploy/install-and-test.sh --install-only
 ```
 
-本版本[锁定](scripts/ci/deps.lock.json) **DSH `0.3.0-rc.5`**，不跟随 npm 标签。旧环境请先读[升级与回滚](docs/12-upgrade-and-rollback.md)，不要在运行中覆盖 Profile。安装会生成 Web Profile 和 CLI，不启动服务，也不跑验收。**安装成功后**执行输出的 `Launch command`，不要换成全局 `dsh`。默认安装可在仓库根目录运行：
+本版本[锁定](scripts/ci/deps.lock.json) **DSH `0.4.0-rc.1`**，不跟随 npm 标签。旧环境请先读[升级与回滚](docs/12-upgrade-and-rollback.md)，不要在运行中覆盖 Profile。安装会生成 Web Profile 和 CLI，不启动服务，也不跑验收。**安装成功后**执行输出的 `Launch command`，不要换成全局 `dsh`。默认安装可在仓库根目录运行：
 
 ```bash
 DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile agent-studio --host 127.0.0.1 --port 3081 --no-open
@@ -43,7 +43,7 @@ agent-studio status
 | **Phase A（M1–M3 + D6-B + v0.8 UX）管理与审阅体验闭环** | M1 实时 SSE 事件流与多标签页 Web Locks 收件箱；M2 安全 `git worktree` / 沙箱克隆及 **批量安全清理已完成 Worktree**（`worktree prune`）；M3 电平触发 `agent.wait`、**D6-B 持久化 Run 日志与跨重启父子 Run 树/事件回放/工作区变更审阅卡**（`agent history/replay/diff`）；**多主机 4 列 Kanban 任务看板、全局 `Cmd+K` 命令面板与单次/舰队 Token·费用·时长汇总**（`agent usage`）；0 行修改 `dsh` 核心源码（`N4`） | **已完成并验证**（含 Chromium 真浏览器 E2E） |
 | **Phase B（M4–M6）自动化与交付闭环** | M4 GitHub + 自建 GitLab PR/CI 自动反应（防注入、受保护路径守卫、跨 `head_sha` 累计预算、禁自动合并）；M5 零打洞端口预览（Mode 5A 独立域 / Mode 5B 强 CSP、硬禁 `18080`、挂起瞬时 `410`）；M6 Cron/验签 Webhook Autopilot 与 Linux VFS `:ro` 物理只读 Verifier 编排 | **已完成并验证**（Node↔Go 集成 + 桌面 Tab + CLI/MCP） |
 | **Phase C（M7 + M7.2）随身审批与双向 IM 闭环** | 纯 Node 零第三方依赖 RFC 8291/8292 WebPush + 认证 Mobile PWA（`/agent-studio-mobile/`）；飞书 / Slack / Telegram 交互审批卡片（含 Telegram 免入站长轮询与 `answerCallbackQuery`）与钉钉 PWA 链接通知卡片（防 SSRF、零密文推送、单次 Nonce CAS、`#162` 高危回退 PWA）及 **M7.2 验签双向轻指令**（`/help` `/status` `/runs` `/dispatch` `/ask` `/cancel`，硬禁纯文本绕过 `#162` 审批） | **已完成并验证**（含 390×844 移动视口 Chromium E2E） |
-| **M8 声明式 ACP/CLI Harness & DSH Super Agent（Phase 1 + 2）** | 内置 `grok-build` / `muse-code` / `cursor-cli` / `kimi-cli` / `pi-cli` 预设与 Profile 自定义 `harnesses`（零改代码复用 Go 原生 ACP/NDJSON 引擎与 `--network none` + 外置 `EgressGateway` 边界，并支持单会话 `studio:harness` 直驱）；**DSH Super Agent（`preset-super-agent`）**零魔改注册为 `dsh` 一等模式，接入原生 `@deepseek-ai/dsh-subagent` 外部 Provider **`studio-sandbox`**（`studio_sandbox_subagent`、`[studio-target: ...]`、结构化 `output_schema` 与零 `eval` 声明式并发扇出 **`studio_sandbox_batch`**），中央宿主严格机械无 shell / 无 workflow-vm / 无 schedule / 无 web_fetch（`I3`）、共享并发与 USD 预算护栏及 `#162` 禁自批/禁治理篡改门禁 | **已完成并验证**（Go `-race` + 真 `dsh 0.3.0-rc.5` 全链路实测 + 全面安全与并发审查修复） |
+| **M8 声明式 ACP/CLI Harness & DSH Super Agent（Phase 1 + 2）** | 内置 `grok-build` / `muse-code` / `cursor-cli` / `kimi-cli` / `pi-cli` 预设与 Profile 自定义 `harnesses`（零改代码复用 Go 原生 ACP/NDJSON 引擎与 `--network none` + 外置 `EgressGateway` 边界，并支持单会话 `studio:harness` 直驱）；**DSH Super Agent（`preset-super-agent`）**零魔改注册为 `dsh` 一等模式，接入原生 `@deepseek-ai/dsh-subagent` 外部 Provider **`studio-sandbox`**（`studio_sandbox_subagent`、`[studio-target: ...]`、结构化 `output_schema` 与零 `eval` 声明式并发扇出 **`studio_sandbox_batch`**），中央宿主严格机械无 shell / 无 workflow-vm / 无 schedule / 无 web_fetch（`I3`）、共享并发与 USD 预算护栏及 `#162` 禁自批/禁治理篡改门禁 | **已完成并验证**（Go `-race` + 真 `dsh 0.4.0-rc.1` 全链路实测 + 全面安全与并发审查修复） |
 | **多架构沙箱镜像与真机验收** | [Dockerfile](daemon/sandbox/Dockerfile) 与 [build-multiarch.sh](daemon/sandbox/build-multiarch.sh) 支持 `linux/amd64` + `linux/arm64`。已在 Linux arm64 跑通[双容器编程回归](daemon/sandbox/verify-coding-session.mjs)与[零 SSH 反向 WS 验收](daemon/sandbox/verify-zero-ssh.mjs) | **待跨主机、真实模型与外部 IM/Forge 真机实战** |
 
 ## 核心设计

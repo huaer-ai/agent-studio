@@ -11,11 +11,11 @@
 
 ## 2. dsh 版本与接口
 
-项目验证基线锁定 [dsh `0.3.0-rc.4`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)、同版 SSH 依赖和可选 Better Sidebar `0.35.1`，以[依赖锁](../scripts/ci/deps.lock.json)和 `scripts/ci/setup-deps.sh` 为准。这是候选版，不是 `0.3.0` 正式版，不跟随 `latest` 或 `next` 浮动。安装仅更新仓库内 `.deps`，不替换全局宿主。
+项目验证基线锁定 [dsh `0.4.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)、同版 SSH 依赖和可选 Better Sidebar `0.37.0`，以[依赖锁](../scripts/ci/deps.lock.json)和 `scripts/ci/setup-deps.sh` 为准。这是候选版，不是 `0.4.0` 正式版，不跟随 `latest` 或 `next` 浮动。安装仅更新仓库内 `.deps`，不替换全局宿主。
 
-- Web：从官方 token 插件的 `webserver/entry-url` 获取同源登录入口；仅引导脚本、二进制、注册回调和反向 WS 使用各自的机器凭据，不要求浏览器 Cookie。面板、RPC 和侧栏仍限 owner。
-- 会话：SSH 投影先安装 `sessionData`。0.3 的 live `workspaceFiles` scope 来自执行策略，两个容器都可能是 `/workspace`；须用 `sessionId` 取不可变会话目录再交给原路由器，不能用执行路径识别环境。冷会话从 `stat().header.cwd` 恢复。
-- 模型目录：`dsh-plugin-codex-app-server` `0.2.4` 已适配 0.3。与 SDK 一样，它要求 Node.js `^24.22.3 || >=26.13.1`。实测 `models/catalog` 返回 `codex` 和 `claude-code`，两者都能选 `default`。[回归](../scripts/deploy/session-plugins.test.mjs)使用隔离的空 CLI，不调用模型。Claude 插件 `0.1.0` 的声明仍是 `<0.3.0`，不能据此保证完整兼容。社区插件和 Studio 的远程执行后端是不同接入路径。
+- Web：从官方 token 插件的 `webserver/entry-url` 获取同源登录入口；仅引导脚本、二进制、注册回调和反向 WS 使用各自的机器凭据，不要求浏览器 Cookie。面板、RPC 和侧栏仍限 owner。关联服务键遵循 Cordis 冒号记法（`connection:authentication`、`remote:session`）。
+- 会话：SSH 投影先安装 `sessionData`。0.4 的 `dsh-api-workspace-files` 将 `WorkspaceFileScope` 改为 `roots: [{ host, rootDir }]` 且全部 6 个 RPC 改收绝对路径 `location: { path, hostId? }`；对活会话仍以 `sessionId` 取不可变会话目录，再按路由器将 `roots` 与 `location.path` 翻译到目标执行端，冷会话从 `stat().header.cwd` 恢复。工作区面板同时覆盖 `conversation.session.panel.environment.row` 下的受管目录行，避免经 Edit workspace 暴露中央空锚点。
+- 模型目录：Agent Studio 的远程/沙箱直驱（`studio:claude-code`、`studio:codex`、`studio:agy`、`studio:opencode` 及 M8 `studio:harness`）经原生 `DshLlmBridgeAdapter` → Go Host Daemon 驱动，不依赖社区会话插件（`dsh-plugin-claude` / `dsh-plugin-codex-app-server` 均未发布 0.4 兼容版本，已从依赖锁移除）。[回归](../scripts/deploy/session-plugins.test.mjs)通过隔离的内建测试夹具插件与真实 `models/catalog` 验证模型注册与 `ctx.subprocess` 透明路由。
 - 命令目录：标准预设不再提供 `working_directory`。原生 shell 的 `workdir` 仅对本条命令生效。在已绑定的 Studio 会话里，[插件入口](../packages/dsh-agent-studio/cli/command-workdir.mjs)在启动任务前按当前工作区和执行端目录校验这个参数；不是对裸机 shell 的隔离承诺。
 - 升级验收：`session/modelCatalog` 已迁到 `models/catalog`；命令目录要验证子目录、下一条恢复与项目外拒绝；Better Sidebar 的 Markdown 用 `Edit` 模式标签，不是按钮。人审迁移跟踪 [#97](https://github.com/huaer-ai/agent-studio/issues/97)，切换版本见[升级与回滚](12-upgrade-and-rollback.md)。
 
