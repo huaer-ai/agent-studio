@@ -14,15 +14,17 @@ import {
 } from './dsh-llm-bridge-format.mjs';
 import { createInterruptController, createNativeCursorTracker, resolveEffectiveTurnModel, resolveInitialNativeId, resolveRunOrderSeq, resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 import { maybeAutoTurnCheckpoint, prepareTurnPrompt } from './dsh-llm-bridge-attachments.mjs';
+import { createSessionToolRecorder, projectRemoteToolEvent } from './remote-tool-projection.mjs';
 
 const MAX_PENDING_TURNS = 512;
 
 /** Full @deepseek-ai/dsh-llm LlmAdapter bridging Go Host Daemon's 4 external Code Agent backends. */
 export class DshLlmBridgeAdapter {
   constructor({ coordinator, principal, modelsForBackend, resolveSessionEnv, sessionDefaults = new Map(),
-    withDispatchMeta, maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs }) {
+    withDispatchMeta, emitToolRecord, maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs }) {
     Object.assign(this, { coordinator, principal, modelsForBackend, resolveSessionEnv, sessionDefaults, localOrderSeq: 0 });
     this.withDispatchMeta = typeof withDispatchMeta === 'function' ? withDispatchMeta : null;
+    this.emitToolRecord = typeof emitToolRecord === 'function' ? emitToolRecord : null;
     this.gapPolicy = resolveGapReplayPolicy({ maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs });
     this.nativeSessions = new Map();
     this.cursors = createNativeCursorTracker({ coordinator, principal, nativeSessions: this.nativeSessions });
@@ -185,45 +187,39 @@ export class DshLlmBridgeAdapter {
       const tryRepairPendingReceipt = async () => {
         const cur = this.pendingTurns.get(turnKey);
         if (!cur || cur.run_id !== run.run_id || cur.receiptRepaired) return;
-        try {
-          await this.coordinator.dispatchAgentRun(this.principal, cur.dispatchParams);
-          cur.receiptRepaired = true;
-        } catch (repairErr) {
-          console.warn('dsh-llm-bridge pending receipt repair deferred', repairErr);
-        }
+        try { await this.coordinator.dispatchAgentRun(this.principal, cur.dispatchParams); cur.receiptRepaired = true; }
+        catch (repairErr) { console.warn('dsh-llm-bridge pending receipt repair deferred', repairErr); }
       };
-
       if (options.signal?.aborted && interrupt.state.cancelState !== RunState.completed) {
         const term = await interrupt.resolveTerminalFinish(run.run_id);
         if (term) { await tryRepairPendingReceipt(); recordFinishOutcome(term); yield term; return; }
       }
-
       const queue = [];
       let wake = null, finished = false, replayedDone = false, deliveredSeq = 0, incompleteAtSeq = null;
       let gapDetected = false, gapDetail = '', tailReplayRunning = false, gapReplayTimer = null, stalledGapReplays = 0;
       const bufferedEvents = new Map();
-      let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '', lastStderrLine = '', hadOutput = false;
-      const observedTools = new Map();
+      let nextBlockIndex = 0, openTextIndex = null, openReasoningIndex = null, lastErrorMessage = '', lastStderrLine = '', hadOutput = false;
+      const observedTools = new Map(), projectedTools = new Map();
       const clearGapTimer = () => { if (gapReplayTimer !== null) { clearTimeout(gapReplayTimer); gapReplayTimer = null; } };
       const scheduleGapReplay = () => {
         if (finished || !replayedDone || tailReplayRunning || gapReplayTimer !== null || bufferedEvents.size === 0) return;
         const delay = Math.min(this.gapPolicy.maxMs, this.gapPolicy.baseMs * (2 ** stalledGapReplays));
-        gapReplayTimer = setTimeout(() => {
-          gapReplayTimer = null;
-          if (!finished && !tailReplayRunning && bufferedEvents.size > 0) void replayCompletedTail();
-        }, delay);
+        gapReplayTimer = setTimeout(() => { gapReplayTimer = null; if (!finished && !tailReplayRunning && bufferedEvents.size > 0) void replayCompletedTail(); }, delay);
         gapReplayTimer.unref?.();
       };
       const wakeConsumer = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
       const finishStream = chunk => { if (!finished) { finished = true; clearGapTimer(); queue.push(interrupt.decorateFinish(chunk, run.run_id)); wakeConsumer(); } };
       const lockIncompleteAt = (seq, detail) => { if (incompleteAtSeq === null) incompleteAtSeq = seq; gapDetected = true; if (detail && !gapDetail) gapDetail = detail; };
-
       const emitText = text => {
         if (!text) return;
         if (openTextIndex === null) { openTextIndex = nextBlockIndex++; queue.push({ type: 'block-start', index: openTextIndex, blockType: 'text' }); }
         queue.push({ type: 'text-delta', index: openTextIndex, text });
       };
-
+      const emitReasoning = text => {
+        if (!text) return;
+        if (openReasoningIndex === null) { openReasoningIndex = nextBlockIndex++; queue.push({ type: 'block-start', index: openReasoningIndex, blockType: 'reasoning' }); }
+        queue.push({ type: 'reasoning-delta', index: openReasoningIndex, text });
+      };
       const finishChunk = (state, exitCode) => {
         const nativeId = this.coordinator.get(this.principal, run.run_id)?.native_session_id;
         if (nativeId) recordNative(nativeId);
@@ -232,18 +228,20 @@ export class DshLlmBridgeAdapter {
           aborted: Boolean(options.signal?.aborted), confirmedCancelState: interrupt.state.cancelState, lastInterruptError: interrupt.state.lastError,
         });
       };
-
       let previousWasTool = false;
       const deliverInOrderEvent = ev => {
         if (!ev || finished) return;
         if (ev.kind === 'exited') {
           if (ev.data?.error && !lastErrorMessage) lastErrorMessage = String(ev.data.error);
           const st = ev.data?.state, ec = ev.data?.exit_code;
-          if (isNormalCompletion(st, ec) && gapDetected) {
-            const at = incompleteAtSeq ?? deliveredSeq;
-            finishStream(buildReplayIncompleteFinish(run.run_id, gapDetail || `missing event sequence(s) after seq ${at}`, at));
-          } else finishStream(finishChunk(st, ec));
+          if (isNormalCompletion(st, ec) && gapDetected) finishStream(buildReplayIncompleteFinish(run.run_id, gapDetail || `missing event sequence(s) after seq ${incompleteAtSeq ?? deliveredSeq}`, incompleteAtSeq ?? deliveredSeq));
+          else finishStream(finishChunk(st, ec));
           return;
+        }
+        if (ev.kind === 'reasoning_delta') { const td = ev.data?.text ?? ev.data?.delta ?? ''; if (td) { hadOutput = true; emitReasoning(td); } return; }
+        if (this.emitToolRecord) {
+          const proj = projectRemoteToolEvent(ev, projectedTools, backend);
+          if (proj && this.emitToolRecord(sessionId, proj.eventType, proj.data)) { if (!proj.data.isError) hadOutput = true; return; }
         }
         const obs = formatEventObservation(ev, observedTools, openTextIndex === null ? backend : undefined);
         if (obs.nativeSessionId) recordNative(obs.nativeSessionId);
@@ -440,7 +438,8 @@ export class DshLlmBridgeAdapter {
 
 /** Register the real dsh-llm compliant remote adapter on ctx.llm (zero core fork, N4). */
 export function installDshLlmBridge(ctx, deps) {
-  const adapter = new DshLlmBridgeAdapter(deps);
+  const emitToolRecord = deps.emitToolRecord ?? ((ctx?.sessions ?? ctx?.get?.('sessions')) ? createSessionToolRecorder(ctx) : undefined);
+  const adapter = new DshLlmBridgeAdapter({ ...deps, emitToolRecord });
   if (!ctx?.llm?.registerAdapter) throw new StudioError('dsh-llm-unavailable', 'ctx.llm.registerAdapter is not mounted');
   const handle = ctx.llm.registerAdapter([...REMOTE_PROVIDERS, HARNESS_PROVIDER_ID], adapter);
   return { adapter, dispose: () => { if (typeof handle === 'function') handle(); else handle?.dispose?.(); } };

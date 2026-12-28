@@ -53,8 +53,8 @@ func TestApprovalDetails167(t *testing.T) {
 		}
 		if event.Kind == "approval_request" {
 			requests[event.Data["approval_id"].(string)] = string(encoded)
-		} else if strings.Contains(string(encoded), "one.txt") || strings.Contains(string(encoded), "patch") {
-			t.Fatal("ordinary tool events must remain metadata-only")
+		} else if event.Kind == "tool_call" && strings.Contains(string(encoded), "private-output") {
+			t.Fatal("tool_call events must never leak rawOutput")
 		}
 	}
 	for id, expected := range map[string][]string{

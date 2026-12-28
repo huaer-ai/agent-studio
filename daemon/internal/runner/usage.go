@@ -112,7 +112,10 @@ func extractUsageMetrics(obj map[string]any) (map[string]any, bool) {
 	}
 	if dur, ok := pickInt(obj, maxUsageDuration, "duration_ms", "durationMs"); ok {
 		out["duration_ms"] = dur
+	} else if durSec, ok := pickFloat(obj, maxUsageDuration/1000.0, "duration_seconds", "durationSeconds"); ok {
+		out["duration_ms"] = int64(math.Round(durSec * 1000))
 	}
+	setInt("reasoning_tokens", tokenSources, maxUsageTokens, "reasoning_tokens", "reasoningTokens", "thinking_tokens", "thinkingTokens")
 	if turns, ok := pickInt(obj, 100000, "num_turns", "turns"); ok {
 		out["turns"] = turns
 	}

@@ -1,5 +1,6 @@
 // v1.6 Structured Live Subagent / Run Inspector Drawer (Timeline + Collapsible Tool Cards + Live Streaming + Run Diff + Per-Run Steer).
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `ri` / `RI_`.
+import { unwrapLegacyAgyRunEvent } from './remote-tool-nodes.mjs';
 
 const RI_MAX_TEXT_BLOCK = 12000;
 const RI_MAX_OUTPUT_PREVIEW = 600;
@@ -43,22 +44,22 @@ function riToolFailed(data) {
 /** Merge raw daemon/journal run events into structured timeline items (coalesced prose + paired tool cards). */
 export function riBuildTimeline(events) {
   const list = Array.isArray(events) ? events : [];
-  const items = [];
-  const toolById = new Map();
+  const items = [], toolById = new Map();
+  let sawText = false;
 
-  for (const ev of list) {
-    if (!ev || typeof ev !== 'object') continue;
-    const seq = ev.seq ?? 0;
-    const d = ev.data ?? {};
+  for (const rawEv of list) {
+    if (!rawEv || typeof rawEv !== 'object') continue;
+    const ev = (rawEv.kind === 'step_update' || rawEv.kind === 'result') ? unwrapLegacyAgyRunEvent(rawEv, sawText) : rawEv;
+    if (!ev) continue;
+    const seq = ev.seq ?? 0, d = ev.data ?? {};
     if (ev.kind === 'assistant_delta' || ev.kind === 'stdout') {
       const chunk = ev.kind === 'stdout' ? `${d.text ?? d.delta ?? ''}\n` : (d.text ?? d.delta ?? '');
       if (!chunk) continue;
+      sawText = true;
       const last = items[items.length - 1];
       if (last && last.type === 'text') {
         if (last.text.length < RI_MAX_TEXT_BLOCK) last.text += chunk.slice(0, RI_MAX_TEXT_BLOCK - last.text.length);
-      } else {
-        items.push({ type: 'text', seq, text: chunk.slice(0, RI_MAX_TEXT_BLOCK) });
-      }
+      } else items.push({ type: 'text', seq, text: chunk.slice(0, RI_MAX_TEXT_BLOCK) });
       continue;
     }
     if (ev.kind === 'tool_call') {

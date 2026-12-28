@@ -65,9 +65,19 @@ func firstNonEmptyStr(m map[string]any, keys ...string) string {
 	return ""
 }
 
-// extractToolSummary produces a sanitized tool_call / tool_result event payload containing ONLY
-// non-sensitive metadata (id, name, status) — never raw arguments, file contents, diffs, or outputs (#24).
+// extractToolSummary produces a secret-redacted, size-bounded tool_call payload
+// containing metadata {id, name, status} plus sanitized display arguments {input, summary}.
 func extractToolSummary(obj map[string]any, fallbackName, defaultStatus string) map[string]any {
+	return buildToolEventPayload(obj, fallbackName, defaultStatus, false, false)
+}
+
+// extractToolResultSummary produces a secret-redacted, size-bounded tool_result payload
+// containing metadata {id, name, status} plus sanitized {output, exit_code, is_error}.
+func extractToolResultSummary(obj map[string]any, fallbackName, defaultStatus string, redactSensitiveOutput bool) map[string]any {
+	return buildToolEventPayload(obj, fallbackName, defaultStatus, true, redactSensitiveOutput)
+}
+
+func buildToolEventPayload(obj map[string]any, fallbackName, defaultStatus string, isResult, redactSensitiveOutput bool) map[string]any {
 	part, _ := obj["part"].(map[string]any)
 	var state map[string]any
 	if part != nil {
@@ -116,7 +126,7 @@ func extractToolSummary(obj map[string]any, fallbackName, defaultStatus string) 
 		}
 	}
 
-	out := make(map[string]any, 3)
+	out := make(map[string]any, 6)
 	if id != "" {
 		out["id"] = id
 	}
@@ -125,6 +135,32 @@ func extractToolSummary(obj map[string]any, fallbackName, defaultStatus string) 
 	}
 	if status != "" {
 		out["status"] = status
+	}
+	if !isResult {
+		if input := extractToolInputFromObj(obj, part, state, fallbackName); len(input) > 0 {
+			out["input"] = input
+			if summary := extractToolSummaryLine(name, input); summary != "" {
+				out["summary"] = summary
+			}
+		}
+		return out
+	}
+	txt, exitCode, isErr := extractToolOutputAndExit(obj, part, state)
+	if exitCode != nil {
+		out["exit_code"] = *exitCode
+	}
+	if isErr {
+		out["is_error"] = true
+		if status == "" || status == "completed" || status == "ok" {
+			out["status"] = "error"
+		}
+	}
+	if redactSensitiveOutput {
+		if txt != "" {
+			out["output"] = "[redacted sensitive file content]"
+		}
+	} else if txt != "" {
+		out["output"] = txt
 	}
 	return out
 }
@@ -221,20 +257,33 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 		}
 		kind := firstNonEmptyStr(upd, "sessionUpdate", "type")
 		switch kind {
-		case "agent_message_chunk", "agent_thought_chunk":
+		case "agent_message_chunk":
 			if content, ok := upd["content"].(map[string]any); ok {
 				if txt, ok := content["text"].(string); ok && txt != "" {
+					r.markAssistantTextSeen()
 					r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 					return true
 				}
 			}
 			if txt, ok := upd["text"].(string); ok && txt != "" {
+				r.markAssistantTextSeen()
 				r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
+			}
+			return true
+		case "agent_thought_chunk":
+			if content, ok := upd["content"].(map[string]any); ok {
+				if txt, ok := content["text"].(string); ok && txt != "" {
+					r.appendOutputEvent("reasoning_delta", map[string]any{"text": txt})
+					return true
+				}
+			}
+			if txt, ok := upd["text"].(string); ok && txt != "" {
+				r.appendOutputEvent("reasoning_delta", map[string]any{"text": txt})
 			}
 			return true
 		case "tool_call":
 			r.trackApprovalItem(approvalKey(params, "acp", firstNonEmptyStr(upd, "toolCallId", "id")), upd, true, false)
-			r.appendOutputEvent("tool_call", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), "running"))
+			r.emitToolCall(upd, firstNonEmptyStr(upd, "kind", "tool"), "running")
 			return true
 		case "tool_call_update":
 			st := strings.ToLower(firstNonEmptyStr(upd, "status"))
@@ -244,9 +293,9 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 				if st == "failed" {
 					st = "error"
 				}
-				r.appendOutputEvent("tool_result", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), st))
+				r.emitToolResult(upd, firstNonEmptyStr(upd, "kind", "tool"), st)
 			} else {
-				r.appendOutputEvent("tool_call", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), "running"))
+				r.emitToolCall(upd, firstNonEmptyStr(upd, "kind", "tool"), "running")
 			}
 			return true
 		}
@@ -280,9 +329,9 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 			}
 		case "commandExecution", "command_execution", "fileChange", "file_change", "mcpToolCall", "mcp_tool_call", "function_call":
 			if method == "item/started" {
-				r.appendOutputEvent("tool_call", extractToolSummary(item, itemType, "running"))
+				r.emitToolCall(item, itemType, "running")
 			} else if method == "item/completed" {
-				r.appendOutputEvent("tool_result", extractToolSummary(item, itemType, "completed"))
+				r.emitToolResult(item, itemType, "completed")
 			}
 		}
 		return true

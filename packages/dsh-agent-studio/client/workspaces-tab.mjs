@@ -9,6 +9,7 @@ export { installAgentCardBadges, formatAgentCardBadge } from './sidebar-agent-ba
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
 export { installWorkspaceHeaderAction } from './workspace-header-action.mjs';
+export { installRemoteToolNodes } from './remote-tool-nodes.mjs';
 export { createSessionFolder, createSessionEnvironmentRow } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState, classifyRunBucket } from './runs-tab.mjs';
 export { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
