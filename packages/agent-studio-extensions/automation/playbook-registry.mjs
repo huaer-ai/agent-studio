@@ -29,15 +29,17 @@ const MAX_STAGES = 16;
 const MAX_ROLES = 16;
 const MAX_PARALLEL_TASKS = 8;
 
-// Forbidden executable / privilege-escalation keys anywhere in a Playbook JSON/YAML object (zero-eval Q15).
+// Forbidden executable / privilege-escalation / prototype-pollution keys anywhere in a Playbook object (zero-eval Q15).
 const FORBIDDEN_EVAL_KEYS = new Set([
   'eval', 'script', 'scripts', 'code', 'js', 'javascript', 'handler', 'hook', 'hooks',
   'command', 'commands', 'shell', 'exec', 'spawn', 'module', 'import', 'require',
   'plugin', 'plugins', 'function', 'fn', 'env_override', 'egress_add', 'secrets', 'secret_values',
+  '__proto__', 'constructor', 'prototype',
 ]);
 
-// Safe whitelisted interpolation placeholders only (no arbitrary JS expressions).
+// Safe whitelisted interpolation placeholders only (no arbitrary JS expressions or prototype keys).
 const SAFE_PLACEHOLDER_RE = /^\{\{\s*(goal|project_name|stage\.[a-z0-9_-]{1,64}\.(?:summary|output|verdict)|artifact\.[a-z0-9_-]{1,64})\s*\}\}$/;
+const PROTO_SEGMENT_RE = /\b(?:__proto__|constructor|prototype)\b/i;
 const ANY_TEMPLATE_RE = /\{\{[\s\S]*?\}\}/g;
 
 export const DEFAULT_GENERAL_PLAYBOOK = Object.freeze({
@@ -112,11 +114,11 @@ function assertNoForbiddenEvalKeys(node, path = '$', depth = 0) {
     return;
   }
   if (typeof node === 'object') {
-    for (const [k, v] of Object.entries(node)) {
+    for (const k of Object.keys(node)) {
       if (FORBIDDEN_EVAL_KEYS.has(k.toLowerCase())) {
         throw new StudioError('playbook-eval-forbidden', `declarative Playbook forbids executable/escalation key "${k}" at ${path} (Q15)`);
       }
-      assertNoForbiddenEvalKeys(v, `${path}.${k}`, depth + 1);
+      assertNoForbiddenEvalKeys(node[k], `${path}.${k}`, depth + 1);
     }
   }
 }
@@ -137,7 +139,7 @@ function validateTemplateString(raw, label, declaredStageIds) {
   const cleaned = stripUnsafeText(raw);
   const matches = cleaned.match(ANY_TEMPLATE_RE) ?? [];
   for (const token of matches) {
-    if (!SAFE_PLACEHOLDER_RE.test(token)) {
+    if (!SAFE_PLACEHOLDER_RE.test(token) || PROTO_SEGMENT_RE.test(token)) {
       throw new StudioError('playbook-invalid-template', `${label} contains disallowed template expression "${token.slice(0, 60)}" (zero-eval Q15)`);
     }
     const stageRef = token.match(/stage\.([a-z0-9_-]+)\./);
@@ -196,6 +198,9 @@ export function validatePlaybookSpec(raw) {
     if (kind === StageKind.agent || kind === StageKind.verifyRo) {
       role = text(s.role, `stage.${sid}.role`, 64);
       requireThat(Object.hasOwn(roles, role), 'playbook-invalid', `stage "${sid}" references undeclared role "${role}"`);
+      if (kind === StageKind.verifyRo && !BUILTIN_REMOTE_BACKENDS.has(roles[role].backend)) {
+        throw new StudioError('playbook-invalid-backend', `verify_ro stage "${sid}" requires a built-in backend (claude-code/codex/opencode/agy), got "${roles[role].backend}"`);
+      }
     }
     let tasks = [];
     if (kind === StageKind.parallel) {
@@ -234,9 +239,27 @@ export function validatePlaybookSpec(raw) {
   if (rawC.allow_auto_push === true) {
     throw new StudioError('playbook-privilege-escalation', 'Playbook cannot enable allow_auto_push (subtractive privilege Q15)');
   }
+  if (rawC.allowed_backends !== undefined) {
+    requireThat(Array.isArray(rawC.allowed_backends), 'playbook-invalid', 'constraints.allowed_backends must be an array');
+  }
+  if (rawC.allowed_host_tags !== undefined) {
+    requireThat(Array.isArray(rawC.allowed_host_tags), 'playbook-invalid', 'constraints.allowed_host_tags must be an array');
+  }
   const allowedBackends = Array.isArray(rawC.allowed_backends)
     ? [...new Set(rawC.allowed_backends.map(b => assertValidRemoteBackend(b, 'constraints.allowed_backends')))]
     : [...BUILTIN_REMOTE_BACKENDS];
+  const allowedSet = new Set(allowedBackends);
+  for (const [roleId, rSpec] of Object.entries(roles)) {
+    if (!allowedSet.has(rSpec.backend)) {
+      throw new StudioError('playbook-privilege-escalation', `role "${roleId}" backend "${rSpec.backend}" is not listed in constraints.allowed_backends`);
+    }
+  }
+  const requireRoVerifier = Boolean(rawC.require_ro_verifier);
+  if (requireRoVerifier) {
+    const lastMutatingIdx = stages.reduce((acc, st, idx) => (st.kind === StageKind.agent || st.kind === StageKind.parallel ? idx : acc), -1);
+    const hasVerifyAfter = stages.some((st, idx) => st.kind === StageKind.verifyRo && idx > lastMutatingIdx);
+    requireThat(hasVerifyAfter, 'playbook-invalid', 'constraints.require_ro_verifier=true requires a verify_ro stage after all agent/parallel stages');
+  }
   const allowedHostTags = Array.isArray(rawC.allowed_host_tags)
     ? [...new Set(rawC.allowed_host_tags.map(t => text(t, 'constraints.allowed_host_tags', 64)))]
     : [];
@@ -255,7 +278,7 @@ export function validatePlaybookSpec(raw) {
       max_budget_usd: Math.round(maxBudgetUsd * 1e6) / 1e6,
       allowed_backends: allowedBackends,
       allowed_host_tags: allowedHostTags,
-      require_ro_verifier: Boolean(rawC.require_ro_verifier),
+      require_ro_verifier: requireRoVerifier,
       allow_auto_push: false,
     },
   };
@@ -273,7 +296,7 @@ export function intersectPlaybookWithPolicy(playbook, { project = null, profileB
     );
   }
   let allowedBackends = new Set(playbook.constraints?.allowed_backends ?? BUILTIN_REMOTE_BACKENDS);
-  if (Array.isArray(profileBackends) && profileBackends.length > 0) {
+  if (Array.isArray(profileBackends)) {
     const profSet = new Set(profileBackends);
     allowedBackends = new Set([...allowedBackends].filter(b => profSet.has(b)));
   }

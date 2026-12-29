@@ -381,13 +381,13 @@ export class RunLineageStore {
     const rootRun = hist?.root_run_id;
     const label = rec?.label ?? hist?.label;
     let usageSummary = null;
+    const effStarted = hist?.started_at ?? view.created_at;
+    const effFinished = hist?.finished_at ?? (viewTerminal ? (view.updated_at ?? hist?.updated_at ?? effStarted) : null);
+    const effState = viewTerminal ? view.state : (hist?.state ?? view.state);
+    const liveUsage = rec?.usage
+      ? finalizeUsageSummary(rec.usage, { started_at: effStarted, finished_at: effFinished, state: effState, model: view.model ?? hist?.model })
+      : null;
     if (includeJournal) {
-      const effStarted = hist?.started_at ?? view.created_at;
-      const effFinished = hist?.finished_at ?? (viewTerminal ? (view.updated_at ?? hist?.updated_at ?? effStarted) : null);
-      const effState = viewTerminal ? view.state : (hist?.state ?? view.state);
-      const liveUsage = rec?.usage
-        ? finalizeUsageSummary(rec.usage, { started_at: effStarted, finished_at: effFinished, state: effState, model: view.model ?? hist?.model })
-        : null;
       const rawHistUsage = hist?.usage_summary ?? null;
       const histUsage = rawHistUsage && viewTerminal && hist?.state === RunState.running
         ? { ...rawHistUsage, duration_ms: finalizeUsageSummary(null, { started_at: effStarted, finished_at: effFinished, state: effState }).duration_ms }
@@ -401,6 +401,8 @@ export class RunLineageStore {
           duration_ms: Math.max(histUsage.duration_ms ?? 0, liveUsage?.duration_ms ?? 0),
         }
         : liveUsage;
+    } else {
+      usageSummary = liveUsage;
     }
     return {
       ...view,

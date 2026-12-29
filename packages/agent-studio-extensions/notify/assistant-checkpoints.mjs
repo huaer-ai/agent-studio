@@ -138,11 +138,19 @@ export async function resumeHumanCheckpoint(store, principal, checkpointId, {
     ).run(HumanCheckpointState.expired, ts, ts, cp.checkpoint_id, HumanCheckpointState.sleepingAwaitingHuman);
     throw new StudioError('checkpoint-expired', `checkpoint ${cp.checkpoint_id} expired at ${cp.expires_at}`);
   }
-  if (cp.expected_head_sha && currentHeadSha && currentHeadSha !== cp.expected_head_sha && allow_head_drift !== true) {
-    throw new StudioError(
-      'checkpoint-head-drift',
-      `branch head moved from ${cp.expected_head_sha.slice(0, 12)} to ${String(currentHeadSha).slice(0, 12)}; review changes or pass allow_head_drift: true`,
-    );
+  if (cp.expected_head_sha && allow_head_drift !== true) {
+    if (!currentHeadSha) {
+      throw new StudioError(
+        'checkpoint-head-unverified',
+        `cannot verify current branch HEAD against expected ${cp.expected_head_sha.slice(0, 12)}; reconnect workspace or pass allow_head_drift: true`,
+      );
+    }
+    if (currentHeadSha !== cp.expected_head_sha) {
+      throw new StudioError(
+        'checkpoint-head-drift',
+        `branch head moved from ${cp.expected_head_sha.slice(0, 12)} to ${String(currentHeadSha).slice(0, 12)}; review changes or pass allow_head_drift: true`,
+      );
+    }
   }
   const hold = budgetGuard?.checkAndReserve?.({
     project_id: cp.project_id, environment_id: cp.environment_id, source: 'checkpoint_resume', ref_id: cp.checkpoint_id,

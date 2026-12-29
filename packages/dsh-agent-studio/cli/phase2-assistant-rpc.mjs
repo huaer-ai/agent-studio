@@ -48,9 +48,25 @@ async function probeWorkspaceHeadSha(principal, envId, { workspaces, git, signal
   }
 }
 
+function resolveConsistentProjectId(principal, { project_id = null, environment_id = null } = {}, { projects, workspaces } = {}) {
+  const explicitId = project_id ? text(project_id, 'project_id', 128) : null;
+  const envId = environment_id ? text(environment_id, 'environment_id', 128) : null;
+  const envProject = envId && projects?.resolveForWorkspace ? projects.resolveForWorkspace(principal, envId, { workspaces }) : null;
+  if (explicitId && projects?.get) {
+    const proj = projects.get(principal, explicitId);
+    requireThat(proj.state !== 'archived', 'project-archived', `project ${explicitId} is archived`);
+    if (envId && envProject?.project_id !== explicitId) {
+      projects.assertSameProject(principal, { sourceProjectId: explicitId, targetWorkspaceId: envId, workspaces });
+    }
+    return explicitId;
+  }
+  return explicitId ?? envProject?.project_id ?? null;
+}
+
 export async function dispatchAssistantRpc(method, input, signal, principal, {
-  ctx, router, store, workspaces, git, projects, budgetLedger, assistantMemory, assistantTriage,
+  ctx, router, store, workspaces, git, projects, budgetLedger, assistantMemory, assistantTriage, getSessionPersistence, via = null,
 } = {}) {
+  const serverActor = via === 'orchestrator' ? 'assistant_action' : 'owner';
   switch (method) {
     case 'memory.list': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
@@ -73,18 +89,17 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     }
     case 'memory.put': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
-      const { actor, triage_mode, ...payload } = input ?? {};
-      return { entry: assistantMemory.put(principal, payload, { actor: actor || 'owner', triageMode: triage_mode === true }) };
+      return { entry: assistantMemory.put(principal, input, { actor: serverActor, triageMode: false }) };
     }
     case 'memory.archive': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
       fields(input, ['memory_id'], ['memory_id']);
-      return { entry: assistantMemory.archive(principal, text(input.memory_id, 'memory_id', 128)) };
+      return { entry: assistantMemory.archive(principal, text(input.memory_id, 'memory_id', 128), { actor: serverActor, triageMode: false }) };
     }
     case 'memory.remove': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
       fields(input, ['memory_id'], ['memory_id']);
-      return assistantMemory.remove(principal, text(input.memory_id, 'memory_id', 128));
+      return assistantMemory.remove(principal, text(input.memory_id, 'memory_id', 128), { actor: 'owner', triageMode: false });
     }
     case 'triage.list': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
@@ -100,8 +115,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     }
     case 'triage.ingest': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
-      const resolvedProject = input?.project_id
-        || (input?.environment_id ? projects?.resolveForWorkspace?.(principal, input.environment_id, { workspaces })?.project_id ?? null : null);
+      const resolvedProject = resolveConsistentProjectId(principal, input ?? {}, { projects, workspaces });
       return assistantTriage.ingestEvent(principal, { ...input, ...(resolvedProject ? { project_id: resolvedProject } : {}) }, { signal });
     }
     case 'triage.resolve': {
@@ -122,8 +136,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     }
     case 'checkpoint.park': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
-      const resolvedProject = input?.project_id
-        || (input?.environment_id ? projects?.resolveForWorkspace?.(principal, input.environment_id, { workspaces })?.project_id ?? null : null);
+      const resolvedProject = resolveConsistentProjectId(principal, input ?? {}, { projects, workspaces });
       return { checkpoint: assistantTriage.parkCheckpoint(principal, { ...input, ...(resolvedProject ? { project_id: resolvedProject } : {}) }) };
     }
     case 'checkpoint.list': {
@@ -147,9 +160,11 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       fields(input, ['checkpoint_id', 'current_head_sha', 'allow_head_drift'], ['checkpoint_id']);
       const cpId = text(input.checkpoint_id, 'checkpoint_id', 128);
       const existing = assistantTriage.getCheckpoint(principal, cpId);
-      const currentHeadSha = input.current_head_sha
-        ? text(input.current_head_sha, 'current_head_sha', 64)
-        : await probeWorkspaceHeadSha(principal, existing.environment_id, { workspaces, git, signal });
+      // Always probe live workspace git HEAD server-side when workspace+git are mounted (never let client spoof HEAD!).
+      const canLiveProbe = Boolean(existing.environment_id && workspaces?.get && git?.for);
+      const currentHeadSha = canLiveProbe
+        ? await probeWorkspaceHeadSha(principal, existing.environment_id, { workspaces, git, signal })
+        : (input.current_head_sha ? text(input.current_head_sha, 'current_head_sha', 64) : null);
       return assistantTriage.resumeCheckpoint(principal, cpId, {
         currentHeadSha,
         allow_head_drift: input.allow_head_drift === true,
@@ -165,9 +180,11 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       fields(input, ['target_session_id', 'message', 'caller_session_id'], ['target_session_id', 'message']);
       return deliverSessionFollowup({
         ctx, router, workspaces, projects, store, principal,
+        sessionPersistence: getSessionPersistence,
         callerSessionId: input.caller_session_id ? text(input.caller_session_id, 'caller_session_id', 160) : null,
         targetSessionId: input.target_session_id,
         message: input.message,
+        actor: serverActor,
         signal,
       });
     }

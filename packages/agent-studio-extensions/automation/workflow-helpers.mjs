@@ -1,5 +1,6 @@
-// SQLite schema, safe template interpolation & row formatters for Business Layer 2 WorkflowEngine (Q15, Q17).
+// SQLite schema, safe template interpolation, policy guards & row formatters for Business Layer 2 WorkflowEngine (Q15, Q17).
 // Pure Node, zero DSH dependency (N1).
+import { StudioError } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
 
 export const WorkflowStatus = Object.freeze({
@@ -67,6 +68,7 @@ export function ensureWorkflowTables(store) {
       attempt INTEGER NOT NULL DEFAULT 0,
       deterministic_op_id TEXT,
       remote_run_id TEXT,
+      task_state_json TEXT NOT NULL DEFAULT '{}',
       output_summary TEXT NOT NULL DEFAULT '',
       verdict TEXT,
       error_message TEXT,
@@ -77,6 +79,11 @@ export function ensureWorkflowTables(store) {
     );
     CREATE INDEX IF NOT EXISTS studio_wf_stages_run_idx ON studio_workflow_stages(workflow_run_id, stage_index);
   `);
+  // Idempotent column check for existing dev SQLite DBs created before task_state_json was added.
+  const cols = store.db.prepare('PRAGMA table_info(studio_workflow_stages)').all();
+  if (!cols.some(c => c.name === 'task_state_json')) {
+    store.db.exec("ALTER TABLE studio_workflow_stages ADD COLUMN task_state_json TEXT NOT NULL DEFAULT '{}'");
+  }
   return true;
 }
 
@@ -92,12 +99,30 @@ export function safeJsonParse(raw, fallback) {
   catch (err) { console.warn('agent-studio: workflow JSON parse fallback:', err?.message ?? err); return fallback; }
 }
 
+export function parseTaskState(raw) {
+  const parsed = safeJsonParse(raw, {});
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+}
+
 export function sanitizeOutputText(raw, maxLen = 2400) {
   const clean = redactForgeSecrets(stripUnsafeText(raw)).trim();
   return clean.length > maxLen ? `${clean.slice(0, maxLen)}… [truncated]` : clean;
 }
 
-/** Pure data-only placeholder substitution (zero eval, redacted blackboard values). */
+/** Fail-closed enforcement of effective `allowed_host_tags` against target execution host tags (Q15/Q16). */
+export function assertHostTagsAllowed(policyHostTags, hostTags) {
+  if (!Array.isArray(policyHostTags) || policyHostTags.length === 0) return;
+  const actual = Array.isArray(hostTags) ? new Set(hostTags) : new Set();
+  const ok = policyHostTags.some(t => actual.has(t));
+  if (!ok) {
+    throw new StudioError(
+      'playbook-host-tag-forbidden',
+      `target host tags [${[...actual].join(', ')}] do not match allowed_host_tags [${policyHostTags.join(', ')}]`,
+    );
+  }
+}
+
+/** Pure data-only placeholder substitution (zero eval, Object.hasOwn guarded, redacted blackboard values). */
 export function renderStageTemplate(template, { goal = '', projectName = '', stagesById = {}, artifacts = {} } = {}) {
   return String(template ?? '').replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_m, expr) => {
     const key = String(expr).trim();
@@ -105,13 +130,16 @@ export function renderStageTemplate(template, { goal = '', projectName = '', sta
     if (key === 'project_name') return sanitizeOutputText(projectName || 'default', 120);
     if (key.startsWith('stage.')) {
       const parts = key.split('.');
+      if (parts.length !== 3 || !Object.hasOwn(stagesById, parts[1])) return '';
       const st = stagesById[parts[1]];
       if (!st) return '';
       if (parts[2] === 'verdict') return sanitizeOutputText(st.verdict ?? '', 64);
       return sanitizeOutputText(st.output_summary ?? '', 2000);
     }
     if (key.startsWith('artifact.')) {
-      const val = artifacts[key.slice('artifact.'.length)];
+      const artKey = key.slice('artifact.'.length);
+      if (!Object.hasOwn(artifacts, artKey)) return '';
+      const val = artifacts[artKey];
       return val === undefined ? '' : sanitizeOutputText(typeof val === 'string' ? val : JSON.stringify(val), 2000);
     }
     return '';
@@ -120,6 +148,7 @@ export function renderStageTemplate(template, { goal = '', projectName = '', sta
 
 export function formatStageRow(row) {
   if (!row) return null;
+  const tasks = parseTaskState(row.task_state_json);
   return {
     stage_exec_id: row.stage_exec_id,
     workflow_run_id: row.workflow_run_id,
@@ -130,6 +159,7 @@ export function formatStageRow(row) {
     attempt: row.attempt,
     deterministic_op_id: row.deterministic_op_id ?? null,
     remote_run_id: row.remote_run_id ?? null,
+    ...(Object.keys(tasks).length > 0 ? { tasks } : {}),
     output_summary: row.output_summary ?? '',
     verdict: row.verdict ?? null,
     error_message: row.error_message ?? null,

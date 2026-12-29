@@ -137,16 +137,21 @@ export class DshLlmBridgeAdapter {
     try {
       options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
       let run;
+      let holdAttached = false;
       const budgetHold = !prevPending ? envTarget.checkBudget?.({ source: 'remote_run', ref_id: opId }) : null;
       try {
         const autoCp = !prevPending ? await maybeAutoTurnCheckpoint(envTarget, { backend, prompt: rawPrompt, signal: options.signal }) : null;
         const dispatchRun = () => this.coordinator.dispatchAgentRun(this.principal, {
           ...baseDispatchParams,
-          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (subBinding?.recordRun) { boundSubRunId = id; subBinding.recordRun(id); } if (autoCp?.id) envTarget.attachCheckpointRun?.(autoCp.id, id); envTarget.onRunRegistered?.(id); if (options.signal?.aborted) interrupt.triggerBg(id); },
+          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (budgetHold?.attachRun) { budgetHold.attachRun(id); holdAttached = true; } if (subBinding?.recordRun) { boundSubRunId = id; subBinding.recordRun(id); } if (autoCp?.id) envTarget.attachCheckpointRun?.(autoCp.id, id); envTarget.onRunRegistered?.(id); if (options.signal?.aborted) interrupt.triggerBg(id); },
         });
         run = envTarget.permission_mode && this.withDispatchMeta
           ? await this.withDispatchMeta({ permission_mode: envTarget.permission_mode }, dispatchRun)
           : await dispatchRun();
+        if (run?.run_id && !holdAttached && budgetHold?.attachRun) {
+          budgetHold.attachRun(run.run_id);
+          holdAttached = true;
+        }
       } catch (err) {
         if (options.signal?.aborted && (err?.code === 'run-canceled-during-startup' || String(err?.message ?? '').includes('run-canceled-during-startup'))) {
           interrupt.state.confirmed = true;
@@ -170,7 +175,7 @@ export class DshLlmBridgeAdapter {
           else if (!turnIdentity.stable) pendingEntry.confirmedTerminal = true;
           throw err;
         }
-      } finally { budgetHold?.release?.(); options.signal?.removeEventListener('abort', onAbortDuringDispatch); }
+      } finally { if (!holdAttached) budgetHold?.release?.(); options.signal?.removeEventListener('abort', onAbortDuringDispatch); }
       thisRunId = run.run_id;
       if (run.run_id && run.run_id !== boundSubRunId) subBinding?.recordRun?.(run.run_id);
       envTarget.onRunDispatched?.(run);

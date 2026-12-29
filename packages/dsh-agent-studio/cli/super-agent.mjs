@@ -49,6 +49,7 @@ const FORBIDDEN_SUPER_AGENT_TOOLS = new Set([
   'workflow', 'studio_sandbox_workflow', 'web_fetch',
   'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
   'studio_profile_apply', 'studio_host_assign_profile', 'studio_host_bootstrap',
+  'studio_session_followup',
 ]);
 
 const FORBIDDEN_GOVERNANCE_METHODS = new Set([
@@ -57,11 +58,12 @@ const FORBIDDEN_GOVERNANCE_METHODS = new Set([
   'workspace.scripts.run', 'workspace.scripts.save', 'workspace.scripts.remove', 'workspace.autocheck.set',
   'workspace.worktree.settle', 'pr.create', 'pr.merge', 'usage.budget.set', 'project.archive',
   'checkpoint.resume', 'memory.remove', 'playbook.register', 'playbook.remove', 'workflow.resume',
+  'session.followup',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove', 'notify.channel.pause', 'notify.channel.resume',
   'notify.push.subscribe', 'notify.push.unsubscribe',
-  'autopilot.rule.create', 'autopilot.rule.update', 'autopilot.rule.remove',
+  'autopilot.create', 'autopilot.update', 'autopilot.remove', 'autopilot.pause', 'autopilot.resume',
 ]);
-const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'agent.retry', 'verifier.run', 'autopilot.trigger']);
+const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'agent.retry', 'verifier.run', 'autopilot.trigger', 'workflow.start']);
 
 // Stable KV-cache-friendly checkpoint progress guidance (aligned with DSH 0.4 progress-updates).
 export const SUPER_AGENT_PROGRESS_GUIDANCE = 'Send the user a brief 1-2 sentence progress update before starting multi-host/sandbox orchestration and at natural checkpoints (after dispatching parallel runs, when key subagents finish, or when an approval/blocker occurs): state what you just found or finished, and what you are doing next.';

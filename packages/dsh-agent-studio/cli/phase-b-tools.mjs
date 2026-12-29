@@ -220,7 +220,6 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     description: 'Save or update a non-secret preference, decision, or workflow note in long-term memory (blocked in read-only triage contexts).',
     parameters: { required: ['key', 'value'], properties: { scope: { type: 'string', enum: ['global', 'project'] }, project_id: { type: 'string' }, category: { type: 'string', enum: ['preference', 'decision', 'fact', 'contact', 'workflow_note'] }, key: { type: 'string' }, value: { type: 'string' } } },
     method: 'memory.put',
-    map: args => ({ ...args, actor: 'assistant_action' }),
   },
   {
     name: 'studio_memory_archive',

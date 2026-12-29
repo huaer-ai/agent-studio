@@ -10,9 +10,12 @@ import { createApprovalWatchdog, runReadOnlyVerifier } from './verifier-runner.m
 
 async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envId, prompt, signal, budgetGuard = null, isDisposed = () => false, emit }) {
   const hold = budgetGuard?.checkAndReserve?.({ environment_id: envId, source: 'autopilot', ref_id: apRunId });
-  let dispatched;
+  const usageEvents = [];
+  let unsub = null;
+  let onAbort = null;
+  let watchdog = null;
   try {
-    dispatched = await coordinator.dispatchAgentRun(principal, {
+    const dispatched = await coordinator.dispatchAgentRun(principal, {
       op_id: `ap-coder:${apRunId}:${id('r')}`,
       environment_id: envId,
       session_id: `autopilot:${apRunId}`,
@@ -20,52 +23,49 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
       ...(rule.template.coder_model ? { model: rule.template.coder_model } : {}),
       prompt,
     });
-  } catch (err) {
-    hold?.release?.();
-    throw err;
-  }
-  const runId = dispatched.run_id ?? dispatched.run?.run_id;
-  if (!isDisposed()) {
-    store.db.prepare('UPDATE autopilot_runs SET coder_env_id=?, coder_run_id=? WHERE ap_run_id=?').run(envId, runId, apRunId);
-  }
-  if (signal?.aborted) {
-    if (runId && coordinator.controlAgentRun) {
-      await coordinator.controlAgentRun(principal, { op_id: `ap-cancel:${apRunId}:${runId}`, run_id: runId, command: 'interrupt' }).catch(cancelErr => {
-        console.warn(`[autopilot] interrupt aborted coder run ${runId} failed:`, cancelErr?.message || cancelErr);
-      });
+    const runId = dispatched.run_id ?? dispatched.run?.run_id;
+    if (!isDisposed()) {
+      store.db.prepare('UPDATE autopilot_runs SET coder_env_id=?, coder_run_id=? WHERE ap_run_id=?').run(envId, runId, apRunId);
     }
-    throw new StudioError('cancelled', 'autopilot run cancelled');
-  }
-
-  let timedOut = false;
-  let exitState = null;
-  let exitCode = null;
-  let exitError = null;
-  const watchdog = createApprovalWatchdog({
-    apRunId,
-    timeoutSec: rule.approval_timeout_sec,
-    onTimeout: rule.approval_on_timeout,
-    onPending: info => emit({ type: 'approval_pending', rule_id: rule.rule_id, ap_run_id: apRunId, run_id: runId, ...info }),
-    onExpire: async ({ approvalId, opId, onTimeout }) => {
-      timedOut = true;
-      emit({ type: 'approval_timeout', rule_id: rule.rule_id, ap_run_id: apRunId, run_id: runId, approval_id: approvalId, action: onTimeout });
-      if (onTimeout === ApprovalOnTimeout.interrupt) {
-        await coordinator.controlAgentRun(principal, { op_id: opId, run_id: runId, command: 'interrupt' });
-      } else {
-        await coordinator.controlAgentRun(principal, { op_id: opId, run_id: runId, command: 'approve', approval_id: approvalId, decision: 'deny', reason: 'autopilot-approval-timeout' });
+    if (signal?.aborted) {
+      if (runId && coordinator.controlAgentRun) {
+        await coordinator.controlAgentRun(principal, { op_id: `ap-cancel:${apRunId}:${runId}`, run_id: runId, command: 'interrupt' }).catch(cancelErr => {
+          console.warn(`[autopilot] interrupt aborted coder run ${runId} failed:`, cancelErr?.message || cancelErr);
+        });
       }
-    },
-  });
+      throw new StudioError('cancelled', 'autopilot run cancelled');
+    }
 
-  let unsub = null;
-  let onAbort = null;
-  try {
+    let timedOut = false;
+    let exitState = null;
+    let exitCode = null;
+    let exitError = null;
+    watchdog = createApprovalWatchdog({
+      apRunId,
+      timeoutSec: rule.approval_timeout_sec,
+      onTimeout: rule.approval_on_timeout,
+      onPending: info => emit({ type: 'approval_pending', rule_id: rule.rule_id, ap_run_id: apRunId, run_id: runId, ...info }),
+      onExpire: async ({ approvalId, opId, onTimeout }) => {
+        timedOut = true;
+        emit({ type: 'approval_timeout', rule_id: rule.rule_id, ap_run_id: apRunId, run_id: runId, approval_id: approvalId, action: onTimeout });
+        if (onTimeout === ApprovalOnTimeout.interrupt) {
+          await coordinator.controlAgentRun(principal, { op_id: opId, run_id: runId, command: 'interrupt' });
+        } else {
+          await coordinator.controlAgentRun(principal, { op_id: opId, run_id: runId, command: 'approve', approval_id: approvalId, decision: 'deny', reason: 'autopilot-approval-timeout' });
+        }
+      },
+    });
+
     await new Promise((resolve, reject) => {
       if (signal?.aborted) { reject(new StudioError('cancelled', 'autopilot run cancelled')); return; }
       onAbort = () => reject(new StudioError('cancelled', 'autopilot run cancelled'));
       signal?.addEventListener('abort', onAbort, { once: true });
       unsub = coordinator.subscribe?.(runId, ev => {
         watchdog.observeEvent(ev);
+        if (ev && (ev.kind === 'usage' || ev.kind === 'result' || ev.kind === 'exited'
+          || (ev.kind === 'stdout' && /usage|cost_usd|total_tokens|turn\.completed|step_finish/i.test(String(ev.data?.text ?? ev.data?.delta ?? ev.text ?? ev.data ?? ''))))) {
+          usageEvents.push(ev);
+        }
         if (ev?.kind === 'exited') {
           exitState = ev.data?.state ?? ev.state ?? null;
           exitCode = ev.data?.exit_code ?? ev.exit_code ?? null;
@@ -87,9 +87,16 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
     return { runId, approvalTimedOut: timedOut, exitState, exitCode, exitError };
   } finally {
     hold?.release?.();
+    if (usageEvents.length > 0 && budgetGuard?.summarizeAndRecordEvents) {
+      try {
+        budgetGuard.summarizeAndRecordEvents({
+          source: 'autopilot', ref_id: apRunId, environment_id: envId, model: rule.template.coder_model ?? '', events: usageEvents,
+        });
+      } catch (err) { console.warn('autopilot coder usage record skipped:', err?.message ?? err); }
+    }
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     try { unsub?.(); } catch (err) { console.warn('autopilot coder unsub failed:', err?.message ?? err); }
-    watchdog.dispose();
+    watchdog?.dispose();
   }
 }
 

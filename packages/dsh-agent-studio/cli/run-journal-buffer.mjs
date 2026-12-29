@@ -7,7 +7,7 @@ import { applyEventToUsageAccumulator, createUsageAccumulator, finalizeUsageSumm
 
 const TERMINAL_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
 const IMMEDIATE_FLUSH_KINDS = new Set(['exited', 'approval_request', 'approval_resolved', 'error', 'model_switched']);
-const USAGE_EVENT_KINDS = new Set(['usage', 'tool_call', 'assistant_delta', 'stdout']);
+const USAGE_EVENT_KINDS = new Set(['usage', 'tool_call', 'assistant_delta', 'stdout', 'result', 'exited']);
 const DEFAULT_FLUSH_MS = 75;
 const DEFAULT_MAX_BATCH = 128;
 const MAX_USAGE_CACHE_ENTRIES = 1024;
@@ -140,53 +140,64 @@ export class RunJournalBuffer {
     let insertedCount = 0;
     const touchedUsage = [];
 
-    this.#runTx(() => {
-      const selectHist = db.prepare('SELECT run_id, state, error_code, last_seq, finished_at FROM run_history WHERE run_id=?');
-      const insertEv = db.prepare('INSERT OR IGNORE INTO run_events(run_id, seq, kind, payload_json, created_at) VALUES(?,?,?,?,?)');
-      const updateExit = db.prepare('UPDATE run_history SET last_seq=?, state=?, exit_code=?, error_code=?, finished_at=?, updated_at=? WHERE run_id=?');
-      const updateSeq = db.prepare('UPDATE run_history SET last_seq=?, updated_at=? WHERE run_id=?');
+    try {
+      this.#runTx(() => {
+        const selectHist = db.prepare('SELECT run_id, state, error_code, last_seq, finished_at FROM run_history WHERE run_id=?');
+        const insertEv = db.prepare('INSERT OR IGNORE INTO run_events(run_id, seq, kind, payload_json, created_at) VALUES(?,?,?,?,?)');
+        const updateExit = db.prepare('UPDATE run_history SET last_seq=?, state=?, exit_code=?, error_code=?, finished_at=?, updated_at=? WHERE run_id=?');
+        const updateSeq = db.prepare('UPDATE run_history SET last_seq=?, updated_at=? WHERE run_id=?');
 
-      const stateByRun = new Map();
-      const pendingSeqOnly = new Map();
-      const updatedAt = now();
+        const stateByRun = new Map();
+        const pendingSeqOnly = new Map();
+        const updatedAt = now();
 
-      for (const item of batch) {
-        let existing = stateByRun.get(item.runId);
-        if (existing === undefined) {
-          existing = selectHist.get(item.runId) ?? null;
-          stateByRun.set(item.runId, existing);
+        for (const item of batch) {
+          let existing = stateByRun.get(item.runId);
+          if (existing === undefined) {
+            existing = selectHist.get(item.runId) ?? null;
+            stateByRun.set(item.runId, existing);
+          }
+          if (!existing) continue;
+          const ins = insertEv.run(item.runId, item.seq, item.kind, item.payload, item.ts);
+          const inserted = (ins?.changes ?? 0) > 0;
+          if (inserted) insertedCount += 1;
+          const nextSeq = Math.max(Number(existing.last_seq ?? 0), item.seq);
+          const canSupersede = !TERMINAL_STATES.has(existing.state)
+            || (existing.state === RunState.interrupted && existing.error_code === 'daemon-restarted');
+          if (item.kind === 'exited' && canSupersede) {
+            const exitCode = typeof item.data?.exit_code === 'number' ? item.data.exit_code : null;
+            const explicitState = TERMINAL_STATES.has(item.data?.state) ? item.data.state : null;
+            const termState = explicitState ?? (exitCode === 0 ? RunState.completed : RunState.failed);
+            const errText = item.data?.error ? this.#redactText(String(item.data.error)).slice(0, 500) : null;
+            const nextErr = errText ?? (existing.error_code === 'daemon-restarted' ? null : existing.error_code);
+            updateExit.run(nextSeq, termState, exitCode, nextErr, item.ts, updatedAt, item.runId);
+            existing.last_seq = nextSeq;
+            existing.state = termState;
+            existing.error_code = nextErr;
+            existing.finished_at = item.ts;
+            pendingSeqOnly.delete(item.runId);
+          } else if (nextSeq > Number(existing.last_seq ?? 0)) {
+            existing.last_seq = nextSeq;
+            pendingSeqOnly.set(item.runId, nextSeq);
+          }
+          if (inserted) {
+            touchedUsage.push({ runId: item.runId, kind: item.kind, payload: item.payload, lastSeq: existing.last_seq });
+          }
         }
-        if (!existing) continue;
-        const ins = insertEv.run(item.runId, item.seq, item.kind, item.payload, item.ts);
-        const inserted = (ins?.changes ?? 0) > 0;
-        if (inserted) insertedCount += 1;
-        const nextSeq = Math.max(Number(existing.last_seq ?? 0), item.seq);
-        const canSupersede = !TERMINAL_STATES.has(existing.state)
-          || (existing.state === RunState.interrupted && existing.error_code === 'daemon-restarted');
-        if (item.kind === 'exited' && canSupersede) {
-          const exitCode = typeof item.data?.exit_code === 'number' ? item.data.exit_code : null;
-          const explicitState = TERMINAL_STATES.has(item.data?.state) ? item.data.state : null;
-          const termState = explicitState ?? (exitCode === 0 ? RunState.completed : RunState.failed);
-          const errText = item.data?.error ? this.#redactText(String(item.data.error)).slice(0, 500) : null;
-          const nextErr = errText ?? (existing.error_code === 'daemon-restarted' ? null : existing.error_code);
-          updateExit.run(nextSeq, termState, exitCode, nextErr, item.ts, updatedAt, item.runId);
-          existing.last_seq = nextSeq;
-          existing.state = termState;
-          existing.error_code = nextErr;
-          existing.finished_at = item.ts;
-          pendingSeqOnly.delete(item.runId);
-        } else if (nextSeq > Number(existing.last_seq ?? 0)) {
-          existing.last_seq = nextSeq;
-          pendingSeqOnly.set(item.runId, nextSeq);
+        for (const [runId, nextSeq] of pendingSeqOnly) {
+          updateSeq.run(nextSeq, updatedAt, runId);
         }
-        if (inserted) {
-          touchedUsage.push({ runId: item.runId, kind: item.kind, payload: item.payload, lastSeq: existing.last_seq });
-        }
-      }
-      for (const [runId, nextSeq] of pendingSeqOnly) {
-        updateSeq.run(nextSeq, updatedAt, runId);
-      }
-    });
+      });
+    } catch (err) {
+      // Restore pending batch on transient SQLite errors (SQLITE_BUSY) preserving critical terminal/usage events.
+      const combined = [...batch, ...this.#pending];
+      const MAX_REQUEUE = 4096;
+      this.#pending = combined.length <= MAX_REQUEUE
+        ? combined
+        : combined.filter((it, idx) => idx >= combined.length - MAX_REQUEUE || IMMEDIATE_FLUSH_KINDS.has(it.kind) || it.kind === 'usage' || it.kind === 'result');
+      this.#scheduleFlush();
+      throw err;
+    }
 
     this.#flushedBatches += 1;
     for (const item of touchedUsage) {
@@ -222,7 +233,7 @@ export class RunJournalBuffer {
         const ids = missing.slice(i, i + CHUNK).map(r => r.run_id);
         const placeholders = ids.map(() => '?').join(',');
         const evRows = this.#store.db.prepare(
-          `SELECT run_id, kind, payload_json FROM run_events WHERE run_id IN (${placeholders}) AND kind IN ('usage','tool_call','assistant_delta','stdout') ORDER BY run_id ASC, seq ASC`,
+          `SELECT run_id, kind, payload_json FROM run_events WHERE run_id IN (${placeholders}) AND kind IN ('usage','tool_call','assistant_delta','stdout','result','exited') ORDER BY run_id ASC, seq ASC`,
         ).all(...ids);
         for (const evRow of evRows) {
           let acc = accMap.get(evRow.run_id);

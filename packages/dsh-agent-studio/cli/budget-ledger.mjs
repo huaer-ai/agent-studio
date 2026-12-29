@@ -5,10 +5,14 @@ import { StudioError, id } from '../store.mjs';
 import { estimateBudgetCostUsd, summarizeRunUsage } from './run-usage.mjs';
 import {
   createSessionProjectResolver, effectiveRunCostUsd, formatBudgetExceededMessage, installCentralBudgetGuard,
-  posInt, posNum, readGlobalBudgetConfig, roundUsd, utcDayKey, utcMonthKey,
+  posInt, posNum, readGlobalBudgetConfig, resolveSessionWorkspaceAndProject, roundUsd, utcDayKey, utcMonthKey,
+  withCentralBudgetScope,
 } from './budget-guard-dsh.mjs';
 
-export { createSessionProjectResolver, effectiveRunCostUsd, formatBudgetExceededMessage, installCentralBudgetGuard, readGlobalBudgetConfig };
+export {
+  createSessionProjectResolver, effectiveRunCostUsd, formatBudgetExceededMessage, installCentralBudgetGuard,
+  readGlobalBudgetConfig, resolveSessionWorkspaceAndProject, withCentralBudgetScope,
+};
 export const DEFAULT_RESERVE_USD = 0.05;
 const RESERVATION_STALE_MS = 30 * 60_000;
 
@@ -98,11 +102,13 @@ export class BudgetLedger {
 
   #pruneStaleReservations(nowMs) {
     for (const [key, hold] of this.#reservations) {
-      if (nowMs - hold.createdAtMs > RESERVATION_STALE_MS) {
-        this.#reservations.delete(key);
+      if (hold.runId) {
+        if (!this.#isRunStillActive(hold.principal, hold.runId)) {
+          this.#reservations.delete(key);
+        }
         continue;
       }
-      if (hold.runId && !this.#isRunStillActive(hold.principal, hold.runId)) {
+      if (nowMs - hold.createdAtMs > RESERVATION_STALE_MS) {
         this.#reservations.delete(key);
       }
     }
@@ -120,17 +126,32 @@ export class BudgetLedger {
     return { globalUsd: roundUsd(globalUsd), projectUsd: roundUsd(projectUsd), count: this.#reservations.size };
   }
 
-  resolveProjectId(principal, { project_id, environment_id } = {}) {
-    if (typeof project_id === 'string' && project_id.trim()) return project_id.trim();
+  resolveProjectId(principal, { project_id, environment_id, strict = false } = {}) {
+    const explicitId = typeof project_id === 'string' && project_id.trim() ? project_id.trim() : null;
+    let envProjectId = null;
     if (environment_id && this.#projects?.resolveForWorkspace) {
       try {
-        return this.#projects.resolveForWorkspace(principal, environment_id, { workspaces: this.#workspaces })?.project_id ?? null;
+        envProjectId = this.#projects.resolveForWorkspace(principal, environment_id, { workspaces: this.#workspaces })?.project_id ?? null;
       } catch (err) {
         console.warn('agent-studio: project resolution skipped:', err?.message ?? err);
-        return null;
       }
     }
-    return null;
+    if (explicitId) {
+      if (strict && this.#projects?.get) {
+        const proj = this.#projects.get(principal, explicitId);
+        if (proj.state === 'archived') {
+          throw new StudioError('project-archived', `project ${explicitId} is archived`);
+        }
+        if (environment_id && envProjectId !== explicitId) {
+          throw new StudioError('cross-project-forbidden', `workspace ${environment_id} is outside project ${explicitId} boundary (Q16)`);
+        }
+      } else if (envProjectId && envProjectId !== explicitId) {
+        // Never allow an invalid/foreign project_id to mask an environment's real owning project cap.
+        return envProjectId;
+      }
+      return explicitId;
+    }
+    return envProjectId;
   }
 
   /** Record a settled ledger charge (central DSH turn, auxiliary triage, verifier, etc.). */
@@ -231,7 +252,7 @@ export class BudgetLedger {
       byId.set(r.run_id, {
         ...(prev ?? {}), ...r,
         usage_summary: r.usage_summary ?? prev?.usage_summary ?? null,
-        started_at: r.started_at ?? prev?.started_at ?? null,
+        started_at: r.started_at ?? prev?.started_at ?? r.created_at ?? null,
       });
     }
 
@@ -290,7 +311,7 @@ export class BudgetLedger {
    */
   checkAndReserve(principal, { project_id = null, environment_id = null, reserve_usd = undefined, source = 'remote_run', ref_id = null } = {}) {
     const nowMs = this.#nowMsFn();
-    const resolvedProjectId = this.resolveProjectId(principal, { project_id, environment_id });
+    const resolvedProjectId = this.resolveProjectId(principal, { project_id, environment_id, strict: Boolean(project_id) });
     const globalCfg = readGlobalBudgetConfig(this.#store, principal);
     const projectObj = this.#lookupProject(principal, resolvedProjectId);
     const projectCfg = projectObj?.budget ?? null;

@@ -211,7 +211,7 @@ export async function apply(ctx, config = {}) {
   }, OPS_PRUNE_INTERVAL_MS);
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
-  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, logger: ctx.logger });
+  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, ensureFreshSubscription, logger: ctx.logger });
   const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, playbooks, workflowEngine } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
@@ -337,7 +337,6 @@ export async function apply(ctx, config = {}) {
   }, 'agent-studio: diagnostic sessions and watches');
   git = new WorkspaceGit(router);
   transfers = new WorkspaceTransfers(router);
-  threeLayer.reconcilePendingWorkflows();
   ctx.effect(() => () => transfers.dispose(), 'agent-studio: running uploads');
 
   const admitRequest = req => {
@@ -411,7 +410,7 @@ export async function apply(ctx, config = {}) {
         requireThat(ORIGINS.has(via), 'invalid-input', '_via');
         input = Object.fromEntries(Object.entries(input).filter(([key]) => key !== '_via'));
       }
-      const value = await dispatch(method, input, signal, principal);
+      const value = await dispatch(method, input, signal, principal, via);
       if (via !== undefined && !shouldSkipExternalAudit(method, input)) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
       if (!disposed) { publishMutatingRpcEvent(ownerEvents, method, input, value); notifyRuntime.onRpc?.(method, input); }
       return { ok: true, value };
@@ -449,6 +448,7 @@ export async function apply(ctx, config = {}) {
 
   void ctx.loader.await().then(() => {
     if (disposed) return;
+    threeLayer.reconcilePendingWorkflows({ envlessOnly: true });
     const origin = ctx.webServer.getOrigin();
     const loginFile = join(root, 'login.url');
     const loginTemp = join(root, 'login.url.tmp');

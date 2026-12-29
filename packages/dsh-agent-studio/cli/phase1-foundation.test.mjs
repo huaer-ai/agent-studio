@@ -315,7 +315,7 @@ describe('Phase 1.4: dsh-llm-bridge non-user sources (Q14) & Super Agent governa
       'workspace.scripts.run', 'workspace.scripts.save', 'workspace.scripts.remove',
       'workspace.autocheck.set', 'workspace.worktree.settle', 'pr.create', 'pr.merge',
       'usage.budget.set', 'project.archive', 'notify.channel.create', 'notify.push.subscribe',
-      'autopilot.rule.create',
+      'autopilot.create', 'autopilot.update', 'autopilot.remove', 'autopilot.pause', 'autopilot.resume',
     ]) {
       assert.throws(
         () => guard(superExec, { method, args: {} }),

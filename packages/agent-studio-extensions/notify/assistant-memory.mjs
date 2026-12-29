@@ -19,7 +19,7 @@ export const MemoryCategory = Object.freeze({
 
 const VALID_SCOPES = new Set(Object.values(MemoryScope));
 const VALID_CATEGORIES = new Set(Object.values(MemoryCategory));
-const READ_ONLY_ACTORS = new Set(['assistant_triage', 'triage', 'external_event', 'untrusted']);
+const ALLOWED_MUTATION_ACTORS = new Set(['owner', 'assistant_action']);
 
 const SECRET_DETECTION_PATTERNS = [
   /\bgh[pousr]_[A-Za-z0-9]{16,}\b/,
@@ -82,11 +82,11 @@ function formatMemoryRow(row) {
 }
 
 function assertWriteAllowed({ actor = 'owner', triageMode = false } = {}) {
-  const norm = String(actor ?? 'owner').trim().toLowerCase();
-  if (triageMode === true || READ_ONLY_ACTORS.has(norm)) {
+  const norm = String(actor ?? '').trim().toLowerCase();
+  if (triageMode === true || !ALLOWED_MUTATION_ACTORS.has(norm)) {
     throw new StudioError(
       'triage-memory-write-forbidden',
-      'read-only triage / external event context cannot mutate long-term memory (Q16)',
+      `actor "${norm || 'unknown'}" / read-only triage context cannot mutate long-term memory (Q16)`,
     );
   }
 }

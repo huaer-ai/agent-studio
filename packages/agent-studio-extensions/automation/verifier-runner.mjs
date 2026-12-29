@@ -283,7 +283,9 @@ export async function runReadOnlyVerifier({
         seenSeqs.add(ev.seq);
       }
       watchdog.observeEvent(ev);
-      if (ev.kind === 'usage' || ev.kind === 'result' || ev.kind === 'exited') usageEvents.push(ev);
+      const isStdoutUsage = ev.kind === 'stdout' && typeof (ev.data?.text ?? ev.data?.delta ?? ev.text ?? ev.data) === 'string'
+        && /usage|cost_usd|total_tokens|turn\.completed|step_finish/i.test(String(ev.data?.text ?? ev.data?.delta ?? ev.text ?? ev.data));
+      if (ev.kind === 'usage' || ev.kind === 'result' || ev.kind === 'exited' || isStdoutUsage) usageEvents.push(ev);
       if (ev.kind === 'assistant_delta' || ev.kind === 'delta' || ev.kind === 'result' || ev.kind === 'stdout') {
         const chunk = ev.data?.text ?? ev.data?.delta ?? ev.data?.result ?? ev.text ?? '';
         if (typeof chunk === 'string' && chunk) chunks.push(ev.kind === 'stdout' ? `${chunk}\n` : chunk);
