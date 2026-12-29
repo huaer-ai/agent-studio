@@ -98,8 +98,24 @@ export const ORCHESTRATOR_TOOLS=Object.freeze([
     schema:object({include_archived:{type:'boolean'}})},
   {name:'budget_status',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'budget.ledger.status',description:'Inspect full-stack BudgetLedger USD spend (central LLM + triage + :ro Verifier + remote runs).',
     schema:object({project_id:id,workspace_id:id})},
+  {name:'memory_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'memory.list',description:'List durable Layer 1 long-term memories (global or project-scoped, zero secrets).',
+    schema:object({project_id:id,scope:{type:'string',enum:['global','project']},category:{type:'string',enum:['preference','decision','fact','contact','workflow_note']},query:{type:'string',maxLength:200},include_archived:{type:'boolean'},limit:{type:'integer',minimum:1,maximum:200}})},
+  {name:'memory_put',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'memory.put',description:'Save or update a non-secret preference, decision, or workflow note in Layer 1 long-term memory.',
+    schema:object({scope:{type:'string',enum:['global','project']},project_id:id,category:{type:'string',enum:['preference','decision','fact','contact','workflow_note']},key:{type:'string',minLength:1,maxLength:120},value:{type:'string',minLength:1,maxLength:4000}},['key','value'])},
+  {name:'memory_archive',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'memory.archive',description:'Archive an outdated Layer 1 memory entry.',
+    schema:object({memory_id:id},['memory_id'])},
+  {name:'triage_status',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'triage.status',description:'Inspect Layer 1 studio-triage auxiliary model routing health and fallback status.',
+    schema:object({})},
+  {name:'triage_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'triage.list',description:'List read-only triaged external events (PR/CI/Webhook/Run summaries).',
+    schema:object({project_id:id,state:{type:'string',enum:['open','dismissed','promoted','all']},priority:{type:'string',enum:['urgent','action','info','noise']},limit:{type:'integer',minimum:1,maximum:200}})},
+  {name:'triage_resolve',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'triage.resolve',description:'Mark a triaged external event item as dismissed or promoted.',
+    schema:object({triage_id:id,state:{type:'string',enum:['dismissed','promoted']}},['triage_id'])},
   {name:'triage_digest',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'triage.digest',description:'Read I17-redacted Morning & Attention Digest compressing open triage items and sleeping checkpoints.',
     schema:object({project_id:id,max_items:{type:'integer',minimum:1,maximum:25}})},
+  {name:'checkpoint_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'checkpoint.list',description:'List zero-process overnight human checkpoints awaiting review.',
+    schema:object({project_id:id,state:{type:'string',enum:['sleeping_awaiting_human','resumed','cancelled','expired','all']},limit:{type:'integer',minimum:1,maximum:200}})},
+  {name:'checkpoint_park',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'checkpoint.park',description:'Park a zero-process overnight human checkpoint (sleeping_awaiting_human) releasing live processes and concurrency slots.',
+    schema:object({project_id:id,environment_id:id,source_run_id:id,git_ref:{type:'string',maxLength:200},expected_head_sha:{type:'string',maxLength:64},native_session_id:id,title:{type:'string',minLength:1,maxLength:200},summary:{type:'string',minLength:1,maxLength:1000},resume_prompt:{type:'string',maxLength:4000},ttl_hours:{type:'integer',minimum:1,maximum:168}},['title','summary'])},
   {name:'playbook_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'playbook.list',description:'List declarative zero-eval Layer 2 Playbook packs (including built-in default-general).',
     schema:object({})},
   {name:'workflow_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'workflow.list',description:'List detached async Layer 2 WorkflowRuns and their stage states.',
@@ -119,7 +135,7 @@ const ANNOTATIONS={
   orchestrator:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},
 };
 
-const MULTILINE_FIELDS=new Set(['goal','prompt','text']);
+const MULTILINE_FIELDS=new Set(['goal','prompt','text','value','message','summary','resume_prompt']);
 
 function matchesRule(rule,value,fieldName='') {
   if(Array.isArray(rule.oneOf)) return rule.oneOf.some(sub=>matchesRule(sub,value,fieldName));

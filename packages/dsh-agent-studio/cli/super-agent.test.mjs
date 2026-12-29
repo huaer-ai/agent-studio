@@ -31,12 +31,12 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
     for (const tool of ['studio_host_select', 'studio_workspace_create', 'studio_agent_dispatch', 'studio_agent_wait', 'studio_agent_diff', 'studio_agent_usage', 'studio_verifier_run', 'studio_harness_list', 'studio_super_agent_status']) {
       assert.ok(set.has(tool), `allowlist must include ${tool}`);
     }
-    for (const nativeTool of ['todo_write', 'ask_user_question', 'exit_plan_mode', 'create_goal', 'skill', 'subagent', 'studio_sandbox_subagent', 'studio_sandbox_batch', 'team_task_create']) {
+    for (const nativeTool of ['todo_write', 'ask_user_question', 'exit_plan_mode', 'create_goal', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', 'skill', 'subagent', 'studio_sandbox_subagent', 'studio_sandbox_batch', 'team_task_create']) {
       assert.ok(set.has(nativeTool), `allowlist must include safe native tool ${nativeTool}`);
     }
     for (const forbidden of [
       'bash', 'pwsh', 'read', 'write', 'edit', 'str_replace_editor', 'grep', 'glob', 'terminal',
-      'workflow', 'studio_sandbox_workflow', 'web_fetch', 'schedule_create', 'schedule_list', 'schedule_edit',
+      'workflow', 'studio_sandbox_workflow', 'web_fetch',
       'studio_profile_apply', 'studio_host_assign_profile', 'studio_host_bootstrap',
     ]) {
       assert.ok(!set.has(forbidden), `allowlist must NEVER include forbidden tool ${forbidden}`);
@@ -46,7 +46,8 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
     assert.equal(def.id, SUPER_AGENT_PRESET_ID);
     const wdRow = def.plugins.find(p => p.name === '@deepseek-ai/dsh-working-directory-context');
     assert.equal(wdRow?.config?.required, false, 'super-agent must not require a central local folder');
-    assert.ok(!def.plugins.some(p => /tool-(bash|pwsh|fs|str-replace-editor|terminal|schedule|workflow)|workflow-ptc/.test(p.name)));
+    assert.ok(!def.plugins.some(p => /tool-(bash|pwsh|fs|str-replace-editor|terminal|workflow)|workflow-ptc/.test(p.name)));
+    assert.ok(def.plugins.some(p => p.name === '@deepseek-ai/dsh-tool-schedule'), 'super-agent mounts dsh-tool-schedule for Q14 reminders');
     const webRow = def.plugins.find(p => p.name === '@deepseek-ai/dsh-tool-web');
     assert.equal(webRow?.config?.fetch, false, 'super-agent must disable central-host web_fetch SSRF');
 
@@ -203,7 +204,7 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
     assert.match(String(doc?.content ?? ''), /studio-sandbox/);
     assert.doesNotMatch(String(doc?.content ?? ''), /dsh-tool-bash/);
     assert.doesNotMatch(String(doc?.content ?? ''), /dsh-tool-fs/);
-    assert.doesNotMatch(String(doc?.content ?? ''), /dsh-tool-schedule/);
+    assert.match(String(doc?.content ?? ''), /dsh-tool-schedule/);
     assert.doesNotMatch(String(doc?.content ?? ''), /dsh-workflow-ptc/);
 
     // Verify a workspace-less session binds cleanly to super-agent preset!
@@ -215,11 +216,10 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
     assert.equal(composed, 'super-agent');
 
     // End-to-end real tool execution inside the live super-agent session:
-    // 1) Central-host bash, workflow (PTC eval), schedule, web_fetch, and governance mutations are mechanically refused!
+    // 1) Central-host bash, workflow (PTC eval), web_fetch, and governance mutations are mechanically refused!
     for (const [toolName, toolArgs] of [
       ['bash', { command: 'echo oops' }],
       ['workflow', { meta: { name: 'x', description: 'x' }, script: 'return 1;' }],
-      ['schedule_list', {}],
       ['web_fetch', { url: 'http://127.0.0.1:80' }],
       ['studio_profile_apply', { name: 'p', content: {} }],
     ]) {

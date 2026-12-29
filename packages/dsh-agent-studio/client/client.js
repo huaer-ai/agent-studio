@@ -324,7 +324,8 @@ function Panel({useWorkspaces}={}) {
   const badWorkspaces=data.workspaces.filter(workspace=>workspace.state!==`ready`||[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
   const attention=badHosts+badWorkspaces;
   const pendingApprovalsCount=(data.runs??[]).filter(item=>item.state===`running`&&Boolean(item.pending_approval_id)).length;
-  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length,autopilot:eventsState.summary?.autopilots?.enabled};
+  const asAttn=(Number(eventsState.summary?.assistant?.sleeping_checkpoints)||0)+(Number(eventsState.summary?.assistant?.urgent_triage)||0);
+  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length,autopilot:eventsState.summary?.autopilots?.enabled,notify:asAttn>0?asAttn:undefined};
   const problem=error??loadError;
   const common={t,data,run,busy,load,go,intent,consumeIntent};
 
@@ -337,6 +338,7 @@ function Panel({useWorkspaces}={}) {
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.hosts.length&&hostsReady===data.hosts.length?`ok`:undefined}),t.sumHosts(hostsReady,data.hosts.length)),
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.workspaces.length&&connected===data.workspaces.length?`ok`:undefined}),t.sumWorkspaces(connected,data.workspaces.length)),
           pendingApprovalsCount>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-approvals`,onClick:()=>go(`runs`)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumPendingApprovals?t.sumPendingApprovals(pendingApprovalsCount):`${pendingApprovalsCount} pending`):null,
+          asAttn>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-assistant`,onClick:()=>go(`notify`,{view:`assistant`})},h(`span`,{className:`as-dot`,'data-tone':`warn`}),t.as1SumAssistant?t.as1SumAssistant(asAttn):`${asAttn} assistant`):null,
           attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`,badWorkspaces>0?{clearFilters:true}:null)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null,
           h(`button`,{type:`button`,className:`as-pill`,'data-testid':`open-super-agent`,onClick:startSuperAgentSession},t.superAgentBtn??`Super Agent`),
           h(`button`,{type:`button`,className:`as-pill`,'data-testid':`open-command-palette`,title:`Cmd+K / Ctrl+K`,onClick:()=>mods.triggerCommandPalette?.(data)},t.paletteBtn??`⌘K`)):null),
@@ -363,7 +365,7 @@ function Panel({useWorkspaces}={}) {
             :tab===`agents`?h(mods.AgentsTab,{...common,onOpenQuickSetup:mods.openQuickModelSetup})
             :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
             :tab===`autopilot`?h(mods.AutopilotTab,{...common,eventTick:`${eventsState.topicAt?.autopilot??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
-            :tab===`notify`?h(mods.NotifyTab,{...common,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.notify??0}:${eventsState.resyncSeq??0}`})
+            :tab===`notify`?h(mods.NotifyTab,{...common,onOpenAssistant:startSuperAgentSession,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.notify??0}:${eventsState.resyncSeq??0}`})
             :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))))));
 }
 
@@ -382,7 +384,7 @@ function apply(ctx) {
       import(`/agent-studio-assets/workspaces-tab.mjs`).then(mod=>{
         if(closed) return;
         if(typeof mod.createEventRuntime===`function`) {
-          runtime=mod.createEventRuntime({isZh,onOpenRuns:openRunsPanel,onSnapshot:emitEventSnapshot,onChange:emitEventChange});
+          runtime=mod.createEventRuntime({isZh,onOpenRuns:openRunsPanel,onOpenTab:openStudioTab,onSnapshot:emitEventSnapshot,onChange:emitEventChange});
           activeEventRuntime=runtime;for(const fn of runtimeReadyListeners) fn();runtime.start();
         }
         disposeHeader=mod.installWorkspaceHeaderAction?.(ctx.slots,{React,isZh,openStudioTab});
@@ -417,7 +419,7 @@ function apply(ctx) {
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{if(!closed) stop=watchSidebarResize(scope.get(`sidebarRight`));}).catch(e=>console.warn(`agent-studio: sidebar resize`,e));
     return ()=>{closed=true;stop?.();};});
   ctx.inject?.([`sidebarRightTabs`,`sidebarRight`],scope=>{let closed=false,stop;const sidebarRight=scope.get(`sidebarRight`),sidebarRightTabs=scope.get(`sidebarRightTabs`);
-    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installSidebarWorkbench})=>{if(!closed&&installSidebarWorkbench) stop=installSidebarWorkbench({slots:scope.slots,sidebarRight,sidebarRightTabs,React,call,isZh,readTimeoutMs:READ_TIMEOUT_MS,useGlobalEvents,openRunsPanel,sendDshPrompt,getUiWorkspace:()=>activeUiWorkspace});}).catch(e=>console.warn(`agent-studio: sidebar workbench`,e));
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installSidebarWorkbench})=>{if(!closed&&installSidebarWorkbench) stop=installSidebarWorkbench({slots:scope.slots,sidebarRight,sidebarRightTabs,React,call,isZh,readTimeoutMs:READ_TIMEOUT_MS,useGlobalEvents,openRunsPanel,onOpenAssistant:startSuperAgentSession,sendDshPrompt,getUiWorkspace:()=>activeUiWorkspace});}).catch(e=>console.warn(`agent-studio: sidebar workbench`,e));
     return ()=>{closed=true;stop?.();};});
   // Optional services: keep Hosts independent of Better Sidebar and its load order.
   ctx.inject?.([`betterSidebar`,`sidebarRight`],scope=>{

@@ -44,12 +44,13 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitInboxDrawer({ t, eventTick = 0, refreshTick = 0, onOpenSession, onOpenWorkspace, onOpenRuns, onInspectRun, onOpenPrTab, onCounts, onClose }) {
+  return function CockpitInboxDrawer({ t, eventTick = 0, refreshTick = 0, onOpenSession, onOpenAssistant, onOpenWorkspace, onOpenRuns, onInspectRun, onOpenPrTab, onCounts, onClose }) {
     const [data, setData] = useState(null);
     const [filter, setFilter] = useState('all');
     const [chimeOn, setChimeOn] = useState(ibxLoadChime);
     const [loading, setLoading] = useState(true);
     const [busyId, setBusyId] = useState('');
+    const [driftByCp, setDriftByCp] = useState({});
     const [error, setError] = useState(null);
     const alive = useRef(true);
     const loadSeqRef = useRef(0);
@@ -65,7 +66,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         if (res?.counts) {
           const failedUnread = (Array.isArray(res.unread) ? res.unread : [])
             .filter(u => u?.state === 'failed' || u?.state === 'interrupted').length;
-          const urgent = (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
+          const urgent = (res.counts.approvals ?? 0) + (res.counts.checkpoints ?? 0) + (res.counts.triage_urgent ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
           onCounts?.({
             ...res.counts,
             urgent,
@@ -137,6 +138,52 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       }
     };
 
+    const handleTriageAction = async (tid, action) => {
+      if (!tid || busyId) return;
+      setBusyId(tid); setError(null);
+      try {
+        if (action === 'promote') {
+          let res = await call('triage.promote', { triage_id: tid, mode: 'assistant' });
+          if (res?.needs_assistant_session && typeof onOpenAssistant === 'function') {
+            const opened = await onOpenAssistant();
+            if (opened?.sessionId) res = await call('triage.promote', { triage_id: tid, mode: 'assistant' });
+          } else if (res?.assistant_home?.session_id && onOpenSession) {
+            onOpenSession(res.assistant_home.session_id);
+          } else if (res?.queued_to_session && typeof onOpenAssistant === 'function') {
+            void onOpenAssistant();
+          }
+        } else {
+          await call('triage.resolve', { triage_id: tid, state: 'dismissed' });
+        }
+        if (alive.current) await loadInbox(true);
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusyId('');
+      }
+    };
+
+    const resumeCheckpointInline = async (cpId, allowDrift = false) => {
+      if (!cpId || busyId) return;
+      setBusyId(cpId); setError(null);
+      try {
+        await call('checkpoint.resume', { checkpoint_id: cpId, ...(allowDrift ? { allow_head_drift: true } : {}) });
+        if (alive.current) {
+          setDriftByCp(prev => { const next = { ...prev }; delete next[cpId]; return next; });
+          await loadInbox(true);
+        }
+      } catch (err) {
+        if (!alive.current) return;
+        if (!allowDrift && (err?.code === 'checkpoint-head-drift' || err?.code === 'checkpoint-head-unverified')) {
+          setDriftByCp(prev => ({ ...prev, [cpId]: err }));
+          return;
+        }
+        setError(err);
+      } finally {
+        if (alive.current) setBusyId('');
+      }
+    };
+
     const jumpToRun = item => {
       if (item.session_id && !ibxIsSyntheticSession(item.session_id) && onOpenSession) {
         onOpenSession(item.session_id);
@@ -160,38 +207,88 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       if (safeUrl) globalThis.window?.open?.(safeUrl, '_blank', 'noopener,noreferrer');
     };
 
-    const counts = data?.counts ?? { approvals: 0, running: 0, prs: 0, autopilot: 0, unread: 0, total_attention: 0 };
+    const counts = data?.counts ?? { approvals: 0, checkpoints: 0, triage: 0, triage_urgent: 0, running: 0, prs: 0, autopilot: 0, unread: 0, total_attention: 0 };
     const approvals = Array.isArray(data?.approvals) ? data.approvals : [];
+    const checkpoints = Array.isArray(data?.checkpoints) ? data.checkpoints : [];
+    const triageItems = Array.isArray(data?.triage) ? data.triage : [];
+    const urgentTriage = triageItems.filter(x => x?.priority === 'urgent');
     const running = Array.isArray(data?.running) ? data.running : [];
     const prs = Array.isArray(data?.prs) ? data.prs : [];
     const autopilotItems = Array.isArray(data?.autopilot) ? data.autopilot : [];
     const unread = Array.isArray(data?.unread) ? data.unread : [];
     const failedUnread = unread.filter(u => u?.state === 'failed' || u?.state === 'interrupted');
     const completedUnreadCount = unread.filter(u => u?.state === 'completed').length;
-    const actionableItems = [...approvals, ...autopilotItems, ...prs, ...failedUnread];
-
-    const visible = filter === 'actionable' ? actionableItems
-      : filter === 'approvals' ? approvals
-      : filter === 'autopilot' ? autopilotItems
-      : filter === 'running' ? running
-      : filter === 'prs' ? prs
-      : filter === 'unread' ? unread
-      : [...approvals, ...autopilotItems, ...prs, ...running, ...unread];
+    const actionableItems = [...approvals, ...checkpoints, ...urgentTriage, ...autopilotItems, ...prs, ...failedUnread];
 
     const filters = [
       { id: 'actionable', label: `! ${t.inboxFilterActionable ?? 'Needs action'} (${actionableItems.length})`, warn: actionableItems.length > 0 },
-      { id: 'all', label: `${t.inboxFilterAll ?? 'All'} (${approvals.length + autopilotItems.length + prs.length + running.length + unread.length})` },
+      { id: 'all', label: `${t.inboxFilterAll ?? 'All'} (${approvals.length + checkpoints.length + triageItems.length + autopilotItems.length + prs.length + running.length + unread.length})` },
       { id: 'approvals', label: `! ${t.inboxFilterApprovals ?? 'Approvals'} (${counts.approvals})`, warn: counts.approvals > 0 },
+      ...(checkpoints.length > 0 ? [{ id: 'checkpoints', label: `🌙 ${t.as1InboxCheckpoints ?? 'Checkpoints'} (${checkpoints.length})`, warn: true }] : []),
+      ...(triageItems.length > 0 ? [{ id: 'triage', label: `🧠 ${t.as1InboxTriage ?? 'Triage'} (${triageItems.length})`, warn: urgentTriage.length > 0 }] : []),
       ...(autopilotItems.length > 0 ? [{ id: 'autopilot', label: `🤖 ${t.autopilot ?? 'Autopilot'} (${autopilotItems.length})`, warn: true }] : []),
       { id: 'prs', label: `🔀 ${t.inboxFilterPrs ?? 'PRs'} (${counts.prs})`, warn: prs.some(p => p.ci_state === 'failing' || p.ci_state === 'failed') },
       { id: 'running', label: `⚡ ${t.inboxFilterRunning ?? 'Running'} (${counts.running})` },
       { id: 'unread', label: `✓ ${t.inboxFilterUnread ?? 'Unread'} (${counts.unread})` },
     ];
+    const effectiveFilter = filters.some(f => f.id === filter) ? filter : 'all';
+
+    const visible = effectiveFilter === 'actionable' ? actionableItems
+      : effectiveFilter === 'approvals' ? approvals
+      : effectiveFilter === 'checkpoints' ? checkpoints
+      : effectiveFilter === 'triage' ? triageItems
+      : effectiveFilter === 'autopilot' ? autopilotItems
+      : effectiveFilter === 'running' ? running
+      : effectiveFilter === 'prs' ? prs
+      : effectiveFilter === 'unread' ? unread
+      : [...approvals, ...checkpoints, ...triageItems, ...autopilotItems, ...prs, ...running, ...unread];
 
     const isZh = typeof t?.inboxTitle === 'string' && /[\u4e00-\u9fff]/.test(t.inboxTitle);
     const renderItem = item => {
       const where = [item.host_name, item.workspace_name].filter(Boolean).join(' / ');
       const ago = ibxRelativeTime(item.timestamp, isZh);
+      if (item.kind === 'checkpoint') {
+        const driftErr = driftByCp[item.checkpoint_id] ?? null;
+        return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': 'warn', 'data-testid': `inbox-item-${item.id}` },
+          h('div', { className: 'as-head' },
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🌙 ${item.title}`),
+            item.git_ref ? h('code', { className: 'as-chip as-mono', style: { fontSize: '11px' } }, `⎇ ${item.git_ref}`) : null,
+            ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
+          item.summary ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.summary).slice(0, 140)) : null,
+          driftErr ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { fontSize: '11px', marginTop: '4px' } },
+            `⚠ ${t.as1DriftWarn ?? 'Git HEAD changed since park — verify before resuming.'}`) : null,
+          h('div', { className: 'as-actions' },
+            where ? h('span', { className: 'as-chip as-mono', style: { fontSize: '11px' } }, where) : null,
+            driftErr
+              ? h(Button, {
+                  label: busyId === item.checkpoint_id ? '…' : (t.as1ResumeDriftBtn ?? 'Resume anyway (allow HEAD drift)'), small: true, variant: 'danger',
+                  disabled: Boolean(busyId), onClick: () => void resumeCheckpointInline(item.checkpoint_id, true), testId: `inbox-cp-resume-drift-${item.checkpoint_id}`,
+                })
+              : h(Button, {
+                  label: busyId === item.checkpoint_id ? '…' : `▶ ${t.as1ResumeBtn ?? 'Resume'}`, small: true, variant: 'primary',
+                  disabled: Boolean(busyId), onClick: () => void resumeCheckpointInline(item.checkpoint_id, false), testId: `inbox-cp-resume-${item.checkpoint_id}`,
+                })));
+      }
+      if (item.kind === 'triage') {
+        const tone = item.priority === 'urgent' ? 'bad' : (item.priority === 'action' ? 'warn' : 'ok');
+        return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': tone, 'data-testid': `inbox-item-${item.id}` },
+          h('div', { className: 'as-head' },
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🧠 ${item.title}`),
+            h('span', { className: 'as-chip', 'data-tone': tone }, t.as1Priorities?.[item.priority] ?? item.priority),
+            item.triage_model === 'deterministic-fallback' ? h('span', { className: 'as-chip', 'data-tone': 'warn', style: { fontSize: '10.5px' } }, t.as1FallbackBadge ?? 'regex fallback') : null,
+            ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
+          item.summary ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.summary).slice(0, 140)) : null,
+          h('div', { className: 'as-actions' },
+            where ? h('span', { className: 'as-chip as-mono', style: { fontSize: '11px' } }, where) : null,
+            h(Button, {
+              label: busyId === item.triage_id ? '…' : (t.as1PromoteAssistantBtn ?? 'Send to Assistant'), small: true, variant: 'primary',
+              disabled: Boolean(busyId), onClick: () => void handleTriageAction(item.triage_id, 'promote'), testId: `inbox-triage-promote-${item.triage_id}`,
+            }),
+            h(Button, {
+              label: `✓ ${t.as1DismissBtn ?? 'Dismiss'}`, small: true, variant: 'ghost',
+              disabled: Boolean(busyId), onClick: () => void handleTriageAction(item.triage_id, 'dismiss'), testId: `inbox-triage-dismiss-${item.triage_id}`,
+            })));
+      }
       if (item.kind === 'autopilot') {
         const held = item.state === 'awaiting_human';
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': held ? 'warn' : 'bad', 'data-testid': `inbox-item-${item.id}` },
@@ -296,15 +393,15 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         ].filter(Boolean).join(' · ')) : null,
       h('div', { className: 'as-chips', role: 'tablist', 'data-testid': 'inbox-filters' },
         ...filters.map(f => h('button', {
-          key: f.id, type: 'button', role: 'tab', 'aria-selected': String(filter === f.id),
-          className: 'as-chip', 'data-tone': filter === f.id ? 'ok' : (f.warn ? 'bad' : undefined),
-          style: { cursor: 'pointer', fontWeight: filter === f.id ? 600 : 400 },
+          key: f.id, type: 'button', role: 'tab', 'aria-selected': String(effectiveFilter === f.id),
+          className: 'as-chip', 'data-tone': effectiveFilter === f.id ? 'ok' : (f.warn ? 'bad' : undefined),
+          style: { cursor: 'pointer', fontWeight: effectiveFilter === f.id ? 600 : 400 },
           onClick: () => setFilter(f.id), 'data-testid': `inbox-filter-${f.id}`,
         }, f.label))),
       error ? h(Problem, { t, error, testId: 'inbox-error' }) : null,
       loading && !data ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
         : visible.length === 0 ? h('div', { className: 'as-muted', style: { padding: '8px 2px' }, 'data-testid': 'inbox-empty' },
-            filter === 'all' ? (t.inboxEmpty ?? 'Inbox zero — no pending approvals, failing PRs, or unread runs across your fleet.')
+            effectiveFilter === 'all' ? (t.inboxEmpty ?? 'Inbox zero — no pending approvals, failing PRs, or unread runs across your fleet.')
               : (t.inboxFilterEmpty ?? 'No items in this bucket.'))
           : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'inbox-list' },
               ...visible.map(renderItem)));

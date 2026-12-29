@@ -118,8 +118,56 @@ function buildAutopilotItem(apRun, wsById, hostById) {
   };
 }
 
+function buildCheckpointItem(cp, wsById, hostById) {
+  const ws = wsById.get(cp.environment_id) ?? null;
+  const host = ws ? (hostById.get(ws.host_id) ?? null) : null;
+  return {
+    id: `checkpoint:${cp.checkpoint_id}`,
+    kind: 'checkpoint',
+    checkpoint_id: cp.checkpoint_id,
+    workflow_run_id: cp.workflow_run_id ?? null,
+    project_id: cp.project_id ?? null,
+    workspace_id: cp.environment_id ?? null,
+    dsh_workspace_id: ws?.dsh_workspace_id ?? null,
+    workspace_name: ws?.name ?? cp.environment_id ?? '',
+    host_id: host?.host_id ?? ws?.host_id ?? null,
+    host_name: host?.name ?? '',
+    git_ref: cp.git_ref ?? null,
+    expected_head_sha: cp.expected_head_sha ?? null,
+    title: cp.title ?? cp.checkpoint_id,
+    summary: cp.summary ?? '',
+    state: cp.state ?? 'sleeping_awaiting_human',
+    timestamp: cp.updated_at || cp.created_at || '',
+  };
+}
+
+function buildTriageItem(item, wsById, hostById) {
+  const ws = wsById.get(item.environment_id) ?? null;
+  const host = ws ? (hostById.get(ws.host_id) ?? null) : null;
+  return {
+    id: `triage:${item.triage_id}`,
+    kind: 'triage',
+    triage_id: item.triage_id,
+    project_id: item.project_id ?? null,
+    workspace_id: item.environment_id ?? null,
+    dsh_workspace_id: ws?.dsh_workspace_id ?? null,
+    workspace_name: ws?.name ?? item.environment_id ?? '',
+    host_id: host?.host_id ?? ws?.host_id ?? null,
+    host_name: host?.name ?? '',
+    priority: item.priority ?? 'info',
+    source_kind: item.source_kind ?? 'manual',
+    title: item.title ?? item.triage_id,
+    summary: item.summary ?? '',
+    suggested_action: item.suggested_action ?? '',
+    requires_human: Boolean(item.requires_human),
+    triage_model: item.triage_model ?? null,
+    state: item.state ?? 'open',
+    timestamp: item.updated_at || item.created_at || '',
+  };
+}
+
 /** Build the unified cross-host Fleet Attention Inbox snapshot. */
-export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, daemons, prReactions, autopilot } = {}) {
+export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, daemons, prReactions, autopilot, assistantTriage } = {}) {
   const hostFilter = input?.host_id ? text(input.host_id, 'host_id') : '';
   const wsFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
 
@@ -197,8 +245,20 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
     autopilotItems.push(buildAutopilotItem(ap, wsById, hostById));
   }
 
+  const checkpoints = [];
+  const cpIdSet = new Set();
+  const rawCps = assistantTriage?.listCheckpoints?.(principal, { state: 'sleeping_awaiting_human', limit: 30 }) ?? [];
+  for (const cp of rawCps) {
+    if (!cp) continue;
+    if (cp.environment_id && !matchesFilter(cp.environment_id, null)) continue;
+    if (!cp.environment_id && (wsFilter || hostFilter)) continue;
+    cpIdSet.add(cp.checkpoint_id);
+    checkpoints.push(buildCheckpointItem(cp, wsById, hostById));
+  }
+
   const byNewest = (a, b) => String(b.timestamp ?? '').localeCompare(String(a.timestamp ?? ''));
   approvals.sort(byNewest);
+  checkpoints.sort(byNewest);
   running.sort(byNewest);
   prs.sort((a, b) => {
     const score = p => (FAILING_CI_STATES.has(p.ci_state) ? 2 : p.state === 'awaiting_human' ? 1 : 0);
@@ -208,16 +268,53 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
   unread.sort(byNewest);
   const clippedUnread = unread.slice(0, MAX_UNREAD_ITEMS);
 
+  // Deduplicate open triage items ONLY against items actually surfaced in the inbox (after MAX_UNREAD_ITEMS cap, P2-2).
+  const seenRunIds = new Set([...approvals, ...clippedUnread].map(r => r.run_id).filter(Boolean));
+  const seenPrIds = new Set(prs.map(p => p.binding_id).filter(Boolean));
+  const seenApIds = new Set(autopilotItems.map(a => a.ap_run_id).filter(Boolean));
+  const isDuplicateTriage = item => {
+    const dk = String(item?.dedupe_key ?? '');
+    if (!dk) return false;
+    if (dk.startsWith('run_fail:') && seenRunIds.has(dk.slice('run_fail:'.length))) return true;
+    if (dk.startsWith('pr:')) {
+      const bid = dk.split(':')[1];
+      if (bid && seenPrIds.has(bid)) return true;
+    }
+    if (dk.startsWith('ap:')) {
+      const apId = dk.split(':')[2];
+      if (apId && seenApIds.has(apId)) return true;
+    }
+    if (dk.startsWith('wf:workflow_sleeping:')) {
+      const cpId = dk.split(':')[3];
+      if (cpId && cpIdSet.has(cpId)) return true;
+    }
+    return false;
+  };
+  const triage = [];
+  const rawTriage = assistantTriage?.listTriage?.(principal, { state: 'open', limit: 40 }) ?? [];
+  for (const item of rawTriage) {
+    if (!item || isDuplicateTriage(item)) continue;
+    if (item.environment_id && !matchesFilter(item.environment_id, null)) continue;
+    if (!item.environment_id && (wsFilter || hostFilter)) continue;
+    triage.push(buildTriageItem(item, wsById, hostById));
+  }
+  const triageUrgent = triage.filter(t => t.priority === 'urgent').length;
+
   return {
     counts: {
       approvals: approvals.length,
+      ...(checkpoints.length > 0 ? { checkpoints: checkpoints.length } : {}),
+      ...(triage.length > 0 ? { triage: triage.length } : {}),
+      ...(triageUrgent > 0 ? { triage_urgent: triageUrgent } : {}),
       running: running.length,
       prs: prs.length,
       ...(autopilotItems.length > 0 ? { autopilot: autopilotItems.length } : {}),
       unread: clippedUnread.length,
-      total_attention: approvals.length + prs.length + autopilotItems.length + clippedUnread.length,
+      total_attention: approvals.length + checkpoints.length + triageUrgent + prs.length + autopilotItems.length + clippedUnread.length,
     },
     approvals,
+    checkpoints,
+    triage,
     running,
     prs,
     autopilot: autopilotItems,
@@ -279,31 +376,53 @@ export async function readSessionTitles(ids, ctx) {
   return titles;
 }
 
-/** Mark one, several, or all unread completed runs as read / settled cleanly. */
-export function settleInboxItems(principal, input = {}, { runLineage } = {}) {
-  const journal = runLineage?.journal;
-  requireThat(Boolean(journal?.hasTables?.()), 'journal-unavailable', 'run journal tables are not initialized');
-  let targetIds = [];
-  if (input.all_unread === true) {
-    const history = journal.listHistory(principal, { limit: MAX_ALL_UNREAD_SETTLE, include_read: false }) ?? [];
-    const completedOnly = input.completed_only === true;
-    targetIds = history
-      .filter(r => isUnreadTerminalRun(r) && (!completedOnly || r.state === RunState.completed))
-      .map(r => r.run_id);
-  } else {
-    requireThat(Array.isArray(input.run_ids) && input.run_ids.length > 0 && input.run_ids.length <= MAX_SETTLE_BATCH,
-      'invalid-input', `run_ids must contain 1 to ${MAX_SETTLE_BATCH} run IDs (or set all_unread: true)`);
-    targetIds = input.run_ids.map((v, i) => text(v, `run_ids[${i}]`));
-  }
-  const settled = [];
-  for (const rid of targetIds) {
-    try {
-      journal.markRead(principal, rid, true);
-      settled.push(rid);
-    } catch (err) {
-      if (input.all_unread !== true) throw err;
-      console.warn('agent-studio: inbox settle skipped for %s: %s', rid, err?.message ?? err);
+/** Mark one, several, or all unread completed runs (and optional open triage IDs) as read / settled cleanly. */
+export function settleInboxItems(principal, input = {}, { runLineage, assistantTriage, store } = {}) {
+  // Validate all inputs BEFORE any DB mutation (P2-1).
+  let triageIds = [];
+  if (input.triage_ids !== undefined) {
+    requireThat(Array.isArray(input.triage_ids) && input.triage_ids.length <= MAX_SETTLE_BATCH,
+      'invalid-input', `triage_ids must contain at most ${MAX_SETTLE_BATCH} items`);
+    if (input.triage_ids.length > 0) {
+      requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
+      triageIds = input.triage_ids.map((v, i) => text(v, `triage_ids[${i}]`, 128));
     }
   }
-  return { settled_ids: settled, settled_count: settled.length };
+  const hasRunIds = Array.isArray(input.run_ids) && input.run_ids.length > 0;
+  const wantRuns = input.all_unread === true || hasRunIds || triageIds.length === 0;
+  let targetIds = [];
+  const journal = runLineage?.journal;
+  if (wantRuns) {
+    requireThat(Boolean(journal?.hasTables?.()), 'journal-unavailable', 'run journal tables are not initialized');
+    if (input.all_unread === true) {
+      const history = journal.listHistory(principal, { limit: MAX_ALL_UNREAD_SETTLE, include_read: false }) ?? [];
+      const completedOnly = input.completed_only === true;
+      targetIds = history
+        .filter(r => isUnreadTerminalRun(r) && (!completedOnly || r.state === RunState.completed))
+        .map(r => r.run_id);
+    } else {
+      requireThat(Array.isArray(input.run_ids) && input.run_ids.length > 0 && input.run_ids.length <= MAX_SETTLE_BATCH,
+        'invalid-input', `run_ids must contain 1 to ${MAX_SETTLE_BATCH} run IDs (or set all_unread: true)`);
+      targetIds = input.run_ids.map((v, i) => text(v, `run_ids[${i}]`));
+    }
+  }
+  const runTx = fn => (typeof (store ?? runLineage?.store)?.transaction === 'function' ? (store ?? runLineage?.store).transaction(fn) : fn());
+  return runTx(() => {
+    const settledTriage = [];
+    for (const tid of triageIds) {
+      assistantTriage.resolveTriage(principal, tid, 'dismissed');
+      settledTriage.push(tid);
+    }
+    const settled = [];
+    for (const rid of targetIds) {
+      try {
+        journal.markRead(principal, rid, true);
+        settled.push(rid);
+      } catch (err) {
+        if (input.all_unread !== true) throw err;
+        console.warn('agent-studio: inbox settle skipped for %s: %s', rid, err?.message ?? err);
+      }
+    }
+    return { settled_ids: settled, settled_count: settled.length, ...(settledTriage.length ? { settled_triage_ids: settledTriage } : {}) };
+  });
 }

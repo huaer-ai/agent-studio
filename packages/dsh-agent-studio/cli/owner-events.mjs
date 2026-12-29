@@ -156,7 +156,11 @@ function sanitizeDetail(topic, detail) {
         ? ['host_id', 'generation', 'code']
         : topic === 'profile'
           ? ['profile_id', 'host_id']
-          : null;
+          : topic === 'assistant'
+            ? ['triage_id', 'checkpoint_id', 'priority', 'source_kind', 'state', 'project_id', 'environment_id', 'workflow_run_id', 'suppress_alert']
+            : topic === 'workflow'
+              ? ['workflow_run_id', 'status', 'stage_id', 'checkpoint_id', 'project_id', 'environment_id', 'error_code']
+              : null;
   if (!allow) return undefined;
   const out = {};
   for (const key of allow) if (detail[key] !== undefined) out[key] = detail[key];

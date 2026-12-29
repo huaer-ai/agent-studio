@@ -168,6 +168,73 @@ export function formatImCardPayload({ channel, event, pwaUrl, nonces = null, ris
 }
 
 /**
+ * Render an I17-redacted, read-only Mode 7A IM notification card for Layer 1 Assistant events
+ * (`urgent_triage`, `checkpoint_parked`, `morning_digest`). Never includes Allow buttons or raw secrets.
+ */
+export function formatAssistantImCardPayload({ channel, event, pwaUrl, secrets = [] }) {
+  const kind = String(event?.type ?? 'morning_digest');
+  const defaultTitle = kind === 'urgent_triage'
+    ? 'Urgent triage alert'
+    : kind === 'checkpoint_parked'
+      ? 'Overnight checkpoint awaiting review'
+      : 'Agent Studio Morning Digest';
+  const title = sanitizeImSummary(event?.title || defaultTitle, secrets).slice(0, 120);
+  const summary = sanitizeImSummary(event?.summary || event?.headline || defaultTitle, secrets).slice(0, 200);
+  const template = kind === 'urgent_triage' ? 'red' : kind === 'checkpoint_parked' ? 'orange' : 'blue';
+  const cta = kind === 'checkpoint_parked' ? 'Review Checkpoint in PWA' : 'Open Assistant in PWA';
+
+  if (channel.kind === NotificationChannelKind.feishu) {
+    const actions = pwaUrl ? [{ tag: 'button', text: { tag: 'plain_text', content: cta }, type: 'primary', url: pwaUrl }] : [];
+    return {
+      msg_type: 'interactive',
+      card: {
+        header: { title: { tag: 'plain_text', content: title }, template },
+        elements: [
+          { tag: 'div', text: { tag: 'lark_md', content: summary } },
+          ...(actions.length ? [{ tag: 'action', actions }] : []),
+        ],
+      },
+    };
+  }
+  if (channel.kind === NotificationChannelKind.slack) {
+    return {
+      text: `${title}: ${summary}`,
+      blocks: [
+        { type: 'header', text: { type: 'plain_text', text: title.slice(0, 150) } },
+        { type: 'section', text: { type: 'mrkdwn', text: summary } },
+        ...(pwaUrl ? [{ type: 'actions', elements: [{ type: 'button', text: { type: 'plain_text', text: cta }, url: pwaUrl }] }] : []),
+      ],
+    };
+  }
+  if (channel.kind === NotificationChannelKind.telegram) {
+    return {
+      chat_id: channel.config?.chat_id ?? '',
+      text: `${title}\n${summary}`,
+      ...(pwaUrl ? { reply_markup: { inline_keyboard: [[{ text: cta, url: pwaUrl }]] } } : {}),
+    };
+  }
+  if (channel.kind === NotificationChannelKind.dingtalk) {
+    return {
+      msgtype: 'actionCard',
+      actionCard: {
+        title,
+        text: `### ${title}\n\n${summary}`,
+        btnOrientation: '0',
+        btns: pwaUrl ? [{ title: cta, actionURL: pwaUrl }] : [],
+      },
+    };
+  }
+  return {
+    type: `agent_studio_${kind}`,
+    title,
+    summary,
+    pwa_url: pwaUrl,
+    triage_id: event?.triage_id ?? null,
+    checkpoint_id: event?.checkpoint_id ?? null,
+  };
+}
+
+/**
  * Cryptographically verify an inbound Mode 7B IM interactive callback BEFORE acting (I17, F14).
  * Extracts normalized { ok, challenge?, actorUserId, actionNonce, callbackQueryId? }.
  */

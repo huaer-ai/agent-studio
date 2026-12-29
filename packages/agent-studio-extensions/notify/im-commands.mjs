@@ -13,18 +13,22 @@ export const IM_COMMAND_LIMITS = Object.freeze({
 });
 
 const FORBIDDEN_APPROVAL_CMDS = new Set(['approve', 'allow', 'deny', 'reject', 'confirm']);
-const SUPPORTED_CMDS = new Set(['help', 'status', 'runs', 'dispatch', 'ask', 'cancel']);
+const SUPPORTED_CMDS = new Set(['help', 'status', 'runs', 'dispatch', 'ask', 'cancel', 'digest', 'triage', 'checkpoints', 'assistant']);
 const BACKEND_RE = /^(?:claude|claude-code|codex|agy|opencode|dsh|harness:[a-z][a-z0-9-]{0,30}[a-z0-9])$/;
 
 export const IM_COMMAND_HELP = [
   'Agent Studio IM commands:',
   '• /help — show this help',
   '• /status — hosts, workspaces & runs summary',
+  '• /digest — I17-redacted Morning & Attention Digest',
+  '• /triage — list top open read-only triaged events',
+  '• /checkpoints — list sleeping overnight human checkpoints (resume via PWA)',
+  '• /assistant <message> — queue a follow-up message to your Resident Personal Assistant',
   '• /runs [attention|running|all] — list recent runs',
   '• /dispatch <workspace> [backend=...] [model=...] <prompt> — start a run',
   '• /ask <run_id> <message> — send follow-up input to a running agent',
   '• /cancel <run_id> — interrupt a running agent',
-  'Note: High-risk or pending approvals cannot be approved via plain text; use signed cards or the Mobile PWA.',
+  'Note: High-risk approvals and overnight checkpoints cannot be approved/resumed via plain text; use signed cards or the Mobile PWA.',
 ].join('\n');
 
 /** Strip platform @Bot mention wrappers (Feishu <at ...>, Slack <@U...>, plain @bot) and unsafe control characters. */
@@ -64,7 +68,12 @@ export function parseImCommand(rawText) {
   }
   if (!hasSlash && cmd !== 'help' && cmd !== 'status') return null;
 
-  if (cmd === 'help' || cmd === 'status') return { command: cmd };
+  if (cmd === 'help' || cmd === 'status' || cmd === 'digest' || cmd === 'triage' || cmd === 'checkpoints') {
+    return { command: cmd };
+  }
+  if (cmd === 'assistant') {
+    return { command: 'assistant', message: rest };
+  }
   if (cmd === 'runs') {
     const filter = (rest.split(/\s+/)[0] || '').toLowerCase();
     return { command: 'runs', filter: ['attention', 'running', 'all'].includes(filter) ? filter : 'default' };
@@ -198,6 +207,46 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
       return { ok: true, status: 200, command: 'runs', auditOutcome: 'ok', count: filtered.length, reply: reply(text) };
     }
 
+    if (parsed.command === 'digest') {
+      if (typeof commandHost.getDigest !== 'function') {
+        return { ok: false, status: 503, command: 'digest', auditOutcome: 'unavailable', reply: reply('Digest service is unavailable.') };
+      }
+      const d = await commandHost.getDigest(principal);
+      const lines = [d?.headline || 'Studio Digest: all clear'];
+      for (const cp of (d?.checkpoints ?? []).slice(0, 4)) {
+        lines.push(`• [Checkpoint] ${cp.title}${cp.git_ref ? ` (${cp.git_ref})` : ''}`);
+      }
+      for (const item of (d?.triage ?? []).slice(0, 5)) {
+        lines.push(`• [${String(item.priority || 'info').toUpperCase()}] ${item.title}`);
+      }
+      return { ok: true, status: 200, command: 'digest', auditOutcome: 'ok', reply: reply(lines.join('\n')) };
+    }
+
+    if (parsed.command === 'triage') {
+      if (typeof commandHost.listTriage !== 'function') {
+        return { ok: false, status: 503, command: 'triage', auditOutcome: 'unavailable', reply: reply('Triage service is unavailable.') };
+      }
+      const items = (await commandHost.listTriage(principal)) ?? [];
+      const text = items.length === 0
+        ? 'No open triage items.'
+        : [`Open triage (${items.length}):`, ...items.slice(0, 8).map(t => `• [${String(t.priority || 'info').toUpperCase()}] ${t.title}${t.suggested_action ? ` -> ${t.suggested_action}` : ''}`)].join('\n');
+      return { ok: true, status: 200, command: 'triage', auditOutcome: 'ok', count: items.length, reply: reply(text) };
+    }
+
+    if (parsed.command === 'checkpoints') {
+      if (typeof commandHost.listCheckpoints !== 'function') {
+        return { ok: false, status: 503, command: 'checkpoints', auditOutcome: 'unavailable', reply: reply('Checkpoint service is unavailable.') };
+      }
+      const cps = (await commandHost.listCheckpoints(principal)) ?? [];
+      const text = cps.length === 0
+        ? 'No sleeping overnight checkpoints.'
+        : [
+          `Sleeping checkpoints (${cps.length}) — review & resume in Mobile PWA:`,
+          ...cps.slice(0, 8).map(c => `• ${c.checkpoint_id}: ${c.title}${c.git_ref ? ` [${c.git_ref}]` : ''}`),
+        ].join('\n');
+      return { ok: true, status: 200, command: 'checkpoints', auditOutcome: 'ok', count: cps.length, reply: reply(text) };
+    }
+
     if (!messageId || !String(messageId).trim()) {
       return {
         ok: false, status: 400, command: parsed.command, auditOutcome: 'missing_message_id',
@@ -205,6 +254,20 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
       };
     }
     const opId = buildImCommandOpId(channel.channel_id, messageId);
+
+    if (parsed.command === 'assistant') {
+      if (!parsed.message) {
+        return { ok: false, status: 200, command: 'assistant', auditOutcome: 'invalid_usage', reply: reply('Usage: /assistant <message>') };
+      }
+      if (typeof commandHost.askAssistant !== 'function') {
+        return { ok: false, status: 503, command: 'assistant', auditOutcome: 'unavailable', reply: reply('Resident Personal Assistant is unavailable.') };
+      }
+      const res = await commandHost.askAssistant(principal, { op_id: opId, message: parsed.message, actorUserId });
+      const msg = res?.queued
+        ? `Queued to Resident Personal Assistant (session ${res.target_session_id || 'assistant'}).`
+        : (res?.note || 'Recorded for Resident Personal Assistant (open Desktop to start your resident thread).');
+      return { ok: true, status: 200, command: 'assistant', auditOutcome: res?.queued ? 'queued' : 'triage_fallback', op_id: opId, reply: reply(msg) };
+    }
 
     if (parsed.command === 'dispatch') {
       if (!parsed.workspace || !parsed.prompt) {

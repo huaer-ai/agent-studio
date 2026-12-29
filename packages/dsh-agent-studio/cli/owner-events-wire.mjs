@@ -14,6 +14,7 @@ import { sharedScriptRunner } from './workspace-scripts.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
 import { attachDirectTurnAutoCheck } from './workspace-autocheck.mjs';
 import { attachTriageEventHook } from './triage-event-hook.mjs';
+import { attachAssistantProactivePush, createNotifyCommandHost } from './notify-assistant-wire.mjs';
 import { MUTATING_RPC_TOPIC } from './audit-hygiene.mjs';
 export { MUTATING_RPC_TOPIC };
 
@@ -55,21 +56,17 @@ function extractApprovalPaths(detail) {
   return Array.isArray(raw) ? raw.filter(p => typeof p === 'string' && p.length > 0).slice(0, 20) : [];
 }
 
-export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, budgetLedger, projects, ensureFreshSubscription, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
-  const commandHost = {
-    getStatus: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage }).summary,
-    listRuns: principal => ({
-      runs: typeof coordinator?.list === 'function' ? coordinator.list(principal) : [],
-      workspaces: typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [],
-    }),
-    dispatchRun: (principal, req) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
-      coordinator, runLineage, workspaces, profiles, daemons, store, budgetLedger, projects, ensureFreshSubscription,
-    }),
-    askRun: (principal, { op_id, run_id, text }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'input', text }),
-    cancelRun: (principal, { op_id, run_id, reason }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'interrupt', reason }),
-  };
+export function createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage, budgetLedger, projects, assistantTriage, workflowEngine, ensureFreshSubscription, getSessionPersistence, credentials, getCentralOrigin, getDesktopClientCount, admit, logger, isDisposed = () => false } = {}) {
+  const commandHost = createNotifyCommandHost({
+    ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage,
+    budgetLedger, projects, assistantTriage, ensureFreshSubscription, getSessionPersistence,
+    buildSnapshot: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, assistantTriage }),
+  });
   const service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, logger });
   const http = createMobileApprovalHttp({ notifyService: service, admit });
+  const assistantPush = attachAssistantProactivePush({
+    principal: store?.principal, store, assistantTriage, workflowEngine, budgetLedger, notifyService: service, logger, isDisposed,
+  });
   const unsubs = [];
   const pendingApprovals = createPendingApprovalTracker();
   const cancelRunApprovals = runId => {
@@ -160,7 +157,19 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
 
   return {
     service, http,
-    onRpc(method, input) {
+    notifyUrgentTriage: item => assistantPush.notifyUrgentTriage(item),
+    onRpc(method, input, value) {
+      if (method === 'checkpoint.park' && value?.checkpoint?.checkpoint_id) {
+        const cp = value.checkpoint;
+        void service.notifyAssistantEvent(store?.principal, {
+          type: 'checkpoint_parked',
+          dedupe_key: `cp:${cp.checkpoint_id}`,
+          checkpoint_id: cp.checkpoint_id,
+          title: `Overnight Checkpoint: ${cp.title || cp.checkpoint_id}`,
+          summary: cp.summary || 'Checkpoint parked awaiting owner review.',
+        }).catch(err => logger?.warn?.('agent-studio: standalone checkpoint notify failed: %s', err?.message ?? err));
+        return;
+      }
       if (method !== 'agent.control' || !input) return;
       if (input.command === 'approve' && input.approval_id) {
         if (input.run_id) pendingApprovals.remove(input.run_id, input.approval_id);
@@ -171,10 +180,12 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
     },
     mount(webServer) {
       service.start();
+      assistantPush.start();
       const disposeHttp = http.mount(webServer);
-      return () => { disposeHttp?.(); service.dispose(); };
+      return () => { assistantPush.stop(); disposeHttp?.(); service.dispose(); };
     },
     dispose() {
+      assistantPush.stop();
       for (const fn of unsubs.splice(0)) { try { fn(); } catch { /* ignore */ } }
       pendingApprovals.clear();
       service.dispose();
@@ -233,7 +244,7 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
 }
 
 /** Build a strictly sanitized control-plane summary snapshot (lightweight in-memory lineage; zero SQLite scan storm). */
-export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews, autopilot } = {}) {
+export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews, autopilot, assistantTriage } = {}) {
   const hostList = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
   const wsList = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [];
   const rawRuns = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
@@ -317,12 +328,16 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
     awaiting_human: apRuns.filter(r => r.state === AutopilotRunState.awaitingHuman).length,
   };
 
+  const assistant = typeof assistantTriage?.getAttentionCounts === 'function'
+    ? assistantTriage.getAttentionCounts(principal)
+    : { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 };
+
   return {
     summary: {
       hosts: { total: hostList.length, ready: hostsReady, attention: hostsAttention },
       workspaces: { total: wsList.length, connected: wsConnected, attention: wsAttention },
       runs: { total: runList.length, needs_attention: needsAttention, pending_approvals: pendingApprovalsCount, running: runningCount, completed: completedCount, failed_or_interrupted: failedOrInterrupted },
-      prs, previews: { active: previewList.length }, autopilots,
+      prs, previews: { active: previewList.length }, autopilots, assistant,
     },
     pending_approvals: pendingApprovals,
     active_runs: activeRuns,
@@ -331,14 +346,14 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
 }
 
 /** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
-export function wireOwnerEvents({ principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, assistantTriage, projects, workflowEngine, hub, logger, isDisposed = () => false }) {
+export function wireOwnerEvents({ principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, assistantTriage, projects, workflowEngine, notifyRuntime, hub, logger, isDisposed = () => false }) {
   const unsubs = [];
   if (store) sharedMissionTracker.bindStore(store);
   if (workspaces && router && store) unsubs.push(attachDirectTurnAutoCheck({ principal, workspaces, router, store, coordinator, daemons, hub, isDisposed }));
-  if (assistantTriage) unsubs.push(attachTriageEventHook({ principal, assistantTriage, projects, workspaces, coordinator, prReactions, autopilot, workflowEngine, hub, logger, isDisposed }));
+  if (assistantTriage) unsubs.push(attachTriageEventHook({ principal, assistantTriage, projects, workspaces, coordinator, prReactions, autopilot, workflowEngine, hub, onUrgentTriage: item => notifyRuntime?.notifyUrgentTriage?.(item), logger, isDisposed }));
   if (typeof workflowEngine?.onEvent === 'function') {
     unsubs.push(workflowEngine.onEvent(ev => {
-      if (!isDisposed()) hub.publish({ topic: 'workflow', action: ev?.type ?? 'updated', resource_id: ev?.workflow_run_id ?? null });
+      if (!isDisposed()) hub.publish({ topic: 'workflow', action: ev?.type ?? 'updated', resource_id: ev?.workflow_run_id ?? null, detail: ev });
     }));
   }
   unsubs.push(sharedMissionTracker.onChange(ev => { if (!isDisposed()) hub.publish({ topic: 'mission', action: ev?.action ?? 'updated', resource_id: ev?.mission?.mission_id ?? null }); }));
@@ -439,9 +454,10 @@ export function publishMutatingRpcEvent(hub, method, input, value) {
       topic,
       action: method === 'agent.control' ? String(input?.command ?? 'control') : String(method).split('.').at(-1),
       resource_id: resourceId,
-      detail: topic === 'run' ? (value?.run ?? value) : value,
+      detail: topic === 'run' ? (value?.run ?? value) : topic === 'assistant' ? (value?.checkpoint ?? value?.item ?? value) : value,
     });
-  } catch (err) {
-    console.warn('owner_events publish failed:', err?.message ?? err);
-  }
+    if (method === 'inbox.settle' && Array.isArray(value?.settled_triage_ids) && value.settled_triage_ids.length > 0) {
+      hub.publish({ topic: 'assistant', action: 'triage_settled', resource_id: value.settled_triage_ids[0] });
+    }
+  } catch (err) { console.warn('owner_events publish failed:', err?.message ?? err); }
 }

@@ -5,9 +5,29 @@
 //    (never `steer()`, cold-session Project ACL, zero central-host escape, strict actor allowlist).
 import { StudioError, requireThat, text } from '../store.mjs';
 import { isStudioRemoteProvider, resolveSessionWorkspaceAndProject, withCentralBudgetScope } from './budget-ledger.mjs';
+import { readTriageModelOverride } from './assistant-home.mjs';
 
 export const STUDIO_TRIAGE_SLOT_ID = 'studio-triage';
 const ALLOWED_FOLLOWUP_ACTORS = new Set(['owner', 'assistant_action']);
+const FOLLOWUP_RATE_WINDOW_MS = 60_000;
+const FOLLOWUP_RATE_MAX = 10;
+const followupRateLog = new Map();
+
+function enforceFollowupRateLimit(callerKey, nowMs = Date.now()) {
+  const key = String(callerKey || 'assistant');
+  const prev = (followupRateLog.get(key) ?? []).filter(ts => nowMs - ts < FOLLOWUP_RATE_WINDOW_MS);
+  if (prev.length >= FOLLOWUP_RATE_MAX) {
+    followupRateLog.set(key, prev);
+    throw new StudioError('session-followup-rate-limited', `session.followup rate limit exceeded (max ${FOLLOWUP_RATE_MAX}/min)`);
+  }
+  prev.push(nowMs);
+  followupRateLog.set(key, prev);
+  if (followupRateLog.size > 256) {
+    for (const [k, arr] of followupRateLog) {
+      if (!arr.some(ts => nowMs - ts < FOLLOWUP_RATE_WINDOW_MS)) followupRateLog.delete(k);
+    }
+  }
+}
 
 function parseTriageJson(raw) {
   const s = String(raw ?? '').trim();
@@ -50,6 +70,8 @@ async function untilAborted(operation, signal) {
  * - Checks terminal `{ type: 'finish', reason }` error chunks and scopes per-project BudgetLedger metering.
  */
 export function createStudioTriageBridge(ctx, {
+  store = null,
+  principal = null,
   loadAuxiliaryModel = () => import('@deepseek-ai/dsh-auxiliary-model'),
   logger = console,
 } = {}) {
@@ -96,8 +118,30 @@ export function createStudioTriageBridge(ctx, {
     await bindPromise;
     if (disposed) throw new StudioError('triage-disposed', 'studio-triage bridge is disposed');
     const llm = typeof ctx?.get === 'function' ? (ctx.get('llm') ?? ctx.llm) : ctx?.llm;
-    if (!slot || !llm || typeof llm.stream !== 'function') {
-      throw new StudioError('triage-unavailable', 'dsh-auxiliary-model studio-triage slot or llm service is unavailable');
+    if (!llm || typeof llm.stream !== 'function') {
+      throw new StudioError('triage-unavailable', 'dsh llm service is unavailable for studio-triage');
+    }
+    const override = store ? readTriageModelOverride(store, principal ?? store.principal) : null;
+    if (override) {
+      if (override.provider.toLowerCase() === 'primary' || isStudioRemoteProvider(override.provider)) {
+        throw new StudioError('triage-invalid-provider', `studio-triage override cannot target remote/primary provider "${override.provider}" (Q14)`);
+      }
+      if (typeof llm.listProviders === 'function') {
+        const providers = llm.listProviders() ?? [];
+        if (!providers.some(p => p?.id === override.provider)) {
+          throw new StudioError('triage-provider-unavailable', `studio-triage override provider "${override.provider}" is not registered on dsh llm`);
+        }
+      } else if (llm.adapters instanceof Map && !llm.adapters.has(override.provider)) {
+        throw new StudioError('triage-provider-unavailable', `studio-triage override provider "${override.provider}" is not registered on dsh llm`);
+      }
+      const configure = (controls, info) => {
+        const lowest = info?.reasoning?.efforts?.[0];
+        return lowest ? { ...controls, reasoningEffort: lowest.id } : controls;
+      };
+      return { llm, selected: { route: override, configure }, provider: override.provider, model: override.model, source: 'studio_override' };
+    }
+    if (!slot) {
+      throw new StudioError('triage-unavailable', 'dsh-auxiliary-model studio-triage slot is unavailable');
     }
     const selected = await slot.resolve(undefined, signal);
     const provider = String(selected?.route?.provider ?? '');
@@ -111,7 +155,7 @@ export function createStudioTriageBridge(ctx, {
         `studio-triage slot cannot target remote code-agent provider "${provider}" (Q14); select a lightweight central auxiliary model`,
       );
     }
-    return { llm, selected, provider, model };
+    return { llm, selected, provider, model, source: 'dsh_auxiliary' };
   }
 
   async function runTriage({ systemPrompt, userPrompt, project_id = null, environment_id = null, signal } = {}) {
@@ -160,13 +204,16 @@ export function createStudioTriageBridge(ctx, {
   }
 
   async function getStatus(signal) {
+    const override = store ? readTriageModelOverride(store, principal ?? store.principal) : null;
     try {
-      const { provider, model } = await resolveValidRoute(signal);
+      const { provider, model, source } = await resolveValidRoute(signal);
       return {
         slot_id: STUDIO_TRIAGE_SLOT_ID,
         bound: Boolean(slot),
         configured: true,
         degraded_to_regex: false,
+        source,
+        override,
         provider,
         model,
         route: `${provider}/${model}`,
@@ -179,6 +226,8 @@ export function createStudioTriageBridge(ctx, {
         bound: Boolean(slot),
         configured: false,
         degraded_to_regex: true,
+        source: 'fallback',
+        override,
         provider: null,
         model: null,
         route: null,
@@ -212,7 +261,7 @@ export function createStudioTriageBridge(ctx, {
  */
 export async function deliverSessionFollowup({
   ctx, router, workspaces, projects, store, principal, sessionPersistence = null,
-  callerSessionId = null, targetSessionId, message,
+  callerSessionId = null, callerIsResidentAssistant = false, projectId = null, targetSessionId, message,
   actor = 'owner', triageMode = false, signal,
   loadLlmMod = () => import('@deepseek-ai/dsh-llm'),
 } = {}) {
@@ -221,7 +270,9 @@ export async function deliverSessionFollowup({
     throw new StudioError('triage-session-relay-forbidden', `actor "${normActor || 'unknown'}" / triage context cannot send cross-session messages (Q16)`);
   }
   const targetId = text(targetSessionId, 'target_session_id', 160);
-  const body = text(message, 'message', 8000);
+  requireThat(typeof message === 'string' && message.trim().length > 0 && message.length <= 8000 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(message), 'invalid-input', 'message');
+  const body = message.trim();
+  const explicitProjectId = projectId ? text(projectId, 'project_id', 128) : null;
   requireThat(!callerSessionId || callerSessionId !== targetId, 'session-followup-self', 'cannot send followup to the same session');
 
   const checkNotArchived = () => {
@@ -236,20 +287,28 @@ export async function deliverSessionFollowup({
   const resolveDeps = { ctx, router, workspaces, projects, principal, sessionPersistence };
   const sourceInfo = callerSessionId ? await resolveSessionWorkspaceAndProject(resolveDeps, callerSessionId) : null;
   const sourceProjectId = sourceInfo?.projectId ?? null;
+  const residentRelay = normActor !== 'owner' && callerIsResidentAssistant === true && !sourceInfo?.workspace;
 
   const assertTargetAllowed = async () => {
     const targetInfo = await resolveSessionWorkspaceAndProject(resolveDeps, targetId);
     if (normActor !== 'owner') {
-      // Non-owner callers can NEVER inject prompts into central-host sessions (I3 / #162) and MUST match Project.
+      // Non-owner callers can NEVER inject prompts into central-host sessions (I3 / #162).
       if (!targetInfo.workspace) {
         throw new StudioError('central-session-relay-forbidden', `non-owner actor cannot relay messages into central-host session "${targetId}" (I3)`);
       }
-      if (!sourceProjectId || !targetInfo.projectId || targetInfo.projectId !== sourceProjectId) {
+      if (residentRelay) {
+        // Verified central Resident Assistant may coordinate managed Studio workspace sessions (never central host);
+        // when project_id is given, enforce exact project match.
+        if (explicitProjectId && targetInfo.projectId !== explicitProjectId) {
+          throw new StudioError('cross-project-forbidden', `target session "${targetId}" is outside project "${explicitProjectId}" boundary (Q16)`);
+        }
+      } else if (!sourceProjectId || !targetInfo.projectId || targetInfo.projectId !== sourceProjectId) {
         throw new StudioError('cross-project-forbidden', `target session "${targetId}" is outside caller project boundary (Q16)`);
       }
-    } else if (sourceProjectId) {
-      if (!targetInfo.projectId || targetInfo.projectId !== sourceProjectId) {
-        throw new StudioError('cross-project-forbidden', `target session "${targetId}" is outside project "${sourceProjectId}" boundary (Q16)`);
+    } else if (sourceProjectId || explicitProjectId) {
+      const boundProject = sourceProjectId ?? explicitProjectId;
+      if (!targetInfo.projectId || targetInfo.projectId !== boundProject) {
+        throw new StudioError('cross-project-forbidden', `target session "${targetId}" is outside project "${boundProject}" boundary (Q16)`);
       }
     }
     return targetInfo;
@@ -258,6 +317,7 @@ export async function deliverSessionFollowup({
   // Pre-check when target is already known (cold persistence or live); always re-verify after resolveAgent hydrates it.
   const preTarget = await resolveSessionWorkspaceAndProject(resolveDeps, targetId);
   if (preTarget.knownSession) await assertTargetAllowed();
+  if (normActor !== 'owner') enforceFollowupRateLimit(callerSessionId || normActor);
 
   // Never access `ctx.sessionController` before `ctx.get('sessionController')` on a Cordis proxy!
   const controller = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;

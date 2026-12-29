@@ -3,6 +3,7 @@ import { IM_CALLBACK_PREFIX, MOBILE_PWA_PREFIX, NOTIFY_LIMITS } from './constant
 import { ICON_SVG, MANIFEST_JSON, MOBILE_COPY_JS, MOBILE_HTML, SERVICE_WORKER_JS } from './mobile-pwa-assets.mjs';
 import { ICON_PNG_180, ICON_PNG_192, ICON_PNG_512 } from './mobile-pwa-icons.mjs';
 import { MOBILE_REMOTE_JS } from './mobile-pwa-remote.mjs';
+import { MOBILE_ASSISTANT_JS } from './mobile-pwa-assistant.mjs';
 
 const PNG_ICONS = new Map([
   [`${MOBILE_PWA_PREFIX}/icon-192.png`, ICON_PNG_192],
@@ -25,6 +26,7 @@ let pollTimer = null;
 let loadSeq = 0;
 let loadRunning = false;
 let loadQueued = false;
+let loadWaiters = [];
 let changeDebounce = null;
 let probeGen = 0;
 let lastActionMsg = '';
@@ -76,7 +78,12 @@ async function rpc(method, payload = {}) {
   const text = await res.text();
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { json = null; }
-  if (!json?.result?.ok) throw new Error(json?.result?.error?.message || ('RPC failed: ' + res.status));
+  if (!json?.result?.ok) {
+    const err = new Error(json?.result?.error?.message || ('RPC failed: ' + res.status));
+    const rawCode = String(json?.result?.error?.code || '');
+    err.code = rawCode.startsWith('agent-studio/') ? rawCode.slice(13) : rawCode;
+    throw err;
+  }
   return json.result.value;
 }
 
@@ -126,19 +133,27 @@ function scheduleLoad(delayMs = 200) {
 
 async function load() {
   if (sseMode === 'unauthorized') return;
-  if (loadRunning) { loadQueued = true; return; }
+  if (loadRunning) { loadQueued = true; return new Promise(resolve => { loadWaiters.push(resolve); }); }
   loadRunning = true;
   const seq = ++loadSeq;
   applyChromeCopy();
   const c = tr();
   try {
-    const [data, hosts, workspaces, hist] = await Promise.all([
+    const [data, settled] = await Promise.all([
       rpc('agent.list', {}),
-      rpc('host.list', {}).catch(() => []),
-      rpc('workspace.list', {}).catch(() => []),
-      rpc('agent.history', { limit: 12 }).catch(() => ({ runs: [] })),
+      Promise.allSettled([
+        rpc('host.list', {}), rpc('workspace.list', {}), rpc('agent.history', { limit: 12 }),
+        rpc('triage.digest', { max_items: 10 }),
+        rpc('checkpoint.list', { state: 'sleeping_awaiting_human', limit: 20 }),
+        rpc('triage.list', { state: 'open', limit: 20 }),
+      ]),
     ]);
+    const pick = (i, fb) => settled[i].status === 'fulfilled' ? settled[i].value : fb;
+    const [hosts, workspaces, hist, digestRes, cpRes, triageRes] = [pick(0, []), pick(1, []), pick(2, { runs: [] }), pick(3, null), pick(4, { checkpoints: [] }), pick(5, { items: [] })];
     if (seq !== loadSeq || sseMode === 'unauthorized') return;
+    assistantState.digest = digestRes || null;
+    assistantState.checkpoints = Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : [];
+    assistantState.triage = Array.isArray(triageRes?.items) ? triageRes.items : [];
     const wsNames = new Map((Array.isArray(workspaces) ? workspaces : []).map(w => [w.workspace_id, w.name]));
     const liveRuns = data?.runs ?? [];
     const pending = liveRuns.filter(r => r.state === 'running' && r.pending_approval_id);
@@ -200,11 +215,16 @@ async function load() {
     const allRuns = [...mergedMap.values()];
     remoteState.runsCache = mergedMap;
     remoteState.wsNames = wsNames;
-    renderTabs(pending.length, allRuns.filter(r => r.state === 'running').length);
+    renderTabs(pending.length, allRuns.filter(r => r.state === 'running').length, assistantAttentionCount());
     renderOverview(hosts, allRuns, wsNames);
+    renderAssistantPane();
     renderRunsPane(allRuns, wsNames);
     if (!remoteState.deepLinkApplied) {
-      if (matchedApprovalCard) {
+      if (deep.tab === 'assistant' || deep.tab === 'runs') {
+        remoteState.deepLinkApplied = true;
+        remoteState.tab = deep.tab;
+        renderTabs(pending.length, allRuns.filter(r => r.state === 'running').length, assistantAttentionCount());
+      } else if (matchedApprovalCard) {
         remoteState.deepLinkApplied = true;
         matchedApprovalCard.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
       } else if (deep.runId && mergedMap.has(deep.runId)) {
@@ -235,6 +255,7 @@ async function load() {
   } finally {
     loadRunning = false;
     if (loadQueued && sseMode !== 'unauthorized') { loadQueued = false; void load(); }
+    else { for (const r of loadWaiters.splice(0)) r(); }
   }
 }
 
@@ -275,12 +296,15 @@ refreshBtn.onclick = () => {
   }
 };
 const tabsNav = document.getElementById('mobile-tabs');
+const initTab = readDeepLinkParams().tab;
+if (initTab === 'assistant' || initTab === 'runs') { remoteState.tab = initTab; remoteState.deepLinkApplied = true; }
 if (tabsNav) {
   tabsNav.querySelectorAll('[data-tab]').forEach(btn => {
     btn.onclick = () => {
+      remoteState.deepLinkApplied = true;
       remoteState.tab = btn.dataset.tab || 'approvals';
       const vals = [...remoteState.runsCache.values()];
-      renderTabs(vals.filter(r => r.state === 'running' && r.pending_approval_id).length, vals.filter(r => r.state === 'running').length);
+      renderTabs(vals.filter(r => r.state === 'running' && r.pending_approval_id).length, vals.filter(r => r.state === 'running').length, assistantAttentionCount());
     };
   });
 }
@@ -293,17 +317,19 @@ function setPolling(on) {
 let es = null;
 function markUnauthorized() {
   if (sseMode === 'unauthorized') return;
-  sseMode = 'unauthorized'; loadSeq += 1; loadQueued = false; probeGen += 1; setPolling(false);
+  sseMode = 'unauthorized'; loadSeq += 1; loadQueued = false; for (const r of loadWaiters.splice(0)) r(); probeGen += 1; setPolling(false);
   if (changeDebounce) { clearTimeout(changeDebounce); changeDebounce = null; }
   if (actionBannerTimer) { clearTimeout(actionBannerTimer); actionBannerTimer = null; }
   if (es) { try { es.close(); } catch (err) { console.warn('[agent-studio-pwa] close skipped', err); } es = null; }
   remoteState.selectedRunId = '';
   renderRemoteDrawer();
+  clearAssistantStateDom();
+  renderTabs(0, 0, 0);
   const rl = document.getElementById('runs-list'); if (rl) rl.innerHTML = '';
   listEl.innerHTML = ''; overviewEl.innerHTML = '';
   statusEl.setAttribute('role', 'alert'); statusEl.textContent = tr().authExpired; renderSsePill();
 }
-const RELEVANT_TOPICS = new Set(['run', 'host', 'workspace']);
+const RELEVANT_TOPICS = new Set(['run', 'host', 'workspace', 'assistant', 'workflow']);
 try {
   es = new EventSource('/agent-studio-events');
   const onLive = () => { if (sseMode === 'unauthorized') return; probeGen += 1; sseMode = 'live'; setPolling(false); renderSsePill(); };
@@ -340,39 +366,24 @@ try {
 
 function readBoundedBody(req, maxBytes, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    let done = false;
-    const timer = setTimeout(() => {
-      if (done) return;
-      done = true;
-      req.destroy();
-      reject(Object.assign(new Error('callback read timeout'), { status: 408 }));
-    }, timeoutMs);
+    const chunks = []; let total = 0; let done = false;
+    const fail = (msg, status) => { if (done) return; done = true; clearTimeout(timer); reject(Object.assign(new Error(msg), { status })); };
+    const timer = setTimeout(() => { req.destroy(); fail('callback read timeout', 408); }, timeoutMs);
     timer.unref?.();
-    req.on('data', c => {
-      if (done) return;
-      total += c.length;
-      if (total > maxBytes) { done = true; clearTimeout(timer); req.destroy(); reject(Object.assign(new Error('callback payload too large'), { status: 413 })); return; }
-      chunks.push(c);
-    });
-    req.on('aborted', () => { if (!done) { done = true; clearTimeout(timer); reject(Object.assign(new Error('callback request aborted'), { status: 400 })); } });
+    req.on('data', c => { if (done) return; total += c.length; if (total > maxBytes) { req.destroy(); fail('callback payload too large', 413); return; } chunks.push(c); });
+    req.on('aborted', () => fail('callback request aborted', 400));
     req.on('end', () => { if (!done) { done = true; clearTimeout(timer); resolve(Buffer.concat(chunks)); } });
     req.on('error', err => { if (!done) { done = true; clearTimeout(timer); reject(Object.assign(err, { status: 400 })); } });
   });
 }
 
 function writeJson(res, status, obj) {
-  res.statusCode = status;
-  res.setHeader('content-type', 'application/json; charset=utf-8');
-  res.setHeader('cache-control', 'no-store');
-  res.end(JSON.stringify(obj));
+  res.statusCode = status; res.setHeader('content-type', 'application/json; charset=utf-8');
+  res.setHeader('cache-control', 'no-store'); res.end(JSON.stringify(obj));
 }
 
 function sendStatic(req, res, contentType, body, extraHeaders = {}) {
-  res.statusCode = 200;
-  res.setHeader('content-type', contentType);
-  res.setHeader('content-length', String(Buffer.byteLength(body)));
+  res.statusCode = 200; res.setHeader('content-type', contentType); res.setHeader('content-length', String(Buffer.byteLength(body)));
   for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
   res.end(req.method === 'HEAD' ? undefined : body);
 }
@@ -380,40 +391,21 @@ function sendStatic(req, res, contentType, body, extraHeaders = {}) {
 /** Create Mobile Approval PWA and Mode 7B IM Callback HTTP handlers mounted via `dsh` official `webServer.register` (N4). */
 export function createMobileApprovalHttp({ notifyService, admit }) {
   function handlePwa(req, res) {
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.setHeader('allow', 'GET, HEAD');
-      res.statusCode = 405;
-      res.end('method not allowed');
-      return;
-    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.setHeader('allow', 'GET, HEAD'); res.statusCode = 405; res.end('method not allowed'); return; }
     const pathname = String(req.url ?? '').split('?')[0];
-    if (pathname === `${MOBILE_PWA_PREFIX}/manifest.json`) {
-      sendStatic(req, res, 'application/manifest+json; charset=utf-8', MANIFEST_JSON, { 'cache-control': 'no-cache' });
-      return;
-    }
-    if (pathname === `${MOBILE_PWA_PREFIX}/icon.svg`) {
-      sendStatic(req, res, 'image/svg+xml; charset=utf-8', ICON_SVG, { 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' });
-      return;
-    }
+    if (pathname === `${MOBILE_PWA_PREFIX}/manifest.json`) return sendStatic(req, res, 'application/manifest+json; charset=utf-8', MANIFEST_JSON, { 'cache-control': 'no-cache' });
+    if (pathname === `${MOBILE_PWA_PREFIX}/icon.svg`) return sendStatic(req, res, 'image/svg+xml; charset=utf-8', ICON_SVG, { 'cache-control': 'public, max-age=3600', 'x-content-type-options': 'nosniff' });
     const pngIcon = PNG_ICONS.get(pathname);
-    if (pngIcon) {
-      sendStatic(req, res, 'image/png', pngIcon, { 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' });
-      return;
-    }
+    if (pngIcon) return sendStatic(req, res, 'image/png', pngIcon, { 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' });
     const verdict = admit?.(req);
     if (!verdict || typeof verdict !== 'object' || 'rejection' in verdict) {
       const status = typeof verdict?.rejection === 'number' ? verdict.rejection : 403;
-      res.statusCode = status;
-      res.end(status === 401 ? 'unauthorized' : 'forbidden');
-      return;
+      res.statusCode = status; res.end(status === 401 ? 'unauthorized' : 'forbidden'); return;
     }
     const base = { 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' };
-    if (pathname === `${MOBILE_PWA_PREFIX}/sw.js`) {
-      sendStatic(req, res, 'text/javascript; charset=utf-8', SERVICE_WORKER_JS, { ...base, 'service-worker-allowed': `${MOBILE_PWA_PREFIX}/` });
-      return;
-    }
+    if (pathname === `${MOBILE_PWA_PREFIX}/sw.js`) return sendStatic(req, res, 'text/javascript; charset=utf-8', SERVICE_WORKER_JS, { ...base, 'service-worker-allowed': `${MOBILE_PWA_PREFIX}/` });
     if (pathname === `${MOBILE_PWA_PREFIX}/app.mjs`) {
-      sendStatic(req, res, 'text/javascript; charset=utf-8', `${MOBILE_COPY_JS}\n${MOBILE_REMOTE_JS}\n${MOBILE_APP_JS}`, base);
+      sendStatic(req, res, 'text/javascript; charset=utf-8', `${MOBILE_COPY_JS}\n${MOBILE_REMOTE_JS}\n${MOBILE_ASSISTANT_JS}\n${MOBILE_APP_JS}`, base);
       return;
     }
     sendStatic(req, res, 'text/html; charset=utf-8', MOBILE_HTML, {

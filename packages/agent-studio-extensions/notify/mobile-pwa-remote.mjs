@@ -160,27 +160,34 @@ const remoteState = {
 function readDeepLinkParams() {
   try {
     const q = new URLSearchParams(location.search);
-    return { approvalId: (q.get('approval_id') || '').trim(), runId: (q.get('run_id') || '').trim() };
-  } catch { return { approvalId: '', runId: '' }; }
+    return { approvalId: (q.get('approval_id') || '').trim(), runId: (q.get('run_id') || '').trim(), tab: (q.get('tab') || '').trim() };
+  } catch { return { approvalId: '', runId: '', tab: '' }; }
 }
 
-function renderTabs(pendingCount, runningCount) {
+function renderTabs(pendingCount, runningCount, assistantCount = 0) {
   const tabsEl = document.getElementById('mobile-tabs');
   if (!tabsEl) return;
   const c = tr();
   const bAp = tabsEl.querySelector('[data-tab=approvals]');
+  const bAs = tabsEl.querySelector('[data-tab=assistant]');
   const bRuns = tabsEl.querySelector('[data-tab=runs]');
   if (bAp) {
     bAp.textContent = c.tabApprovals + (pendingCount > 0 ? (' (' + pendingCount + ')') : '');
     bAp.dataset.active = remoteState.tab === 'approvals' ? '1' : '0';
+  }
+  if (bAs) {
+    bAs.textContent = (c.tabAssistant || 'Assistant') + (assistantCount > 0 ? (' (' + assistantCount + ')') : '');
+    bAs.dataset.active = remoteState.tab === 'assistant' ? '1' : '0';
   }
   if (bRuns) {
     bRuns.textContent = c.tabRuns + (runningCount > 0 ? (' (' + runningCount + ')') : '');
     bRuns.dataset.active = remoteState.tab === 'runs' ? '1' : '0';
   }
   const apWrap = document.getElementById('approvals-pane');
+  const asWrap = document.getElementById('assistant-pane');
   const runsWrap = document.getElementById('runs-pane');
   if (apWrap) apWrap.hidden = remoteState.tab !== 'approvals';
+  if (asWrap) asWrap.hidden = remoteState.tab !== 'assistant';
   if (runsWrap) runsWrap.hidden = remoteState.tab !== 'runs';
 }
 
@@ -277,7 +284,7 @@ async function openRemoteRun(runId, { switchTab = true } = {}) {
     remoteState.tab = 'runs';
     const pendingCnt = [...remoteState.runsCache.values()].filter(r => r.state === 'running' && r.pending_approval_id).length;
     const runningCnt = [...remoteState.runsCache.values()].filter(r => r.state === 'running').length;
-    renderTabs(pendingCnt, runningCnt);
+    renderTabs(pendingCnt, runningCnt, assistantAttentionCount());
   }
   const seq = ++remoteState.detailSeq;
   remoteState.loadingDetail = true; remoteState.detailErr = '';

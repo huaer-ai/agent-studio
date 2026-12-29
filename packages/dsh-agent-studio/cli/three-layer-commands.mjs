@@ -190,6 +190,52 @@ export const THREE_LAYER_COMMANDS = {
       }));
     },
   },
+  'triage status': {
+    usage: 'triage status',
+    run: (args, io) => { exact(args, 0, 'triage status'); return io.call('triage.status', {}); },
+  },
+  'triage config': {
+    usage: 'triage config [--provider PROVIDER --model MODEL | --clear]',
+    spec: { values: ['provider', 'model'], flags: ['clear'] },
+    run: (args, io) => {
+      exact(args, 0, THREE_LAYER_COMMANDS['triage config'].usage);
+      const o = args.options;
+      if (o.clear === true) return io.call('triage.config.set', { clear: true });
+      if (!o.provider || !o.model) throw new UsageError('pass --provider PROVIDER --model MODEL, or --clear');
+      return io.call('triage.config.set', { provider: o.provider, model: o.model });
+    },
+  },
+  'triage promote': {
+    usage: 'triage promote TRIAGE_ID [--mode assistant|workflow] [--playbook ID] [--workspace WORKSPACE_ID] [--project PROJECT_ID]',
+    spec: { values: ['mode', 'playbook', 'workspace', 'project'] },
+    run: (args, io) => {
+      exact(args, 1, THREE_LAYER_COMMANDS['triage promote'].usage);
+      const o = args.options;
+      return io.call('triage.promote', present({
+        triage_id: args.positional[0], mode: o.mode, playbook_id: o.playbook, environment_id: o.workspace, project_id: o.project,
+      }));
+    },
+  },
+  'triage push-digest': {
+    usage: 'triage push-digest [--project PROJECT_ID]',
+    spec: { values: ['project'] },
+    run: (args, io) => {
+      exact(args, 0, 'triage push-digest [--project PROJECT_ID]');
+      return io.call('triage.digest.push', present({ project_id: args.options.project }));
+    },
+  },
+  'session followup': {
+    usage: 'session followup TARGET_SESSION_ID --message TEXT [--project PROJECT_ID] [--caller CALLER_SESSION_ID]',
+    spec: { values: ['message', 'project', 'caller'] },
+    run: (args, io) => {
+      exact(args, 1, THREE_LAYER_COMMANDS['session followup'].usage);
+      const o = args.options;
+      if (!o.message) throw new UsageError('--message is required');
+      return io.call('session.followup', present({
+        target_session_id: args.positional[0], message: o.message, project_id: o.project, caller_session_id: o.caller,
+      }));
+    },
+  },
   'triage resolve': {
     usage: 'triage resolve TRIAGE_ID [--state dismissed|promoted]',
     spec: { values: ['state'] },

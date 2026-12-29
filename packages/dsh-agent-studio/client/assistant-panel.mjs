@@ -10,12 +10,22 @@ function as1EmptyMem() {
   return { scope: 'global', project_id: '', category: 'preference', key: '', value: '' };
 }
 
+function as1IsCentralProvider(route) {
+  const r = String(route ?? '').trim();
+  return Boolean(r) && r !== 'primary' && !r.startsWith('studio:') && r !== 'studio-harness' && !r.startsWith('studio-harness:');
+}
+
 export function createAssistantPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
 
-  return function AssistantPanel({ t, run, busy, eventTick = 0 }) {
+  return function AssistantPanel({ t, run, busy, eventTick = 0, onOpenAssistant, onOpenWorkflows }) {
     const [digest, setDigest] = useState(null);
+    const [triageStatus, setTriageStatus] = useState(null);
+    const [centralModels, setCentralModels] = useState([]);
+    const [editingTriageModel, setEditingTriageModel] = useState(false);
+    const [triageModelPick, setTriageModelPick] = useState('');
+    const [digestSched, setDigestSched] = useState(null);
     const [triage, setTriage] = useState([]);
     const [triageFilter, setTriageFilter] = useState('open');
     const [checkpoints, setCheckpoints] = useState([]);
@@ -23,6 +33,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
     const [projects, setProjects] = useState([]);
     const [memQuery, setMemQuery] = useState('');
     const [addingMem, setAddingMem] = useState(false);
+    const [editingMemId, setEditingMemId] = useState(null);
     const [memForm, setMemForm] = useState(as1EmptyMem);
     const [driftByCp, setDriftByCp] = useState({});
     const [confirmCpId, setConfirmCpId] = useState(null);
@@ -34,6 +45,8 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
     const seqRef = useRef(0);
     const ctrlRef = useRef(null);
     const lastTickRef = useRef(eventTick);
+    const editingTriageRef = useRef(false);
+    editingTriageRef.current = editingTriageModel;
 
     const refresh = useCallback(async (nextTriageState = triageFilter) => {
       ctrlRef.current?.abort();
@@ -42,19 +55,47 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
       const seq = ++seqRef.current;
       const opts = { signal: ctrl?.signal ?? null };
       try {
-        const [digRes, trgRes, cpRes, memRes, prjRes] = await Promise.all([
+        const [digRes, trgRes, cpRes, memRes, optSettled] = await Promise.all([
           call('triage.digest', { max_items: 10 }, opts),
           call('triage.list', { state: nextTriageState, limit: 50 }, opts),
           call('checkpoint.list', { state: 'sleeping_awaiting_human', limit: 50 }, opts),
           call('memory.list', { limit: 100 }, opts),
-          call('project.list', {}, opts).catch(() => ({ projects: [] })),
+          Promise.allSettled([
+            call('project.list', {}, opts),
+            call('triage.status', {}, opts),
+            call('dsh.models.list', { refresh: false }, opts),
+            call('assistant.digest_schedule.get', {}, opts),
+          ]),
         ]);
+        const [prjS, stS, modS, schedS] = optSettled;
+        const prjRes = prjS.status === 'fulfilled' ? prjS.value : { projects: [] };
+        const stRes = stS.status === 'fulfilled' ? stS.value : null;
+        const modRes = modS.status === 'fulfilled' ? modS.value : { providers: [] };
+        const schedRes = schedS.status === 'fulfilled' ? schedS.value : null;
         if (!alive.current || seqRef.current !== seq) return;
         setDigest(digRes ?? null);
         setTriage(Array.isArray(trgRes?.items) ? trgRes.items : []);
         setCheckpoints(Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : []);
         setMemories(Array.isArray(memRes?.entries) ? memRes.entries : []);
         setProjects(Array.isArray(prjRes?.projects) ? prjRes.projects : []);
+        setTriageStatus(stRes ?? null);
+        if (!editingTriageRef.current) {
+          if (stRes?.override?.provider && stRes?.override?.model) {
+            setTriageModelPick(`${stRes.override.provider}::${stRes.override.model}`);
+          } else {
+            setTriageModelPick('');
+          }
+        }
+        const optsList = [];
+        for (const p of (modRes?.providers ?? [])) {
+          if (!p?.configured || !as1IsCentralProvider(p.route)) continue;
+          for (const m of (p.models ?? [])) {
+            const mid = typeof m === 'string' ? m : m?.id;
+            if (mid) optsList.push({ provider: p.route, model: mid, label: `${p.route} / ${mid}` });
+          }
+        }
+        setCentralModels(optsList);
+        if (schedRes?.schedule) setDigestSched(schedRes.schedule);
         setLoaded(true);
         setLocalError(null);
       } catch (err) {
@@ -74,7 +115,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
     useEffect(() => {
       if (eventTick === lastTickRef.current) return undefined;
       lastTickRef.current = eventTick;
-      if (!eventTick || eventTick === '0:0:0') return undefined;
+      if (!eventTick || /^0(?::0)*$/.test(String(eventTick))) return undefined;
       const timer = setTimeout(() => { void refresh(triageFilter); }, 220);
       timer.unref?.();
       return () => clearTimeout(timer);
@@ -86,7 +127,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
         await call('checkpoint.resume', { checkpoint_id: cpId, ...(allowDrift ? { allow_head_drift: true } : {}) });
         if (!alive.current) return;
         setDriftByCp(prev => { const next = { ...prev }; delete next[cpId]; return next; });
-        setNotice(`${cpId} resumed`);
+        setNotice(t.as1CpResumed ? t.as1CpResumed(cpId) : `${cpId} resumed`);
         await refresh(triageFilter);
       } catch (err) {
         if (!alive.current) return;
@@ -113,10 +154,56 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
         });
         if (!alive.current) return;
         setMemForm(as1EmptyMem());
+        setEditingMemId(null);
         setAddingMem(false);
         await refresh(triageFilter);
       });
     };
+
+    const saveTriageModel = () => run('triage-config', async () => {
+      setLocalError(null);
+      if (!triageModelPick) {
+        await call('triage.config.set', { clear: true });
+      } else {
+        const idx = triageModelPick.indexOf('::');
+        const provider = triageModelPick.slice(0, idx);
+        const model = triageModelPick.slice(idx + 2);
+        await call('triage.config.set', { provider, model });
+      }
+      if (!alive.current) return;
+      setEditingTriageModel(false);
+      await refresh(triageFilter);
+    });
+
+    const saveDigestSched = patch => run('digest-sched', async () => {
+      setLocalError(null);
+      const res = await call('assistant.digest_schedule.set', patch);
+      if (!alive.current) return;
+      if (res?.schedule) setDigestSched(res.schedule);
+      setNotice(t.as1DigestSchedSaved ?? 'Digest schedule saved.');
+    });
+
+    const promoteTriage = (item, mode) => run(`triage-promote:${item.triage_id}:${mode}`, async () => {
+      setLocalError(null);
+      let res = await call('triage.promote', { triage_id: item.triage_id, mode });
+      if (!alive.current) return;
+      if (mode === 'assistant' && res?.needs_assistant_session && onOpenAssistant) {
+        const opened = await onOpenAssistant();
+        if (opened?.sessionId) {
+          res = await call('triage.promote', { triage_id: item.triage_id, mode: 'assistant' });
+        }
+      } else if (mode === 'assistant' && onOpenAssistant) {
+        void onOpenAssistant();
+      }
+      if (!alive.current) return;
+      if (res?.needs_assistant_session) {
+        setNotice(t.as1TriageNeedsSession ?? 'Open Personal Assistant once to initialize its session, then retry.');
+      } else {
+        setNotice(t.as1TriagePromoted ? t.as1TriagePromoted(item.triage_id, res?.promoted_ref || mode) : `${item.triage_id} -> ${res?.promoted_ref || mode}`);
+      }
+      await refresh(triageFilter);
+      if (mode === 'workflow' && onOpenWorkflows) onOpenWorkflows();
+    });
 
     const needle = memQuery.trim().toLowerCase();
     const shownMemories = needle
@@ -125,9 +212,11 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
     const projName = id => projects.find(p => p.project_id === id)?.name ?? id;
     const counts = digest?.counts ?? { urgent: 0, action: 0, info: 0, sleeping_checkpoints: 0 };
     const memCanSave = Boolean(memForm.key.trim() && memForm.value.trim() && (memForm.scope !== 'project' || memForm.project_id));
+    const triageDegraded = triageStatus ? Boolean(triageStatus.degraded_to_regex) : false;
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'assistant-panel' },
       h(SectionHead, { title: t.as1Title ?? 'Layer 1 Personal Assistant' },
+        onOpenAssistant ? h(Button, { label: `💬 ${t.as1OpenAssistantBtn ?? 'Open Assistant'}`, small: true, variant: 'primary', disabled: busy !== null, onClick: onOpenAssistant, testId: 'as1-open-assistant' }) : null,
         h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: () => void refresh(triageFilter), testId: 'as1-refresh' })),
       h('div', { className: 'as-muted' }, t.as1Hint),
       localError ? h(Problem, { t, error: localError, testId: 'as1-error', className: 'as-banner' }) : null,
@@ -135,16 +224,51 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
         h('span', { className: 'as-grow' }, notice),
         h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => setNotice(null), testId: 'as1-notice-dismiss' })) : null,
 
-      // 1) I17-redacted Morning Digest card
+      // 1) I17-redacted Morning Digest card + Triage Engine Diagnostic Pill + Digest Push Schedule
       h('div', { className: 'as-card', 'data-testid': 'as1-digest-card' },
         h('div', { className: 'as-row' },
           h('strong', null, `☀️ ${t.as1DigestTitle ?? 'Morning & Attention Digest'}`),
+          triageStatus ? h('span', {
+            className: 'as-chip as-mono', 'data-tone': triageDegraded ? 'warn' : 'ok', 'data-testid': 'as1-triage-status-pill',
+            title: triageStatus.last_runner_error?.message || triageStatus.error_message || '',
+          }, triageDegraded
+            ? (t.as1TriageEngineFallback ? t.as1TriageEngineFallback(triageStatus.error_code) : `Regex Fallback (${triageStatus.error_code || 'unconfigured'})`)
+            : (t.as1TriageEngineOk ? t.as1TriageEngineOk(triageStatus.route) : `AI Triage · ${triageStatus.route}`)) : null,
+          h(Button, { label: t.as1TriageConfigBtn ?? 'Model', small: true, variant: 'ghost', onClick: () => setEditingTriageModel(v => !v), testId: 'as1-triage-config-toggle' }),
           h('span', { className: 'as-grow' }),
           counts.urgent > 0 ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, t.as1DigestUrgent ? t.as1DigestUrgent(counts.urgent) : `${counts.urgent} urgent`) : null,
           counts.action > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.as1DigestAction ? t.as1DigestAction(counts.action) : `${counts.action} action`) : null,
           counts.sleeping_checkpoints > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.as1DigestCheckpoints ? t.as1DigestCheckpoints(counts.sleeping_checkpoints) : `${counts.sleeping_checkpoints} checkpoints`) : null),
         h('div', { className: 'as-muted', style: { marginTop: '6px' }, 'data-testid': 'as1-digest-headline' },
-          digest?.headline || (t.as1DigestClear ?? 'All clear.'))),
+          ((counts.urgent ?? 0) + (counts.action ?? 0) + (counts.info ?? 0) + (counts.sleeping_checkpoints ?? 0)) === 0
+            ? (t.as1DigestClear ?? 'All clear.')
+            : (digest?.headline || (t.as1DigestClear ?? 'All clear.'))),
+        triageStatus?.last_runner_error?.message ? h('div', { className: 'as-mono as-muted', style: { marginTop: '4px', fontSize: '11px' }, 'data-testid': 'as1-triage-last-err' },
+          `⚠ ${triageStatus.last_runner_error.code || 'triage'}: ${triageStatus.last_runner_error.message}`) : null,
+        editingTriageModel ? h('div', { className: 'as-row', style: { marginTop: '8px', gap: '6px' }, 'data-testid': 'as1-triage-model-picker' },
+          h('select', { className: 'as-input as-grow', value: triageModelPick, 'data-testid': 'as1-triage-model-select', onChange: e => setTriageModelPick(e.target.value) },
+            h('option', { value: '' }, t.as1TriageAutoOption ?? 'Auto (DSH Auxiliary default)'),
+            ...(triageModelPick && !centralModels.some(o => `${o.provider}::${o.model}` === triageModelPick)
+              ? [h('option', { key: triageModelPick, value: triageModelPick }, triageModelPick.replace('::', ' / '))]
+              : []),
+            ...centralModels.map(opt => h('option', { key: `${opt.provider}::${opt.model}`, value: `${opt.provider}::${opt.model}` }, opt.label))),
+          h(Button, { label: t.save, small: true, variant: 'primary', disabled: busy !== null, onClick: saveTriageModel, testId: 'as1-triage-model-save' }),
+          h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setEditingTriageModel(false) })) : null,
+        digestSched ? h('div', { className: 'as-row', style: { marginTop: '8px', gap: '8px', fontSize: '12px' }, 'data-testid': 'as1-digest-schedule' },
+          h('label', { className: 'as-row', style: { gap: '6px', cursor: 'pointer' } },
+            h('input', {
+              type: 'checkbox', checked: digestSched.enabled === true, disabled: busy !== null, 'data-testid': 'as1-digest-sched-toggle',
+              onChange: e => saveDigestSched({ enabled: e.target.checked, hour_utc: digestSched.hour_utc, minute_utc: digestSched.minute_utc }),
+            }),
+            h('span', { className: 'as-muted' }, `${t.as1DigestSchedEnable ?? 'Daily push (UTC)'} ${String(digestSched.hour_utc).padStart(2, '0')}:${String(digestSched.minute_utc).padStart(2, '0')}`)),
+          h('span', { className: 'as-grow' }),
+          h(Button, {
+            label: t.as1DigestPushNow ?? 'Push now', small: true, variant: 'ghost', disabled: busy !== null, testId: 'as1-digest-push-now',
+            onClick: () => run('digest-push-now', async () => {
+              const r = await call('triage.digest.push', {});
+              if (alive.current) setNotice(t.as1DigestPushed ? t.as1DigestPushed(r?.delivered ?? 0) : `Morning digest pushed (${r?.delivered ?? 0} delivered).`);
+            }),
+          })) : null),
 
       // 2) Zero-Process Overnight Human Checkpoints (Q17)
       h(SectionHead, { title: t.as1CheckpointsTitle ?? 'Overnight Human Checkpoints', count: checkpoints.length }),
@@ -202,47 +326,61 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
           h('strong', null, item.title),
           h(Badge, { state: item.priority, label: t.as1Priorities?.[item.priority] ?? item.priority }),
           h('span', { className: 'as-chip as-mono' }, item.source_kind),
+          item.triage_model === 'deterministic-fallback' ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': `as1-triage-fb-${item.triage_id}` }, t.as1FallbackBadge ?? 'regex fallback') : null,
           item.project_id ? h('span', { className: 'as-chip' }, projName(item.project_id)) : null,
           h('span', { className: 'as-grow' }),
           item.state === 'open' ? h(React.Fragment, null,
             h(Button, {
-              label: t.as1PromoteBtn ?? 'Promote', small: true, variant: 'primary', disabled: busy !== null,
+              label: t.as1PromoteAssistantBtn ?? t.as1PromoteBtn ?? 'Send to Assistant', small: true, variant: 'primary', disabled: busy !== null,
               testId: `as1-triage-promote-${item.triage_id}`,
-              onClick: () => run(`triage-promote:${item.triage_id}`, async () => { await call('triage.resolve', { triage_id: item.triage_id, state: 'promoted' }); if (alive.current) await refresh(triageFilter); }),
+              onClick: () => promoteTriage(item, 'assistant'),
             }),
+            item.environment_id ? h(Button, {
+              label: t.as1PromoteWorkflowBtn ?? 'Start Workflow', small: true, variant: 'ghost', disabled: busy !== null,
+              testId: `as1-triage-workflow-${item.triage_id}`,
+              onClick: () => promoteTriage(item, 'workflow'),
+            }) : null,
             h(Button, {
               label: t.as1DismissBtn ?? 'Dismiss', small: true, variant: 'ghost', disabled: busy !== null,
               testId: `as1-triage-dismiss-${item.triage_id}`,
               onClick: () => run(`triage-dismiss:${item.triage_id}`, async () => { await call('triage.resolve', { triage_id: item.triage_id, state: 'dismissed' }); if (alive.current) await refresh(triageFilter); }),
-            })) : h(Badge, { state: item.state, label: item.state })),
+            })) : h(React.Fragment, null,
+              h(Badge, { state: item.state, label: t.as1TriageStates?.[item.state] ?? item.state }),
+              item.promoted_ref ? h('code', { className: 'as-chip as-mono' }, item.promoted_ref) : null)),
         item.summary ? h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, item.summary) : null,
         item.suggested_action ? h('div', { className: 'as-mono as-muted', style: { marginTop: '3px', fontSize: '11.5px' } }, `→ ${item.suggested_action}`) : null)),
 
       // 4) Zero-Secret Long-Term Memory (Q14/Q16)
       h(SectionHead, { title: t.as1MemoryTitle ?? 'Long-Term Memory', count: shownMemories.length },
         h(TextInput, { value: memQuery, onChange: setMemQuery, placeholder: t.as1MemorySearch ?? 'Search memory…', testId: 'as1-mem-search' }),
-        h(Button, { label: t.as1MemoryAddBtn ?? 'Add memory', small: true, variant: 'primary', disabled: busy !== null, onClick: () => setAddingMem(v => !v), testId: 'as1-mem-add' })),
+        h(Button, {
+          label: t.as1MemoryAddBtn ?? 'Add memory', small: true, variant: 'primary', disabled: busy !== null, testId: 'as1-mem-add',
+          onClick: () => { setEditingMemId(null); setMemForm(as1EmptyMem()); setAddingMem(v => !v); },
+        })),
       h('div', { className: 'as-muted', style: { fontSize: '12px' } }, t.as1MemoryHint),
       addingMem ? h('form', { className: 'as-card', 'data-testid': 'as1-mem-form', onSubmit: saveMemory },
         h('div', { className: 'as-grid-2' },
           h(Field, { label: t.as1MemoryScope ?? 'Scope' },
-            h('select', { className: 'as-input', value: memForm.scope, 'data-testid': 'as1-mem-scope', onChange: e => setMemForm(prev => ({ ...prev, scope: e.target.value })) },
+            h('select', { className: 'as-input', value: memForm.scope, disabled: Boolean(editingMemId), 'data-testid': 'as1-mem-scope', onChange: e => setMemForm(prev => ({ ...prev, scope: e.target.value })) },
               h('option', { value: 'global' }, t.as1MemoryScopeGlobal ?? 'Global'),
               h('option', { value: 'project' }, t.as1MemoryScopeProject ?? 'Project'))),
           h(Field, { label: t.as1MemoryCategory ?? 'Category' },
             h('select', { className: 'as-input', value: memForm.category, 'data-testid': 'as1-mem-category', onChange: e => setMemForm(prev => ({ ...prev, category: e.target.value })) },
               ...AS1_CATEGORIES.map(c => h('option', { key: c, value: c }, t.as1Categories?.[c] ?? c))))),
-        memForm.scope === 'project' ? h(Field, { label: t.wfProjectLabel ?? 'Project', wide: true },
-          h('select', { className: 'as-input', value: memForm.project_id, 'data-testid': 'as1-mem-project', onChange: e => setMemForm(prev => ({ ...prev, project_id: e.target.value })) },
+        memForm.scope === 'project' ? h(Field, { label: t.as1MemoryProject ?? 'Project', wide: true },
+          h('select', { className: 'as-input', value: memForm.project_id, disabled: Boolean(editingMemId), 'data-testid': 'as1-mem-project', onChange: e => setMemForm(prev => ({ ...prev, project_id: e.target.value })) },
             h('option', { value: '' }, '—'),
+            ...(memForm.project_id && !projects.some(p => p.project_id === memForm.project_id)
+              ? [h('option', { key: memForm.project_id, value: memForm.project_id }, memForm.project_id)]
+              : []),
             ...projects.map(p => h('option', { key: p.project_id, value: p.project_id }, p.name)))) : null,
         h(Field, { label: t.as1MemoryKey ?? 'Key', wide: true },
-          h(TextInput, { value: memForm.key, onChange: v => setMemForm(prev => ({ ...prev, key: v })), placeholder: 'preferred_test_runner', testId: 'as1-mem-key' })),
+          h(TextInput, { value: memForm.key, disabled: Boolean(editingMemId), onChange: v => setMemForm(prev => ({ ...prev, key: v })), placeholder: 'preferred_test_runner', testId: 'as1-mem-key' })),
         h(Field, { label: t.as1MemoryValue ?? 'Value', wide: true },
           h(TextInput, { value: memForm.value, onChange: v => setMemForm(prev => ({ ...prev, value: v })), placeholder: 'Always run vitest before PR', testId: 'as1-mem-value' })),
         h('div', { className: 'as-actions' },
           h(Button, { label: t.save, small: true, variant: 'primary', submit: true, disabled: busy !== null || !memCanSave, testId: 'as1-mem-save' }),
-          h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setAddingMem(false), testId: 'as1-mem-cancel' }))) : null,
+          h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => { setEditingMemId(null); setMemForm(as1EmptyMem()); setAddingMem(false); }, testId: 'as1-mem-cancel' }))) : null,
       loaded && shownMemories.length === 0 && !addingMem ? h(Empty, { text: t.as1MemoryEmpty ?? 'No memory entries yet.' }) : null,
       ...shownMemories.map(mem => {
         const confirming = confirmMemId === mem.memory_id;
@@ -252,6 +390,15 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
             h('span', { className: 'as-chip' }, t.as1Categories?.[mem.category] ?? mem.category),
             h('span', { className: 'as-chip' }, mem.scope === 'project' && mem.project_id ? projName(mem.project_id) : (t.as1MemoryScopeGlobal ?? 'Global')),
             h('span', { className: 'as-grow' }),
+            h(Button, {
+              label: t.as1EditBtn ?? t.edit ?? 'Edit', small: true, variant: 'ghost', disabled: busy !== null,
+              testId: `as1-mem-edit-${mem.memory_id}`,
+              onClick: () => {
+                setEditingMemId(mem.memory_id);
+                setMemForm({ scope: mem.scope || 'global', project_id: mem.project_id || '', category: mem.category || 'preference', key: mem.key || '', value: mem.value || '' });
+                setAddingMem(true);
+              },
+            }),
             h(Button, {
               label: t.as1ArchiveBtn ?? 'Archive', small: true, variant: 'ghost', disabled: busy !== null,
               testId: `as1-mem-archive-${mem.memory_id}`,

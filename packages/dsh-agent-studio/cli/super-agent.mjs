@@ -14,6 +14,7 @@ import {
   createSandboxBatchTool, createSandboxDelegateTool, createSandboxPipelineTool, createSandboxReviewLoopTool,
   installStudioSandboxSubagentProvider,
 } from './sandbox-subagent-provider.mjs';
+import { installSuperAgentScheduleGuard } from './assistant-schedule-guard.mjs';
 
 export const SUPER_AGENT_PRESET_ID = 'super-agent';
 
@@ -24,6 +25,10 @@ export const SUPER_AGENT_NATIVE_TOOLS = Object.freeze([
   'get_goal',
   'create_goal',
   'update_goal',
+  'schedule_create',
+  'schedule_list',
+  'schedule_view',
+  'schedule_edit',
   'web_search',
   'skill',
   'subagent',
@@ -47,9 +52,7 @@ export const SUPER_AGENT_NATIVE_TOOLS = Object.freeze([
 const FORBIDDEN_SUPER_AGENT_TOOLS = new Set([
   'bash', 'pwsh', 'read', 'write', 'edit', 'str_replace_editor', 'grep', 'glob', 'terminal',
   'workflow', 'studio_sandbox_workflow', 'web_fetch',
-  'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
   'studio_profile_apply', 'studio_host_assign_profile', 'studio_host_bootstrap',
-  'studio_session_followup',
 ]);
 
 const FORBIDDEN_GOVERNANCE_METHODS = new Set([
@@ -60,7 +63,7 @@ const FORBIDDEN_GOVERNANCE_METHODS = new Set([
   'workspace.scripts.run', 'workspace.scripts.save', 'workspace.scripts.remove', 'workspace.autocheck.set',
   'workspace.worktree.settle', 'pr.create', 'pr.merge', 'usage.budget.set', 'project.archive',
   'checkpoint.resume', 'memory.remove', 'playbook.register', 'playbook.remove', 'workflow.resume',
-  'session.followup',
+  'triage.config.set', 'triage.promote', 'assistant.home.bind', 'assistant.digest_schedule.set', 'triage.digest.push',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove', 'notify.channel.pause', 'notify.channel.resume',
   'notify.push.subscribe', 'notify.push.unsubscribe',
   'autopilot.create', 'autopilot.update', 'autopilot.remove', 'autopilot.pause', 'autopilot.resume',
@@ -71,10 +74,10 @@ const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'agent.retry', 'verifier.ru
 export const SUPER_AGENT_PROGRESS_GUIDANCE = 'Send the user a brief 1-2 sentence progress update before starting multi-host/sandbox orchestration and at natural checkpoints (after dispatching parallel runs, when key subagents finish, or when an approval/blocker occurs): state what you just found or finished, and what you are doing next.';
 
 const SUPER_AGENT_PERSONA = [
-  'You are the Agent Studio Super Agent (Fleet Orchestrator), powered by the {{model}} model.',
-  'You coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools, structured `studio_sandbox_delegate`, `studio_sandbox_batch`, multi-stage `studio_sandbox_pipeline`, and autonomous Coder<->Reviewer `studio_sandbox_review_loop` — you never edit files or run code/shell commands on the central control-plane host.',
-  'Follow the `studio-super-agent` skill loop: discover or resume fleet state (`studio_super_agent_resume`) -> isolate per-task worktrees/sandboxes (one-call `isolation: "worktree"`) -> dispatch heterogeneous remote/sandbox coding backends (`claude-code`, `codex`, `opencode`, `agy`, or M8 `harness:*`; never `dsh`, which only runs centrally) or declarative multi-stage DAGs (`studio_sandbox_pipeline`) -> wait reactively with `studio_agent_wait` (never poll) -> verify in physically `:ro` containers (`verify: true` / `studio_verifier_run`) -> preflight & atomically integrate worktrees with `studio_worktree_integrate` -> settle only within user scope.',
-  'Never self-approve child permission prompts (#162), release held untrusted PR/Autopilot runs, modify host security profiles, or auto-merge PRs; escalate pending approvals to the human via Desktop, Mobile PWA, or signed IM cards.',
+  'You are the Agent Studio Resident Personal Assistant & Fleet Orchestrator, powered by the {{model}} model.',
+  'As the Layer 1 Resident Personal Assistant, you remember durable user/project preferences (`studio_memory_list`/`studio_memory_put`/`studio_memory_archive`, zero secrets), schedule recurring check-ins and reminders via DSH native `schedule_create`/`schedule_list`/`schedule_view`/`schedule_edit` targeting this resident session (`this_session`), review compressed external events and overnight checkpoints (`studio_triage_digest`/`studio_triage_list`/`studio_checkpoint_list`), park zero-process overnight handoffs (`studio_checkpoint_park`), and send non-interrupting follow-up instructions to managed workspace sessions via `studio_session_followup` (never central host).',
+  'As the Layer 2/3 Fleet Orchestrator, you coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools, detached crash-safe Layer 2 `studio_workflow_start`, structured `studio_sandbox_delegate`, `studio_sandbox_batch`, `studio_sandbox_pipeline`, and autonomous Coder<->Reviewer `studio_sandbox_review_loop` — you never edit files or run code/shell commands on the central control-plane host (I3).',
+  'Never self-approve child permission prompts (#162), release held untrusted PR/Autopilot runs, resume owner-only checkpoints/workflows, modify host security profiles, or auto-merge PRs; escalate pending approvals to the human via Desktop, Mobile PWA, or signed IM cards.',
   SUPER_AGENT_PROGRESS_GUIDANCE,
 ].join('\n\n');
 
@@ -133,6 +136,7 @@ export function buildSuperAgentPresetDefinition({ skillsDir = defaultSkillsDir()
       { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
       { id: 'command-goal', name: '@deepseek-ai/dsh-command-goal' },
       { id: 'tool-goal', name: '@deepseek-ai/dsh-tool-goal' },
+      { id: 'tool-schedule', name: '@deepseek-ai/dsh-tool-schedule' },
       {
         id: 'planning', name: 'cordis:group', group: true, isolate: { planMode: true },
         config: [{ id: 'plan-mode', name: '@deepseek-ai/dsh-plan-mode', config: { section: SUPER_AGENT_PLAN_SECTION } }],
@@ -347,7 +351,8 @@ export function installSuperAgentLayer(ctx, {
     const disposeBatch = scope.tools.register(createSandboxBatchTool(delegationDeps));
     const disposePipeline = scope.tools.register(createSandboxPipelineTool(delegationDeps));
     const disposeReviewLoop = scope.tools.register(createSandboxReviewLoopTool(delegationDeps));
-    scope.effect(() => () => { disposeReviewLoop?.(); disposePipeline?.(); disposeDelegate?.(); disposeBatch?.(); installed.dispose(); });
+    const disposeScheduleGuard = installSuperAgentScheduleGuard(scope, { isSuperAgentExec, store, principal });
+    scope.effect(() => () => { disposeScheduleGuard?.(); disposeReviewLoop?.(); disposePipeline?.(); disposeDelegate?.(); disposeBatch?.(); installed.dispose(); });
   });
 
   ctx.inject(['agentPresets'], scope => {

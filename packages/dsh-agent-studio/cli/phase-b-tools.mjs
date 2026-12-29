@@ -248,7 +248,7 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
   {
     name: 'studio_checkpoint_park',
     description: 'Park a zero-process overnight human checkpoint (sleeping_awaiting_human) with git_ref & expected_head_sha, releasing live processes and concurrency slots.',
-    parameters: { required: ['title', 'summary'], properties: { project_id: { type: 'string' }, environment_id: { type: 'string' }, workflow_run_id: { type: 'string' }, source_run_id: { type: 'string' }, git_ref: { type: 'string' }, expected_head_sha: { type: 'string' }, native_session_id: { type: 'string' }, title: { type: 'string' }, summary: { type: 'string' }, resume_prompt: { type: 'string' }, ttl_hours: { type: 'number', minimum: 1, maximum: 168 } } },
+    parameters: { required: ['title', 'summary'], properties: { project_id: { type: 'string' }, environment_id: { type: 'string' }, source_run_id: { type: 'string' }, git_ref: { type: 'string' }, expected_head_sha: { type: 'string' }, native_session_id: { type: 'string' }, title: { type: 'string' }, summary: { type: 'string' }, resume_prompt: { type: 'string' }, ttl_hours: { type: 'number', minimum: 1, maximum: 168 } } },
     method: 'checkpoint.park',
   },
   {
@@ -259,10 +259,13 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
   },
   {
     name: 'studio_session_followup',
-    description: 'Queue a non-interrupting followup message to another session within the same Project boundary via agent.followup() (never steer).',
-    parameters: { required: ['target_session_id', 'message'], properties: { target_session_id: { type: 'string' }, message: { type: 'string' } } },
+    description: 'Queue a non-interrupting follow-up message to a managed Studio workspace session via agent.followup() (never steer; never central host I3).',
+    parameters: { required: ['target_session_id', 'message'], properties: { target_session_id: { type: 'string' }, project_id: { type: 'string' }, message: { type: 'string' } } },
     method: 'session.followup',
-    map: (args, exec) => ({ ...args, ...(exec?.agent?.id ? { caller_session_id: exec.agent.id } : {}) }),
+    map: (args, exec) => {
+      const callerSid = exec?.agent?.session?.id ?? exec?.agent?.id ?? null;
+      return { ...args, ...(callerSid ? { caller_session_id: callerSid } : {}) };
+    },
   },
   {
     name: 'studio_playbook_list',
