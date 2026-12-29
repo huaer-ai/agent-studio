@@ -9,6 +9,7 @@ export {
   ChannelState,
   EnvironmentKind,
   AgentBackend,
+  fields,
   id,
   now,
   requireThat,

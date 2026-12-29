@@ -30,6 +30,7 @@ import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { ORCHESTRATOR_TOOL_NAMES, installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { installSuperAgentLayer } from './cli/super-agent.mjs';
+import { createThreeLayerRuntime } from './cli/three-layer-runtime.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, auditRpcFailure, pruneAuditEvents, shouldSkipExternalAudit } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { withDshModelSyncProfiles } from './cli/dsh-model-sync-helpers.mjs';
@@ -210,6 +211,8 @@ export async function apply(ctx, config = {}) {
   }, OPS_PRUNE_INTERVAL_MS);
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
+  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, ensureFreshSubscription, logger: ctx.logger });
+  const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, playbooks, workflowEngine } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
   const spawning = routeHostSubprocess(ctx.subprocess, router);
@@ -248,8 +251,9 @@ export async function apply(ctx, config = {}) {
 
   const sessionDefaults = new Map();
 
-  // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4).
+  // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4) + Q14/Q16 llm/stream & auxiliary triage slot.
   ctx.inject(['llm'], scope => {
+    const llmHooks = threeLayer.mountLlmScope(scope, { router });
     const reg = installDshLlmBridge(scope, {
       coordinator, principal: store.principal, sessionDefaults,
       withDispatchMeta: (meta, fn) => runLineage.withDispatchMeta(meta, fn),
@@ -291,6 +295,7 @@ export async function apply(ctx, config = {}) {
           attachCheckpointRun: (cpId, runId) => attachCheckpointRunId(store, ws.workspace_id, cpId, runId),
           consumeHandoff: () => consumeWorkspaceHandoff(store, ws.workspace_id),
           consumeForkCarry: () => consumeSessionForkCarry(store, sessionId),
+          checkBudget: opts => centralBudgetPort.checkAndReserve({ environment_id: ws.workspace_id, ...opts }),
           ...createBridgeRunLifecycleHooks({ runLineage, principal: store.principal, environmentId: ws.workspace_id }),
           assertBackendAvailable: ws.kind === 'sandbox' && ws.container_id
             ? (b => assertSandboxBackendInstalled({ daemonClient: dc, containerId: ws.container_id, image: ws.image || ws.name, backend: b }))
@@ -302,12 +307,12 @@ export async function apply(ctx, config = {}) {
         };
       },
     });
-    scope.effect(() => () => reg.dispose());
+    scope.effect(() => () => { llmHooks.dispose(); reg.dispose(); });
   });
 
   ctx.effect(() => async () => {
     disposed = true;
-    disposeCodeAgents?.(); ownerEvents?.dispose(); runLineage.dispose();
+    disposeCodeAgents?.(); threeLayer.dispose(); ownerEvents?.dispose(); runLineage.dispose();
     clearInterval(auditPruneTimer); clearInterval(opsPruneTimer);
     clearReadinessFiles();
     await workspaceChanges?.dispose();
@@ -371,15 +376,15 @@ export async function apply(ctx, config = {}) {
     original: () => ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/, ''))?.handler,
   }), 'agent-studio: Sidebar bridge for host workspaces');
 
-  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, ensureFreshSubscription, credentials: () => credentialProvider });
+  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, projects, budgetLedger, ensureFreshSubscription, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
-  const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: withDshModelSyncProfiles(profiles, dshModelSync), daemons, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
-  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
+  const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: withDshModelSyncProfiles(profiles, dshModelSync), daemons, coordinator, budgetLedger, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
+  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, projects, budgetLedger, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
   let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
     getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents, ensureFreshSubscription,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,
@@ -405,7 +410,7 @@ export async function apply(ctx, config = {}) {
         requireThat(ORIGINS.has(via), 'invalid-input', '_via');
         input = Object.fromEntries(Object.entries(input).filter(([key]) => key !== '_via'));
       }
-      const value = await dispatch(method, input, signal, principal);
+      const value = await dispatch(method, input, signal, principal, via);
       if (via !== undefined && !shouldSkipExternalAudit(method, input)) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
       if (!disposed) { publishMutatingRpcEvent(ownerEvents, method, input, value); notifyRuntime.onRpc?.(method, input); }
       return { ok: true, value };
@@ -420,7 +425,7 @@ export async function apply(ctx, config = {}) {
   // Layer 2 Central Orchestrator `studio_*` tools + DSH Super Agent (`preset-super-agent`) with #162 & USD guardrails (#53).
   superAgentLayer = installSuperAgentLayer(ctx, {
     installOrchestratorTools, studioToolNames: ORCHESTRATOR_TOOL_NAMES, router, acts, anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot,
-    store, principal: store.principal, workspaces, hosts, coordinator, runLineage,
+    store, principal: store.principal, workspaces, hosts, coordinator, runLineage, budgetLedger,
     invoke: async (method, payload, signal) => {
       const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
       if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);
@@ -443,6 +448,7 @@ export async function apply(ctx, config = {}) {
 
   void ctx.loader.await().then(() => {
     if (disposed) return;
+    threeLayer.reconcilePendingWorkflows({ envlessOnly: true });
     const origin = ctx.webServer.getOrigin();
     const loginFile = join(root, 'login.url');
     const loginTemp = join(root, 'login.url.tmp');

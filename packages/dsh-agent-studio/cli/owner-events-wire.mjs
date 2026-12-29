@@ -18,13 +18,14 @@ export { MUTATING_RPC_TOPIC };
 
 export function createPrReactions(opts = {}) {
   const dispatchRun = opts.dispatchRun ?? (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
-    coordinator: opts.coordinator, runLineage: opts.runLineage, workspaces: opts.workspaces, profiles: opts.profiles, daemons: opts.daemons, ensureFreshSubscription: opts.ensureFreshSubscription,
+    coordinator: opts.coordinator, runLineage: opts.runLineage, workspaces: opts.workspaces, profiles: opts.profiles, daemons: opts.daemons, store: opts.store, budgetLedger: opts.budgetLedger, projects: opts.projects, ensureFreshSubscription: opts.ensureFreshSubscription,
   }));
   return new PrReactionService({ ...opts, dispatchRun });
 }
 
-export function createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, getCentralOrigin, logger } = {}) {
-  const service = new AutopilotService({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, getCentralOrigin, logger });
+export function createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetLedger, getCentralOrigin, logger } = {}) {
+  const budgetGuard = budgetLedger?.createExtensionPort?.(store?.principal) ?? null;
+  const service = new AutopilotService({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetGuard, getCentralOrigin, logger });
   const webhook = createWebhookHttpHandler({ autopilotService: service });
   const unsubs = [];
   if (typeof hosts?.onEvent === 'function') {
@@ -53,7 +54,7 @@ function extractApprovalPaths(detail) {
   return Array.isArray(raw) ? raw.filter(p => typeof p === 'string' && p.length > 0).slice(0, 20) : [];
 }
 
-export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, ensureFreshSubscription, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
+export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, budgetLedger, projects, ensureFreshSubscription, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
   const commandHost = {
     getStatus: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage }).summary,
     listRuns: principal => ({
@@ -61,7 +62,7 @@ export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemon
       workspaces: typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [],
     }),
     dispatchRun: (principal, req) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
-      coordinator, runLineage, workspaces, profiles, daemons, ensureFreshSubscription,
+      coordinator, runLineage, workspaces, profiles, daemons, store, budgetLedger, projects, ensureFreshSubscription,
     }),
     askRun: (principal, { op_id, run_id, text }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'input', text }),
     cancelRun: (principal, { op_id, run_id, reason }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'interrupt', reason }),

@@ -1,7 +1,7 @@
 # 系统内核：extensions
 
 > **由 `kernel.yaml` 生成（内核元模型 v2），不要手改。** 改内核就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
-> **状态：** 已确认 · 2026-12-19 · 元素 74 · 待决问题 0 · 未经人确认 0
+> **状态：** 已确认 · 2026-12-29 · 元素 74 · 待决问题 0 · 未经人确认 0
 > **给 AI：** 紧凑版：每一行都是硬约束，用编号引用；肉体可自由实现，其余只能提议修改；代码要和锚点配对。
 
 ## 0. 维度
@@ -18,9 +18,9 @@
 
 ## 1. 系统做什么
 
-自动化与交付扩展：M4 PR 自动反应、M5 零打洞预览、M6 Autopilot+:ro Verifier、M7 纯 Node WebPush PWA 与 IM 审批。
+纯 Node 零 DSH 依赖领域引擎（N1）：L1 薄助手核心（记忆/分诊/压缩）+ L2 异步通用编排壳（声明式 Playbook/默认编排）+ M4–M7。
 
-**刻意不做（边界）：** 禁自动合并 PR、禁未验签 Webhook 与匿名群聊审批；禁 docker -p、禁降级 :ro 或 auto_allow；零原生 App 与三方 WebPush 依赖
+**刻意不做（边界）：** 禁自动合并 PR、未验签 Webhook、匿名审批、docker -p 与降级 :ro/auto_allow；零原生 App/DSH 依赖/三方 WebPush；内核不写死行业流程、不加载三方 JS（仅声明式 Playbook）；不重造 DSH 0.4 调度；分诊态禁写记忆与跨项目发指令
 
 ### 核心场景（用户旅程）
 
@@ -67,7 +67,7 @@ _（无）_
 
 | 模块 | 层 | 负责 | 路径 | 可以依赖（白名单） |
 | --- | --- | --- | --- | --- |
-| `ext_schema` | 内核 | Schema 17–19 迁移与状态枚举 | `schema.mjs` | （不依赖任何模块） |
+| `ext_schema` | 内核 | Schema 16–18 迁移与状态枚举 | `schema.mjs` | （不依赖任何模块） |
 | `forge` | 树枝 | M4 PR 反应与输入清洗 | `forge/` | ext_schema |
 | `preview` | 树枝 | M5 零打洞预览代理与 preview-ws | `preview/` | ext_schema |
 | `autopilot` | 树枝 | M6 调度预算熔断与 :ro Verifier | `automation/` | ext_schema, forge |
@@ -87,14 +87,14 @@ _（无）_
 | watching → ready_to_merge | `reactToPullRequest` | owner, orchestrator | — |
 | reacting → watching | `reactToPullRequest` | owner, orchestrator | — |
 | reacting → awaiting_human | `reactToPullRequest` | owner, orchestrator | — |
-| watching → paused | `controlPullRequestBinding` | owner, orchestrator | — |
-| paused → watching | `controlPullRequestBinding` | owner, orchestrator | — |
-| awaiting_human → watching | `controlPullRequestBinding` | owner, orchestrator | — |
-| awaiting_human → reacting | `controlPullRequestBinding` | owner, orchestrator | — |
-| watching → closed | `controlPullRequestBinding` | owner, orchestrator | — |
-| paused → closed | `controlPullRequestBinding` | owner, orchestrator | — |
-| awaiting_human → closed | `controlPullRequestBinding` | owner, orchestrator | — |
-| ready_to_merge → closed | `controlPullRequestBinding` | owner, orchestrator | — |
+| watching → paused | `controlPullRequestBinding` | owner, automation | — |
+| paused → watching | `controlPullRequestBinding` | owner, automation | — |
+| awaiting_human → watching | `controlPullRequestBinding` | owner, automation | — |
+| awaiting_human → reacting | `controlPullRequestBinding` | owner, automation | — |
+| watching → closed | `controlPullRequestBinding` | owner, automation | — |
+| paused → closed | `controlPullRequestBinding` | owner, automation | — |
+| awaiting_human → closed | `controlPullRequestBinding` | owner, automation | — |
+| ready_to_merge → closed | `controlPullRequestBinding` | owner, automation | — |
 
 **`PreviewState`**（`PreviewSession.state`）：active（有效）；closed（已吊销）。初始 active；终止 closed。状态只能在 `preview/preview-service.mjs` 里写入；其余迁移一律非法。锚点 `preview/preview-service.mjs::PreviewState`
 
@@ -106,10 +106,10 @@ _（无）_
 
 | 迁移 | 由动作 | 谁能触发 | 前置规则 |
 | --- | --- | --- | --- |
-| enabled → paused | `manageAutopilotRule` | owner, orchestrator | — |
-| paused → enabled | `manageAutopilotRule` | owner, orchestrator | — |
-| enabled → removed | `manageAutopilotRule` | owner, orchestrator | — |
-| paused → removed | `manageAutopilotRule` | owner, orchestrator | — |
+| enabled → paused | `manageAutopilotRule` | owner | — |
+| paused → enabled | `manageAutopilotRule` | owner | — |
+| enabled → removed | `manageAutopilotRule` | owner | — |
+| paused → removed | `manageAutopilotRule` | owner | — |
 
 **`AutopilotRunState`**（`AutopilotRun.state`）：queued（排队）；coding（编码）；verifying（验证）；awaiting_human（待放行）；completed（完成）；failed（失败）；cancelled（取消）。初始 queued；终止 completed, failed, cancelled。状态只能在 `automation/autopilot-service.mjs`, `automation/autopilot-executor.mjs` 里写入；其余迁移一律非法。锚点 `schema.mjs::AutopilotRunState`
 
@@ -135,16 +135,16 @@ _（无）_
 
 | 迁移 | 由动作 | 谁能触发 | 前置规则 |
 | --- | --- | --- | --- |
-| active → revoked | `manageNotificationChannel` | owner, orchestrator | — |
+| active → revoked | `manageNotificationChannel` | owner | — |
 
 **`NotificationChannelState`**（`NotificationChannel.state`）：enabled（启用）；paused（暂停）；removed（已删）。初始 enabled；终止 removed。状态只能在 `notify/notify-service.mjs` 里写入；其余迁移一律非法。锚点 `schema.mjs::NotificationChannelState`
 
 | 迁移 | 由动作 | 谁能触发 | 前置规则 |
 | --- | --- | --- | --- |
-| enabled → paused | `manageNotificationChannel` | owner, orchestrator | — |
-| paused → enabled | `manageNotificationChannel` | owner, orchestrator | — |
-| enabled → removed | `manageNotificationChannel` | owner, orchestrator | — |
-| paused → removed | `manageNotificationChannel` | owner, orchestrator | — |
+| enabled → paused | `manageNotificationChannel` | owner | — |
+| paused → enabled | `manageNotificationChannel` | owner | — |
+| enabled → removed | `manageNotificationChannel` | owner | — |
+| paused → removed | `manageNotificationChannel` | owner | — |
 
 ### 动作
 
@@ -188,8 +188,8 @@ _（无）_
 | 角色 | 类型 | 是谁 | 能触发的动作 |
 | --- | --- | --- | --- |
 | `owner` | human | 人类所有者 | bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback |
-| `orchestrator` | system | 总控代理 | bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback |
-| `automation` | system | Cron/Webhook/7B 回调 | triggerAutopilot, runReadOnlyVerifier, handleMobileApprovalCallback |
+| `orchestrator` | system | 受控行动代理（禁自批 | bindPullRequest, reactToPullRequest, openPreview, closePreview, triggerAutopilot, runReadOnlyVerifier |
+| `automation` | system | 后台 Webhook/Cron 熔断触发与 7B 回调 | controlPullRequestBinding, triggerAutopilot, runReadOnlyVerifier, handleMobileApprovalCallback |
 
 | 对象 | 归属属性 | 租户属性 | 谁看得见 |
 | --- | --- | --- | --- |

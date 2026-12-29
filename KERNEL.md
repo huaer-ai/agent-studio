@@ -1,8 +1,8 @@
 # 系统地图：agent-studio
 
 > **由 `kernel.yaml` 生成（内核元模型 v2 · 系统地图），不要手改。** 改地图就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
-> **中央 dsh 控制面经静态 Go Host Daemon 与容器外 Egress Gateway 统一驾驭多台 Linux 执行主机及其 --network none Docker 沙箱，支持单会话多后端直驱、总控并行调度、PR/CI 自动反应、零打洞端口预览、Autopilot/:ro Verifier 与移动端随身审批。**
-> **刻意不做：** 不在每台执行主机部署完整 dsh 再聚合；不 fork 或魔改 dsh 核心源码（全插件化可随上游升级）；不在沙箱容器内塞 sshd，也不要求执行主机安装 Node/Python（统一零依赖静态 Go Host Daemon）；不把上游代理账密、分流规则或模型/Git/远程 MCP 真密文放进沙箱容器，禁止绕过外置网关直连外网或未放行私网；不做本地镜像同步式远程开发、code-server 或逐环境 IDE；不做 ProfileVersion 多版本表、多租户或静默跨主机迁移；不重造独立 iOS/Android 原生 App（移动端审批统一以认证 WebPush PWA 与受控 IM 卡片实现）
+> **面向个人的三层业务架构 Agent 工作台（运行时维持单 SQLite bindings.sqlite、单 DSH 插件与单面板）：业务 Layer 1 常驻个人助手（dsh-schedule 管定时巡检、无工具 dsh-auxiliary-model 管外部高频事件只读分诊、受控 followup 管跨会话推进，Studio 补齐长期记忆、注意力压缩与安全隔离）；业务 Layer 2 分离异步通用编排运行壳（确定性 op_id 重启续跑 + 纯声明式零 eval 外部 Playbook 配置包 + 出厂默认通用编排，不写死行业流程）；业务 Layer 3 跨订阅安全执行底座（中央 dsh 控制面与唯一薄 DSH 0.4 适配缝、Project 归属与全栈 BudgetLedger、静态 Go Host Daemon、--network none 沙箱与容器外 Egress Gateway、PR 反应、零打洞预览、:ro Verifier 与移动端审批）。**
+> **刻意不做：** 不在每台执行主机部署完整 dsh 再聚合；不 fork 或魔改 dsh 核心源码（全插件化可随上游升级）；不在沙箱容器内塞 sshd，也不要求执行主机安装 Node/Python（统一零依赖静态 Go Host Daemon）；不把上游代理账密、分流规则或模型/Git/远程 MCP 真密文放进沙箱容器，禁止绕过外置网关直连外网或未放行私网；不做本地镜像同步式远程开发、code-server 或逐环境 IDE；不做 ProfileVersion 多版本表、多租户或静默跨主机迁移；不重造独立 iOS/Android 原生 App（移动端审批与触达统一以认证 WebPush PWA 与受控 IM 卡片实现）；不把特定垂直行业（App 研发、游戏制作、短视频等）的角色与流程写死进 Studio 内核；Layer 2 仅装载纯声明式、零 eval、权限只减不增的外部 Playbook 配置包（出厂仅带 1 个默认通用编排；行业自定义代码走沙箱 M8/MCP 或独立上游 DSH 插件，绝不向中控进程加载第三方 JS 代码）；不重造 DSH 0.4 已原生提供的定时巡检（dsh-schedule）、跨会话底座（sessionController）、目标循环（dsh-goal）、共享任务板（dsh-agent-team）与辅助模型（dsh-auxiliary-model）；不把 dsh-schedule（60s 节流/单飞锁）误作高频外部事件总线，也不无 ACL 全局放开 session_send_message；不为业务三层而拆多 SQLite 库或割裂的多套 DSH 插件与 Web 面板（维持单库 bindings.sqlite 事务一致性与单面板；内核文档可按 24 KB / 80 元素上限独立演进拆分）
 > **怎么读：** 先读这一页，再读你要改的那个系统目录里的 KERNEL.md；系统之间只经下面的契约来往，不直接引用对方的代码（exports 除外）。
 
 ## 1. 系统
@@ -10,8 +10,8 @@
 | 系统 | 管什么 | 目录 | 负责 | exports | 元素 | 错误 | 缺口 | 提示 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `daemon` | 执行端零依赖静态 Go Host Daemon（linux/amd64 & linux/arm64）、容器外 Egress Gateway、--network none Docker 沙箱、机械 :ro Verifier 挂载与反向 preview.sock 隧道 | `daemon/` | runtime | `daemon/proto/` | 40 | 0 | 0 | 3 |
-| `control_plane` | 中央 dsh 控制面插件核心（SQLite 持久化内核、透明路由器、单版本 Profile 与 5 后端投影、主机/沙箱生命周期、工作区文件与 Git 数据面、桌面面板与 CLI/MCP 入口） | `packages/dsh-agent-studio/` | owner | `packages/dsh-agent-studio/ext-sdk.mjs`、`packages/dsh-agent-studio/ext-test-sdk.mjs` | 80 | 0 | 0 | 7 |
-| `extensions` | Phase B/C 自动化与交付扩展包（M4 PR/CI 自动反应、M5 零打洞端口预览代理、M6 Autopilot 与只读 Verifier 编排、M7 纯 Node WebPush PWA 与 IM 交互审批） | `packages/agent-studio-extensions/` | owner | `packages/agent-studio-extensions/schema.mjs`、`packages/agent-studio-extensions/index.mjs` | 74 | 0 | 0 | 13 |
+| `control_plane` | 业务 Layer 3 中央控制面核心与唯一薄 DSH 0.4 适配缝（单库 bindings.sqlite、Project 归属与全栈 BudgetLedger、透明路由 5 后端 + M8 Harness、dsh-schedule/dsh-auxiliary-model/sessionController/llm-stream 桥接、唯一桌面面板与 CLI/MCP 入口） | `packages/dsh-agent-studio/` | owner | `packages/dsh-agent-studio/ext-sdk.mjs`、`packages/dsh-agent-studio/ext-test-sdk.mjs` | 80 | 0 | 0 | 7 |
+| `extensions` | 纯 Node 零 DSH 依赖领域引擎（N1）：业务 Layer 1 薄助手核心（长期记忆、只读分诊策略、注意力压缩）+ 业务 Layer 2 分离异步通用编排壳（确定性 op_id 续跑、零 eval 声明式 Playbook 校验与默认通用编排）+ M4 PR 反应、M5 零打洞预览、M6 触发与 :ro Verifier、M7 PWA/IM 触点 | `packages/agent-studio-extensions/` | owner | `packages/agent-studio-extensions/schema.mjs`、`packages/agent-studio-extensions/index.mjs` | 74 | 0 | 0 | 13 |
 
 ## 2. 系统之间
 
@@ -60,6 +60,11 @@ _（无）_
 | Q9 | Profile 是否保留多版本历史与回滚表？ | A：单版本 Profile 直接更新同步 | 消除过度设计并保持改档案即刻同步重连生效 | — | — |
 | Q11 | 多架构沙箱镜像与 Go Host Daemon 的分发范围？ | B：同时支持 linux/amd64 与 linux/arm64 静态产物 | 兼容异构 Linux x86 与 ARM64 执行主机池 | — | — |
 | Q12 | 执行主机接入的主传输方式？ | B：反向 WebSocket 外连为主（零 SSH/零 Node）+ OpenSSH 可选回退 | 穿透 NAT/防火墙并做到一行 curl\|bash 零依赖纳管 | — | — |
+| Q13 | 业务三层与工程运行边界、内核文件边界如何映射？ | A：运行与部署维持单 SQLite（bindings.sqlite）、单 DSH 插件与单面板；control_plane 持有唯一薄 DSH 0.4 适配缝，extensions 保持纯 Node 零 DSH 依赖（N1）；内核文档与运行部署解耦，后续随 L1/L2 建模逼近 24 KB / 80 元素上限时可独立拆内核文档而不拆库拆插件 | 同时保住单库 VACUUM INTO 原子热备份与外键级联（N2）、避免隐性双向依赖环（S7），又防止未来 L1/L2 元素撑爆 C18/C29 截断内核视图 | — | — |
+| Q14 | 业务 Layer 1 个人助手如何复用 DSH 0.4 且避开其运行时陷阱？ | A：dsh-schedule 仅管用户定时提醒与周期巡检；外部高频突发事件（PR/CI/Webhook/Run 终态）走无工具 dsh-auxiliary-model（studio-triage 槽位，禁 studio:* 与贵模型静默回退）直接写结构化建议落库，不进主助手上下文；跨会话推进先修 dsh-llm-bridge-format 来源解析，再用带 Project 校验与 agent.followup() 队列语义的受控通道（禁全局无 ACL 放开 session_send_message）；Studio 自建长期记忆、注意力压缩与 IM/PWA | 避开 dsh-schedule 60s 节流/单飞锁丢事件、session_send_message 零 ACL 越权与 steer() 打断真人、以及 dsh-llm-bridge 跳过非 user 来源等 4 个源码级实测陷阱，同时零 fork 复用 DSH 0.4 | — | — |
+| Q15 | 业务 Layer 2 通用编排壳、外部行业场景包与 M6 Autopilot 如何收敛与定界？ | A：Studio Layer 2 仅提供分离异步持久化通用编排引擎（start 即返 workflow_run_id、确定性 op_id、重启经 reconcileEnvironment 续接，统一收敛 sandbox_pipeline / sandbox_review_loop / Autopilot 执行核）+ 纯声明式、零 eval、权限只减不增（Project Profile 白名单交集）的外部 Playbook 配置包契约 + 1 个默认通用编排；M6 Autopilot 保留为后台 Webhook/Cron 熔断触发源与 dsh-schedule 交互提醒分责；行业自定义代码走沙箱内 M8/MCP 或独立上游 DSH 插件 | 杜绝第三方可执行代码进入持有全量凭据与主机 RPC 的中控进程（守住 I1/I2/I3/I10），消除同步 tool.execute 重启即死问题并统一 3 套重复编排核 | — | — |
+| Q16 | Layer 1 接入外部事件与长期记忆后，如何机械守住安全边界与全栈成本上限？ | A：机械切分无工具只读分诊态（外部事件禁写记忆、禁跨项目发指令、禁入主助手历史）与人类驱动态，拆分 owner / assistant_action / assistant_triage / automation 角色边界（收回 orchestrator 越权）；引入 Project 与全栈唯一 BudgetLedger，经 llm/stream 同步抛 LlmError 硬熔断（禁 pre-step reject 吞消息与 finish error 死循环，补保守兜底单价禁 $0 漏计并加并发预扣），收口中控助手/Verifier/Autopilot/交互远端回合 | 彻底封堵外部事件间接注入投毒长期记忆与零审批跨项目横向劫持的致命三元组，修复现有 4 处预算漏口与默认模型 $0 计费盲区 | — | — |
+| Q17 | 离桌与过夜场景下，短期高危审批与长周期人工决策如何解耦？ | A：保持短期高危审批 Nonce 与签名卡片/PWA 校验（I17），将过夜等待实现为零活进程、阶段边界持久化检查点（sleeping_awaiting_human 存 git ref / expected_head_sha / native_session_id 并释放进程与并发槽）；非审批晨间摘要严格走 I17 脱敏与最小载荷，晨醒复核快照与 BudgetLedger 后重新触发并签发新短期 Nonce | 适配非 ACP 后端启动即关 stdin 及 OAuth/看门狗/Egress 驱逐的机械事实，既守住短期防重放与零密文推送底线，又防止晨醒 TOCTOU 错跑 | — | — |
 
 ## 6. 变更记录
 
@@ -69,3 +74,4 @@ _（无）_
 | 2026-12-19 | 完成 Phase A（M1–M3）、Phase B（M4 PR 反应 / M5 零打洞预览 / M6 Autopilot 与 :ro Verifier）与 Phase C（M7 移动端审批 PWA/IM），Schema 演进至 v18 | 补齐多机多沙箱并行编排、自动化与离桌随身审批闭环 | daemon, control_plane, extensions |
 | 2026-12-19 | 将单文件 182 元素 / 107 KB 内核拆分为顶层系统地图 + daemon / control_plane / extensions 三子系统内核，清零 C18/C29 告警并保持单 SQLite 事务一致性 | 消除 AGENTS.md 24 KB 截断并确保每个子系统内核独立可读、跨系统仅经显式 exports 与契约协作 | daemon, control_plane, extensions |
 | 2026-12-20 | v0.7 扩展 M8 声明式 ACP/CLI Harness 协议与 D6-B 持久化 Run 日志（SQLite Schema 19 run_history/run_events）及 M7.2 双向 IM 轻指令 | 零改代码纳管 Grok Build/Muse/Cursor CLI/Kimi/Pi、跨重启保留父子 Run 树与历史回放，并补齐移动端 IM 轻调度闭环 | daemon, control_plane, extensions |
+| 2026-12-29 | 确立三层业务架构并经双路独立红队实测修订 Q13–Q17（解耦单库单插件部署与内核拆分、精确化 DSH 0.4 复用边界与无工具分诊、锁定零 eval 声明式 Playbook 与分离异步引擎、llm/stream 同步硬熔断、零进程过夜检查点，并清理子系统内核越权与陈旧失实项） | 消除原 Super Agent 职责混同、修正 orchestrator 越权与 4 处陈旧失实，并提前规避 DSH 0.4 源码实测陷阱 | control_plane, extensions |

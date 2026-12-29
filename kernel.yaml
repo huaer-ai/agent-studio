@@ -1,35 +1,38 @@
-# 系统地图（多系统仓库根内核）：定义 3 个无重叠子系统的边界、跨系统导出与顶层架构决定。
+# 系统地图（多系统仓库根内核）：定义子系统边界、跨系统导出与顶层架构决定。
 # 只能由人修改；KERNEL.md 由 `python3 .kernel-map/bin/kernel_model.py render --write` 生成。
 metamodel: 2
 
 kernel:
   name: agent-studio
-  purpose: 中央 dsh 控制面经静态 Go Host Daemon 与容器外 Egress Gateway 统一驾驭多台 Linux 执行主机及其 --network none Docker 沙箱，支持单会话多后端直驱、总控并行调度、PR/CI 自动反应、零打洞端口预览、Autopilot/:ro Verifier 与移动端随身审批。
+  purpose: "面向个人的三层业务架构 Agent 工作台（运行时维持单 SQLite bindings.sqlite、单 DSH 插件与单面板）：业务 Layer 1 常驻个人助手（dsh-schedule 管定时巡检、无工具 dsh-auxiliary-model 管外部高频事件只读分诊、受控 followup 管跨会话推进，Studio 补齐长期记忆、注意力压缩与安全隔离）；业务 Layer 2 分离异步通用编排运行壳（确定性 op_id 重启续跑 + 纯声明式零 eval 外部 Playbook 配置包 + 出厂默认通用编排，不写死行业流程）；业务 Layer 3 跨订阅安全执行底座（中央 dsh 控制面与唯一薄 DSH 0.4 适配缝、Project 归属与全栈 BudgetLedger、静态 Go Host Daemon、--network none 沙箱与容器外 Egress Gateway、PR 反应、零打洞预览、:ro Verifier 与移动端审批）。"
   non_goals:
-    - 不在每台执行主机部署完整 dsh 再聚合；不 fork 或魔改 dsh 核心源码（全插件化可随上游升级）
-    - 不在沙箱容器内塞 sshd，也不要求执行主机安装 Node/Python（统一零依赖静态 Go Host Daemon）
-    - 不把上游代理账密、分流规则或模型/Git/远程 MCP 真密文放进沙箱容器，禁止绕过外置网关直连外网或未放行私网
-    - 不做本地镜像同步式远程开发、code-server 或逐环境 IDE；不做 ProfileVersion 多版本表、多租户或静默跨主机迁移
-    - 不重造独立 iOS/Android 原生 App（移动端审批统一以认证 WebPush PWA 与受控 IM 卡片实现）
+    - "不在每台执行主机部署完整 dsh 再聚合；不 fork 或魔改 dsh 核心源码（全插件化可随上游升级）"
+    - "不在沙箱容器内塞 sshd，也不要求执行主机安装 Node/Python（统一零依赖静态 Go Host Daemon）"
+    - "不把上游代理账密、分流规则或模型/Git/远程 MCP 真密文放进沙箱容器，禁止绕过外置网关直连外网或未放行私网"
+    - "不做本地镜像同步式远程开发、code-server 或逐环境 IDE；不做 ProfileVersion 多版本表、多租户或静默跨主机迁移"
+    - "不重造独立 iOS/Android 原生 App（移动端审批与触达统一以认证 WebPush PWA 与受控 IM 卡片实现）"
+    - "不把特定垂直行业（App 研发、游戏制作、短视频等）的角色与流程写死进 Studio 内核；Layer 2 仅装载纯声明式、零 eval、权限只减不增的外部 Playbook 配置包（出厂仅带 1 个默认通用编排；行业自定义代码走沙箱 M8/MCP 或独立上游 DSH 插件，绝不向中控进程加载第三方 JS 代码）"
+    - "不重造 DSH 0.4 已原生提供的定时巡检（dsh-schedule）、跨会话底座（sessionController）、目标循环（dsh-goal）、共享任务板（dsh-agent-team）与辅助模型（dsh-auxiliary-model）；不把 dsh-schedule（60s 节流/单飞锁）误作高频外部事件总线，也不无 ACL 全局放开 session_send_message"
+    - "不为业务三层而拆多 SQLite 库或割裂的多套 DSH 插件与 Web 面板（维持单库 bindings.sqlite 事务一致性与单面板；内核文档可按 24 KB / 80 元素上限独立演进拆分）"
   status: confirmed
-  date: "2026-12-19"
+  date: "2026-12-29"
 
 systems:
   daemon:
-    def: 执行端零依赖静态 Go Host Daemon（linux/amd64 & linux/arm64）、容器外 Egress Gateway、--network none Docker 沙箱、机械 :ro Verifier 挂载与反向 preview.sock 隧道
+    def: "执行端零依赖静态 Go Host Daemon（linux/amd64 & linux/arm64）、容器外 Egress Gateway、--network none Docker 沙箱、机械 :ro Verifier 挂载与反向 preview.sock 隧道"
     path: daemon
     owner: runtime
     exports:
       - daemon/proto/
   control_plane:
-    def: 中央 dsh 控制面插件核心（SQLite 持久化内核、透明路由器、单版本 Profile 与 5 后端投影、主机/沙箱生命周期、工作区文件与 Git 数据面、桌面面板与 CLI/MCP 入口）
+    def: "业务 Layer 3 中央控制面核心与唯一薄 DSH 0.4 适配缝（单库 bindings.sqlite、Project 归属与全栈 BudgetLedger、透明路由 5 后端 + M8 Harness、dsh-schedule/dsh-auxiliary-model/sessionController/llm-stream 桥接、唯一桌面面板与 CLI/MCP 入口）"
     path: packages/dsh-agent-studio
     owner: owner
     exports:
       - packages/dsh-agent-studio/ext-sdk.mjs
       - packages/dsh-agent-studio/ext-test-sdk.mjs
   extensions:
-    def: Phase B/C 自动化与交付扩展包（M4 PR/CI 自动反应、M5 零打洞端口预览代理、M6 Autopilot 与只读 Verifier 编排、M7 纯 Node WebPush PWA 与 IM 交互审批）
+    def: "纯 Node 零 DSH 依赖领域引擎（N1）：业务 Layer 1 薄助手核心（长期记忆、只读分诊策略、注意力压缩）+ 业务 Layer 2 分离异步通用编排壳（确定性 op_id 续跑、零 eval 声明式 Playbook 校验与默认通用编排）+ M4 PR 反应、M5 零打洞预览、M6 触发与 :ro Verifier、M7 PWA/IM 触点"
     path: packages/agent-studio-extensions
     owner: owner
     exports:
@@ -87,6 +90,51 @@ decision:
     why: 穿透 NAT/防火墙并做到一行 curl|bash 零依赖纳管
     deviates: 区别于强依赖入站 SSH 与远端 Node 的传统方案
     source: human
+  Q13:
+    question: "业务三层与工程运行边界、内核文件边界如何映射？"
+    options:
+      A: "运行与部署维持单 SQLite（bindings.sqlite）、单 DSH 插件与单面板；control_plane 持有唯一薄 DSH 0.4 适配缝，extensions 保持纯 Node 零 DSH 依赖（N1）；内核文档与运行部署解耦，后续随 L1/L2 建模逼近 24 KB / 80 元素上限时可独立拆内核文档而不拆库拆插件"
+      B: "按业务层拆为 5 系统、3 个独立 SQLite 库与多套 DSH 插件"
+    chosen: A
+    why: "同时保住单库 VACUUM INTO 原子热备份与外键级联（N2）、避免隐性双向依赖环（S7），又防止未来 L1/L2 元素撑爆 C18/C29 截断内核视图"
+    deviates: "解耦业务概念分层、内核文档治理粒度与物理单库单插件部署"
+    source: human
+  Q14:
+    question: "业务 Layer 1 个人助手如何复用 DSH 0.4 且避开其运行时陷阱？"
+    options:
+      A: "dsh-schedule 仅管用户定时提醒与周期巡检；外部高频突发事件（PR/CI/Webhook/Run 终态）走无工具 dsh-auxiliary-model（studio-triage 槽位，禁 studio:* 与贵模型静默回退）直接写结构化建议落库，不进主助手上下文；跨会话推进先修 dsh-llm-bridge-format 来源解析，再用带 Project 校验与 agent.followup() 队列语义的受控通道（禁全局无 ACL 放开 session_send_message）；Studio 自建长期记忆、注意力压缩与 IM/PWA"
+      B: "在 Studio 内从零重造调度与会话引擎，或将外部突发事件直接灌入 dsh-schedule 与无 ACL 的 session_send_message"
+    chosen: A
+    why: "避开 dsh-schedule 60s 节流/单飞锁丢事件、session_send_message 零 ACL 越权与 steer() 打断真人、以及 dsh-llm-bridge 跳过非 user 来源等 4 个源码级实测陷阱，同时零 fork 复用 DSH 0.4"
+    deviates: "将定时巡检与高频事件分诊解耦，并用 followup 队列替代破坏真人回合的 steer"
+    source: human
+  Q15:
+    question: "业务 Layer 2 通用编排壳、外部行业场景包与 M6 Autopilot 如何收敛与定界？"
+    options:
+      A: "Studio Layer 2 仅提供分离异步持久化通用编排引擎（start 即返 workflow_run_id、确定性 op_id、重启经 reconcileEnvironment 续接，统一收敛 sandbox_pipeline / sandbox_review_loop / Autopilot 执行核）+ 纯声明式、零 eval、权限只减不增（Project Profile 白名单交集）的外部 Playbook 配置包契约 + 1 个默认通用编排；M6 Autopilot 保留为后台 Webhook/Cron 熔断触发源与 dsh-schedule 交互提醒分责；行业自定义代码走沙箱内 M8/MCP 或独立上游 DSH 插件"
+      B: "在 Studio 内核内置行业流程，或允许中控进程加载任意第三方 JS 插件"
+    chosen: A
+    why: "杜绝第三方可执行代码进入持有全量凭据与主机 RPC 的中控进程（守住 I1/I2/I3/I10），消除同步 tool.execute 重启即死问题并统一 3 套重复编排核"
+    deviates: "严格禁止中控加载外部 JS 插件，仅接受权限只减不增的声明式 Playbook"
+    source: human
+  Q16:
+    question: "Layer 1 接入外部事件与长期记忆后，如何机械守住安全边界与全栈成本上限？"
+    options:
+      A: "机械切分无工具只读分诊态（外部事件禁写记忆、禁跨项目发指令、禁入主助手历史）与人类驱动态，拆分 owner / assistant_action / assistant_triage / automation 角色边界（收回 orchestrator 越权）；引入 Project 与全栈唯一 BudgetLedger，经 llm/stream 同步抛 LlmError 硬熔断（禁 pre-step reject 吞消息与 finish error 死循环，补保守兜底单价禁 $0 漏计并加并发预扣），收口中控助手/Verifier/Autopilot/交互远端回合"
+      B: "仅靠提示词限制助手不自批 #162，且各模块分散计费"
+    chosen: A
+    why: "彻底封堵外部事件间接注入投毒长期记忆与零审批跨项目横向劫持的致命三元组，修复现有 4 处预算漏口与默认模型 $0 计费盲区"
+    deviates: "用无工具分诊、最小角色授权与 llm/stream 同步硬熔断替代提示词软约束"
+    source: human
+  Q17:
+    question: "离桌与过夜场景下，短期高危审批与长周期人工决策如何解耦？"
+    options:
+      A: "保持短期高危审批 Nonce 与签名卡片/PWA 校验（I17），将过夜等待实现为零活进程、阶段边界持久化检查点（sleeping_awaiting_human 存 git ref / expected_head_sha / native_session_id 并释放进程与并发槽）；非审批晨间摘要严格走 I17 脱敏与最小载荷，晨醒复核快照与 BudgetLedger 后重新触发并签发新短期 Nonce"
+      B: "挂起活 CLI 进程等待 8 小时，或将审批 Nonce 延长至 12 小时 / 放开纯文本审批"
+    chosen: A
+    why: "适配非 ACP 后端启动即关 stdin 及 OAuth/看门狗/Egress 驱逐的机械事实，既守住短期防重放与零密文推送底线，又防止晨醒 TOCTOU 错跑"
+    deviates: "用零进程阶段边界检查点替代不可行的长挂起进程审批"
+    source: human
 
 log:
   - date: "2026-12-04"
@@ -105,6 +153,10 @@ log:
     change: v0.7 扩展 M8 声明式 ACP/CLI Harness 协议与 D6-B 持久化 Run 日志（SQLite Schema 19 run_history/run_events）及 M7.2 双向 IM 轻指令
     why: 零改代码纳管 Grok Build/Muse/Cursor CLI/Kimi/Pi、跨重启保留父子 Run 树与历史回放，并补齐移动端 IM 轻调度闭环
     affected: [daemon, control_plane, extensions]
+  - date: "2026-12-29"
+    change: 确立三层业务架构并经双路独立红队实测修订 Q13–Q17（解耦单库单插件部署与内核拆分、精确化 DSH 0.4 复用边界与无工具分诊、锁定零 eval 声明式 Playbook 与分离异步引擎、llm/stream 同步硬熔断、零进程过夜检查点，并清理子系统内核越权与陈旧失实项）
+    why: 消除原 Super Agent 职责混同、修正 orchestrator 越权与 4 处陈旧失实，并提前规避 DSH 0.4 源码实测陷阱
+    affected: [control_plane, extensions]
 
 check:
   view: compact

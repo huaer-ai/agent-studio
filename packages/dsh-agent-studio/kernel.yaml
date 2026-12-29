@@ -3,11 +3,11 @@ metamodel: 2
 
 kernel:
   name: control_plane
-  purpose: 中央 dsh 插件控制面：持久化主机/档案/环境/墓碑，透明路由文件/工具/终端与 5 后端至执行端，提供面板、CLI/MCP 与 ext-sdk 导出。
+  purpose: "业务 L3 控制面与唯一薄 DSH 0.4 适配缝：管主机/档案/环境/墓碑（演进 Project/全栈预算），路由 5 后端+M8 至执行端。"
   non_goals:
-    - 不改 dsh 核心（N4）；不做 ProfileVersion；失效环境不回退中央空锚点
+    - "不改 dsh 核心（N4）、不做 ProfileVersion、不拆多库；不承接 L1 记忆与 L2 行业流程；失效不回退锚点"
   status: confirmed
-  date: "2026-12-19"
+  date: "2026-12-29"
   acceptance: acceptance/
 
 scenario:
@@ -36,10 +36,10 @@ scenario:
     examples: [E5, E6, E9, E10]
     source: human
   S4:
-    title: 总控调度与审批接管
-    def: 总控派发并行子任务并实时回显审批
+    title: 受控调度与审批接管
+    def: 代理派发并行子任务并实时回显，审批交人接管
     actor: orchestrator
-    steps: [manageHost, dispatchAgentRun, controlAgentRun]
+    steps: [dispatchAgentRun, controlAgentRun]
     outcome: op_id 幂等且随时人工接管
     examples: [E7, E8]
     source: human
@@ -60,7 +60,7 @@ value:
     anchor: profiles/profile-service.mjs::CREDENTIAL_REF
     source: human
   AgentBackend:
-    def: 5 种会话与 Code Agent 后端
+    def: 5 种内置后端（M8 另支持 harness:*）
     base: enum
     values: [dsh, claude-code, codex, agy, opencode]
     source: human
@@ -141,7 +141,7 @@ object:
     source: human
   AgentRun:
     term: 受管代理运行态
-    def: 执行端保活运行实例、单调 seq 游标与审批态
+    def: 执行端保活实例、单调 seq 与审批态（终态落 v19）
     module: router
     key: id
     props:
@@ -315,7 +315,7 @@ action:
     creates: [Profile]
     writes: [Profile.name, Host.profile_id]
     requires: [I5]
-    actors: [owner, orchestrator]
+    actors: [owner]
     atomic: true
     idempotent_by: none
     concurrency: none
@@ -330,7 +330,7 @@ action:
     writes: [Host.name, Host.generation, Host.identity]
     calls: [daemon_rpc, openssh]
     requires: [I5]
-    actors: [owner, orchestrator]
+    actors: [owner]
     atomic: true
     idempotent_by: none
     concurrency: none
@@ -343,7 +343,7 @@ action:
     on: [Environment, EnvironmentChannel]
     creates: [Environment, EnvironmentChannel]
     writes: [Environment.tombstone, Environment.generation]
-    calls: [daemon_rpc, openssh]
+    calls: [daemon_rpc, openssh, extensions_api]
     emits: [lifecycle_events]
     requires: [I5]
     actors: [owner, orchestrator]
@@ -369,11 +369,11 @@ action:
     source: human
   switchSessionModel:
     term: 切换会话模型
-    def: 校验协议兼容与世代匹配后即时切换模型并装配扩展
+    def: 校验协议兼容与世代匹配后即时切换模型
     module: entry
-    on: [AgentRun, Profile]
+    on: [Environment, AgentRun, Profile]
     writes: [AgentRun.model]
-    calls: [daemon_rpc, extensions_api]
+    calls: [daemon_rpc]
     requires: [I5]
     actors: [owner, orchestrator]
     atomic: true
@@ -411,9 +411,9 @@ action:
     source: human
   controlAgentRun:
     term: 续连与审批控制 Agent
-    def: 按 last_seq 补播并按 op_id 幂等投递审批/输入/打断，广播事件
+    def: 按 last_seq 补播并幂等投递输入/打断；审批仅 owner（#162）
     module: router
-    on: [AgentRun]
+    on: [Environment, AgentRun]
     params: { op_id: string }
     writes: [AgentRun.last_seq]
     emits: [owner_events, lifecycle_events]
@@ -481,9 +481,8 @@ rule:
     why: 防换机错发代码
     source: human
   I5:
-    def: 唯一所有者认证：全部入口须 owner 准入，工作区禁调 studio_*
-    kind: authz
-    roles: [owner, orchestrator]
+    def: 唯一所有者认证：全部入口须 owner 准入，工作区禁调 studio_*，治理与审批仅 owner
+    kind: guard
     on: [Host.principal_id, Environment.principal_id]
     enforced_by: [plugin.mjs, cli/rpc-dispatch.mjs, cli/owner-events.mjs, acceptance/core-acceptance.test.mjs]
     why: 防未认证与越权控他机
@@ -533,7 +532,7 @@ role:
     source: human
   orchestrator:
     term: 总控 Agent
-    def: 经 studio_* 工具全局调度多机沙箱的代理
+    def: 受控行动代理（调度沙箱，禁改治理与自批 #162）
     kind: system
     anchor: cli/orchestrator-tools.mjs::installOrchestratorTools
     source: human
@@ -556,12 +555,12 @@ failure:
     error: store.mjs::StudioError
     source: human
   F2:
-    def: 扩展装配或模型路由不可用
-    during: [switchSessionModel]
+    def: 扩展装配或级联同步不可用
+    during: [manageEnvironment]
     cause: unavailable
     dependency: extensions_api
     response: fail
-    user_sees: credential-missing / incompatible-backend-protocol
+    user_sees: extension-unavailable / credential-missing
     error: store.mjs::StudioError
     source: human
   F3:
@@ -782,11 +781,6 @@ example:
 
 check:
   view: compact
-  ignore:
-    - forge/
-    - preview/
-    - automation/
-    - notify/
   limits:
     max_file_lines: 450
   guards:

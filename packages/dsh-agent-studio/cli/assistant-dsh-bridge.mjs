@@ -1,0 +1,258 @@
+// Thin DSH 0.4 Layer 1 Adapter Seam (Q14, Q16, N4):
+// 1) `dsh-auxiliary-model` `studio-triage` slot with ZERO tools, NO `studio:*` routes, NO expensive primary fallback,
+//    real DSH 0.4 ContentBlock[] + `system` + `prepareCall` (`defaultEffort: 'lowest'`), and project budget scoping.
+// 2) Controlled cross-session `session.followup` via `ctx.get('sessionController').resolveAgent()` + `agent.followup()`
+//    (never `steer()`, cold-session Project ACL, zero central-host escape, strict actor allowlist).
+import { StudioError, requireThat, text } from '../store.mjs';
+import { resolveSessionWorkspaceAndProject, withCentralBudgetScope } from './budget-ledger.mjs';
+
+export const STUDIO_TRIAGE_SLOT_ID = 'studio-triage';
+const ALLOWED_FOLLOWUP_ACTORS = new Set(['owner', 'assistant_action']);
+
+function parseTriageJson(raw) {
+  const s = String(raw ?? '').trim();
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : s;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch (err) {
+    console.warn('agent-studio: triage JSON parse failed:', err?.message ?? err);
+    return null;
+  }
+}
+
+async function untilAborted(operation, signal) {
+  if (!signal) return operation;
+  signal.throwIfAborted();
+  let onAbort = null;
+  const aborted = new Promise((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new StudioError('cancelled', 'operation aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([operation, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
+ * Bind DSH 0.4 `dsh-auxiliary-model` slot (`studio-triage`) and return a pure-Node `triageRunner`
+ * callback for `AssistantTriageService`.
+ * - Awaits async slot binding before failing on startup race.
+ * - Rejects `studio:*` providers fail-closed and passes `primary = undefined` (no silent primary fallback).
+ * - Uses DSH 0.4 `system` + `ContentBlock[]` messages + `prepareCall(route, signal, selected.configure)` when available.
+ * - Checks terminal `{ type: 'finish', reason }` error chunks and scopes per-project BudgetLedger metering.
+ */
+export function createStudioTriageBridge(ctx, {
+  loadAuxiliaryModel = () => import('@deepseek-ai/dsh-auxiliary-model'),
+  logger = console,
+} = {}) {
+  let slot = null;
+  let slotDisposer = null;
+  let disposed = false;
+
+  const bindPromise = (ctx && typeof ctx.inject === 'function')
+    ? Promise.resolve(loadAuxiliaryModel()).then(mod => {
+      if (disposed || !mod?.AuxiliaryModel?.bindSlot) return;
+      try {
+        const bind = targetCtx => mod.AuxiliaryModel.bindSlot(targetCtx, {
+          id: STUDIO_TRIAGE_SLOT_ID,
+          label: 'Studio Event Triage',
+          defaultModel: 'auxiliary',
+          defaultEffort: 'lowest',
+        }, 'builtin');
+        if (typeof ctx.plugin === 'function') {
+          slotDisposer = ctx.plugin(child => { slot = bind(child); });
+        } else {
+          slot = bind(ctx);
+        }
+      } catch (err) {
+        logger?.warn?.('agent-studio: failed to bind studio-triage auxiliary slot: %s', err?.message ?? err);
+      }
+    }).catch(err => {
+      logger?.debug?.('agent-studio: optional @deepseek-ai/dsh-auxiliary-model unavailable: %s', err?.message ?? err);
+    })
+    : Promise.resolve();
+
+  async function runTriage({ systemPrompt, userPrompt, project_id = null, environment_id = null, signal } = {}) {
+    await bindPromise;
+    if (disposed) throw new StudioError('triage-disposed', 'studio-triage bridge is disposed');
+    const llm = typeof ctx?.get === 'function' ? (ctx.get('llm') ?? ctx.llm) : ctx?.llm;
+    if (!slot || !llm || typeof llm.stream !== 'function') {
+      throw new StudioError('triage-unavailable', 'dsh-auxiliary-model studio-triage slot or llm service is unavailable');
+    }
+    const selected = await slot.resolve(undefined, signal);
+    const provider = String(selected?.route?.provider ?? '');
+    const model = String(selected?.route?.model ?? '');
+    if (!provider || !model) {
+      throw new StudioError('triage-unavailable', 'studio-triage auxiliary model route is empty');
+    }
+    if (provider.startsWith('studio:')) {
+      throw new StudioError(
+        'triage-invalid-provider',
+        `studio-triage slot cannot target remote code-agent provider "${provider}" (Q14); select a lightweight central auxiliary model`,
+      );
+    }
+
+    const userMsg = {
+      role: 'user',
+      content: [{ type: 'text', text: String(userPrompt ?? '') }],
+      source: { kind: 'studio-triage' },
+    };
+    const stream = await withCentralBudgetScope(
+      { project_id, environment_id, source: 'auxiliary_triage' },
+      async () => {
+        if (typeof llm.prepareCall === 'function') {
+          const call = await llm.prepareCall({ provider, model, maxTokens: 1024 }, signal, selected.configure);
+          return call.stream({ system: systemPrompt, messages: [userMsg], tools: [], signal });
+        }
+        return llm.stream({ provider, model, system: systemPrompt, messages: [userMsg], tools: [], signal });
+      },
+    );
+
+    let output = '';
+    for await (const chunk of stream) {
+      if (chunk?.type === 'finish') {
+        const kind = chunk.reason?.kind;
+        if (kind === 'error' || kind === 'aborted') {
+          const code = chunk.reason?.failure?.code || (kind === 'aborted' ? 'cancelled' : 'triage-llm-error');
+          const msg = chunk.reason?.failure?.message || `studio-triage stream finished with ${kind}`;
+          throw new StudioError(code, msg);
+        }
+        continue;
+      }
+      if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') output += chunk.text;
+      else if (chunk?.type === 'text' && typeof chunk.text === 'string') output += chunk.text;
+      else if (typeof chunk?.delta === 'string') output += chunk.delta;
+    }
+    const parsed = parseTriageJson(output);
+    if (!parsed) throw new StudioError('triage-malformed-output', 'studio-triage model returned non-JSON output');
+    return {
+      priority: parsed.priority,
+      summary: parsed.summary,
+      suggested_action: parsed.suggested_action,
+      requires_human: Boolean(parsed.requires_human),
+      model: `${provider}/${model}`,
+    };
+  }
+
+  return {
+    runTriage,
+    ready: () => bindPromise,
+    isBound: () => Boolean(slot),
+    dispose() {
+      disposed = true;
+      slot = null;
+      try { slotDisposer?.dispose?.(); } catch (err) { logger?.debug?.('agent-studio: triage slot dispose skipped: %s', err?.message ?? err); }
+      slotDisposer = null;
+    },
+  };
+}
+
+/**
+ * Controlled cross-session followup delivery (Q14/Q16):
+ * - Enforces strict actor allowlist (blocks triage/external/unknown actors).
+ * - Uses `ctx.get('sessionController')` (never triggers Cordis ReflectService un-injected proxy throw).
+ * - Resolves cold OR live sessions via `sessionPersistence` and NEVER allows non-owner relay into central-host sessions (I3).
+ * - Enforces same-Project boundary fail-closed for non-owner callers and re-verifies archived/project post-resolveAgent.
+ * - Uses `agent.followup()` (queue for next turn) instead of `agent.steer()`.
+ */
+export async function deliverSessionFollowup({
+  ctx, router, workspaces, projects, store, principal, sessionPersistence = null,
+  callerSessionId = null, targetSessionId, message,
+  actor = 'owner', triageMode = false, signal,
+  loadLlmMod = () => import('@deepseek-ai/dsh-llm'),
+} = {}) {
+  const normActor = String(actor ?? '').trim().toLowerCase();
+  if (triageMode === true || !ALLOWED_FOLLOWUP_ACTORS.has(normActor)) {
+    throw new StudioError('triage-session-relay-forbidden', `actor "${normActor || 'unknown'}" / triage context cannot send cross-session messages (Q16)`);
+  }
+  const targetId = text(targetSessionId, 'target_session_id', 160);
+  const body = text(message, 'message', 8000);
+  requireThat(!callerSessionId || callerSessionId !== targetId, 'session-followup-self', 'cannot send followup to the same session');
+
+  const checkNotArchived = () => {
+    const wsReg = typeof ctx?.get === 'function' ? (ctx.get('workspaceRegistry') ?? ctx.workspaceRegistry) : ctx?.workspaceRegistry;
+    const archived = wsReg?.archivedSessionIds;
+    if (Array.isArray(archived) && archived.includes(targetId)) {
+      throw new StudioError('session-archived', `session "${targetId}" is archived`);
+    }
+  };
+  checkNotArchived();
+
+  const resolveDeps = { ctx, router, workspaces, projects, principal, sessionPersistence };
+  const sourceInfo = callerSessionId ? await resolveSessionWorkspaceAndProject(resolveDeps, callerSessionId) : null;
+  const sourceProjectId = sourceInfo?.projectId ?? null;
+
+  const assertTargetAllowed = async () => {
+    const targetInfo = await resolveSessionWorkspaceAndProject(resolveDeps, targetId);
+    if (normActor !== 'owner') {
+      // Non-owner callers can NEVER inject prompts into central-host sessions (I3 / #162) and MUST match Project.
+      if (!targetInfo.workspace) {
+        throw new StudioError('central-session-relay-forbidden', `non-owner actor cannot relay messages into central-host session "${targetId}" (I3)`);
+      }
+      if (!sourceProjectId || !targetInfo.projectId || targetInfo.projectId !== sourceProjectId) {
+        throw new StudioError('cross-project-forbidden', `target session "${targetId}" is outside caller project boundary (Q16)`);
+      }
+    } else if (sourceProjectId) {
+      if (!targetInfo.projectId || targetInfo.projectId !== sourceProjectId) {
+        throw new StudioError('cross-project-forbidden', `target session "${targetId}" is outside project "${sourceProjectId}" boundary (Q16)`);
+      }
+    }
+    return targetInfo;
+  };
+
+  // Pre-check when target is already known (cold persistence or live); always re-verify after resolveAgent hydrates it.
+  const preTarget = await resolveSessionWorkspaceAndProject(resolveDeps, targetId);
+  if (preTarget.knownSession) await assertTargetAllowed();
+
+  // Never access `ctx.sessionController` before `ctx.get('sessionController')` on a Cordis proxy!
+  const controller = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
+  requireThat(Boolean(controller && typeof controller.resolveAgent === 'function'), 'session-controller-unavailable', 'DSH sessionController service is unavailable');
+  const found = await untilAborted(controller.resolveAgent(targetId), signal);
+  if (found && 'error' in found) {
+    throw new StudioError(
+      found.error?.code === 'session/agent-busy' ? 'session-subagent-owned' : 'session-unavailable',
+      found.error?.message || `session "${targetId}" is unavailable`,
+    );
+  }
+  const agent = found?.agent;
+  requireThat(Boolean(agent && typeof agent.followup === 'function'), 'session-followup-unsupported', `target session "${targetId}" does not support agent.followup()`);
+  signal?.throwIfAborted?.();
+  checkNotArchived();
+  const postTarget = await assertTargetAllowed();
+
+  let msgObj = null;
+  try {
+    const mod = await loadLlmMod();
+    if (typeof mod?.createUserMessage === 'function') {
+      msgObj = mod.createUserMessage({
+        content: [{ type: 'text', text: body }],
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: callerSessionId || 'assistant' },
+      });
+    }
+  } catch (err) {
+    console.warn('agent-studio: createUserMessage fallback used:', err?.message ?? err);
+  }
+  if (!msgObj) {
+    msgObj = {
+      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      role: 'user',
+      content: [{ type: 'text', text: body }],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: callerSessionId || 'assistant' },
+    };
+  }
+  agent.followup(msgObj);
+  store?.audit?.(principal, 'assistant.session_followup', targetId, 'queued', {
+    caller_session_id: callerSessionId ?? null,
+    project_id: sourceProjectId ?? postTarget.projectId ?? null,
+    actor: normActor,
+  });
+  return { queued: true, mode: 'followup', target_session_id: targetId, message_id: msgObj.id ?? null, project_id: sourceProjectId ?? postTarget.projectId ?? null };
+}

@@ -77,16 +77,35 @@ export function resolveGapReplayPolicy({
 const nonEmptyStr = value => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : null);
 const stableIdValue = value => nonEmptyStr(value) ?? (typeof value === 'number' && Number.isFinite(value) ? String(value) : null);
 
+const ACCEPTED_TURN_SOURCES = new Set(['user', 'agent-message', 'schedule']);
+
+function frameNonHumanTurnPrompt(text, source) {
+  const raw = String(text ?? '');
+  if (!source || source.kind === 'user' || !raw.trim()) return raw;
+  if (source.kind === 'schedule') {
+    return raw.startsWith('[Scheduled Instruction]') ? raw : `[Scheduled Instruction]\n${raw}`;
+  }
+  if (source.kind === 'agent-message') {
+    const sender = typeof source.senderSessionId === 'string' && source.senderSessionId.trim()
+      ? source.senderSessionId.trim().slice(0, 80) : 'assistant';
+    const header = `[Relayed Session Message from ${sender}]`;
+    return raw.startsWith('[Relayed Session Message') ? raw : `${header}\n${raw}`;
+  }
+  return raw;
+}
+
 /**
- * A DSH session gives human input, injected context and retry markers the same `user` role.
- * Only the human producer supplies the remote command; a model reply or tool result ends the search.
- * Source-less user inputs remain valid for direct/legacy callers. Never interpret the text as metadata.
+ * A DSH session gives human input, scheduled instructions, controlled session relays, injected context
+ * and retry markers the same `user` role. Accept human (`user`), `schedule`, and `agent-message` producers
+ * (preserving provenance framing for non-human sources, Q14) while skipping synthetic context/retry injections.
+ * A model reply or tool result ends the search. Source-less user inputs remain valid for direct/legacy callers.
  */
 export function extractLatestUserTurn(messages = [], { allowImages = false } = {}) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg?.role === 'assistant' || msg?.role === 'tool') break;
-    if (msg?.role !== 'user' || (msg.source !== undefined && msg.source?.kind !== 'user')) continue;
+    if (msg?.role !== 'user' || (msg.source !== undefined && !ACCEPTED_TURN_SOURCES.has(msg.source?.kind))) continue;
+    const turnSource = msg.source ?? null;
     if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
       throw new StudioError('unsupported-input', 'remote code agent backends only support text prompts and PNG/JPEG/WebP/GIF images; file attachments are not yet supported');
     }
@@ -97,7 +116,7 @@ export function extractLatestUserTurn(messages = [], { allowImages = false } = {
       }
       images.push(...msg.images);
     }
-    if (typeof msg.content === 'string') return { prompt: msg.content, images, userIndex: i, userMessage: msg };
+    if (typeof msg.content === 'string') return { prompt: frameNonHumanTurnPrompt(msg.content, turnSource), images, userIndex: i, userMessage: msg, turnSource };
     if (Array.isArray(msg.content)) {
       const parts = [];
       for (const block of msg.content) {
@@ -116,12 +135,12 @@ export function extractLatestUserTurn(messages = [], { allowImages = false } = {
           `remote code agent backends only support text prompts; unsupported content block "${kind}" in latest user message`,
         );
       }
-      return { prompt: parts.join('\n'), images, userIndex: i, userMessage: msg };
+      return { prompt: frameNonHumanTurnPrompt(parts.join('\n'), turnSource), images, userIndex: i, userMessage: msg, turnSource };
     }
-    if (msg.content === null || msg.content === undefined) return { prompt: '', images, userIndex: i, userMessage: msg };
+    if (msg.content === null || msg.content === undefined) return { prompt: '', images, userIndex: i, userMessage: msg, turnSource };
     throw new StudioError('unsupported-input', 'latest user message content is not representable as text');
   }
-  return { prompt: '', images: [], userIndex: -1, userMessage: null };
+  return { prompt: '', images: [], userIndex: -1, userMessage: null, turnSource: null };
 }
 
 export function latestPromptText(messages = []) {

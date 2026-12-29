@@ -290,6 +290,21 @@ export class RunJournal {
     return aggregateFleetUsage(this.#attachUsageSummaries(rows));
   }
 
+  /** List ALL runs started/updated on or after `sinceIso` (no LIMIT cap; used by BudgetLedger & monthly analytics). */
+  listSince(principal, sinceIso, { environment_id, host_id } = {}) {
+    if (!this.hasTables()) return [];
+    this.#buffer.flush();
+    const clauses = ['principal_id=?', 'COALESCE(started_at, updated_at, created_at) >= ?'];
+    const params = [principal, String(sinceIso || '1970-01-01T00:00:00.000Z')];
+    if (environment_id) { clauses.push('environment_id=?'); params.push(environment_id); }
+    if (host_id) { clauses.push('host_id=?'); params.push(host_id); }
+    const rows = this.#store.db
+      .prepare(`SELECT * FROM run_history WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC`)
+      .all(...params)
+      .map(formatHistoryRow);
+    return this.#attachUsageSummaries(rows);
+  }
+
   listHistory(principal, { environment_id, host_id, session_id, parent_session_id, parent_run_id, root_run_id, state, include_read = true, limit = 100 } = {}) {
     if (!this.hasTables()) return [];
     this.#buffer.flush();

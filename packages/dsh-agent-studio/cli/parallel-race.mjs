@@ -46,7 +46,7 @@ function findRace(store, workspaceId, raceId) {
 }
 
 /** Launch 2-4 parallel Code Agent candidates in isolated managed Worktrees for side-by-side comparison. */
-export async function startParallelRace(principal, input, { workspaces, hosts, profiles, daemons, codeAgents, router, coordinator, runLineage, scriptRunner, store, ensureFreshSubscription }) {
+export async function startParallelRace(principal, input, { workspaces, hosts, profiles, daemons, codeAgents, router, coordinator, runLineage, scriptRunner, store, ensureFreshSubscription, budgetLedger }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const prompt = text(input.prompt, 'prompt', 8000);
   requireThat(Array.isArray(input.candidates) && input.candidates.length >= 2 && input.candidates.length <= MAX_CANDIDATES,
@@ -92,7 +92,22 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
     }
   }
 
-  const spawned = await Promise.all(normalized.map(async cand => {
+  const raceHolds = [];
+  if (budgetLedger?.createExtensionPort) {
+    const port = budgetLedger.createExtensionPort(principal);
+    try {
+      for (const cand of normalized) {
+        raceHolds.push(port.checkAndReserve({ environment_id: wsId, source: 'race', ref_id: `${raceId}:${cand.id}` }));
+      }
+    } catch (err) {
+      for (const h of raceHolds) h?.release?.();
+      throw err;
+    }
+  }
+
+  const spawned = await Promise.all(normalized.map(async (cand, candIdx) => {
+    const hold = raceHolds[candIdx] ?? null;
+    let holdAttached = false;
     const slug = `${shortRace}-${cand.idx + 1}-${cand.backend.replace(/[^a-z0-9]+/gi, '').slice(0, 12)}`.toLowerCase();
     const branch = `race/${slug}`;
     let wt = null;
@@ -114,8 +129,9 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         : null;
       const sessId = parentSessionId ?? `race:${raceId}:${cand.id}`;
       const meta = { parent_session_id: parentSessionId, label: `Race: ${cand.label}` };
-      const onRunRegistered = (runLineage?.recordDispatched || subBinding?.recordRun)
+      const onRunRegistered = (runLineage?.recordDispatched || subBinding?.recordRun || hold?.attachRun)
         ? runId => {
+            if (hold?.attachRun) { hold.attachRun(runId); holdAttached = true; }
             subBinding?.recordRun?.(runId);
             runLineage?.recordDispatched?.(principal, {
               run_id: runId, environment_id: wt.workspace_id, session_id: sessId,
@@ -136,6 +152,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
       });
       const run = runLineage?.withDispatchMeta ? await runLineage.withDispatchMeta(meta, dispatch) : await dispatch();
       const dispatchedId = run?.id ?? run?.run_id ?? null;
+      if (dispatchedId && !holdAttached && hold?.attachRun) { hold.attachRun(dispatchedId); holdAttached = true; }
       if (dispatchedId) subBinding?.recordRun?.(dispatchedId);
       runLineage?.recordDispatched?.(principal, run, meta);
       return {
@@ -145,6 +162,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         run_id: dispatchedId, setup_run_ids: setupRuns.map(r => r.run_id), spawn_error: null, removed: false,
       };
     } catch (err) {
+      if (!holdAttached) hold?.release?.();
       if (wt?.workspace_id && typeof workspaces.remove === 'function') {
         await workspaces.remove(principal, wt.workspace_id, { force: true }).catch(cleanupErr => {
           console.warn(`[parallel-race] cleanup worktree ${wt.workspace_id} failed:`, cleanupErr?.message || cleanupErr);

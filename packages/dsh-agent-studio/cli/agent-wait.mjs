@@ -323,7 +323,7 @@ const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'mo
 const CONTROL_FIELDS = ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'];
 
 /** Unified agent.* RPC dispatcher supporting D6-A/B parent-child lineage, M8 declarative harnesses, and M3 studio_agent_wait. */
-export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, store, dshModelSync, ensureFreshSubscription }) {
+export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, store, dshModelSync, ensureFreshSubscription, budgetLedger, projects }) {
   switch (method) {
     case 'agent.dispatch': {
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
@@ -332,17 +332,23 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
         throw new StudioError('invalid-backend', 'backend "dsh" runs only in the central DSH session and cannot be dispatched as a remote/sandbox CLI; use "codex", "claude-code", "opencode", "agy", or a harness:<id>');
       }
       const budgetStore = store ?? runLineage?.store;
-      if (budgetStore?.db) {
-        const verdict = checkBudgetCircuitBreaker(principal, { store: budgetStore, runLineage, coordinator, daemons });
+      let budgetHold = null;
+      if (budgetStore?.db || budgetLedger) {
+        const verdict = checkBudgetCircuitBreaker(principal, { store: budgetStore, runLineage, coordinator, daemons, budgetLedger, projects, workspaces, environment_id: input.environment_id, source: 'remote_run', ref_id: input.op_id });
         if (verdict.blocked) {
           if (input.bypass_budget === true) {
-            budgetStore.audit?.(principal, 'agent.dispatch.budget_bypassed', input.environment_id, 'bypassed', { period: verdict.period, spent_usd: verdict.spent_usd, limit_usd: verdict.limit_usd });
+            budgetStore?.audit?.(principal, 'agent.dispatch.budget_bypassed', input.environment_id, 'bypassed', { scope: verdict.scope, period: verdict.period, spent_usd: verdict.spent_usd, limit_usd: verdict.limit_usd });
           } else {
-            budgetStore.audit?.(principal, 'agent.dispatch.budget_blocked', input.environment_id, 'blocked', { period: verdict.period, spent_usd: verdict.spent_usd, limit_usd: verdict.limit_usd });
-            throw new StudioError('budget-limit-exceeded', `${verdict.period} hard budget cap reached ($${verdict.spent_usd.toFixed(2)} / $${verdict.limit_usd.toFixed(2)}); raise cap or pass bypass_budget: true`);
+            budgetStore?.audit?.(principal, 'agent.dispatch.budget_blocked', input.environment_id, 'blocked', { scope: verdict.scope, period: verdict.period, spent_usd: verdict.spent_usd, limit_usd: verdict.limit_usd });
+            const scopeTag = verdict.scope === 'project' ? `project "${verdict.project_name || verdict.project_id}" ${verdict.period}` : verdict.period;
+            throw new StudioError('budget-limit-exceeded', `${scopeTag} hard budget cap reached ($${(verdict.effective_usd ?? verdict.spent_usd).toFixed(2)} / $${verdict.limit_usd.toFixed(2)}); raise cap or pass bypass_budget: true`);
           }
+        } else {
+          budgetHold = verdict;
         }
       }
+      let runAttached = false;
+      try {
       const harness = resolveDispatchHarness(principal, input, { workspaces, profiles, daemons });
       let effectiveModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
       if (!effectiveModel && !harness && workspaces?.get && (profiles?.assignedForExecution || dshModelSync)) {
@@ -410,7 +416,12 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       if (run?.run_id && run.run_id !== registeredRunId) subBinding?.recordRun?.(run.run_id);
       runLineage?.recordDispatched(principal, run, meta);
       if (run?.run_id && input?.prompt) saveRunPromptDigest(store ?? runLineage?.store, principal, run.run_id, input.prompt);
+      if (budgetLedger && run?.run_id && typeof budgetHold?.attachRun === 'function') {
+        budgetHold.attachRun(run.run_id);
+        runAttached = true;
+      }
       return runLineage ? runLineage.decorateRun(run) : run;
+      } finally { if (!runAttached) budgetHold?.release?.(); }
     }
     case 'agent.control': {
       fields(input, CONTROL_FIELDS, ['op_id', 'run_id', 'command']);

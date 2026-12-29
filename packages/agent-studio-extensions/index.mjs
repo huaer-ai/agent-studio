@@ -13,6 +13,27 @@ export {
   AutopilotTriggerKind,
   AutopilotTemplateKind,
 } from './automation/constants.mjs';
+export {
+  PlaybookRegistry,
+  DEFAULT_GENERAL_PLAYBOOK,
+  DEFAULT_PLAYBOOK_ID,
+  PLAYBOOK_SCHEMA_VERSION,
+  StageKind,
+  StageFailurePolicy,
+  validatePlaybookSpec,
+  intersectPlaybookWithPolicy,
+  ensurePlaybookTable,
+} from './automation/playbook-registry.mjs';
+export {
+  WorkflowEngine,
+  WorkflowStatus,
+  StageStatus,
+} from './automation/workflow-engine.mjs';
+export {
+  deterministicStageOpId,
+  renderStageTemplate,
+  ensureWorkflowTables,
+} from './automation/workflow-helpers.mjs';
 export { NotifyService } from './notify/notify-service.mjs';
 export { parseImCommand, executeImCommand, IM_COMMAND_HELP } from './notify/im-commands.mjs';
 export { createMobileApprovalHttp } from './notify/mobile-pwa.mjs';
@@ -22,3 +43,18 @@ export {
   PushSubscriptionState,
   NotificationChannelState,
 } from './notify/constants.mjs';
+export {
+  AssistantMemoryService,
+  MemoryScope,
+  MemoryCategory,
+  containsPlaintextSecret,
+  ensureMemoryTable,
+} from './notify/assistant-memory.mjs';
+export {
+  AssistantTriageService,
+  TriageSourceKind,
+  TriagePriority,
+  TriageState,
+  HumanCheckpointState,
+  ensureAssistantTriageTables,
+} from './notify/assistant-triage.mjs';

@@ -173,7 +173,7 @@ function buildVerifierPrompt({ userPrompt, sourceLabel }) {
  * and clean up the Verifier container automatically (M6, I15).
  */
 export async function runReadOnlyVerifier({
-  store, hosts, workspaces, profiles, daemons, principal,
+  store, hosts, workspaces, profiles, daemons, principal, budgetGuard = null,
   sourceEnvId, hostId, workspaceRoot, image, backend = 'codex', model,
   prompt, timeoutMs = 10 * 60_000, approvalTimeoutSec = AUTOPILOT_LIMITS.defaultApprovalTimeoutSec,
   approvalOnTimeout = ApprovalOnTimeout.deny, retainOnFail = false,
@@ -182,6 +182,9 @@ export async function runReadOnlyVerifier({
   if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
   const approvalPolicy = normalizeApprovalPolicy({ timeoutSec: approvalTimeoutSec, onTimeout: approvalOnTimeout });
   requireThat(backend !== 'dsh', 'invalid-backend', 'backend "dsh" cannot run inside a :ro verifier container; use "codex", "claude-code", "opencode", or "agy"');
+  const budgetHold = budgetGuard?.checkAndReserve?.({ environment_id: sourceEnvId, source: 'verifier', ref_id: apRunId });
+  let enteredRunTry = false;
+  try {
 
   let resolvedHostId = hostId;
   let resolvedRoot = workspaceRoot;
@@ -252,9 +255,9 @@ export async function runReadOnlyVerifier({
   } catch (err) {
     console.warn('verifier onVerifierCreated hook failed:', err?.message ?? err);
   }
-  const chunks = [], stderrLines = [], errorMsgs = [];
+  const chunks = [], stderrLines = [], errorMsgs = [], usageEvents = [];
   let approvalTimedOut = false, exitCode = null, unsub = null;
-  let retained = false, hardTimer = null, unsubClose = null, onAbort = null;
+  let retained = false, hardTimer = null, unsubClose = null, onAbort = null, resolvedModel = model || '';
   const watchdog = createApprovalWatchdog({
     apRunId, timeoutSec: approvalPolicy.timeoutSec, onTimeout: approvalPolicy.onTimeout,
     onPending: info => onEvent?.({ type: 'verifier_approval_pending', verifier_env_id: verifierEnvId, run_id: runId, ...info }),
@@ -266,6 +269,7 @@ export async function runReadOnlyVerifier({
     },
   });
 
+  enteredRunTry = true;
   try {
     requireThat(created?.workspace_read_only === true, 'sandbox-read-only-unsupported', 'daemon did not confirm read-only verifier mount');
     if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
@@ -279,6 +283,9 @@ export async function runReadOnlyVerifier({
         seenSeqs.add(ev.seq);
       }
       watchdog.observeEvent(ev);
+      const isStdoutUsage = ev.kind === 'stdout' && typeof (ev.data?.text ?? ev.data?.delta ?? ev.text ?? ev.data) === 'string'
+        && /usage|cost_usd|total_tokens|turn\.completed|step_finish/i.test(String(ev.data?.text ?? ev.data?.delta ?? ev.text ?? ev.data));
+      if (ev.kind === 'usage' || ev.kind === 'result' || ev.kind === 'exited' || isStdoutUsage) usageEvents.push(ev);
       if (ev.kind === 'assistant_delta' || ev.kind === 'delta' || ev.kind === 'result' || ev.kind === 'stdout') {
         const chunk = ev.data?.text ?? ev.data?.delta ?? ev.data?.result ?? ev.text ?? '';
         if (typeof chunk === 'string' && chunk) chunks.push(ev.kind === 'stdout' ? `${chunk}\n` : chunk);
@@ -336,6 +343,7 @@ export async function runReadOnlyVerifier({
     // The ephemeral verifier container already enforces mechanical Linux VFS :ro on /workspace and --network none (I15).
     const verifierPermissionMode = backend === 'codex' ? 'full_access' : undefined;
     const effectiveModel = (typeof model === 'string' && model.trim()) ? model.trim() : resolveVerifierDefaultModel(assignedProfile, backend);
+    resolvedModel = effectiveModel || resolvedModel;
 
     if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
     await daemon.startAgent({
@@ -393,6 +401,16 @@ export async function runReadOnlyVerifier({
       ...verdict,
     };
   } finally {
+    budgetHold?.release?.();
+    if (usageEvents.length > 0 && budgetGuard?.summarizeAndRecordEvents) {
+      try {
+        budgetGuard.summarizeAndRecordEvents({
+          source: 'verifier', ref_id: runId, environment_id: sourceEnvId, model: resolvedModel, events: usageEvents,
+        });
+      } catch (err) {
+        console.warn('verifier budget usage record failed:', err?.message ?? err);
+      }
+    }
     if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     watchdog.dispose();
@@ -401,5 +419,8 @@ export async function runReadOnlyVerifier({
     if (!retained && created?.container_id) {
       await daemon.removeSandbox(created.container_id, true, { env_id: verifierEnvId }).catch(err => console.warn('verifier sandbox cleanup failed:', err?.message ?? err));
     }
+  }
+  } finally {
+    if (!enteredRunTry) budgetHold?.release?.();
   }
 }
