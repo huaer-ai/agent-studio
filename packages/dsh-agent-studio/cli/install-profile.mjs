@@ -60,6 +60,9 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
     checkScope(repo, 'sidebar', join(repo, '.deps/sidebar/node_modules'), version, ['dsh-client-ui-slots']);
     insert.push({ id: 'better-sidebar', name: join(sidebar, 'lib/index.js'), config: {} });
   }
+  if (existsSync(join(root, 'node_modules/@deepseek-ai/dsh-auxiliary-model/lib/slot.js'))) {
+    insert.push({ id: 'auxiliary-model-studio-triage', name: '@deepseek-ai/dsh-auxiliary-model/slot', config: {} });
+  }
   const overlay = [{ id: 'connection', inject: ['webStartup', 'webServer'] }];
   // #105: opt in explicitly. Never infer a central project from a remote path.
   if (documentsDirectory !== undefined) overlay.push({ id: 'workspace-controller', config: { documentsDirectory } });

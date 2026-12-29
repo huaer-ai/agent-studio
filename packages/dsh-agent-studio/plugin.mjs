@@ -30,8 +30,7 @@ import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { ORCHESTRATOR_TOOL_NAMES, installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { installSuperAgentLayer } from './cli/super-agent.mjs';
-import { ProjectRegistry } from './cli/project-registry.mjs';
-import { BudgetLedger, createSessionProjectResolver, installCentralBudgetGuard } from './cli/budget-ledger.mjs';
+import { createThreeLayerRuntime } from './cli/three-layer-runtime.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, auditRpcFailure, pruneAuditEvents, shouldSkipExternalAudit } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { withDshModelSyncProfiles } from './cli/dsh-model-sync-helpers.mjs';
@@ -212,9 +211,8 @@ export async function apply(ctx, config = {}) {
   }, OPS_PRUNE_INTERVAL_MS);
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
-  const projects = new ProjectRegistry({ store });
-  const budgetLedger = new BudgetLedger({ store, projects, workspaces, runLineage, coordinator });
-  const centralBudgetPort = budgetLedger.createExtensionPort(store.principal);
+  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, runLineage, coordinator, logger: ctx.logger });
+  const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
   const spawning = routeHostSubprocess(ctx.subprocess, router);
@@ -253,12 +251,9 @@ export async function apply(ctx, config = {}) {
 
   const sessionDefaults = new Map();
 
-  // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4) + Q16 llm/stream hard budget guard.
+  // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4) + Q14/Q16 llm/stream & auxiliary triage slot.
   ctx.inject(['llm'], scope => {
-    const budgetGuard = installCentralBudgetGuard(scope, {
-      ledger: budgetLedger, principal: store.principal, store, logger: ctx.logger,
-      resolveProjectId: createSessionProjectResolver({ ctx, router, workspaces, projects, principal: store.principal }),
-    });
+    const llmHooks = threeLayer.mountLlmScope(scope, { router });
     const reg = installDshLlmBridge(scope, {
       coordinator, principal: store.principal, sessionDefaults,
       withDispatchMeta: (meta, fn) => runLineage.withDispatchMeta(meta, fn),
@@ -312,12 +307,12 @@ export async function apply(ctx, config = {}) {
         };
       },
     });
-    scope.effect(() => () => { budgetGuard.dispose(); reg.dispose(); });
+    scope.effect(() => () => { llmHooks.dispose(); reg.dispose(); });
   });
 
   ctx.effect(() => async () => {
     disposed = true;
-    disposeCodeAgents?.(); ownerEvents?.dispose(); runLineage.dispose();
+    disposeCodeAgents?.(); threeLayer.dispose(); ownerEvents?.dispose(); runLineage.dispose();
     clearInterval(auditPruneTimer); clearInterval(opsPruneTimer);
     clearReadinessFiles();
     await workspaceChanges?.dispose();
@@ -389,7 +384,7 @@ export async function apply(ctx, config = {}) {
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger, assistantMemory, assistantTriage,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
     getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents, ensureFreshSubscription,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,

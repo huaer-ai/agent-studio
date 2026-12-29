@@ -22,3 +22,18 @@ export {
   PushSubscriptionState,
   NotificationChannelState,
 } from './notify/constants.mjs';
+export {
+  AssistantMemoryService,
+  MemoryScope,
+  MemoryCategory,
+  containsPlaintextSecret,
+  ensureMemoryTable,
+} from './notify/assistant-memory.mjs';
+export {
+  AssistantTriageService,
+  TriageSourceKind,
+  TriagePriority,
+  TriageState,
+  HumanCheckpointState,
+  ensureAssistantTriageTables,
+} from './notify/assistant-triage.mjs';

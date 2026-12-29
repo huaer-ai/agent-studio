@@ -172,7 +172,7 @@ const wrapTool = ({ name, description, parameters, method, map = args => args },
   async execute(args, exec) {
     const raw = args === undefined ? {} : args;
     requireThat(isPlainObject(raw), 'invalid-input', `${name} arguments must be a plain object`);
-    const payload = map(raw);
+    const payload = map(raw, exec);
     const allowedProps = parameters?.properties ?? {};
     for (const key of Object.keys(raw)) {
       requireThat(Object.hasOwn(allowedProps, key), 'invalid-input', `${name} does not accept argument "${key}"`);

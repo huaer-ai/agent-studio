@@ -56,6 +56,7 @@ const FORBIDDEN_GOVERNANCE_METHODS = new Set([
   'session.policy.set', 'host.daemon.upgrade', 'workspace.sandbox.rebuild',
   'workspace.scripts.run', 'workspace.scripts.save', 'workspace.scripts.remove', 'workspace.autocheck.set',
   'workspace.worktree.settle', 'pr.create', 'pr.merge', 'usage.budget.set', 'project.archive',
+  'checkpoint.resume', 'memory.remove',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove', 'notify.channel.pause', 'notify.channel.resume',
   'notify.push.subscribe', 'notify.push.unsubscribe',
   'autopilot.rule.create', 'autopilot.rule.update', 'autopilot.rule.remove',

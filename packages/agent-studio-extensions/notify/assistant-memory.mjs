@@ -1,0 +1,243 @@
+// Business Layer 1 Long-Term Memory (Q14, Q16, I1/I17): pure-Node SQLite `studio_memory_entries` store.
+// Mechanically blocks writes from read-only `assistant_triage` / external event contexts (lethal-trifecta breaker)
+// and rejects plaintext secrets before persistence.
+import { StudioError, fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+
+export const MemoryScope = Object.freeze({
+  global: 'global',
+  project: 'project',
+});
+
+export const MemoryCategory = Object.freeze({
+  preference: 'preference',
+  decision: 'decision',
+  fact: 'fact',
+  contact: 'contact',
+  workflowNote: 'workflow_note',
+});
+
+const VALID_SCOPES = new Set(Object.values(MemoryScope));
+const VALID_CATEGORIES = new Set(Object.values(MemoryCategory));
+const READ_ONLY_ACTORS = new Set(['assistant_triage', 'triage', 'external_event', 'untrusted']);
+
+const SECRET_DETECTION_PATTERNS = [
+  /\bgh[pousr]_[A-Za-z0-9]{16,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\bglpat-[A-Za-z0-9._-]{16,}\b/,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /-----BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY-----/i,
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}\b/i,
+  /https?:\/\/[^/\s:@]+:[^/\s@]{6,}@[^\s/]+/i,
+];
+
+export function containsPlaintextSecret(raw) {
+  const s = String(raw ?? '');
+  return SECRET_DETECTION_PATTERNS.some(re => re.test(s));
+}
+
+export function ensureMemoryTable(store) {
+  if (!store?.db || typeof store.db.exec !== 'function') return false;
+  store.db.exec(`
+    CREATE TABLE IF NOT EXISTS studio_memory_entries(
+      memory_id TEXT PRIMARY KEY,
+      principal_id TEXT NOT NULL,
+      project_id TEXT,
+      scope TEXT NOT NULL CHECK(scope IN ('global','project')),
+      category TEXT NOT NULL CHECK(category IN ('preference','decision','fact','contact','workflow_note')),
+      mem_key TEXT NOT NULL,
+      value_text TEXT NOT NULL,
+      source_actor TEXT NOT NULL DEFAULT 'owner',
+      confirmed INTEGER NOT NULL DEFAULT 1,
+      archived_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS studio_memory_principal_scope ON studio_memory_entries(principal_id, scope, project_id);
+    CREATE INDEX IF NOT EXISTS studio_memory_principal_key ON studio_memory_entries(principal_id, mem_key);
+  `);
+  return true;
+}
+
+function formatMemoryRow(row) {
+  if (!row) return null;
+  return {
+    memory_id: row.memory_id,
+    principal_id: row.principal_id,
+    project_id: row.project_id ?? null,
+    scope: row.scope,
+    category: row.category,
+    key: row.mem_key,
+    value: row.value_text,
+    source_actor: row.source_actor,
+    confirmed: Boolean(row.confirmed),
+    archived: Boolean(row.archived_at),
+    archived_at: row.archived_at ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function assertWriteAllowed({ actor = 'owner', triageMode = false } = {}) {
+  const norm = String(actor ?? 'owner').trim().toLowerCase();
+  if (triageMode === true || READ_ONLY_ACTORS.has(norm)) {
+    throw new StudioError(
+      'triage-memory-write-forbidden',
+      'read-only triage / external event context cannot mutate long-term memory (Q16)',
+    );
+  }
+}
+
+export class AssistantMemoryService {
+  #store;
+  #ready = false;
+
+  constructor({ store } = {}) {
+    this.#store = store;
+    if (store?.db) this.#ensure();
+  }
+
+  #ensure() {
+    if (this.#ready) return true;
+    requireThat(Boolean(this.#store?.db && typeof this.#store.db.exec === 'function'), 'store-unavailable', 'SQLite store is not mounted');
+    ensureMemoryTable(this.#store);
+    this.#ready = true;
+    return true;
+  }
+
+  /** Upsert a long-term memory entry (idempotent by principal + scope + project_id + key). */
+  put(principal, input = {}, { actor = 'owner', triageMode = false } = {}) {
+    assertWriteAllowed({ actor, triageMode });
+    this.#ensure();
+    fields(input, ['scope', 'project_id', 'category', 'key', 'value', 'confirmed'], ['key', 'value']);
+
+    const scope = input.scope ? text(input.scope, 'scope', 32) : (input.project_id ? MemoryScope.project : MemoryScope.global);
+    requireThat(VALID_SCOPES.has(scope), 'invalid-input', `scope must be one of: ${[...VALID_SCOPES].join(', ')}`);
+    const projectId = scope === MemoryScope.project ? text(input.project_id, 'project_id', 128) : null;
+    const category = input.category ? text(input.category, 'category', 32) : MemoryCategory.preference;
+    requireThat(VALID_CATEGORIES.has(category), 'invalid-input', `category must be one of: ${[...VALID_CATEGORIES].join(', ')}`);
+
+    const key = stripUnsafeText(text(input.key, 'key', 120)).trim();
+    requireThat(key.length > 0, 'invalid-input', 'key must be non-empty');
+    requireThat(typeof input.value === 'string' && input.value.length <= 4000, 'invalid-input', 'value must be a string up to 4000 chars');
+    const rawValue = stripUnsafeText(input.value).trim();
+    requireThat(rawValue.length > 0, 'invalid-input', 'value must be non-empty');
+    if (containsPlaintextSecret(key) || containsPlaintextSecret(rawValue)) {
+      throw new StudioError('memory-secret-forbidden', 'plaintext tokens, API keys, or private keys cannot be stored in long-term memory (I1/I17)');
+    }
+    const safeValue = redactForgeSecrets(rawValue);
+    const confirmed = input.confirmed === false ? 0 : 1;
+    const ts = now();
+    const sourceActor = String(actor || 'owner').slice(0, 64);
+
+    const existing = projectId
+      ? this.#store.db.prepare(
+        'SELECT memory_id FROM studio_memory_entries WHERE principal_id=? AND scope=? AND project_id=? AND lower(mem_key)=lower(?) AND archived_at IS NULL',
+      ).get(principal, scope, projectId, key)
+      : this.#store.db.prepare(
+        'SELECT memory_id FROM studio_memory_entries WHERE principal_id=? AND scope=? AND project_id IS NULL AND lower(mem_key)=lower(?) AND archived_at IS NULL',
+      ).get(principal, scope, key);
+
+    let memoryId;
+    if (existing?.memory_id) {
+      memoryId = existing.memory_id;
+      this.#store.db.prepare(`
+        UPDATE studio_memory_entries
+           SET category=?, mem_key=?, value_text=?, source_actor=?, confirmed=?, updated_at=?
+         WHERE memory_id=? AND principal_id=?
+      `).run(category, key, safeValue, sourceActor, confirmed, ts, memoryId, principal);
+    } else {
+      memoryId = id('mem');
+      this.#store.db.prepare(`
+        INSERT INTO studio_memory_entries(
+          memory_id, principal_id, project_id, scope, category, mem_key, value_text,
+          source_actor, confirmed, archived_at, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?)
+      `).run(memoryId, principal, projectId, scope, category, key, safeValue, sourceActor, confirmed, ts, ts);
+    }
+    this.#store.audit?.(principal, 'memory.put', memoryId, 'saved', { scope, project_id: projectId, category, key, actor: sourceActor });
+    return this.get(principal, memoryId);
+  }
+
+  get(principal, memoryId) {
+    this.#ensure();
+    const row = this.#store.db
+      .prepare('SELECT * FROM studio_memory_entries WHERE memory_id=? AND principal_id=?')
+      .get(text(memoryId, 'memory_id', 128), principal);
+    requireThat(Boolean(row), 'memory-not-found', `memory ${memoryId} not found`);
+    return formatMemoryRow(row);
+  }
+
+  list(principal, { project_id = null, scope = null, category = null, query = '', include_archived = false, limit = 100 } = {}) {
+    if (!this.#store?.db || typeof this.#store.db.exec !== 'function') return [];
+    this.#ensure();
+    const clauses = ['principal_id=?'];
+    const params = [principal];
+    if (!include_archived) clauses.push('archived_at IS NULL');
+    if (scope) {
+      requireThat(VALID_SCOPES.has(scope), 'invalid-input', 'scope');
+      clauses.push('scope=?');
+      params.push(scope);
+    }
+    if (project_id) {
+      clauses.push('(project_id=? OR scope=?)');
+      params.push(project_id, MemoryScope.global);
+    }
+    if (category) {
+      requireThat(VALID_CATEGORIES.has(category), 'invalid-input', 'category');
+      clauses.push('category=?');
+      params.push(category);
+    }
+    const safeLimit = Math.max(1, Math.min(200, Math.round(Number(limit) || 100)));
+    const rows = this.#store.db
+      .prepare(`SELECT * FROM studio_memory_entries WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params, safeLimit)
+      .map(formatMemoryRow);
+    const q = String(query ?? '').trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter(r => r.key.toLowerCase().includes(q) || r.value.toLowerCase().includes(q));
+  }
+
+  archive(principal, memoryId, { actor = 'owner', triageMode = false } = {}) {
+    assertWriteAllowed({ actor, triageMode });
+    const row = this.get(principal, memoryId);
+    if (row.archived) return row;
+    const ts = now();
+    this.#store.db.prepare('UPDATE studio_memory_entries SET archived_at=?, updated_at=? WHERE memory_id=? AND principal_id=?')
+      .run(ts, ts, row.memory_id, principal);
+    this.#store.audit?.(principal, 'memory.archive', row.memory_id, 'archived', { actor });
+    return this.get(principal, row.memory_id);
+  }
+
+  remove(principal, memoryId, { actor = 'owner', triageMode = false } = {}) {
+    assertWriteAllowed({ actor, triageMode });
+    this.#ensure();
+    const mid = text(memoryId, 'memory_id', 128);
+    const changes = this.#store.db
+      .prepare('DELETE FROM studio_memory_entries WHERE memory_id=? AND principal_id=?')
+      .run(mid, principal).changes;
+    requireThat(changes > 0, 'memory-not-found', `memory ${mid} not found`);
+    this.#store.audit?.(principal, 'memory.remove', mid, 'removed', { actor });
+    return { memory_id: mid, removed: true };
+  }
+
+  /** Format bounded, injection-safe global + project-scoped memory context for prompt injection. */
+  formatContext(principal, { project_id = null, maxChars = 2400 } = {}) {
+    const entries = this.list(principal, { project_id, limit: 40 });
+    if (entries.length === 0) return '';
+    const lines = ['<studio_memory_context>'];
+    let used = lines[0].length + 32;
+    for (const e of entries) {
+      const tag = e.scope === MemoryScope.project ? `project:${e.project_id}` : 'global';
+      const line = `- [${tag}/${e.category}] ${e.key}: ${e.value.replace(/\s+/g, ' ').slice(0, 280)}`;
+      if (used + line.length + 1 > maxChars) break;
+      lines.push(line);
+      used += line.length + 1;
+    }
+    lines.push('</studio_memory_context>');
+    return lines.join('\n');
+  }
+}
