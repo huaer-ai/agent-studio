@@ -211,8 +211,8 @@ export async function apply(ctx, config = {}) {
   }, OPS_PRUNE_INTERVAL_MS);
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
-  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, runLineage, coordinator, logger: ctx.logger });
-  const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage } = threeLayer;
+  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, logger: ctx.logger });
+  const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, playbooks, workflowEngine } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
   const spawning = routeHostSubprocess(ctx.subprocess, router);
@@ -337,6 +337,7 @@ export async function apply(ctx, config = {}) {
   }, 'agent-studio: diagnostic sessions and watches');
   git = new WorkspaceGit(router);
   transfers = new WorkspaceTransfers(router);
+  threeLayer.reconcilePendingWorkflows();
   ctx.effect(() => () => transfers.dispose(), 'agent-studio: running uploads');
 
   const admitRequest = req => {
@@ -384,7 +385,7 @@ export async function apply(ctx, config = {}) {
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger, assistantMemory, assistantTriage,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
     getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents, ensureFreshSubscription,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,

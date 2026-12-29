@@ -265,4 +265,40 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     method: 'session.followup',
     map: (args, exec) => ({ ...args, ...(exec?.agent?.id ? { caller_session_id: exec.agent.id } : {}) }),
   },
+  {
+    name: 'studio_playbook_list',
+    description: 'List declarative zero-eval Layer 2 Playbook packs (including out-of-the-box default-general).',
+    parameters: { properties: {} },
+    method: 'playbook.list',
+  },
+  {
+    name: 'studio_playbook_get',
+    description: 'Inspect one declarative Playbook pack (roles, stages, constraints).',
+    parameters: { required: ['playbook_id'], properties: { playbook_id: { type: 'string' } } },
+    method: 'playbook.get',
+  },
+  {
+    name: 'studio_workflow_start',
+    description: 'Launch a detached async persistent Layer 2 WorkflowRun from a declarative Playbook; returns workflow_run_id immediately and survives restarts.',
+    parameters: { required: ['goal'], properties: { op_id: { type: 'string' }, playbook_id: { type: 'string' }, project_id: { type: 'string' }, environment_id: { type: 'string' }, goal: { type: 'string' }, inputs: { type: 'object', additionalProperties: true } } },
+    method: 'workflow.start',
+  },
+  {
+    name: 'studio_workflow_list',
+    description: 'List detached Layer 2 WorkflowRuns (running, sleeping_awaiting_human, completed, failed, cancelled).',
+    parameters: { properties: { project_id: { type: 'string' }, status: { type: 'string', enum: ['queued', 'running', 'sleeping_awaiting_human', 'completed', 'failed', 'cancelled', 'all'] }, limit: { type: 'integer', minimum: 1, maximum: 200 } } },
+    method: 'workflow.list',
+  },
+  {
+    name: 'studio_workflow_get',
+    description: 'Inspect a detached Layer 2 WorkflowRun including all stage executions, deterministic op_ids, verdicts, and sleeping checkpoint_id.',
+    parameters: { required: ['workflow_run_id'], properties: { workflow_run_id: { type: 'string' } } },
+    method: 'workflow.get',
+  },
+  {
+    name: 'studio_workflow_cancel',
+    description: 'Cancel a running or sleeping Layer 2 WorkflowRun and abort active child runs.',
+    parameters: { required: ['workflow_run_id'], properties: { workflow_run_id: { type: 'string' } } },
+    method: 'workflow.cancel',
+  },
 ]);

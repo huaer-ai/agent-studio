@@ -2,20 +2,33 @@
 // Keeps plugin.mjs & rpc-dispatch.mjs thin while hosting:
 // - Layer 3 Foundation: ProjectRegistry + BudgetLedger + DSH llm/stream hard breaker
 // - Layer 1 Thin Personal Assistant: AssistantMemoryService + AssistantTriageService + DSH auxiliary slot + session followup
-// - Layer 2 Generic Orchestration Shell: wired cleanly here in Phase 3
-import { AssistantMemoryService, AssistantTriageService } from '../../agent-studio-extensions/index.mjs';
+// - Layer 2 Generic Orchestration Shell: PlaybookRegistry + detached async WorkflowEngine with restart reconciliation
+import {
+  AssistantMemoryService, AssistantTriageService, PlaybookRegistry, WorkflowEngine,
+} from '../../agent-studio-extensions/index.mjs';
 import { ProjectRegistry } from './project-registry.mjs';
 import { BudgetLedger, createSessionProjectResolver, installCentralBudgetGuard } from './budget-ledger.mjs';
 import { dispatchProjectRpc, isProjectRpc } from './phase1-rpc.mjs';
 import { createStudioTriageBridge } from './assistant-dsh-bridge.mjs';
 import { dispatchAssistantRpc, isAssistantRpc } from './phase2-assistant-rpc.mjs';
+import { createWorkflowEnginePorts, dispatchWorkflowRpc, isWorkflowRpc } from './phase3-workflow-rpc.mjs';
 
-export function createThreeLayerRuntime({ ctx, store, workspaces, runLineage, coordinator, logger } = {}) {
+export function createThreeLayerRuntime({
+  ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, git, getGit, logger,
+} = {}) {
   const projects = new ProjectRegistry({ store });
   const budgetLedger = new BudgetLedger({ store, projects, workspaces, runLineage, coordinator });
   const centralBudgetPort = budgetLedger.createExtensionPort(store.principal);
   const assistantMemory = new AssistantMemoryService({ store });
   const assistantTriage = new AssistantTriageService({ store, budgetGuard: centralBudgetPort });
+  const playbooks = new PlaybookRegistry({ store });
+  const workflowEngine = new WorkflowEngine({
+    store,
+    playbooks,
+    ...createWorkflowEnginePorts({
+      store, workspaces, hosts, profiles, daemons, coordinator, runLineage, git, getGit, projects, budgetLedger, assistantTriage,
+    }),
+  });
   let triageBridge = null;
 
   function mountLlmScope(scope, { router } = {}) {
@@ -45,8 +58,12 @@ export function createThreeLayerRuntime({ ctx, store, workspaces, runLineage, co
     centralBudgetPort,
     assistantMemory,
     assistantTriage,
+    playbooks,
+    workflowEngine,
     mountLlmScope,
+    reconcilePendingWorkflows: () => workflowEngine.reconcilePendingRuns(store.principal),
     dispose() {
+      workflowEngine.dispose();
       assistantTriage.setTriageRunner(null);
       triageBridge?.dispose?.();
       triageBridge = null;
@@ -55,7 +72,7 @@ export function createThreeLayerRuntime({ ctx, store, workspaces, runLineage, co
 }
 
 export function isThreeLayerRpc(method) {
-  return isProjectRpc(method) || isAssistantRpc(method);
+  return isProjectRpc(method) || isAssistantRpc(method) || isWorkflowRpc(method);
 }
 
 export async function dispatchThreeLayerRpc(method, input, signal, principal, deps = {}) {
@@ -78,6 +95,14 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       budgetLedger: deps.budgetLedger,
       assistantMemory: deps.assistantMemory,
       assistantTriage: deps.assistantTriage,
+    });
+  }
+  if (isWorkflowRpc(method)) {
+    return dispatchWorkflowRpc(method, input, signal, principal, {
+      playbooks: deps.playbooks,
+      workflowEngine: deps.workflowEngine,
+      workspaces: deps.workspaces,
+      git: deps.git,
     });
   }
   return undefined;
