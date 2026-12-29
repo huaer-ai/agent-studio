@@ -1,7 +1,7 @@
 # 系统内核：control_plane
 
 > **由 `kernel.yaml` 生成（内核元模型 v2），不要手改。** 改内核就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
-> **状态：** 已确认 · 2026-12-19 · 元素 80 · 待决问题 0 · 未经人确认 0
+> **状态：** 已确认 · 2026-12-29 · 元素 80 · 待决问题 0 · 未经人确认 0
 > **给 AI：** 紧凑版：每一行都是硬约束，用编号引用；肉体可自由实现，其余只能提议修改；代码要和锚点配对。
 
 ## 0. 维度
@@ -18,16 +18,16 @@
 
 ## 1. 系统做什么
 
-中央 dsh 插件控制面：持久化主机/档案/环境/墓碑，透明路由文件/工具/终端与 5 后端至执行端，提供面板、CLI/MCP 与 ext-sdk 导出。
+业务 L3 控制面与唯一薄 DSH 0.4 适配缝：管主机/档案/环境/墓碑（演进 Project/全栈预算），路由 5 后端+M8 至执行端。
 
-**刻意不做（边界）：** 不改 dsh 核心（N4）；不做 ProfileVersion；失效环境不回退中央空锚点
+**刻意不做（边界）：** 不改 dsh 核心（N4）、不做 ProfileVersion、不拆多库；不承接 L1 记忆与 L2 行业流程；失效不回退锚点
 
 ### 核心场景（用户旅程）
 
 - **S1 档案下发与主机纳管**（owner）：`manageProfile` → `manageHost` ⇒ 非密文落隔离目录，真密文留外置网关
 - **S2 启停沙箱与裸机环境**（owner）：`manageHost` → `manageEnvironment` → `syncEnvironmentChannel` ⇒ 沙箱物理隔离，外部删容器/换机 fail-closed
 - **S3 单会话直驱与文件/Git**（owner）：`switchSessionModel` → `executeOnEnvironment` → `accessEnvironmentFiles` → `operateEnvironmentGit` ⇒ 操作落地执行端，中央锚点为空
-- **S4 总控调度与审批接管**（orchestrator）：`manageHost` → `dispatchAgentRun` → `controlAgentRun` ⇒ op_id 幂等且随时人工接管
+- **S4 受控调度与审批接管**（orchestrator）：`dispatchAgentRun` → `controlAgentRun` ⇒ op_id 幂等且随时人工接管
 - **S5 断线续传与重启保护**（runtime）：`syncEnvironmentChannel` → `controlAgentRun` → `manageEnvironment` ⇒ 零丢输出，墓碑跨重启 fail-closed
 
 ## 2. 名词：系统是什么
@@ -41,7 +41,7 @@ _（无）_
 | 值类型 | 语义 | 说明 | 锚点 |
 | --- | --- | --- | --- |
 | `CredentialRef` | string；格式 ^AGENT_STUDIO_[A-Z0-9_]{1,100}$ | 中央凭据库专属命名空间引用键（非明文） | `profiles/profile-service.mjs::CREDENTIAL_REF` |
-| `AgentBackend` | enum（dsh / claude-code / codex / agy / opencode） | 5 种会话与 Code Agent 后端 | — |
+| `AgentBackend` | enum（dsh / claude-code / codex / agy / opencode） | 5 种内置后端（M8 另支持 harness:*） | — |
 | `EnvironmentKind` | enum（host / sandbox） | 执行环境形态（裸目录 / Docker 沙箱） | — |
 
 ### K2 对象
@@ -82,17 +82,17 @@ _（无）_
 
 | 迁移 | 由动作 | 谁能触发 | 前置规则 |
 | --- | --- | --- | --- |
-| registering → ready | `manageHost` | owner, orchestrator | I5 |
-| registering → failed | `manageHost` | owner, orchestrator | I5 |
-| failed → ready | `manageHost` | owner, orchestrator | I5 |
-| ready → removed | `manageHost` | owner, orchestrator | I5 |
-| failed → removed | `manageHost` | owner, orchestrator | I5 |
+| registering → ready | `manageHost` | owner | I5 |
+| registering → failed | `manageHost` | owner | I5 |
+| failed → ready | `manageHost` | owner | I5 |
+| ready → removed | `manageHost` | owner | I5 |
+| failed → removed | `manageHost` | owner | I5 |
 
 **`ProfileState`**（`Profile.state`）：ready（就绪）；removed（已删）。初始 ready；终止 removed。状态只能在 `profiles/profile-service.mjs` 里写入；其余迁移一律非法。锚点 `store.mjs::environment_profiles`
 
 | 迁移 | 由动作 | 谁能触发 | 前置规则 |
 | --- | --- | --- | --- |
-| ready → removed | `manageProfile` | owner, orchestrator | I5 |
+| ready → removed | `manageProfile` | owner | I5 |
 
 **`EnvironmentState`**（`Environment.state`）：creating（创建中）；ready（就绪）；failed（失败）；unknown（待对账）；removed（已删留墓碑）。初始 creating；终止 removed。状态只能在 `providers/workspace-provider.mjs` 里写入；其余迁移一律非法。锚点 `store.mjs::workspaces`
 
@@ -135,12 +135,12 @@ _（无）_
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `manageProfile()` | 校验单版本 Profile、协议兼容与零明文密钥并按 I6 守卫删除 | Profile, Host | ProfileState: ready→removed；创建 Profile；改 Profile.name, Host.profile_id | I5 | — | profiles | `profiles/profile-service.mjs::apply` |
 | `manageHost()` | 选机、经反向 WS/SSH 纳管刷新主机身份并按 I6 守卫删除 | Host | HostState: registering→ready；HostState: registering→failed；HostState: failed→ready；HostState: ready→removed；HostState: failed→removed；创建 Host；改 Host.name, Host.generation, Host.identity | I5 | daemon_rpc, openssh | providers | `providers/host-provider.mjs::register` |
-| `manageEnvironment()` | 打开裸机/沙箱环境与空锚点；移除写持久墓碑并广播事件 | Environment, EnvironmentChannel | EnvironmentState: creating→ready；EnvironmentState: creating→failed；EnvironmentState: creating→unknown；EnvironmentState: ready→removed；EnvironmentState: failed→removed；EnvironmentState: unknown→removed；ChannelState: connected→disconnected；ChannelState: suspended→disconnected；创建 Environment；创建 EnvironmentChannel；改 Environment.tombstone, Environment.generation；发出 lifecycle_events | I5 | daemon_rpc, openssh | providers | `providers/workspace-provider.mjs::create` |
+| `manageEnvironment()` | 打开裸机/沙箱环境与空锚点；移除写持久墓碑并广播事件 | Environment, EnvironmentChannel | EnvironmentState: creating→ready；EnvironmentState: creating→failed；EnvironmentState: creating→unknown；EnvironmentState: ready→removed；EnvironmentState: failed→removed；EnvironmentState: unknown→removed；ChannelState: connected→disconnected；ChannelState: suspended→disconnected；创建 Environment；创建 EnvironmentChannel；改 Environment.tombstone, Environment.generation；发出 lifecycle_events | I5 | daemon_rpc, openssh, extensions_api | providers | `providers/workspace-provider.mjs::create` |
 | `syncEnvironmentChannel()` | 核验身份与容器标签建连/对账，断线挂起保活并广播事件 | Environment, EnvironmentChannel | EnvironmentState: unknown→ready；EnvironmentState: unknown→failed；ChannelState: disconnected→connecting；ChannelState: connecting→connected；ChannelState: connecting→suspended；ChannelState: connected→suspended；ChannelState: suspended→connecting；改 Environment.generation, EnvironmentChannel.generation；发出 owner_events；发出 lifecycle_events | I5 | daemon_rpc, openssh | providers | `providers/workspace-provider.mjs::connect` |
-| `switchSessionModel()` | 校验协议兼容与世代匹配后即时切换模型并装配扩展 | AgentRun, Profile | 改 AgentRun.model | I5 | daemon_rpc, extensions_api | entry | `cli/orchestrator-tools.mjs::switchSessionModel` |
+| `switchSessionModel()` | 校验协议兼容与世代匹配后即时切换模型 | Environment, AgentRun, Profile | 改 AgentRun.model | I5 | daemon_rpc | entry | `cli/orchestrator-tools.mjs::switchSessionModel` |
 | `executeOnEnvironment()` | 校验通道与世代后转发文件/工具/终端至执行端，封堵锚点泄露 | Environment, EnvironmentChannel | [路由] | I5 | dsh_core | router | `router/agent-routing.mjs::routeToolCalls` |
 | `dispatchAgentRun(op_id: string)` | 按 op_id 幂等拉起受管后端进程并记录谱系 | Environment, AgentRun | RunState: starting→running；RunState: starting→failed；创建 AgentRun | I5 | — | router | `router/agent-run.mjs::dispatchAgentRun` |
-| `controlAgentRun(op_id: string)` | 按 last_seq 补播并按 op_id 幂等投递审批/输入/打断，广播事件 | AgentRun | RunState: running→completed；RunState: running→failed；RunState: running→interrupted；改 AgentRun.last_seq；发出 owner_events；发出 lifecycle_events | I5 | — | router | `router/agent-run.mjs::controlAgentRun` |
+| `controlAgentRun(op_id: string)` | 按 last_seq 补播并幂等投递输入/打断；审批仅 owner（#162） | Environment, AgentRun | RunState: running→completed；RunState: running→failed；RunState: running→interrupted；改 AgentRun.last_seq；发出 owner_events；发出 lifecycle_events | I5 | — | router | `router/agent-run.mjs::controlAgentRun` |
 | `accessEnvironmentFiles()` | 交互编辑强 CAS、分片批量上传原子覆写并防越界 | Environment, EnvironmentChannel | [路由] | I5 | — | data_plane | `sidebar/bridge.mjs::installSidebarBridge` |
 | `operateEnvironmentGit()` | 串行执行 Git 并禁用仓库钩子与危险 config | Environment, EnvironmentChannel | [路由] | I5 | — | data_plane | `git/host-git.mjs::WorkspaceGit` |
 
@@ -152,7 +152,7 @@ _（无）_
 | I2 | 不变量 | 零明文落盘：仅存 CredentialRef，拒明文与高危变量 | Profile.name | 防凭据泄露 | `profiles/schema.mjs`, `profiles/profile-service.mjs`, `acceptance/core-acceptance.test.mjs` |
 | I3 | 不变量 | 跨重启 Fail-Closed：挂起/换机/墓碑禁回退中央 | Environment.tombstone, Environment.generation | 防误操作中央机 | `router/session-router.mjs`, `providers/workspace-provider.mjs`, `router/agent-run.mjs`, `acceptance/core-acceptance.test.mjs` |
 | I4 | 不变量 | 主机身份绑定：身份变更立阻自动重连 | Host.identity, Host.generation | 防换机错发代码 | `providers/host-provider.mjs`, `hosts/daemon-hub.mjs`, `acceptance/core-acceptance.test.mjs` |
-| I5 | 授权 | 唯一所有者认证：全部入口须 owner 准入，工作区禁调 studio_* | Host.principal_id, Environment.principal_id；角色 owner, orchestrator | 防未认证与越权控他机 | `plugin.mjs`, `cli/rpc-dispatch.mjs`, `cli/owner-events.mjs`, `acceptance/core-acceptance.test.mjs` |
+| I5 | 前置 | 唯一所有者认证：全部入口须 owner 准入，工作区禁调 studio_*，治理与审批仅 owner | Host.principal_id, Environment.principal_id | 防未认证与越权控他机 | `plugin.mjs`, `cli/rpc-dispatch.mjs`, `cli/owner-events.mjs`, `acceptance/core-acceptance.test.mjs` |
 | I6 | 不变量 | 引用完整：含活跃环境禁删在线主机，在用禁删 Profile | Host.profile_id | 防孤儿与悬空引用 | `providers/host-provider.mjs`, `profiles/profile-service.mjs`, `acceptance/core-acceptance.test.mjs` |
 | I7 | 不变量 | 路径与 Git 安全：禁越界根目录、禁仓库钩子与危险 config | Environment.anchor_path | 防穿越与恶意执行 | `sidebar/bridge.mjs`, `transfer/file-transfer.mjs`, `git/git-parse.mjs`, `acceptance/core-acceptance.test.mjs` |
 | I9 | 不变量 | 多协议兼容：5 后端按协议投影，不兼容立拒 | AgentRun.model | 防无效模型配置 | `profiles/schema.mjs`, `cli/orchestrator-tools.mjs`, `acceptance/core-acceptance.test.mjs` |
@@ -178,7 +178,7 @@ _（无）_
 | 角色 | 类型 | 是谁 | 能触发的动作 |
 | --- | --- | --- | --- |
 | `owner` | human | 中央 dsh 唯一人类所有者 | manageProfile, manageHost, manageEnvironment, syncEnvironmentChannel, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit |
-| `orchestrator` | system | 经 studio_* 工具全局调度多机沙箱的代理 | manageProfile, manageHost, manageEnvironment, syncEnvironmentChannel, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit |
+| `orchestrator` | system | 受控行动代理（调度沙箱，禁改治理与自批 | manageEnvironment, syncEnvironmentChannel, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit |
 | `runtime` | system | 启动对账与断线重连调度器 | syncEnvironmentChannel |
 
 | 对象 | 归属属性 | 租户属性 | 谁看得见 |
@@ -207,7 +207,7 @@ _（无）_
 | 编号 | 动作 | 原因 | 系统行为 | 对象停在 | 用户看到 | 错误类型 |
 | --- | --- | --- | --- | --- | --- | --- |
 | F1 | manageHost, manageEnvironment, syncEnvironmentChannel, switchSessionModel | unavailable（daemon_rpc） | fail | HostState.failed | daemon-unreachable / host-identity-changed | `store.mjs::StudioError` |
-| F2 | switchSessionModel | unavailable（extensions_api） | fail | — | credential-missing / incompatible-backend-protocol | `store.mjs::StudioError` |
+| F2 | manageEnvironment | unavailable（extensions_api） | fail | — | extension-unavailable / credential-missing | `store.mjs::StudioError` |
 | F3 | manageHost, manageEnvironment, syncEnvironmentChannel | unavailable（openssh） | fail | EnvironmentState.failed | container-destroyed-externally / ssh-environment-timeout | `store.mjs::StudioError` |
 | F4 | executeOnEnvironment | unavailable（dsh_core） | fail | ChannelState.suspended | channel-disconnected（不杀远端任务、不回退中央） | `store.mjs::StudioError` |
 | F5 | dispatchAgentRun, controlAgentRun | rejected（违反 I11） | fail | RunState.failed | unauthorized / workspace-removed / idempotency-key-conflict | `store.mjs::StudioError` |

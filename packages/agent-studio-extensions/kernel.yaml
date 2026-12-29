@@ -3,12 +3,12 @@ metamodel: 2
 
 kernel:
   name: extensions
-  purpose: 自动化与交付扩展：M4 PR 自动反应、M5 零打洞预览、M6 Autopilot+:ro Verifier、M7 纯 Node WebPush PWA 与 IM 审批。
+  purpose: "纯 Node 零 DSH 依赖领域引擎（N1）：L1 薄助手核心（记忆/分诊/压缩）+ L2 异步通用编排壳（声明式 Playbook/默认编排）+ M4–M7。"
   non_goals:
-    - 禁自动合并 PR、禁未验签 Webhook 与匿名群聊审批
-    - 禁 docker -p、禁降级 :ro 或 auto_allow；零原生 App 与三方 WebPush 依赖
+    - "禁自动合并 PR、未验签 Webhook、匿名审批、docker -p 与降级 :ro/auto_allow；零原生 App/DSH 依赖/三方 WebPush"
+    - "内核不写死行业流程、不加载三方 JS（仅声明式 Playbook）；不重造 DSH 0.4 调度；分诊态禁写记忆与跨项目发指令"
   status: confirmed
-  date: "2026-12-19"
+  date: "2026-12-29"
   acceptance: acceptance/
 
 scenario:
@@ -201,7 +201,7 @@ link:
 
 module:
   ext_schema:
-    def: Schema 17–19 迁移与状态枚举
+    def: Schema 16–18 迁移与状态枚举
     kind: kernel
     paths: [schema.mjs]
     depends_on: []
@@ -378,7 +378,7 @@ action:
     on: [PrBinding]
     writes: [PrBinding.auto_rounds_used]
     calls: [code_forge]
-    actors: [owner, orchestrator]
+    actors: [owner, automation]
     atomic: true
     idempotent_by: none
     concurrency: none
@@ -416,7 +416,7 @@ action:
     on: [AutopilotRule]
     creates: [AutopilotRule]
     writes: [AutopilotRule.daily_run_cap, AutopilotRule.approval_on_timeout]
-    actors: [owner, orchestrator]
+    actors: [owner]
     atomic: true
     idempotent_by: none
     concurrency: none
@@ -459,7 +459,7 @@ action:
     on: [PushSubscription, NotificationChannel]
     creates: [PushSubscription, NotificationChannel]
     calls: [push_and_im]
-    actors: [owner, orchestrator]
+    actors: [owner]
     atomic: true
     idempotent_by: none
     concurrency: none
@@ -473,7 +473,7 @@ action:
     on: [NotificationChannel]
     params: { action_nonce: string }
     calls: [push_and_im]
-    actors: [owner, orchestrator, automation]
+    actors: [owner, automation]
     atomic: true
     idempotent_by: action_nonce
     concurrency: none
@@ -533,13 +533,13 @@ role:
     source: human
   orchestrator:
     term: 总控
-    def: 总控代理
+    def: 受控行动代理（禁自批 #162 与治理提权）
     kind: system
     anchor: index.mjs::AutopilotService
     source: human
   automation:
     term: 触发器
-    def: Cron/Webhook/7B 回调
+    def: 后台 Webhook/Cron 熔断触发与 7B 回调
     kind: system
     anchor: automation/autopilot-service.mjs::AutopilotService
     source: human
@@ -586,7 +586,7 @@ failure:
 
 contract:
   extensions_api:
-    def: 导出装配与 Schema 17–19
+    def: 导出装配与 Schema 16–18
     kind: lib
     exposes: [bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback]
     spec: index.mjs
