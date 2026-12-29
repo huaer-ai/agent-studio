@@ -17,11 +17,17 @@ test('#100: early SSH exit rejects only that probe, even with a pending input wr
   });
   const ssh = join(dir.path, 'ssh');
   writeFileSync(ssh, `#!/bin/sh
-case "$8" in
+alias=""
+seen_dd=0
+for arg in "$@"; do
+  if [ "$seen_dd" = 1 ]; then alias="$arg"; break; fi
+  if [ "$arg" = "--" ]; then seen_dd=1; fi
+done
+case "$alias" in
   healthy) read -r probe; printf '%s' "$probe"; exit 0 ;;
 esac
 exec 0<&-
-case "$8" in
+case "$alias" in
   offline) echo 'connect: Connection refused' >&2; exit 255 ;;
   denied) echo 'Permission denied (publickey)' >&2; exit 255 ;;
   truncated) exit 0 ;;

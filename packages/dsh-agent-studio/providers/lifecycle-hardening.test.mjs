@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { CURRENT_SCHEMA_VERSION, ChannelState, EnvironmentKind, EnvironmentState, HostState, Store, now } from '../store.mjs';
 import { ProfileService } from '../profiles/profile-service.mjs';
@@ -118,7 +118,10 @@ describe('Providers & Hosts Lifecycle Hardening (#36, #37, #38, #41, #42, #56, #
       const fakeDaemon = {
         closed: false,
         onClose: () => () => {},
-        fsResolve: async p => ({ targetKey: p, displayPath: p }),
+        fsResolve: async (p, cwd) => {
+          const resolved = String(p).startsWith('/') ? posix.normalize(String(p)) : posix.resolve(cwd || '/srv/repo', String(p));
+          return { targetKey: resolved, displayPath: resolved };
+        },
         fsStat: async () => ({ info: { type: 'directory' } }),
         attachActiveRuns: async () => [],
         execStart: async p => ({ pid: 4242, id: p.id }),
