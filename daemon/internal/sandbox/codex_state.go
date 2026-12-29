@@ -85,16 +85,26 @@ func ensureCodexConfigNoFollow(agentStateDir string, stateMode os.FileMode) erro
 		if curTarget == managedContainerCodexConfig {
 			return nil
 		}
-		if rmErr := syscall.Unlinkat(codexFD, "config.toml"); rmErr != nil {
+		if rmErr := syscall.Unlinkat(codexFD, "config.toml"); rmErr != nil && !errors.Is(rmErr, syscall.ENOENT) {
 			return fmt.Errorf("unlinkat stale .codex/config.toml symlink: %w", rmErr)
 		}
 		if lnErr := symlinkAt(managedContainerCodexConfig, codexFD, "config.toml"); lnErr != nil {
+			if errors.Is(lnErr, syscall.EEXIST) {
+				if cur, rerr := readlinkAt(codexFD, "config.toml"); rerr == nil && cur == managedContainerCodexConfig {
+					return nil
+				}
+			}
 			return fmt.Errorf("symlinkat .codex/config.toml: %w", lnErr)
 		}
 		return nil
 	}
 	if errors.Is(err, syscall.ENOENT) {
 		if lnErr := symlinkAt(managedContainerCodexConfig, codexFD, "config.toml"); lnErr != nil {
+			if errors.Is(lnErr, syscall.EEXIST) {
+				if cur, rerr := readlinkAt(codexFD, "config.toml"); rerr == nil && cur == managedContainerCodexConfig {
+					return nil
+				}
+			}
 			return fmt.Errorf("symlinkat .codex/config.toml: %w", lnErr)
 		}
 		return nil
@@ -367,6 +377,8 @@ func (m *Manager) EnsureCodexConfig(ctx context.Context, envID string) error {
 	if !info.Available {
 		return errors.New("docker-unavailable: cannot determine sandbox identity mode while Docker engine is unreachable")
 	}
+	unlockEnv := m.lockSandboxEnv(cleanID)
+	defer unlockEnv()
 	_, stateMode, _ := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
 	envRoot := filepath.Join(m.stateRoot, "sandboxes", cleanID)
 	agentStateDir := filepath.Join(envRoot, "agent-state")

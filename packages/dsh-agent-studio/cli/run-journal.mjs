@@ -295,10 +295,10 @@ export class RunJournal {
 
   /** Aggregate fleet usage across ALL retained runs for principal (no LIMIT 500 window dropoff for budget caps). */
   getFleetUsageTotals(principal) {
-    if (!this.hasTables()) return aggregateFleetUsage([]);
+    if (!this.hasTables()) return aggregateFleetUsage([], { fallbackPricing: true });
     this.#buffer.flush();
     const rows = this.#store.db.prepare('SELECT * FROM run_history WHERE principal_id=?').all(principal).map(formatHistoryRow);
-    return aggregateFleetUsage(this.#attachUsageSummaries(rows));
+    return aggregateFleetUsage(this.#attachUsageSummaries(rows), { fallbackPricing: true });
   }
 
   /** List ALL runs started/updated on or after `sinceIso` (no LIMIT cap; used by BudgetLedger & monthly analytics). */

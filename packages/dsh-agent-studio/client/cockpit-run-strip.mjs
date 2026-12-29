@@ -82,12 +82,19 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
       return () => clearInterval(id);
     }, [liveRun?.run_id]);
 
+    useEffect(() => { retryOpIds.current.clear(); }, [liveRun?.run_id]);
+
     const sendControl = async (key, payload, okMsg) => {
       if (busy) return false;
       setBusy(key); setFeedback(null);
-      const opScope = `${key}:${payload.run_id ?? ''}:${payload.approval_id ?? ''}:${payload.decision ?? ''}`;
+      const scopePrefix = `${key}:${payload.run_id ?? ''}:${payload.command ?? ''}:${payload.approval_id ?? ''}:${payload.decision ?? ''}:`;
+      const opScope = `${scopePrefix}${payload.text ?? ''}:${payload.reason ?? ''}`;
       let opId = retryOpIds.current.get(opScope);
-      if (!opId) { opId = crOpId(key); retryOpIds.current.set(opScope, opId); }
+      if (!opId) {
+        for (const k of [...retryOpIds.current.keys()]) { if (k.startsWith(scopePrefix)) retryOpIds.current.delete(k); }
+        opId = crOpId(key);
+        retryOpIds.current.set(opScope, opId);
+      }
       try {
         await call('agent.control', { op_id: opId, ...payload });
         retryOpIds.current.delete(opScope);
@@ -276,7 +283,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
 
 export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
-  const { useState, useEffect } = React;
+  const { useState, useEffect, useRef } = React;
   const CockpitRunInspector = createCockpitRunInspector({ React, call, Button, Problem });
   const CockpitQueueDrawer = createCockpitQueueDrawer({ React, call, Button, Problem });
   const SuperAgentFleetCard = createSuperAgentFleetCard({ React, call, Button, Problem });
@@ -338,12 +345,22 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       setError(null);
     };
 
+    const drawerRetryOpIds = useRef(new Map());
     const runAction = async (key, payload) => {
       if (busy) return;
       setBusy(key);
       setError(null);
+      const scopePrefix = `${key}:${payload.run_id ?? ''}:${payload.command ?? ''}:${payload.approval_id ?? ''}:${payload.decision ?? ''}:`;
+      const opScope = `${scopePrefix}${payload.text ?? ''}:${payload.reason ?? ''}`;
+      let opId = drawerRetryOpIds.current.get(opScope);
+      if (!opId) {
+        for (const k of [...drawerRetryOpIds.current.keys()]) { if (k.startsWith(scopePrefix)) drawerRetryOpIds.current.delete(k); }
+        opId = crOpId(key);
+        drawerRetryOpIds.current.set(opScope, opId);
+      }
       try {
-        await call('agent.control', { op_id: crOpId(key), ...payload });
+        await call('agent.control', { op_id: opId, ...payload });
+        drawerRetryOpIds.current.delete(opScope);
         await onActionDone?.();
       } catch (err) {
         setError(err);

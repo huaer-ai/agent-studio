@@ -24,8 +24,10 @@ export function createCockpitContextMeter({ React, call, Button }) {
     const [busyCompact, setBusyCompact] = useState(false);
     const [note, setNote] = useState(null);
     const boxRef = useRef(null);
+    const sessionIdRef = useRef(sessionId);
+    sessionIdRef.current = sessionId;
 
-    useEffect(() => { setOpen(false); setNote(null); }, [sessionId]);
+    useEffect(() => { setOpen(false); setNote(null); setBusyPin(false); setBusyCompact(false); }, [sessionId]);
 
     useEffect(() => {
       if (!open) return undefined;
@@ -50,31 +52,35 @@ export function createCockpitContextMeter({ React, call, Button }) {
 
     const togglePin = async () => {
       if (!sessionId || busyPin) return;
+      const reqSessionId = sessionId;
       setBusyPin(true);
       setNote(null);
       try {
-        const res = await call('session.pin', { session_id: sessionId, pinned: !pinned });
-        onPinnedChange?.(Boolean(res?.pinned));
+        const res = await call('session.pin', { session_id: reqSessionId, pinned: !pinned });
+        if (sessionIdRef.current !== reqSessionId) return;
+        onPinnedChange?.(Boolean(res?.pinned), reqSessionId);
       } catch (err) {
-        setNote({ tone: 'bad', text: err?.message || err?.code || String(err) });
+        if (sessionIdRef.current === reqSessionId) setNote({ tone: 'bad', text: err?.message || err?.code || String(err) });
       } finally {
-        setBusyPin(false);
+        if (sessionIdRef.current === reqSessionId) setBusyPin(false);
       }
     };
 
     const triggerCompact = async () => {
       if (!onCompact || busyCompact) return;
+      const reqSessionId = sessionId;
       setBusyCompact(true);
       setNote(null);
       try {
         const res = await onCompact();
+        if (sessionIdRef.current !== reqSessionId) return;
         if (res?.ok === false) throw new Error(res.error?.message || res.reason || 'Failed to send /compact');
         setNote({ tone: 'ok', text: t.ctxCompactSent ?? 'Compact command sent.' });
-        setTimeout(() => setOpen(false), 700);
+        setTimeout(() => { if (sessionIdRef.current === reqSessionId) setOpen(false); }, 700);
       } catch (err) {
-        setNote({ tone: 'bad', text: err?.message || err?.code || String(err) });
+        if (sessionIdRef.current === reqSessionId) setNote({ tone: 'bad', text: err?.message || err?.code || String(err) });
       } finally {
-        setBusyCompact(false);
+        if (sessionIdRef.current === reqSessionId) setBusyCompact(false);
       }
     };
 

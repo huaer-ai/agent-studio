@@ -183,18 +183,12 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
             ...(allowPrivate ? { allow_private_gateway: true } : {}),
           };
         } else {
-          const effRef = cleanRef || (apiKey.trim()
-            ? `AGENT_STUDIO_${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`
-            : '');
-          if (apiKey.trim() && effRef && SI_REF_RE.test(effRef)) {
-            if (!apiKeyRef.trim()) setApiKeyRef(effRef);
-            await call('credential.set', { ref: effRef, value: apiKey.trim() });
-            setCredStatus(prev => ({ ...prev, [effRef]: { configured: true, writable: true } }));
-          }
+          // UI-05: Never overwrite CredentialStore during dry-run probe; pass ephemeral api_key directly or probe existing apiKeyRef.
           probeArgs = {
             api, baseURL: baseURL.trim(),
-            ...(effRef && SI_REF_RE.test(effRef) ? { apiKeyRef: effRef } : {}),
-            ...(apiKey.trim() && (!effRef || !SI_REF_RE.test(effRef)) ? { api_key: apiKey.trim() } : {}),
+            ...(apiKey.trim()
+              ? { api_key: apiKey.trim() }
+              : (cleanRef && SI_REF_RE.test(cleanRef) ? { apiKeyRef: cleanRef } : {})),
             ...(allowPrivate ? { allow_private_gateway: true } : {}),
           };
         }

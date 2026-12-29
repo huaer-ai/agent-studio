@@ -36,7 +36,7 @@ const GENERIC_SECRET_PATTERNS = [
   /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])/g,
   /(?<![A-Za-z0-9])xox[baprs]-[0-9A-Za-z-]{10,}(?![A-Za-z0-9-])/g,
   /(?<![A-Za-z0-9])(?:hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|ya29\.[A-Za-z0-9._-]{20,})(?![A-Za-z0-9._-])/g,
-  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g,
   /(?:https?|ssh):\/\/[^/\s:@]+:[^/\s@]+@[^\s]+/gi,
@@ -50,6 +50,16 @@ export function stripUnsafeText(raw) {
     .replace(HTML_COMMENT_RE, '')
     .replace(BIDI_INVISIBLE_RE, '')
     .replace(CTRL_RE, '');
+}
+
+/** True if raw text matches any plaintext credential, API token, JWT, URL password, or private key pattern. */
+export function containsForgeSecret(text) {
+  const s = String(text ?? '');
+  for (const re of GENERIC_SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    if (re.test(s)) return true;
+  }
+  return false;
 }
 
 /** Redact both known runtime secrets and common Forge/LLM token patterns before persisting or forwarding to an Agent. */

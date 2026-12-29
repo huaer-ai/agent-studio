@@ -226,11 +226,11 @@ describe('PR #380 Adversarial Fixes: Checkpoint P0-3/P1-6 & Accounting/Project/V
 
     // 4. Standalone checkpoint on ws-b (host h-cpu violates projB allowed_host_tags=['gpu']): resume fails AND rolls back state!
     const cpBadHost = runtime.assistantTriage.parkCheckpoint(principal, {
-      project_id: projB.project_id, environment_id: 'ws-b', title: 'Bad Host', summary: 'Wait', resume_prompt: 'Run',
+      project_id: projB.project_id, environment_id: 'ws-b', expected_head_sha: 'b'.repeat(40), title: 'Bad Host', summary: 'Wait', resume_prompt: 'Run',
     });
     const fakeCoord = { dispatchAgentRun: async () => ({ run_id: 'r-should-not-run' }) };
     await assert.rejects(
-      () => dispatchThreeLayerRpc('checkpoint.resume', { checkpoint_id: cpBadHost.checkpoint_id }, undefined, principal, { ...runtime, ctx, router, store, workspaces, hosts, profiles, coordinator: fakeCoord }),
+      () => dispatchThreeLayerRpc('checkpoint.resume', { checkpoint_id: cpBadHost.checkpoint_id, current_head_sha: 'b'.repeat(40) }, undefined, principal, { ...runtime, ctx, router, store, workspaces, hosts, profiles, coordinator: fakeCoord }),
       err => err instanceof StudioError && err.code === 'host-tag-forbidden',
     );
     assert.equal(runtime.assistantTriage.getCheckpoint(principal, cpBadHost.checkpoint_id).state, 'sleeping_awaiting_human', 'failed onResume MUST roll back checkpoint state');
@@ -238,9 +238,9 @@ describe('PR #380 Adversarial Fixes: Checkpoint P0-3/P1-6 & Accounting/Project/V
     // 5. Standalone checkpoint on ws-a resolves workspace profile's configured backend ('claude-code'), NOT hardcoded 'codex'!
     const dispatched = [];
     const cpGood = runtime.assistantTriage.parkCheckpoint(principal, {
-      project_id: projA.project_id, environment_id: 'ws-a', title: 'Good Host', summary: 'Wait', resume_prompt: 'Ship it',
+      project_id: projA.project_id, environment_id: 'ws-a', expected_head_sha: 'a'.repeat(40), title: 'Good Host', summary: 'Wait', resume_prompt: 'Ship it',
     });
-    const res = await dispatchThreeLayerRpc('checkpoint.resume', { checkpoint_id: cpGood.checkpoint_id }, undefined, principal, {
+    const res = await dispatchThreeLayerRpc('checkpoint.resume', { checkpoint_id: cpGood.checkpoint_id, current_head_sha: 'a'.repeat(40) }, undefined, principal, {
       ...runtime, ctx, router, store, workspaces, hosts, profiles,
       coordinator: { dispatchAgentRun: async (_p, req) => { dispatched.push(req); return { run_id: 'run-cc-1', state: RunState.running }; } },
     });

@@ -189,13 +189,13 @@ export function collectFleetMetrics({ coordinator, runLineage, budgetLedger, pri
       knownIds = new Set((agg.runs ?? []).map(r => r.run_id));
     }
     const liveOnly = liveRuns.filter(r => !knownIds.has(r.run_id));
-    const liveExtra = liveOnly.length > 0 ? aggregateFleetUsage(runLineage.decorateRuns(liveOnly)) : { cost_usd: 0, estimated_cost_usd: 0, total_tokens: 0 };
+    const liveExtra = liveOnly.length > 0 ? aggregateFleetUsage(runLineage.decorateRuns(liveOnly), { fallbackPricing: true }) : { cost_usd: 0, estimated_cost_usd: 0, total_tokens: 0 };
     fleetCostUsd = Math.round(((journalTotals.cost_usd ?? 0) + (liveExtra.cost_usd ?? 0)) * 1e6) / 1e6;
     fleetEstimatedCostUsd = Math.round(((journalTotals.estimated_cost_usd ?? 0) + (liveExtra.estimated_cost_usd ?? 0)) * 1e6) / 1e6;
     fleetTokens = (journalTotals.total_tokens ?? 0) + (liveExtra.total_tokens ?? 0);
   } else {
     const decorated = runLineage ? runLineage.decorateRuns(liveRuns) : liveRuns;
-    const agg = aggregateFleetUsage(decorated);
+    const agg = aggregateFleetUsage(decorated, { fallbackPricing: true });
     fleetCostUsd = agg.cost_usd ?? 0;
     fleetEstimatedCostUsd = agg.estimated_cost_usd ?? 0;
     fleetTokens = agg.total_tokens ?? 0;
@@ -315,7 +315,7 @@ export function createSuperAgentGuard({
 
 /** Mount Layer 2 `studio_*` tools, `studio-sandbox` SubagentProvider, `studio_sandbox_batch`, AND `super-agent` preset. */
 export function installSuperAgentLayer(ctx, {
-  installOrchestratorTools, studioToolNames, router, acts, anchorsRoot, store, principal, workspaces, hosts, coordinator, runLineage, budgetLedger, invoke, limits,
+  installOrchestratorTools, studioToolNames, router, acts, anchorsRoot, store, principal, workspaces, hosts, projects = null, coordinator, runLineage, budgetLedger, invoke, limits,
 }) {
   const resolvedLimits = resolveSuperAgentLimits(limits);
   const state = { registered: false, broken: null };
@@ -324,7 +324,7 @@ export function installSuperAgentLayer(ctx, {
 
   const collectMetrics = () => collectFleetMetrics({ coordinator, runLineage, budgetLedger, principal });
   const sandboxProvider = installStudioSandboxSubagentProvider(ctx, {
-    store, principal, workspaces, hosts, router, acts, workingDirectory: ctx.workingDirectory, anchorsRoot,
+    store, principal, workspaces, hosts, projects, router, acts, workingDirectory: ctx.workingDirectory, anchorsRoot,
     coordinator, runLineage, invoke, limits: resolvedLimits, slotTracker, collectMetrics,
   });
 

@@ -167,6 +167,37 @@ export function resolveHarnessForDispatch(backend, profileContent = null) {
   throw new StudioError('harness-not-found', `declarative harness "${id}" is not defined in the bound Profile or built-in presets`);
 }
 
+/**
+ * Resolve optional M8 declarative HarnessSpec for `agent.dispatch` when backend matches `harness:<id>`.
+ * Fails closed if the harness is undefined or if a connected host daemon explicitly lacks `harness_support`.
+ */
+export function resolveDispatchHarness(principal, input, { workspaces, profiles, daemons } = {}) {
+  const backend = typeof input?.backend === 'string' ? input.backend : '';
+  if (!backend.startsWith('harness:')) return null;
+  let profileContent = null;
+  let hostId = null;
+  if (workspaces && input?.environment_id) {
+    try {
+      const ws = workspaces.get(principal, input.environment_id);
+      hostId = ws?.host_id ?? null;
+      if (hostId && profiles?.assignedForExecution) {
+        profileContent = profiles.assignedForExecution(principal, hostId)?.content ?? null;
+      }
+    } catch (err) {
+      if (err?.code && err.code !== 'workspace-not-found') throw err;
+    }
+  }
+  const harness = resolveHarnessForDispatch(backend, profileContent);
+  if (hostId && daemons?.getClient) {
+    const client = daemons.getClient(hostId);
+    const info = client?.sandboxInfo ?? client?.lastInfo ?? null;
+    if (info && info.harness_support !== true) {
+      throw new StudioError('daemon-harness-unsupported', 'host daemon does not advertise M8 harness_support; upgrade host daemon');
+    }
+  }
+  return harness;
+}
+
 /** Return merged catalog of built-in presets and Profile-defined harnesses with optional host installation probes. */
 export function listAvailableHarnesses(profileContent = null, hostTools = {}) {
   const map = new Map();

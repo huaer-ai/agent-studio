@@ -1,7 +1,9 @@
 // SQLite schema, safe template interpolation, policy guards & row formatters for Business Layer 2 WorkflowEngine (Q15, Q17).
 // Pure Node, zero DSH dependency (N1).
 import { StudioError } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+
+const MAX_WORKFLOW_INPUTS_BYTES = 16_384;
 
 export const WorkflowStatus = Object.freeze({
   queued: 'queued',
@@ -120,6 +122,108 @@ export function assertHostTagsAllowed(policyHostTags, hostTags) {
       `target host tags [${[...actual].join(', ')}] do not match allowed_host_tags [${policyHostTags.join(', ')}]`,
     );
   }
+}
+
+/** Validate and serialize workflow `inputs` with size cap and plaintext-secret rejection (L2-03). */
+export function validateWorkflowInputs(raw) {
+  if (raw === undefined || raw === null) return '{}';
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new StudioError('invalid-input', 'inputs must be a plain object');
+  }
+  const serialized = JSON.stringify(raw);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_WORKFLOW_INPUTS_BYTES) {
+    throw new StudioError('invalid-input', `inputs exceeds ${MAX_WORKFLOW_INPUTS_BYTES}-byte limit`);
+  }
+  if (containsForgeSecret(serialized)) {
+    throw new StudioError('workflow-secret-forbidden', 'plaintext tokens or private keys cannot be passed in workflow inputs (I1/Q16)');
+  }
+  return serialized;
+}
+
+/** Reject idempotent `op_id` reuse when explicitly supplied parameters conflict with the original run (L2-03). */
+export function assertOpIdReplayConsistent(existingRow, input = {}) {
+  if (!existingRow) return;
+  if (input.playbook_id !== undefined && String(input.playbook_id).trim() && String(input.playbook_id).trim() !== existingRow.playbook_id) {
+    throw new StudioError('op-id-conflict', `op_id "${existingRow.op_id}" already bound to playbook "${existingRow.playbook_id}"`);
+  }
+  if (input.environment_id !== undefined && String(input.environment_id || '').trim() && String(input.environment_id).trim() !== (existingRow.environment_id ?? '')) {
+    throw new StudioError('op-id-conflict', `op_id "${existingRow.op_id}" already bound to environment "${existingRow.environment_id}"`);
+  }
+  if (input.project_id !== undefined && String(input.project_id || '').trim() && String(input.project_id).trim() !== (existingRow.project_id ?? '')) {
+    throw new StudioError('op-id-conflict', `op_id "${existingRow.op_id}" already bound to project "${existingRow.project_id}"`);
+  }
+  if (typeof input.goal === 'string' && input.goal.trim()) {
+    const normalizedGoal = sanitizeOutputText(input.goal.trim(), 4000);
+    if (normalizedGoal !== existingRow.goal) {
+      throw new StudioError('op-id-conflict', `op_id "${existingRow.op_id}" already bound to a different goal`);
+    }
+  }
+}
+
+/** Recompute real-time Playbook x Project x Profile intersection (subtractive-only) before dispatch or resume (L2-01). */
+export function computeEffectiveLivePolicy(playbook, storedPolicy, resolvedCtx, intersectFn) {
+  const live = intersectFn(playbook, {
+    project: resolvedCtx?.project ?? null,
+    profileBackends: resolvedCtx?.profileBackends ?? null,
+  });
+  const storedTags = Array.isArray(storedPolicy?.allowed_host_tags) ? storedPolicy.allowed_host_tags : [];
+  const liveTags = Array.isArray(live.allowed_host_tags) ? live.allowed_host_tags : [];
+  let effectiveTags = liveTags;
+  if (storedTags.length > 0 && liveTags.length > 0) {
+    const liveLower = new Set(liveTags.map(t => String(t).toLowerCase()));
+    effectiveTags = storedTags.filter(t => liveLower.has(String(t).toLowerCase()));
+    if (effectiveTags.length === 0) {
+      throw new StudioError('playbook-privilege-escalation', 'tightened host tags have no overlap with workflow policy');
+    }
+  } else if (storedTags.length > 0) {
+    effectiveTags = storedTags;
+  }
+  const storedCap = Number(storedPolicy?.effective_max_budget_usd || 0);
+  const liveCap = Number(live.effective_max_budget_usd || 0);
+  const effectiveCap = (storedCap > 0 && liveCap > 0) ? Math.min(storedCap, liveCap) : (liveCap || storedCap);
+  assertHostTagsAllowed(effectiveTags, resolvedCtx?.hostTags);
+  return { ...live, allowed_host_tags: effectiveTags, effective_max_budget_usd: effectiveCap };
+}
+
+export function expireWorkflowOnCheckpoint(store, principal, workflowRunId, ts) {
+  store.db.prepare(
+    "UPDATE studio_workflow_runs SET workflow_status='failed', error_code='checkpoint-expired', error_message='overnight checkpoint expired', finished_at=?, updated_at=? WHERE workflow_run_id=? AND principal_id=? AND workflow_status=?",
+  ).run(ts, ts, workflowRunId, principal, WorkflowStatus.sleepingAwaitingHuman);
+  store.db.prepare(
+    "UPDATE studio_workflow_stages SET stage_status='failed', error_message='overnight checkpoint expired', finished_at=?, updated_at=? WHERE workflow_run_id=? AND stage_status=?",
+  ).run(ts, ts, workflowRunId, StageStatus.sleepingAwaitingHuman);
+}
+
+export function applyWorkflowResumeCas(store, principal, workflowRunId, stages, ts, { humanGateKind = 'human_gate' } = {}) {
+  const changes = store.db.prepare(
+    'UPDATE studio_workflow_runs SET workflow_status=?, checkpoint_id=NULL, updated_at=? WHERE workflow_run_id=? AND principal_id=? AND workflow_status=?',
+  ).run(WorkflowStatus.running, ts, workflowRunId, principal, WorkflowStatus.sleepingAwaitingHuman).changes;
+  if (changes !== 1) {
+    throw new StudioError('workflow-not-sleeping', `workflow ${workflowRunId} was already resumed or cancelled`);
+  }
+  const sleepingStage = stages.find(s => s.stage_status === StageStatus.sleepingAwaitingHuman);
+  if (!sleepingStage) return;
+  if (sleepingStage.kind === humanGateKind) {
+    store.db.prepare(
+      'UPDATE studio_workflow_stages SET stage_status=?, verdict=?, finished_at=?, updated_at=? WHERE stage_exec_id=?',
+    ).run(StageStatus.completed, 'approved', ts, ts, sleepingStage.stage_exec_id);
+  } else {
+    store.db.prepare(
+      "UPDATE studio_workflow_stages SET stage_status='pending', remote_run_id=NULL, deterministic_op_id=NULL, task_state_json='{}', verdict=NULL, error_message=NULL, finished_at=NULL, updated_at=? WHERE stage_exec_id=?",
+    ).run(ts, sleepingStage.stage_exec_id);
+  }
+}
+
+export function collectCancellableRunIds(stages) {
+  const toCancel = new Set();
+  for (const st of stages) {
+    if (st.stage_status === StageStatus.running && st.remote_run_id) toCancel.add(st.remote_run_id);
+    const tasks = parseTaskState(st.task_state_json);
+    for (const t of Object.values(tasks)) {
+      if (t?.remote_run_id && t.status !== StageStatus.completed) toCancel.add(t.remote_run_id);
+    }
+  }
+  return toCancel;
 }
 
 /** Pure data-only placeholder substitution (zero eval, Object.hasOwn guarded, redacted blackboard values). */

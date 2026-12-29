@@ -40,16 +40,48 @@ function readLivePreset(ctx, live) {
   return live.header?.agentPreset ?? live.preset ?? null;
 }
 
-/** Verify a live session (if loaded) is eligible to receive Resident Assistant prompts (never a non-super-agent central shell). */
+/** Verify a live session is strictly a non-subagent `super-agent` session (Fail-Closed: rejects cold & preset===null, CP-CLI-02). */
 export function assertResidentTargetSafe(ctx, sessionId) {
-  if (!ctx || !sessionId) return;
+  requireThat(Boolean(ctx && sessionId), 'central-session-relay-forbidden', 'cannot verify Resident Assistant target session without ctx and sessionId (I3)');
   const live = ctx.sessions?.get?.(sessionId);
-  if (!live) return;
+  requireThat(Boolean(live), 'central-session-relay-forbidden', `session "${sessionId}" is not live/verified as super-agent (CP-CLI-02)`);
   requireThat(!isSubagentSession(live), 'central-session-relay-forbidden', `session "${sessionId}" is a subagent and cannot act as Resident Assistant home`);
   const preset = readLivePreset(ctx, live);
-  if (preset && preset !== 'super-agent') {
-    throw new StudioError('central-session-relay-forbidden', `session "${sessionId}" uses preset "${preset}" (must be super-agent, I3)`);
+  requireThat(preset === 'super-agent', 'central-session-relay-forbidden', `session "${sessionId}" uses preset "${preset ?? 'default'}" (must explicitly be super-agent, I3)`);
+}
+
+async function readColdSessionHeader(sessionPersistence, sessionId) {
+  const persistence = typeof sessionPersistence === 'function' ? sessionPersistence() : sessionPersistence;
+  if (!persistence) return null;
+  try {
+    if (typeof persistence.stat === 'function') {
+      const st = await persistence.stat(sessionId);
+      if (st?.header && typeof st.header === 'object') return st.header;
+      if (st && typeof st === 'object') return st;
+    }
+    if (typeof persistence.readHeader === 'function') {
+      return (await persistence.readHeader(sessionId)) ?? null;
+    }
+  } catch (err) {
+    console.warn('agent-studio: cold session header lookup failed:', err?.message ?? err);
   }
+  return null;
+}
+
+/** Verify a live OR cold persisted session is strictly a non-subagent `super-agent` session (Fail-Closed, CP-CLI-02). */
+export async function assertResidentTargetSafeAsync(ctx, sessionId, { sessionPersistence = null } = {}) {
+  requireThat(Boolean(sessionId), 'central-session-relay-forbidden', 'sessionId is required');
+  const live = ctx?.sessions?.get?.(sessionId);
+  if (live) {
+    assertResidentTargetSafe(ctx, sessionId);
+    return;
+  }
+  const hdr = await readColdSessionHeader(sessionPersistence, sessionId);
+  requireThat(Boolean(hdr), 'central-session-relay-forbidden', `cold session "${sessionId}" metadata unavailable; cannot verify super-agent preset (CP-CLI-02)`);
+  const isSub = hdr.origin === 'subagent' || Boolean(hdr.parentSessionId) || Number(hdr.delegationDepth) > 0;
+  requireThat(!isSub, 'central-session-relay-forbidden', `cold session "${sessionId}" is a subagent and cannot act as Resident Assistant home`);
+  const preset = hdr.agentPreset ?? hdr.preset ?? null;
+  requireThat(preset === 'super-agent', 'central-session-relay-forbidden', `cold session "${sessionId}" uses preset "${preset ?? 'default'}" (must explicitly be super-agent, I3)`);
 }
 
 function wrapUntrustedTriageEnvelope(fieldsObj) {
@@ -99,7 +131,7 @@ export function getResidentAssistantSessionId(store, principal) {
   return readResidentAssistantHome(store, principal).session_id;
 }
 
-export function saveResidentAssistantSession(store, principal, { dsh_workspace_id, session_id } = {}, { ctx = null, workspaces = null } = {}) {
+export async function saveResidentAssistantSession(store, principal, { dsh_workspace_id, session_id } = {}, { ctx = null, workspaces = null, sessionPersistence = null } = {}) {
   const prev = readResidentAssistantHome(store, principal);
   const nextWs = dsh_workspace_id !== undefined
     ? (dsh_workspace_id === null ? null : text(dsh_workspace_id, 'dsh_workspace_id', 160))
@@ -107,7 +139,7 @@ export function saveResidentAssistantSession(store, principal, { dsh_workspace_i
   const nextSid = session_id !== undefined
     ? (session_id === null ? null : text(session_id, 'session_id', 160))
     : prev.session_id;
-  // Validate workspace & session against DSH registry when mounted (I3: never bind Studio anchors or standard-preset central shells).
+  // Validate workspace & session against DSH registry when mounted (I3: never bind Studio anchors or non-super-agent central shells).
   const registry = typeof ctx?.get === 'function' ? (ctx.get('workspaceRegistry') ?? ctx.workspaceRegistry) : ctx?.workspaceRegistry;
   if (registry && typeof registry.list === 'function') {
     const studioDshIds = new Set((workspaces?.list?.(principal, { include_failed: true }) ?? []).map(w => w?.dsh_workspace_id).filter(Boolean));
@@ -129,8 +161,10 @@ export function saveResidentAssistantSession(store, principal, { dsh_workspace_i
     if (nextSid) {
       const archived = Array.isArray(registry.archivedSessionIds) ? registry.archivedSessionIds : [];
       requireThat(!archived.includes(nextSid), 'session-archived', `session "${nextSid}" is archived`);
-      assertResidentTargetSafe(ctx, nextSid);
     }
+  }
+  if (nextSid && (ctx?.sessions || sessionPersistence)) {
+    await assertResidentTargetSafeAsync(ctx, nextSid, { sessionPersistence });
   }
   const rec = { dsh_workspace_id: nextWs, session_id: nextSid, updated_at: now() };
   writeKvJson(store, kvKey(HOME_KV_PREFIX, principal), rec);
@@ -272,23 +306,18 @@ export function saveTriageModelOverride(store, principal, input = {}, { ctx = nu
 }
 
 /**
- * Verify server-side whether a caller session ID is the authenticated Resident Assistant / Super Agent
- * (never trusts client-supplied flags; rejects delegated subagents that inherit the super-agent preset).
+ * Verify server-side whether a caller session ID is the authenticated Resident Assistant / Super Agent.
+ * Fail-closed (CP-CLI-02): requires a live non-subagent session whose preset is explicitly 'super-agent'
+ * (never passes cold sessions or preset === null).
  */
 export function isVerifiedResidentAssistantCaller({ ctx, store, principal, callerSessionId }) {
   if (!callerSessionId) return false;
   const live = ctx?.sessions?.get?.(callerSessionId);
-  if (live && isSubagentSession(live)) return false;
+  if (!live || isSubagentSession(live)) return false;
+  const preset = readLivePreset(ctx, live);
+  if (preset !== 'super-agent') return false;
   const boundId = getResidentAssistantSessionId(store, principal);
-  if (boundId && boundId === callerSessionId) {
-    if (live) {
-      const preset = readLivePreset(ctx, live);
-      if (preset && preset !== 'super-agent') return false;
-    }
-    return true;
-  }
-  if (!live) return false;
-  return readLivePreset(ctx, live) === 'super-agent';
+  return boundId === callerSessionId || preset === 'super-agent';
 }
 
 /**
@@ -407,11 +436,12 @@ export async function promoteTriageItem(principal, input = {}, {
       prompt_preview: promptText,
     };
   }
-  assertResidentTargetSafe(ctx, home.session_id);
+  await assertResidentTargetSafeAsync(ctx, home.session_id, { sessionPersistence: getSessionPersistence });
   await deliverFollowup({
     ctx, router, workspaces, projects, store, principal,
     sessionPersistence: getSessionPersistence,
     targetSessionId: home.session_id,
+    requireResidentTarget: true,
     message: promptText,
     actor: 'owner',
     signal,

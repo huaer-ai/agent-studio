@@ -15,6 +15,7 @@ import {
 import { createInterruptController, createNativeCursorTracker, resolveEffectiveTurnModel, resolveInitialNativeId, resolveRunOrderSeq, resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 import { maybeAutoTurnCheckpoint, prepareTurnPrompt } from './dsh-llm-bridge-attachments.mjs';
 import { createSessionToolRecorder, projectRemoteToolEvent } from './remote-tool-projection.mjs';
+import { consumeRemoteBudgetHold } from './budget-guard-dsh.mjs';
 
 const MAX_PENDING_TURNS = 512;
 
@@ -86,8 +87,9 @@ export class DshLlmBridgeAdapter {
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const { rawModel, effectiveEffort } = resolveEffectiveTurnModel(this.sessionDefaults, sessionId, backend, effectiveOptions);
     const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(rawModel, backend, envTarget);
+    const harness = typeof envTarget.resolveHarness === 'function' ? envTarget.resolveHarness(backend) : undefined;
     if (typeof envTarget.assertBackendAvailable === 'function') await envTarget.assertBackendAvailable(backend);
-    const subBinding = isSubscription && typeof envTarget.ensureFreshSubscription === 'function'
+    const subBinding = !harness && isSubscription && typeof envTarget.ensureFreshSubscription === 'function'
       ? (await envTarget.ensureFreshSubscription(backend)) ?? null
       : null;
 
@@ -109,6 +111,7 @@ export class DshLlmBridgeAdapter {
     const currentDispatchParams = {
       op_id: opId, environment_id: envTarget.environment_id, session_id: sessionId, backend,
       model: effectiveModel, reasoning_effort: effectiveEffort, prompt,
+      ...(harness ? { harness } : {}),
       ...(effectiveNativeId ? { native_session_id: effectiveNativeId } : {}),
       ...(envTarget.argv ? { argv: envTarget.argv } : {}),
       ...(dispatchEnv ? { env: dispatchEnv } : {}),
@@ -138,7 +141,8 @@ export class DshLlmBridgeAdapter {
       options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
       let run;
       let holdAttached = false;
-      const budgetHold = !prevPending ? envTarget.checkBudget?.({ source: 'remote_run', ref_id: opId }) : null;
+      const claimedHold = consumeRemoteBudgetHold();
+      const budgetHold = !prevPending ? (claimedHold ?? envTarget.checkBudget?.({ source: 'remote_run', ref_id: opId })) : (claimedHold?.release?.(), null);
       try {
         const autoCp = !prevPending ? await maybeAutoTurnCheckpoint(envTarget, { backend, prompt: rawPrompt, signal: options.signal }) : null;
         const dispatchRun = () => this.coordinator.dispatchAgentRun(this.principal, {

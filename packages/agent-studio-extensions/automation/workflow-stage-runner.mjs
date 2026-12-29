@@ -56,7 +56,7 @@ async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow
     // Release parent workflow start/resume hold BEFORE reserving stage hold (prevents nested-hold self-deadlock on small headroom).
     releaseInitialHold();
     hold = ctx.budgetGuard?.checkAndReserve?.({
-      project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_agent', ref_id: `${row.workflow_run_id}:${spec.id}`,
+      principal, project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_agent', ref_id: `${row.workflow_run_id}:${spec.id}`,
     });
     requireThat(typeof ctx.dispatchAgent === 'function' && typeof ctx.waitForRun === 'function', 'agent-dispatch-unavailable', 'agent dispatch port is not configured');
 
@@ -93,6 +93,7 @@ async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow
       const started = await ctx.dispatchAgent(principal, {
         op_id: opId, environment_id: row.environment_id, backend: role.backend, model: role.model, prompt,
         label: spec.id, workflow_run_id: row.workflow_run_id,
+        ...(role.read_only === true ? { permission_mode: 'read_only' } : {}),
         onRunRegistered: rid => {
           if (!ctx.isDisposed() && ctx.isStillRunning(row.workflow_run_id)) {
             stageRow.remote_run_id = rid;
@@ -147,7 +148,7 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
     releaseInitialHold();
     for (const tk of pendingTasks) {
       const h = ctx.budgetGuard?.checkAndReserve?.({
-        project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_parallel', ref_id: `${row.workflow_run_id}:${spec.id}:${tk.id}`,
+        principal, project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_parallel', ref_id: `${row.workflow_run_id}:${spec.id}:${tk.id}`,
       });
       if (h) taskHolds.push(h);
     }
@@ -156,70 +157,95 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
     const artifacts = safeJsonParse(row.artifacts_json, {});
     let totalCost = 0;
 
-    const settled = await Promise.allSettled(spec.tasks.map(async tk => {
-      if (taskState[tk.id]?.status === StageStatus.completed) {
-        return { id: tk.id, ok: true, summary: taskState[tk.id].summary ?? '' };
-      }
-      const role = playbook.roles[tk.role];
-      let recoveries = Number(taskState[tk.id]?.recoveries || 0);
-      let opId = taskState[tk.id]?.op_id || deterministicStageOpId(row.workflow_run_id, spec.id, attempt, tk.id);
-      let runId = taskState[tk.id]?.remote_run_id ?? null;
-      if (runId && typeof ctx.inspectRun === 'function') {
-        const insp = await ctx.inspectRun(principal, runId);
-        if (insp?.done) {
-          taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: runId, status: insp.ok ? StageStatus.completed : StageStatus.failed, summary: insp.summary ?? '', error: insp.error ?? null };
-          saveTaskState();
-          totalCost += Number(insp.costUsd || 0);
-          return { id: tk.id, ok: Boolean(insp.ok), summary: insp.summary ?? insp.error ?? '' };
-        }
-        if (insp?.missing) {
-          runId = null;
-          recoveries += 1;
-          opId = deterministicStageOpId(row.workflow_run_id, spec.id, attempt, `${tk.id}:r${recoveries}`);
+    // L2-02: local AbortController cancels in-flight siblings immediately on first task failure.
+    const stageAbort = new AbortController();
+    const onParentAbort = () => stageAbort.abort();
+    if (signal?.aborted) stageAbort.abort();
+    else signal?.addEventListener?.('abort', onParentAbort, { once: true });
+    const cancelSiblings = excludeRunId => {
+      if (!stageAbort.signal.aborted) stageAbort.abort();
+      if (!ctx.cancelRun) return;
+      for (const rid of [...activeRunIds]) {
+        if (rid && rid !== excludeRunId) {
+          void ctx.cancelRun(principal, rid).catch(e => console.warn('workflow sibling cancel skipped:', e?.message ?? e));
         }
       }
-      if (!runId) {
-        taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: null, status: StageStatus.running, summary: '', error: null };
-        saveTaskState();
-        const body = renderStageTemplate(tk.prompt_template, { goal: row.goal, projectName: resolvedCtx.project?.name ?? '', stagesById, artifacts });
-        const prompt = role.prompt_prefix ? `${role.prompt_prefix}\n\n${body}` : body;
-        const started = await ctx.dispatchAgent(principal, {
-          op_id: opId, environment_id: row.environment_id, backend: role.backend, model: role.model, prompt,
-          label: `${spec.id}:${tk.id}`, workflow_run_id: row.workflow_run_id,
-          onRunRegistered: rid => {
-            activeRunIds.add(rid);
-            taskState[tk.id] = { op_id: opId, remote_run_id: rid, status: StageStatus.running, summary: '', error: null };
-            saveTaskState();
-          },
-        });
-        runId = started.run_id;
-        activeRunIds.add(runId);
-        if (ctx.isDisposed() || signal.aborted || !ctx.isStillRunning(row.workflow_run_id)) {
-          if (runId && ctx.cancelRun) await ctx.cancelRun(principal, runId).catch(e => console.warn('workflow parallel post-dispatch cancel skipped:', e?.message ?? e));
-          return { id: tk.id, ok: false, summary: 'cancelled' };
-        }
-        taskState[tk.id] = { op_id: opId, remote_run_id: runId, status: StageStatus.running, summary: '', error: null };
-        saveTaskState();
-      }
-      const done = await ctx.waitForRun(principal, runId, { timeoutMs: spec.timeout_sec * 1000, signal });
-      activeRunIds.delete(runId);
-      totalCost += Number(done?.costUsd || 0);
-      taskState[tk.id] = { op_id: opId, remote_run_id: runId, status: done?.ok ? StageStatus.completed : StageStatus.failed, summary: done?.summary ?? '', error: done?.error ?? null };
-      saveTaskState();
-      return { id: tk.id, ok: done?.ok === true, summary: done?.summary ?? done?.error ?? '' };
-    }));
+    };
 
-    const results = settled.map((s, idx) => s.status === 'fulfilled'
-      ? s.value
-      : { id: spec.tasks[idx].id, ok: false, summary: s.reason?.message ?? String(s.reason) });
-    const failed = results.filter(r => !r.ok);
-    if (failed.length > 0 && activeRunIds.size > 0 && ctx.cancelRun) {
-      for (const rid of activeRunIds) await ctx.cancelRun(principal, rid).catch(e => console.warn('workflow sibling cancel skipped:', e?.message ?? e));
+    try {
+      const settled = await Promise.allSettled(spec.tasks.map(async tk => {
+        if (taskState[tk.id]?.status === StageStatus.completed) {
+          return { id: tk.id, ok: true, summary: taskState[tk.id].summary ?? '' };
+        }
+        const role = playbook.roles[tk.role];
+        let recoveries = Number(taskState[tk.id]?.recoveries || 0);
+        let opId = taskState[tk.id]?.op_id || deterministicStageOpId(row.workflow_run_id, spec.id, attempt, tk.id);
+        let runId = taskState[tk.id]?.remote_run_id ?? null;
+        if (runId && typeof ctx.inspectRun === 'function') {
+          const insp = await ctx.inspectRun(principal, runId);
+          if (insp?.done) {
+            taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: runId, status: insp.ok ? StageStatus.completed : StageStatus.failed, summary: insp.summary ?? '', error: insp.error ?? null };
+            saveTaskState();
+            totalCost += Number(insp.costUsd || 0);
+            if (!insp.ok) cancelSiblings(runId);
+            return { id: tk.id, ok: Boolean(insp.ok), summary: insp.summary ?? insp.error ?? '' };
+          }
+          if (insp?.missing) {
+            runId = null;
+            recoveries += 1;
+            opId = deterministicStageOpId(row.workflow_run_id, spec.id, attempt, `${tk.id}:r${recoveries}`);
+          }
+        }
+        if (!runId) {
+          if (stageAbort.signal.aborted) return { id: tk.id, ok: false, summary: 'cancelled' };
+          taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: null, status: StageStatus.running, summary: '', error: null };
+          saveTaskState();
+          const body = renderStageTemplate(tk.prompt_template, { goal: row.goal, projectName: resolvedCtx.project?.name ?? '', stagesById, artifacts });
+          const prompt = role.prompt_prefix ? `${role.prompt_prefix}\n\n${body}` : body;
+          const started = await ctx.dispatchAgent(principal, {
+            op_id: opId, environment_id: row.environment_id, backend: role.backend, model: role.model, prompt,
+            label: `${spec.id}:${tk.id}`, workflow_run_id: row.workflow_run_id,
+            ...(role.read_only === true ? { permission_mode: 'read_only' } : {}),
+            onRunRegistered: rid => {
+              activeRunIds.add(rid);
+              taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: rid, status: StageStatus.running, summary: '', error: null };
+              saveTaskState();
+            },
+          });
+          runId = started.run_id;
+          activeRunIds.add(runId);
+          if (ctx.isDisposed() || stageAbort.signal.aborted || !ctx.isStillRunning(row.workflow_run_id)) {
+            activeRunIds.delete(runId);
+            if (runId && ctx.cancelRun) await ctx.cancelRun(principal, runId).catch(e => console.warn('workflow parallel post-dispatch cancel skipped:', e?.message ?? e));
+            return { id: tk.id, ok: false, summary: 'cancelled' };
+          }
+          taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: runId, status: StageStatus.running, summary: '', error: null };
+          saveTaskState();
+        } else {
+          activeRunIds.add(runId);
+        }
+        const done = await ctx.waitForRun(principal, runId, { timeoutMs: spec.timeout_sec * 1000, signal: stageAbort.signal });
+        activeRunIds.delete(runId);
+        totalCost += Number(done?.costUsd || 0);
+        const ok = done?.ok === true;
+        taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: runId, status: ok ? StageStatus.completed : StageStatus.failed, summary: done?.summary ?? '', error: done?.error ?? null };
+        saveTaskState();
+        if (!ok) cancelSiblings(runId);
+        return { id: tk.id, ok, summary: done?.summary ?? done?.error ?? '' };
+      }));
+
+      const results = settled.map((s, idx) => s.status === 'fulfilled'
+        ? s.value
+        : { id: spec.tasks[idx].id, ok: false, summary: s.reason?.message ?? String(s.reason) });
+      const failed = results.filter(r => !r.ok);
+      if (failed.length > 0) cancelSiblings(null);
+      const summary = results.map(r => `[${r.id}:${r.ok ? 'ok' : 'fail'}] ${r.summary}`).join('\n');
+      return failed.length === 0
+        ? { status: StageStatus.completed, summary, verdict: 'pass', costUsd: totalCost }
+        : { status: StageStatus.failed, summary, verdict: 'fail', error: `${failed.length}/${results.length} parallel task(s) failed`, costUsd: totalCost };
+    } finally {
+      signal?.removeEventListener?.('abort', onParentAbort);
     }
-    const summary = results.map(r => `[${r.id}:${r.ok ? 'ok' : 'fail'}] ${r.summary}`).join('\n');
-    return failed.length === 0
-      ? { status: StageStatus.completed, summary, verdict: 'pass', costUsd: totalCost }
-      : { status: StageStatus.failed, summary, verdict: 'fail', error: `${failed.length}/${results.length} parallel task(s) failed`, costUsd: totalCost };
   } catch (err) {
     return { status: StageStatus.failed, error: err?.message ?? String(err), errorCode: err instanceof StudioError ? err.code : 'workflow-stage-error', costUsd: 0 };
   } finally {

@@ -8,8 +8,10 @@ import {
   DEFAULT_PLAYBOOK_ID, StageFailurePolicy, StageKind, intersectPlaybookWithPolicy,
 } from './playbook-registry.mjs';
 import {
-  StageStatus, TERMINAL_WORKFLOW_STATUSES, WorkflowStatus, assertHostTagsAllowed,
-  ensureWorkflowTables, formatWorkflowRow, parseTaskState, renderStageTemplate, safeJsonParse, sanitizeOutputText,
+  StageStatus, TERMINAL_WORKFLOW_STATUSES, WorkflowStatus, applyWorkflowResumeCas,
+  assertHostTagsAllowed, assertOpIdReplayConsistent, collectCancellableRunIds,
+  computeEffectiveLivePolicy, ensureWorkflowTables, expireWorkflowOnCheckpoint,
+  formatWorkflowRow, renderStageTemplate, safeJsonParse, sanitizeOutputText, validateWorkflowInputs,
 } from './workflow-helpers.mjs';
 import { executeWorkflowStage } from './workflow-stage-runner.mjs';
 
@@ -99,8 +101,9 @@ export class WorkflowEngine {
     this.#ensure();
     fields(input, ['op_id', 'playbook_id', 'project_id', 'environment_id', 'goal', 'inputs'], ['goal']);
     const opId = input.op_id ? text(input.op_id, 'op_id', 160) : id('wfop');
-    const existing = this.#store.db.prepare('SELECT workflow_run_id FROM studio_workflow_runs WHERE principal_id=? AND op_id=?').get(principal, opId);
+    const existing = this.#store.db.prepare('SELECT * FROM studio_workflow_runs WHERE principal_id=? AND op_id=?').get(principal, opId);
     if (existing?.workflow_run_id) {
+      assertOpIdReplayConsistent(existing, input);
       return { workflow: this.getRun(principal, existing.workflow_run_id), idempotent_replay: true };
     }
 
@@ -113,6 +116,7 @@ export class WorkflowEngine {
     if (playbook.stages.some(s => s.kind !== StageKind.humanGate)) {
       requireThat(Boolean(envId), 'invalid-input', `playbook "${playbookId}" requires environment_id`);
     }
+    const inputsJson = validateWorkflowInputs(input.inputs);
     const resolvedCtx = (await this.#resolveContext?.(principal, { project_id: input.project_id ?? null, environment_id: envId })) ?? {};
     const project = resolvedCtx.project ?? null;
     const projectId = project?.project_id ?? (input.project_id ? text(input.project_id, 'project_id', 128) : null);
@@ -120,11 +124,10 @@ export class WorkflowEngine {
     assertHostTagsAllowed(policy.allowed_host_tags, resolvedCtx.hostTags);
 
     const startHold = this.#budgetGuard?.checkAndReserve?.({
-      project_id: projectId, environment_id: envId, source: 'workflow_start', ref_id: opId,
+      principal, project_id: projectId, environment_id: envId, source: 'workflow_start', ref_id: opId,
     });
     const wfId = id('wfr');
     const ts = now();
-    const inputsJson = JSON.stringify(input.inputs && typeof input.inputs === 'object' ? input.inputs : {});
     try {
       const write = () => {
         this.#store.db.prepare(`
@@ -147,8 +150,11 @@ export class WorkflowEngine {
     } catch (err) {
       startHold?.release?.();
       if (/UNIQUE constraint failed/i.test(String(err?.message ?? ''))) {
-        const raced = this.#store.db.prepare('SELECT workflow_run_id FROM studio_workflow_runs WHERE principal_id=? AND op_id=?').get(principal, opId);
-        if (raced?.workflow_run_id) return { workflow: this.getRun(principal, raced.workflow_run_id), idempotent_replay: true };
+        const raced = this.#store.db.prepare('SELECT * FROM studio_workflow_runs WHERE principal_id=? AND op_id=?').get(principal, opId);
+        if (raced?.workflow_run_id) {
+          assertOpIdReplayConsistent(raced, input);
+          return { workflow: this.getRun(principal, raced.workflow_run_id), idempotent_replay: true };
+        }
       }
       throw err;
     }
@@ -172,35 +178,30 @@ export class WorkflowEngine {
     return resumed;
   }
 
-  async resumeWorkflow(principal, workflowRunId, { currentHeadSha = null, allow_head_drift = false } = {}) {
+  async resumeWorkflow(principal, workflowRunId, { currentHeadSha = null, currentGitRef = null, allow_head_drift = false } = {}) {
     const row = this.#rawRun(principal, workflowRunId);
     requireThat(row.workflow_status === WorkflowStatus.sleepingAwaitingHuman, 'workflow-not-sleeping', `workflow ${row.workflow_run_id} is ${row.workflow_status}`);
-    const applyWorkflowCas = ts => {
-      const changes = this.#store.db.prepare(
-        'UPDATE studio_workflow_runs SET workflow_status=?, checkpoint_id=NULL, updated_at=? WHERE workflow_run_id=? AND principal_id=? AND workflow_status=?',
-      ).run(WorkflowStatus.running, ts, row.workflow_run_id, principal, WorkflowStatus.sleepingAwaitingHuman).changes;
-      requireThat(changes === 1, 'workflow-not-sleeping', `workflow ${row.workflow_run_id} was already resumed or cancelled`);
-      const sleepingStage = this.#stagesFor(row.workflow_run_id).find(s => s.stage_status === StageStatus.sleepingAwaitingHuman);
-      if (sleepingStage) {
-        if (sleepingStage.kind === StageKind.humanGate) {
-          this.#store.db.prepare(
-            'UPDATE studio_workflow_stages SET stage_status=?, verdict=?, finished_at=?, updated_at=? WHERE stage_exec_id=?',
-          ).run(StageStatus.completed, 'approved', ts, ts, sleepingStage.stage_exec_id);
-        } else {
-          this.#store.db.prepare(
-            "UPDATE studio_workflow_stages SET stage_status='pending', remote_run_id=NULL, deterministic_op_id=NULL, task_state_json='{}', verdict=NULL, error_message=NULL, finished_at=NULL, updated_at=? WHERE stage_exec_id=?",
-          ).run(ts, sleepingStage.stage_exec_id);
-        }
-      }
-    };
+    // L2-01: re-verify live Playbook x Project x Profile policy intersection BEFORE waking from overnight sleep.
+    const playbook = safeJsonParse(row.playbook_snapshot_json, null);
+    requireThat(Boolean(playbook && Array.isArray(playbook.stages)), 'corrupt-workflow-snapshot', `workflow ${row.workflow_run_id} has corrupt playbook snapshot`);
+    if (this.#resolveContext) {
+      const liveCtx = (await this.#resolveContext(principal, { project_id: row.project_id, environment_id: row.environment_id })) ?? {};
+      computeEffectiveLivePolicy(playbook, safeJsonParse(row.policy_json, {}), liveCtx, intersectPlaybookWithPolicy);
+    }
+    const expireWorkflow = (_cp, ts) => expireWorkflowOnCheckpoint(this.#store, principal, row.workflow_run_id, ts);
+    const applyWorkflowCas = ts => applyWorkflowResumeCas(
+      this.#store, principal, row.workflow_run_id, this.#stagesFor(row.workflow_run_id), ts, { humanGateKind: StageKind.humanGate },
+    );
     let resumeHold = null;
     if (row.checkpoint_id && this.#checkpoints?.resume) {
       let casAppliedInTx = false;
       const res = await this.#checkpoints.resume(principal, row.checkpoint_id, {
         currentHeadSha,
+        currentGitRef,
         allow_head_drift,
         budgetGuard: this.#budgetGuard,
         beforeCommit: ts => { applyWorkflowCas(ts); casAppliedInTx = true; },
+        onExpired: expireWorkflow,
         onResume: (_cp, ctx) => { ctx?.retainHold?.(); return null; },
       });
       resumeHold = res?.hold ?? null;
@@ -216,7 +217,7 @@ export class WorkflowEngine {
       }
     } else {
       resumeHold = this.#budgetGuard?.checkAndReserve?.({
-        project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_resume', ref_id: row.workflow_run_id,
+        principal, project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_resume', ref_id: row.workflow_run_id,
       });
       try {
         const ts = now();
@@ -245,14 +246,7 @@ export class WorkflowEngine {
     ).run(ts, ts, row.workflow_run_id);
     this.#activeDrivers.get(row.workflow_run_id)?.controller?.abort();
 
-    const toCancel = new Set();
-    for (const st of stages) {
-      if (st.stage_status === StageStatus.running && st.remote_run_id) toCancel.add(st.remote_run_id);
-      const tasks = parseTaskState(st.task_state_json);
-      for (const t of Object.values(tasks)) {
-        if (t?.remote_run_id && t.status !== StageStatus.completed) toCancel.add(t.remote_run_id);
-      }
-    }
+    const toCancel = collectCancellableRunIds(stages);
     if (this.#cancelRun) {
       for (const rid of toCancel) {
         try { await this.#cancelRun(principal, rid); }
@@ -333,7 +327,7 @@ export class WorkflowEngine {
       const row = this.#store.db.prepare('SELECT * FROM studio_workflow_runs WHERE workflow_run_id=?').get(workflowRunId);
       if (!row || row.workflow_status !== WorkflowStatus.running) return;
       const playbook = safeJsonParse(row.playbook_snapshot_json, null);
-      const policy = safeJsonParse(row.policy_json, {});
+      const storedPolicy = safeJsonParse(row.policy_json, {});
       const artifacts = safeJsonParse(row.artifacts_json, {});
       const stages = this.#stagesFor(workflowRunId);
       const nextStageRow = stages.find(s => s.stage_status === StageStatus.running || s.stage_status === StageStatus.pending);
@@ -348,8 +342,16 @@ export class WorkflowEngine {
         }
         return;
       }
+      if (!playbook || !Array.isArray(playbook.stages)) {
+        this.#failWorkflowCas(principal, workflowRunId, nextStageRow, { errorCode: 'corrupt-workflow-snapshot', error: 'workflow playbook snapshot is corrupt' });
+        return;
+      }
 
       const spec = playbook.stages.find(s => s.id === nextStageRow.stage_id);
+      if (!spec) {
+        this.#failWorkflowCas(principal, workflowRunId, nextStageRow, { errorCode: 'corrupt-workflow-snapshot', error: `stage "${nextStageRow.stage_id}" missing from playbook snapshot` });
+        return;
+      }
       const stagesById = Object.fromEntries(stages.map(s => [s.stage_id, s]));
       for (const depId of spec.depends_on ?? []) {
         if (stagesById[depId]?.stage_status !== StageStatus.completed) {
@@ -357,20 +359,23 @@ export class WorkflowEngine {
           return;
         }
       }
+
+      let resolvedCtx = {};
+      let policy = storedPolicy;
+      try {
+        resolvedCtx = (await this.#resolveContext?.(principal, { project_id: row.project_id, environment_id: row.environment_id })) ?? {};
+        if (this.#disposed || signal.aborted || !this.#isStillRunning(workflowRunId)) return;
+        policy = computeEffectiveLivePolicy(playbook, storedPolicy, resolvedCtx, intersectPlaybookWithPolicy);
+      } catch (err) {
+        this.#failWorkflowCas(principal, workflowRunId, nextStageRow, { errorCode: err.code || 'playbook-privilege-escalation', error: err.message });
+        return;
+      }
       const wfSpent = Number(artifacts._spent_usd || 0);
       if (policy.effective_max_budget_usd > 0 && wfSpent >= policy.effective_max_budget_usd) {
         this.#failWorkflowCas(principal, workflowRunId, nextStageRow, {
           errorCode: 'workflow-budget-exceeded',
           error: `workflow budget cap reached ($${wfSpent.toFixed(4)} / $${policy.effective_max_budget_usd.toFixed(2)})`,
         });
-        return;
-      }
-
-      const resolvedCtx = (await this.#resolveContext?.(principal, { project_id: row.project_id, environment_id: row.environment_id })) ?? {};
-      if (this.#disposed || signal.aborted || !this.#isStillRunning(workflowRunId)) return;
-      try { assertHostTagsAllowed(policy.allowed_host_tags, resolvedCtx.hostTags); }
-      catch (err) {
-        this.#failWorkflowCas(principal, workflowRunId, nextStageRow, { errorCode: err.code || 'playbook-host-tag-forbidden', error: err.message });
         return;
       }
 
@@ -428,13 +433,17 @@ export class WorkflowEngine {
 
   async #parkForHuman(principal, row, stageRow, title, summary, resumePrompt, resolvedCtx, driverEntry = null) {
     if (!this.#isStillRunning(row.workflow_run_id)) return;
+    // L1-03: capture fresh post-stage (gitRef, headSha) at park time rather than stale pre-stage snapshot.
+    const freshCtx = (await this.#resolveContext?.(principal, { project_id: row.project_id, environment_id: row.environment_id })) ?? resolvedCtx;
+    if (!this.#isStillRunning(row.workflow_run_id)) return;
     const ts = now();
     let cpId = null;
     if (this.#checkpoints?.park) {
       const cp = this.#checkpoints.park(principal, {
         project_id: row.project_id, environment_id: row.environment_id,
         workflow_run_id: row.workflow_run_id, source_run_id: stageRow.remote_run_id ?? null,
-        git_ref: resolvedCtx.gitRef ?? null, expected_head_sha: resolvedCtx.headSha ?? null,
+        git_ref: freshCtx.gitRef ?? resolvedCtx.gitRef ?? null,
+        expected_head_sha: freshCtx.headSha ?? resolvedCtx.headSha ?? null,
         title: title || `Workflow ${row.playbook_id}: ${stageRow.stage_id}`,
         summary: summary || 'Awaiting human review before advancing workflow',
         resume_prompt: resumePrompt,

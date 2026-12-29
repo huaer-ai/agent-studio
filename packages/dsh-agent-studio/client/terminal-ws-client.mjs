@@ -15,13 +15,14 @@ function twsBuildWsUrl(termId, afterSeq) {
  * falling back seamlessly to SSE (/agent-studio-terminal/stream) and finally RPC polling (`terminal.read`).
  * Returns `{ sendInput, sendResize, sendSignal, close }`.
  */
-const TWS_DEFAULT_FATAL_AUTH = Object.freeze(['http-401', 'http-403', 'unauthorized', 'forbidden', 'not-found']);
+const TWS_DEFAULT_FATAL_AUTH = Object.freeze(['http-401', 'http-403', 'unauthorized', 'forbidden', 'not-found', 'terminal-not-found']);
 
 export function twsConnectTerminal({ termId, getAfterSeq, call, onChunks, onExit, onError, onTransport, fatalAuthCodes = TWS_DEFAULT_FATAL_AUTH }) {
   let stopped = false;
   let ws = null;
   let es = null;
   let pollTimer = null;
+  let pollInFlight = false;
   let exited = false;
 
   const setTransport = kind => { if (!stopped) onTransport?.(kind); };
@@ -30,7 +31,8 @@ export function twsConnectTerminal({ termId, getAfterSeq, call, onChunks, onExit
     if (stopped || pollTimer || exited) return;
     setTransport('poll');
     const pollOnce = async () => {
-      if (stopped || exited) return;
+      if (stopped || exited || pollInFlight) return;
+      pollInFlight = true;
       try {
         const res = await call('terminal.read', { term_id: termId, after_seq: getAfterSeq() });
         if (stopped) return;
@@ -46,6 +48,8 @@ export function twsConnectTerminal({ termId, getAfterSeq, call, onChunks, onExit
           if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
           onError?.(err);
         }
+      } finally {
+        pollInFlight = false;
       }
     };
     void pollOnce();

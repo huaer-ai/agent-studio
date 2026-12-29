@@ -18,7 +18,7 @@ import {
   STUDIO_SANDBOX_DELEGATE_TOOL, aggregateBatchTotals, createSandboxDelegateTool,
 } from './sandbox-delegation.mjs';
 import { createSandboxBatchTool } from './sandbox-batch-tool.mjs';
-import { createSuperAgentSlotTracker } from './sandbox-subagent-helpers.mjs';
+import { createSuperAgentSlotTracker, getStructuredSandboxTarget } from './sandbox-subagent-helpers.mjs';
 import { integrateWorktrees } from './worktree-integrate.mjs';
 import { buildSuperAgentFleetOverview, isSuperAgentSession } from './super-agent-cockpit.mjs';
 import { handleSessionCockpitStatus } from './studio-ux-cockpit-rpc.mjs';
@@ -91,7 +91,7 @@ test('studio_sandbox_delegate supports one-call worktree isolation, diff/usage e
   let fleetCost = 0.2;
   const subagents = {
     async startActivation(req) {
-      startCalls.push(req);
+      startCalls.push({ ...req, capturedTarget: getStructuredSandboxTarget() });
       return {
         childId: `run-${startCalls.length}`,
         result: Promise.resolve({
@@ -168,8 +168,9 @@ test('studio_sandbox_delegate supports one-call worktree isolation, diff/usage e
   assert.equal(res.diff_summary.additions, 35);
   assert.equal(res.usage_summary.total_tokens, 4200);
   assert.deepEqual(res.verifier, { verdict: 'pass', run_id: 'ver-1', summary: 'All 12 tests passed in :ro sandbox.' });
-  assert.match(startCalls[0].prompt[0].text, /workspace=ws-wt-1/);
-  assert.match(startCalls[0].prompt[0].text, /backend=claude-code/);
+  assert.equal(startCalls[0].capturedTarget?.workspace, 'ws-wt-1');
+  assert.equal(startCalls[0].capturedTarget?.backend, 'claude-code');
+  assert.doesNotMatch(startCalls[0].prompt[0].text, /\[studio-target:/);
 
   // 2. Hard budget cap blocks verify=true from spawning verifier.run
   fleetCost = 12;

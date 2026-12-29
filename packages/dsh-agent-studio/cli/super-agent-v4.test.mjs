@@ -17,6 +17,7 @@ import { SUPER_AGENT_NATIVE_TOOLS, buildSuperAgentAllowlist } from './super-agen
 import {
   STUDIO_SANDBOX_REVIEW_LOOP_TOOL, createSandboxReviewLoopTool, normalizeReviewVerdict,
 } from './sandbox-review-loop.mjs';
+import { getStructuredSandboxTarget } from './sandbox-subagent-helpers.mjs';
 import { buildWorktreeFileDiffs, integrateWorktrees } from './worktree-integrate.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, wireOwnerEvents } from './owner-events.mjs';
 import { formatAgentCardBadge } from '../client/sidebar-agent-badge.mjs';
@@ -98,7 +99,7 @@ test('studio_sandbox_review_loop runs multi-round Coder <-> Reviewer blackboard 
       runSeq += 1;
       const childId = `run-${runSeq}`;
       const promptText = spec.prompt.map(b => b.text).join('\n');
-      activations.push({ label: spec.label, promptText, hasSchema: Boolean(spec.outputSchema) });
+      activations.push({ label: spec.label, promptText, hasSchema: Boolean(spec.outputSchema), capturedTarget: getStructuredSandboxTarget() });
 
       if (runSeq === 1) {
         // Round 1 Coder
@@ -185,7 +186,8 @@ test('studio_sandbox_review_loop runs multi-round Coder <-> Reviewer blackboard 
   // Round 2 Coder received Reviewer round 1 findings directly on the same worktree!
   assert.match(activations[2].promptText, /Peer Review Blackboard — Round 1 -> Round 2/);
   assert.match(activations[2].promptText, /Trim empty token before parse/);
-  assert.match(activations[2].promptText, /workspace=ws-wt-1/);
+  assert.equal(activations[2].capturedTarget?.workspace, 'ws-wt-1');
+  assert.doesNotMatch(activations[2].promptText, /\[studio-target:/);
 });
 
 test('studio_sandbox_review_loop stops fail-closed when hard fleet USD budget is exceeded', async () => {

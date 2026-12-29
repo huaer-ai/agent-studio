@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
@@ -102,7 +103,9 @@ func (m *Manager) cleanupEnvStateIfUnused(ctx context.Context, host, envID strin
 	}
 	unlock := m.lockSandboxEnv(key)
 	defer unlock()
-	if has, err := m.hasManagedContainerForEnv(ctx, host, key); err == nil && !has {
+	cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cleanCancel()
+	if has, err := m.hasManagedContainerForEnv(cleanCtx, host, key); err == nil && !has {
 		m.cleanupEnvState(key)
 	}
 }

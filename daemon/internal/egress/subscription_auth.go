@@ -74,9 +74,7 @@ func normalizeSubTokenKey(raw string) (string, bool) {
 	return b + ":" + inst, true
 }
 
-// SetSubscriptionTokens hot-swaps centrally pushed short-lived OAuth access tokens in host RAM.
-// Passing nil or an empty map immediately revokes all centrally pushed tokens (I1/I10).
-func (g *Gateway) SetSubscriptionTokens(tokens map[string]proto.SubscriptionTokenProjection) {
+func normalizeSubscriptionTokens(tokens map[string]proto.SubscriptionTokenProjection) map[string]proto.SubscriptionTokenProjection {
 	cp := make(map[string]proto.SubscriptionTokenProjection, len(tokens))
 	for k, v := range tokens {
 		canon, ok := normalizeSubTokenKey(k)
@@ -90,6 +88,13 @@ func (g *Gateway) SetSubscriptionTokens(tokens map[string]proto.SubscriptionToke
 		}
 		cp[canon] = v
 	}
+	return cp
+}
+
+// SetSubscriptionTokens hot-swaps centrally pushed short-lived OAuth access tokens in host RAM.
+// Passing nil or an empty map immediately revokes all centrally pushed tokens (I1/I10).
+func (g *Gateway) SetSubscriptionTokens(tokens map[string]proto.SubscriptionTokenProjection) {
+	cp := normalizeSubscriptionTokens(tokens)
 	g.mu.Lock()
 	g.subTokens = cp
 	g.mu.Unlock()

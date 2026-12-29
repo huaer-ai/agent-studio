@@ -246,7 +246,7 @@ export function summarizeRunUsage({ started_at, finished_at, state, model, event
   return finalizeUsageSummary(acc, { started_at, finished_at, state, model, nowMs });
 }
 
-export function aggregateFleetUsage(runs = []) {
+export function aggregateFleetUsage(runs = [], { fallbackPricing = false } = {}) {
   const mkBucket = extra => ({
     ...extra, run_count: 0, active_runs: 0, input_tokens: 0, output_tokens: 0,
     cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0,
@@ -255,7 +255,7 @@ export function aggregateFleetUsage(runs = []) {
   const total = mkBucket({});
   const byHost = new Map();
   const byBackend = new Map();
-  const addTo = (bucket, u, active) => {
+  const addTo = (bucket, u, active, model) => {
     bucket.run_count += 1;
     if (active) bucket.active_runs += 1;
     bucket.input_tokens += u.input_tokens ?? 0;
@@ -264,7 +264,11 @@ export function aggregateFleetUsage(runs = []) {
     bucket.cache_write_tokens += u.cache_write_tokens ?? 0;
     bucket.total_tokens += u.total_tokens ?? 0;
     const rep = Number(u.cost_usd ?? 0) || 0;
-    const est = rep === 0 ? (Number(u.estimated_cost_usd ?? 0) || 0) : 0;
+    let est = rep === 0 ? (Number(u.estimated_cost_usd ?? 0) || 0) : 0;
+    // CP-06: reuse BudgetLedger conservative fallback pricing for unknown models under budget metering.
+    if (fallbackPricing && rep === 0 && est === 0 && (u.total_tokens ?? 0) > 0) {
+      est = estimateBudgetCostUsd({ model: model ?? '', ...u });
+    }
     bucket.cost_usd = Math.round((bucket.cost_usd + rep) * 1e6) / 1e6;
     bucket.estimated_cost_usd = Math.round((bucket.estimated_cost_usd + est) * 1e6) / 1e6;
     bucket.effective_cost_usd = Math.round((bucket.cost_usd + bucket.estimated_cost_usd) * 1e6) / 1e6;
@@ -274,13 +278,13 @@ export function aggregateFleetUsage(runs = []) {
   for (const r of runs) {
     const u = r?.usage_summary ?? finalizeUsageSummary(null, r);
     const active = r?.state === 'running';
-    addTo(total, u, active);
+    addTo(total, u, active, r?.model);
     const hKey = r?.host_id || 'unknown';
     if (!byHost.has(hKey)) byHost.set(hKey, mkBucket({ host_id: hKey }));
-    addTo(byHost.get(hKey), u, active);
+    addTo(byHost.get(hKey), u, active, r?.model);
     const bKey = r?.backend || 'unknown';
     if (!byBackend.has(bKey)) byBackend.set(bKey, mkBucket({ backend: bKey }));
-    addTo(byBackend.get(bKey), u, active);
+    addTo(byBackend.get(bKey), u, active, r?.model);
   }
   return {
     ...total,

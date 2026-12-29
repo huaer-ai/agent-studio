@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
@@ -384,7 +385,10 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 		if m.previewRemove == nil {
 			return
 		}
-		if has, psErr := m.hasManagedContainerForEnv(ctx, host, p.EnvID); psErr == nil && !has {
+		// D-REL-06: Decouple cleanup from potentially cancelled RPC ctx with a bounded timeout.
+		cCtx, cCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cCancel()
+		if has, psErr := m.hasManagedContainerForEnv(cCtx, host, p.EnvID); psErr == nil && !has {
 			m.previewRemove(p.EnvID)
 		}
 	}
@@ -453,7 +457,9 @@ func (m *Manager) RemoveEnv(ctx context.Context, containerID, fallbackEnvID stri
 	if _, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", append(args, "--", id)...)...); err != nil && !isDockerNotFoundError(stderr) {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker rm failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	if has, psErr := m.hasManagedContainerForEnv(ctx, host, envID); psErr == nil && !has {
+	cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cleanCancel()
+	if has, psErr := m.hasManagedContainerForEnv(cleanCtx, host, envID); psErr == nil && !has {
 		m.cleanupEnvState(envID)
 	}
 	return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil

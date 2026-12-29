@@ -63,16 +63,26 @@ func ensureAgyTokenProjectionNoFollow(agentStateDir string, stateMode os.FileMod
 		if curTarget == managedContainerAgyToken {
 			return nil
 		}
-		if rmErr := syscall.Unlinkat(cliFD, "antigravity-oauth-token"); rmErr != nil {
+		if rmErr := syscall.Unlinkat(cliFD, "antigravity-oauth-token"); rmErr != nil && !errors.Is(rmErr, syscall.ENOENT) {
 			return fmt.Errorf("unlinkat stale agy token symlink: %w", rmErr)
 		}
 		if lnErr := symlinkAt(managedContainerAgyToken, cliFD, "antigravity-oauth-token"); lnErr != nil {
+			if errors.Is(lnErr, syscall.EEXIST) {
+				if cur, rerr := readlinkAt(cliFD, "antigravity-oauth-token"); rerr == nil && cur == managedContainerAgyToken {
+					return nil
+				}
+			}
 			return fmt.Errorf("symlinkat agy token: %w", lnErr)
 		}
 		return nil
 	}
 	if errors.Is(err, syscall.ENOENT) {
 		if lnErr := symlinkAt(managedContainerAgyToken, cliFD, "antigravity-oauth-token"); lnErr != nil {
+			if errors.Is(lnErr, syscall.EEXIST) {
+				if cur, rerr := readlinkAt(cliFD, "antigravity-oauth-token"); rerr == nil && cur == managedContainerAgyToken {
+					return nil
+				}
+			}
 			return fmt.Errorf("symlinkat agy token: %w", lnErr)
 		}
 		return nil
@@ -172,6 +182,8 @@ func (m *Manager) EnsureAgyTokenProjection(ctx context.Context, envID string) er
 	if isRO, roErr := m.hasReadOnlyContainerForEnv(probeCtx, cleanID); roErr == nil && isRO {
 		return fmt.Errorf("unsafe-sandbox-agy-auth: refusing to project agy token into read-only verifier %s", cleanID)
 	}
+	unlockEnv := m.lockSandboxEnv(cleanID)
+	defer unlockEnv()
 	_, stateMode, sharedDirMode := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", cleanID, "agent-state")
 	if err := copyAgyTokenToEnvNoFollow(agyEnvAuthDir(agentStateDir), privateHostAgyTokenPath(m.managedConfigDir), sharedDirMode); err != nil {

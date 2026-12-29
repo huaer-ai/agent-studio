@@ -247,28 +247,10 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	if !isROContainer && strings.TrimSpace(launchParams.PermissionMode) != PermissionReadOnly {
 		applyWhitelistedSecrets(cmd, launchParams.ContainerID, s.snapshotWhitelistedSecrets())
 	}
-	stdin, err := cmd.StdinPipe()
+	stdin, stdout, stderr, closeChildPipes, closePipes, err := attachRunnerPipes(cmd)
 	if err != nil {
 		cancel()
 		return proto.AgentRunSummary{}, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		cancel()
-		return proto.AgentRunSummary{}, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdout.Close()
-		_ = stdin.Close()
-		cancel()
-		return proto.AgentRunSummary{}, err
-	}
-	closePipes := func() {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
 	}
 
 	protocol := resolveProtocol(p, res.backend, argv)
@@ -303,6 +285,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, fmt.Errorf("start agent failed: %w", err)
 	}
+	closeChildPipes()
 	run.pid = cmd.Process.Pid
 	delete(s.starting, p.RunID)
 	s.runs[p.RunID] = run

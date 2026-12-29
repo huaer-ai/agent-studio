@@ -185,6 +185,15 @@ func signalExecContainerTree(dockerHost, containerID, pgidFile, sigName string, 
 	_ = cmd.Run()
 }
 
+const maxKillGraceMs = 30000
+
+func (e *procEntry) markReaped() {
+	e.reaped.Store(true)
+	if e.reapedCh != nil {
+		e.reapedOnce.Do(func() { close(e.reapedCh) })
+	}
+}
+
 func (m *Manager) killEntry(entry *procEntry, graceMs int) {
 	if entry == nil || entry.cmd == nil || entry.pid <= 0 || entry.reaped.Load() {
 		return
@@ -221,11 +230,22 @@ func (m *Manager) killEntry(entry *procEntry, graceMs int) {
 	}
 	if graceMs <= 0 {
 		graceMs = 1500
+	} else if graceMs > maxKillGraceMs {
+		graceMs = maxKillGraceMs
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(graceMs)*time.Millisecond)
-		defer cancel()
-		<-ctx.Done()
+		// D-REL-08: Clamp grace_ms and exit immediately when the process is reaped.
+		timer := time.NewTimer(time.Duration(graceMs) * time.Millisecond)
+		defer timer.Stop()
+		if entry.reapedCh != nil {
+			select {
+			case <-entry.reapedCh:
+				return
+			case <-timer.C:
+			}
+		} else {
+			<-timer.C
+		}
 		if !entry.reaped.Load() {
 			if useContainerTree {
 				signalFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)

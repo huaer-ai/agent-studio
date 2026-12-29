@@ -6,7 +6,8 @@ import { RunState } from '../router/agent-run.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
 import {
   assertNotInWorkspaceSession, assertValidSandboxBackend, createSuperAgentSlotTracker,
-  extractPromptText, extractStructuredJsonOutput, normalizeSandboxBackend, parseStudioTargetDirective,
+  extractPromptText, extractStructuredJsonOutput, getStructuredSandboxTarget,
+  normalizeSandboxBackend, normalizeStructuredSandboxTarget, parseStudioTargetDirective,
   redactSubagentDiagnostic, redactSubagentText, resolveSandboxWorkspace, sanitizeSubagentLabel,
 } from './sandbox-subagent-helpers.mjs';
 
@@ -48,7 +49,7 @@ function appendBounded(state, chunk) {
  * shared concurrency & USD budget caps, and #162 human-only approval boundaries.
  */
 export function createStudioSandboxSubagentProvider({
-  store, principal, workspaces, hosts, router, acts, workingDirectory, anchorsRoot, coordinator, runLineage,
+  store, principal, workspaces, hosts, projects = null, router, acts, workingDirectory, anchorsRoot, coordinator, runLineage,
   invoke, limits, collectMetrics, slotTracker = createSuperAgentSlotTracker(), defaultBackend = AgentBackend.claudeCode,
 }) {
   return {
@@ -62,8 +63,17 @@ export function createStudioSandboxSubagentProvider({
       assertNotInWorkspaceSession({ acts, parent: request?.parent, router, workingDirectory, anchorsRoot, store, principal });
 
       const rawPrompt = extractPromptText(request?.prompt);
-      const { directive, prompt: strippedPrompt } = parseStudioTargetDirective(rawPrompt);
+      requireThat(rawPrompt.trim().length > 0, 'invalid-input', 'studio-sandbox prompt must be non-empty');
+      // CP-CLI-04: NEVER parse in-band `[studio-target: ...]` from untrusted prompt text.
+      // Routing metadata comes strictly out-of-band via AsyncLocalStorage or structured `request.studioTarget`.
+      const directive = getStructuredSandboxTarget() ?? normalizeStructuredSandboxTarget(request?.studioTarget);
       const ws = resolveSandboxWorkspace({ directive, cwd: request?.cwd, workspaces, hosts, router, principal });
+      if (projects) {
+        projects.assertWorkspaceHostAllowed?.(principal, ws, { workspaces, hosts });
+        if (directive.project_id) {
+          projects.assertSameProject?.(principal, { sourceProjectId: directive.project_id, targetWorkspaceId: ws.workspace_id, workspaces });
+        }
+      }
       const backend = assertValidSandboxBackend(
         normalizeSandboxBackend(directive.backend)
         || normalizeSandboxBackend(request?.agentOptions?.provider)
@@ -72,8 +82,8 @@ export function createStudioSandboxSubagentProvider({
       const model = (directive.model ?? request?.agentOptions?.model ?? '').trim();
       const reasoningEffort = (directive.reasoning_effort ?? request?.agentOptions?.reasoningEffort ?? '').trim();
       const finalPrompt = request?.outputSchema
-        ? `${strippedPrompt}\n\n[Structured Output Requirement]\nWhen finished, end your final response with a single \`\`\`json fenced code block containing a JSON object strictly matching this JSON Schema:\n${JSON.stringify(request.outputSchema)}\n`
-        : strippedPrompt;
+        ? `${rawPrompt}\n\n[Structured Output Requirement]\nWhen finished, end your final response with a single \`\`\`json fenced code block containing a JSON object strictly matching this JSON Schema:\n${JSON.stringify(request.outputSchema)}\n`
+        : rawPrompt;
 
       // Shared synchronous concurrency + USD budget enforcement BEFORE first await (zero burst TOCTOU, zero double-count).
       const opId = `subagent-${randomUUID()}`;
@@ -211,8 +221,9 @@ export function createStudioSandboxSubagentProvider({
         } else if (ev.kind === 'exited') {
           const exitCode = typeof data.exit_code === 'number' ? data.exit_code : null;
           const errMsg = typeof data.error === 'string' && data.error ? data.error : lastError;
-          if (data.state === RunState.interrupted) settle({ stopReason: 'aborted', diagnostic: errMsg || 'remote run interrupted' });
-          else if (data.state === RunState.completed || (data.state !== RunState.failed && exitCode === 0)) settle({ stopReason: 'completed' });
+          if (data.state === RunState.interrupted || data.state === 'cancelled') settle({ stopReason: 'aborted', diagnostic: errMsg || 'remote run interrupted' });
+          else if (data.state === RunState.failed) settle({ stopReason: 'error', errorMessage: errMsg || `remote sandbox agent failed (exit ${exitCode ?? 'unknown'})` });
+          else if (data.state === RunState.completed ? (exitCode === null || exitCode === 0) : exitCode === 0) settle({ stopReason: 'completed' });
           else settle({ stopReason: 'error', errorMessage: errMsg || `remote sandbox agent exited with code ${exitCode ?? 'unknown'}` });
         }
         // #162: approval_request events are intentionally NOT auto-approved here.

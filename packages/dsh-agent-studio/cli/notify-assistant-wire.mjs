@@ -4,7 +4,7 @@ import { createDigestPushScheduler } from '../../agent-studio-extensions/index.m
 import { StudioError } from '../store.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { deliverSessionFollowup } from './assistant-dsh-bridge.mjs';
-import { assertResidentTargetSafe, getResidentAssistantSessionId } from './assistant-home.mjs';
+import { assertResidentTargetSafeAsync, getResidentAssistantSessionId } from './assistant-home.mjs';
 
 const IM_ASSISTANT_WINDOW_MS = 60_000;
 const IM_ASSISTANT_MAX_PER_MIN = 10;
@@ -54,12 +54,13 @@ export function createNotifyCommandHost({
       const residentSid = getResidentAssistantSessionId(store, principal);
       const controller = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
       if (residentSid && controller && typeof controller.resolveAgent === 'function') {
-        assertResidentTargetSafe(ctx, residentSid);
+        await assertResidentTargetSafeAsync(ctx, residentSid, { sessionPersistence: getSessionPersistence });
         try {
           return await deliverSessionFollowup({
             ctx, router, workspaces, projects, store, principal,
             sessionPersistence: getSessionPersistence,
             targetSessionId: residentSid,
+            requireResidentTarget: true,
             message: `[IM /assistant from ${actorUserId || 'owner'}]\n${message}`,
             actor: 'owner',
           });

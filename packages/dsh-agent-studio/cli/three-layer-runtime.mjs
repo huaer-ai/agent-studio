@@ -26,8 +26,12 @@ export function createThreeLayerRuntime({
   runLineage?.setProjectResolver?.((p, envId) => projects.resolveForWorkspace(p, envId, { workspaces })?.project_id ?? null);
   const budgetLedger = new BudgetLedger({ store, projects, workspaces, runLineage, coordinator });
   const centralBudgetPort = budgetLedger.createExtensionPort(store.principal);
+  const dynamicBudgetPort = {
+    checkAndReserve: opts => budgetLedger.createExtensionPort(opts?.principal ?? store.principal).checkAndReserve(opts),
+    summarizeAndRecordEvents: opts => budgetLedger.createExtensionPort(opts?.principal ?? store.principal).summarizeAndRecordEvents(opts),
+  };
   const assistantMemory = new AssistantMemoryService({ store });
-  const assistantTriage = new AssistantTriageService({ store, budgetGuard: centralBudgetPort });
+  const assistantTriage = new AssistantTriageService({ store, budgetGuard: dynamicBudgetPort });
   const memoryPromptHook = installStudioMemoryContext(ctx, {
     assistantMemory, router, workspaces, projects, principal: store.principal, logger,
   });
@@ -147,6 +151,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       hosts: deps.hosts,
       workspaces: deps.workspaces,
       profiles: deps.profiles,
+      daemons: deps.daemons,
       git: deps.git,
       projects: deps.projects,
       budgetLedger: deps.budgetLedger,

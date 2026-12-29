@@ -28,13 +28,18 @@ func (e *procEntry) appendPTYEvent(ev Event) {
 	if ev.Kind == "exit" {
 		e.exited.Store(true)
 	}
-	subs := make([]func(Event), 0, len(e.ptySubs))
-	for _, fn := range e.ptySubs {
-		subs = append(subs, fn)
+	subs := make([]*ptySubscriber, 0, len(e.ptySubs))
+	for _, sub := range e.ptySubs {
+		subs = append(subs, sub)
+	}
+	if ev.Kind == "exit" {
+		for k := range e.ptySubs {
+			delete(e.ptySubs, k)
+		}
 	}
 	e.ptySubMu.Unlock()
-	for _, fn := range subs {
-		fn(ev)
+	for _, sub := range subs {
+		sub.enqueue(ev)
 	}
 }
 
@@ -42,18 +47,20 @@ func (e *procEntry) addPTYSubscriber(fn func(Event)) func() {
 	if fn == nil {
 		return nil
 	}
+	sub := newPTYSubscriber(fn)
 	e.ptySubMu.Lock()
 	if e.ptySubs == nil {
-		e.ptySubs = make(map[uint64]func(Event))
+		e.ptySubs = make(map[uint64]*ptySubscriber)
 	}
 	e.ptyNextSub++
 	subID := e.ptyNextSub
-	e.ptySubs[subID] = fn
+	e.ptySubs[subID] = sub
 	e.ptySubMu.Unlock()
 	return func() {
 		e.ptySubMu.Lock()
 		delete(e.ptySubs, subID)
 		e.ptySubMu.Unlock()
+		sub.close()
 	}
 }
 
@@ -62,15 +69,17 @@ func (e *procEntry) snapshotPTY(lastSeq uint64, subFn func(Event)) (PTYAttachRes
 	var unsub func()
 	if subFn != nil && !e.exited.Load() {
 		if e.ptySubs == nil {
-			e.ptySubs = make(map[uint64]func(Event))
+			e.ptySubs = make(map[uint64]*ptySubscriber)
 		}
+		sub := newPTYSubscriber(subFn)
 		e.ptyNextSub++
 		subID := e.ptyNextSub
-		e.ptySubs[subID] = subFn
+		e.ptySubs[subID] = sub
 		unsub = func() {
 			e.ptySubMu.Lock()
 			delete(e.ptySubs, subID)
 			e.ptySubMu.Unlock()
+			sub.close()
 		}
 	}
 	truncated := false
@@ -147,7 +156,7 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 		_ = master.Close()
 		releaseEntry()
 		entry.exited.Store(true)
-		entry.reaped.Store(true)
+		entry.markReaped()
 		sig := "SIGTERM"
 		if emit != nil {
 			emit(Event{ID: p.ID, Kind: "exit", Signal: &sig})
@@ -175,7 +184,7 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 	entry.containerID = p.ContainerID
 	entry.dockerHost = resolvedHost
 	entry.containerPGIDFile = pgidFile
-	entry.ptySubs = make(map[uint64]func(Event))
+	entry.ptySubs = make(map[uint64]*ptySubscriber)
 	entry.starting = false
 	killNow := entry.killPending
 	graceMs := entry.killGraceMs
@@ -202,7 +211,7 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 			}
 		}
 		werr := cmd.Wait()
-		entry.reaped.Store(true)
+		entry.markReaped()
 		entry.closeStdinQueue()
 		code, sigStr := waitResult(werr)
 		entry.mu.Lock()

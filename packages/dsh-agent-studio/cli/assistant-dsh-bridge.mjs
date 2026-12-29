@@ -5,7 +5,7 @@
 //    (never `steer()`, cold-session Project ACL, zero central-host escape, strict actor allowlist).
 import { StudioError, requireThat, text } from '../store.mjs';
 import { isStudioRemoteProvider, resolveSessionWorkspaceAndProject, withCentralBudgetScope } from './budget-ledger.mjs';
-import { readTriageModelOverride } from './assistant-home.mjs';
+import { assertResidentTargetSafe, readTriageModelOverride } from './assistant-home.mjs';
 
 export const STUDIO_TRIAGE_SLOT_ID = 'studio-triage';
 const ALLOWED_FOLLOWUP_ACTORS = new Set(['owner', 'assistant_action']);
@@ -261,7 +261,7 @@ export function createStudioTriageBridge(ctx, {
  */
 export async function deliverSessionFollowup({
   ctx, router, workspaces, projects, store, principal, sessionPersistence = null,
-  callerSessionId = null, callerIsResidentAssistant = false, projectId = null, targetSessionId, message,
+  callerSessionId = null, callerIsResidentAssistant = false, requireResidentTarget = false, projectId = null, targetSessionId, message,
   actor = 'owner', triageMode = false, signal,
   loadLlmMod = () => import('@deepseek-ai/dsh-llm'),
 } = {}) {
@@ -333,6 +333,7 @@ export async function deliverSessionFollowup({
   requireThat(Boolean(agent && typeof agent.followup === 'function'), 'session-followup-unsupported', `target session "${targetId}" does not support agent.followup()`);
   signal?.throwIfAborted?.();
   checkNotArchived();
+  if (requireResidentTarget) assertResidentTargetSafe(ctx, targetId);
   const postTarget = await assertTargetAllowed();
 
   let msgObj = null;

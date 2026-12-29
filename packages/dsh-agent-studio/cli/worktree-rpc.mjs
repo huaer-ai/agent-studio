@@ -16,10 +16,10 @@ function safeWorktreeMeta(raw) {
 }
 
 export async function dispatchWorkspaceWorktreeRpc(method, input, signal, principal, {
-  workspaces, profiles, daemons, router, git, transfers, coordinator, runLineage, store,
+  workspaces, profiles, daemons, router, git, transfers, coordinator, runLineage, projects = null, store,
 }) {
   if (method === 'workspace.worktree.integrate') {
-    return integrateWorktrees(principal, input, { workspaces, router, git, store, signal });
+    return integrateWorktrees(principal, input, { workspaces, router, git, projects, store, signal });
   }
   if (method === 'workspace.worktree.status') {
     fields(input, ['workspace_id'], ['workspace_id']);

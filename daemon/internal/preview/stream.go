@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"os"
 	"sync"
+	"time"
 )
 
 // AcceptOpen sends FrameOpenOK for an inbound stream accepted by OpenHandler.
@@ -19,14 +21,17 @@ type Stream struct {
 	id     uint32
 	openCh chan error
 
-	recvMu        sync.Mutex
-	recvCond      *sync.Cond
-	recvBuf       []byte
-	recvConsumed  int
-	remoteEOF     bool
-	closedErr     error
-	localClosed   bool
-	localWriteEOF bool
+	recvMu            sync.Mutex
+	recvCond          *sync.Cond
+	recvBuf           []byte
+	recvConsumed      int
+	remoteEOF         bool
+	closedErr         error
+	localClosed       bool
+	localWriteEOF     bool
+	readTimedOut      bool
+	readDeadlineTimer *time.Timer
+	readDeadlineGen   uint64
 
 	sendMu   sync.Mutex
 	sendCond *sync.Cond
@@ -91,6 +96,10 @@ func (st *Stream) forceClose(err error) {
 		st.closedErr = err
 	}
 	st.localClosed = true
+	if st.readDeadlineTimer != nil {
+		st.readDeadlineTimer.Stop()
+		st.readDeadlineTimer = nil
+	}
 	st.recvCond.Broadcast()
 	st.recvMu.Unlock()
 
@@ -99,9 +108,42 @@ func (st *Stream) forceClose(err error) {
 	st.sendMu.Unlock()
 }
 
+// SetReadDeadline sets a bounded read deadline on the multiplexed stream (D-REL-01).
+// Passing zero clears the deadline; expired reads return os.ErrDeadlineExceeded.
+func (st *Stream) SetReadDeadline(t time.Time) error {
+	st.recvMu.Lock()
+	defer st.recvMu.Unlock()
+	if st.readDeadlineTimer != nil {
+		st.readDeadlineTimer.Stop()
+		st.readDeadlineTimer = nil
+	}
+	st.readDeadlineGen++
+	gen := st.readDeadlineGen
+	if t.IsZero() {
+		st.readTimedOut = false
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		st.readTimedOut = true
+		st.recvCond.Broadcast()
+		return nil
+	}
+	st.readTimedOut = false
+	st.readDeadlineTimer = time.AfterFunc(d, func() {
+		st.recvMu.Lock()
+		if st.readDeadlineGen == gen {
+			st.readTimedOut = true
+			st.recvCond.Broadcast()
+		}
+		st.recvMu.Unlock()
+	})
+	return nil
+}
+
 func (st *Stream) Read(p []byte) (int, error) {
 	st.recvMu.Lock()
-	for len(st.recvBuf) == 0 && !st.remoteEOF && st.closedErr == nil && !st.localClosed {
+	for len(st.recvBuf) == 0 && !st.remoteEOF && st.closedErr == nil && !st.localClosed && !st.readTimedOut {
 		st.recvCond.Wait()
 	}
 	if len(st.recvBuf) > 0 {
@@ -124,9 +166,13 @@ func (st *Stream) Read(p []byte) (int, error) {
 		}
 		return n, nil
 	}
+	timedOut := st.readTimedOut
 	err := st.closedErr
 	remoteEOF := st.remoteEOF
 	st.recvMu.Unlock()
+	if timedOut {
+		return 0, os.ErrDeadlineExceeded
+	}
 	if remoteEOF {
 		return 0, io.EOF
 	}
@@ -209,6 +255,10 @@ func (st *Stream) Close() error {
 	if st.closedErr == nil {
 		st.closedErr = io.EOF
 	}
+	if st.readDeadlineTimer != nil {
+		st.readDeadlineTimer.Stop()
+		st.readDeadlineTimer = nil
+	}
 	st.recvCond.Broadcast()
 	st.recvMu.Unlock()
 
@@ -218,7 +268,8 @@ func (st *Stream) Close() error {
 
 	st.sess.removeStream(st.id)
 	if !alreadyClosed && !clean {
-		_ = st.sess.writeFrame(FrameReset, st.id, nil)
+		// D-REL-02: Enqueue FrameReset asynchronously so Stream.Close never blocks on a wedged peer socket.
+		st.sess.enqueueControl(FrameReset, st.id, nil)
 	}
 	return nil
 }

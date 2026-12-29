@@ -165,6 +165,13 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       if (!activeId) { connRef.current = null; setTransport(null); return undefined; }
       const entry = getBufEntry(activeId);
+      let rafId = null;
+      const scheduleRender = () => {
+        if (typeof globalThis.requestAnimationFrame === 'function') {
+          if (rafId !== null) return;
+          rafId = globalThis.requestAnimationFrame(() => { rafId = null; if (aliveRef.current) { bump(); scrollToBottom(); } });
+        } else { bump(); setTimeout(scrollToBottom, 0); }
+      };
       const applyChunks = (chunks, termMeta) => {
         const list = Array.isArray(chunks) ? chunks : [];
         const restore = entry.lastSeq === 0 && (termMeta?.cols || termMeta?.rows)
@@ -184,14 +191,14 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         if (termMeta) {
           setTerms(prev => prev.map(x => (x.term_id === termMeta.term_id ? { ...x, ...termMeta } : x)));
         }
-        if (changed) { bump(); setTimeout(scrollToBottom, 0); }
+        if (changed) scheduleRender();
       };
 
       const conn = twsConnectTerminal({
         termId: activeId,
         getAfterSeq: () => entry.lastSeq,
         call,
-        fatalAuthCodes: ['http-401', 'http-403', 'unauthorized', 'forbidden', 'not-found'],
+        fatalAuthCodes: ['http-401', 'http-403', 'unauthorized', 'forbidden', 'not-found', 'terminal-not-found'],
         onChunks: applyChunks,
         onExit: meta => {
           setTerms(prev => prev.map(x => (x.term_id === meta.term_id ? { ...x, ...meta } : x)));
@@ -202,6 +209,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
       });
       connRef.current = conn;
       return () => {
+        if (rafId !== null && typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(rafId);
         if (connRef.current === conn) connRef.current = null;
         conn.close();
       };

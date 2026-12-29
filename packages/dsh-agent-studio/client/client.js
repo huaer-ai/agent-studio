@@ -26,7 +26,7 @@ const remembered={
 };
 const openStudioTab=(name,nextIntent=null)=>{remembered.set(name);if(tabRequestListeners.size===0) {pendingTabIntent=nextIntent;} else {pendingTabIntent=null;for(const fn of tabRequestListeners) fn(name,nextIntent);} activeLayout?.selectPanel?.(PANEL_ID);};
 const openRunsPanel=()=>openStudioTab(`runs`);
-const startSuperAgentSession=()=>{if(activePaletteHandlers?.startSuperAgent) void activePaletteHandlers.startSuperAgent();else openStudioTab(`runs`);};
+const startSuperAgentSession=opts=>activePaletteHandlers?.startSuperAgent?activePaletteHandlers.startSuperAgent(opts&&typeof opts===`object`&&!(`nativeEvent` in opts)?opts:{}):(openStudioTab(`runs`),null);
 let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],activeRuns:[],resyncSeq:0,lastEventAt:0,isLeader:false};
 const emitEventSnapshot=next=>{eventStreamSnapshot=next;for(const fn of eventStreamListeners) { try { fn(eventStreamSnapshot); } catch(err) { console.warn(err); } }};
 const emitEventChange=(kind,payload)=>{for(const fn of eventChangeListeners) { try { fn(kind,payload); } catch(err) { console.warn(err); } }};
@@ -305,14 +305,15 @@ function Panel({useWorkspaces}={}) {
     const next=TABS[nextIdx]; go(next); tabRefs.current[next]?.focus?.();
   };
 
+  const cssLink=globalThis.document?.head?.querySelector?.(`link[data-agent-studio-css]`)?null:h(`link`,{rel:`stylesheet`,href:`/agent-studio-assets/styles.css`});
   if(modError) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},
-    h(`link`,{rel:`stylesheet`,href:`/agent-studio-assets/styles.css`}),
+    cssLink,
     h(`div`,{className:`as-wrap`},
       h(`div`,{className:`as-banner`,role:`alert`},
         h(`div`,{className:`as-grow`},String(modError.message??modError)),
         h(Button,{label:isZh()?`重试`:`Retry`,small:true,onClick:()=>setModAttempt(n=>n+1),testId:`panel-retry-load`}))));
   if(!mods) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`,'aria-busy':true},
-    h(`link`,{rel:`stylesheet`,href:`/agent-studio-assets/styles.css`}),
+    cssLink,
     h(`div`,{className:`as-wrap`,role:`status`},isZh()?`正在加载主机与工作区…`:`Loading hosts and workspaces…`));
 
   const t=mods.dictionary();
@@ -330,7 +331,7 @@ function Panel({useWorkspaces}={}) {
   const common={t,data,run,busy,load,go,intent,consumeIntent};
 
   return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},
-    h(`link`,{rel:`stylesheet`,href:`/agent-studio-assets/styles.css`}),
+    cssLink,
     h(`div`,{className:`as-wrap`},
       h(`div`,{className:`as-top`},
         h(`h2`,{className:`as-h1`},t.title),

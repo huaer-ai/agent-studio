@@ -2,7 +2,7 @@
 import { RunState } from '../router/agent-run.mjs';
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { runReadOnlyVerifier } from '../../agent-studio-extensions/index.mjs';
-import { resolveDispatchHarness } from './v07-rpc.mjs';
+import { resolveDispatchHarness } from '../profiles/harness-presets.mjs';
 import { effectiveRunCostUsd } from './budget-ledger.mjs';
 import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 
@@ -29,24 +29,39 @@ async function probeGitContext(principal, envId, { workspaces, git, signal } = {
     const ws = workspaces.get(principal, envId);
     if (!ws?.anchor_path) return { gitRef: null, headSha: null };
     const st = await git.for(ws.anchor_path).status(signal);
-    return { gitRef: st?.branch?.head ?? ws.worktree?.branch ?? null, headSha: st?.branch?.oid ?? null };
+    const branch = st?.branch;
+    const gitRef = branch ? (branch.head || '(detached)') : (ws.worktree?.branch ?? null);
+    return { gitRef, headSha: branch?.oid ?? null };
   } catch (err) {
     console.warn('agent-studio: workflow git probe skipped:', err?.message ?? err);
     return { gitRef: null, headSha: null };
   }
 }
 
-function extractProfileAllowedBackends(content) {
+function normalizeBackendAlias(b) {
+  return b === 'claude' ? 'claude-code' : b;
+}
+
+export function extractProfileAllowedBackends(content) {
   if (!content || typeof content !== 'object') return null;
   const set = new Set();
   if (content.model_config?.backend_bindings && typeof content.model_config.backend_bindings === 'object') {
-    for (const b of Object.keys(content.model_config.backend_bindings)) set.add(b);
+    for (const b of Object.keys(content.model_config.backend_bindings)) set.add(normalizeBackendAlias(b));
   }
   if (content.backends && typeof content.backends === 'object') {
-    for (const b of Object.keys(content.backends)) set.add(b);
+    for (const b of Object.keys(content.backends)) set.add(normalizeBackendAlias(b));
   }
   if (content.harnesses && typeof content.harnesses === 'object') {
     for (const h of Object.keys(content.harnesses)) set.add(`harness:${h}`);
+  }
+  // CP-07: derive compatible built-in backends from model_config.providers when configured without explicit backend_bindings.
+  if (content.model_config?.providers && typeof content.model_config.providers === 'object') {
+    for (const [provKey, provCfg] of Object.entries(content.model_config.providers)) {
+      const api = String(provCfg?.api ?? provKey ?? '').toLowerCase();
+      if (api.includes('anthropic') || api.includes('claude')) { set.add('claude-code'); set.add('opencode'); }
+      if (api.includes('openai') || api.includes('codex')) { set.add('codex'); set.add('opencode'); }
+      if (api.includes('google') || api.includes('gemini') || api.includes('antigravity')) { set.add('agy'); set.add('opencode'); }
+    }
   }
   return set.size > 0 ? [...set] : null;
 }
@@ -112,7 +127,7 @@ export function createWorkflowEnginePorts({
     return { project, profileBackends, hostTags, gitRef, headSha };
   };
 
-  const dispatchAgent = async (principal, { op_id, environment_id, backend, model, prompt, label, workflow_run_id, onRunRegistered }) => {
+  const dispatchAgent = async (principal, { op_id, environment_id, backend, model, prompt, label, workflow_run_id, permission_mode, onRunRegistered }) => {
     requireThat(Boolean(coordinator && typeof coordinator.dispatchAgentRun === 'function'), 'coordinator-unavailable', 'agent coordinator is not mounted');
     requireThat(Boolean(environment_id), 'invalid-input', 'environment_id is required to run agent workflow stage');
     const harness = resolveDispatchHarness(principal, { backend, environment_id }, { workspaces, profiles, daemons });
@@ -138,6 +153,7 @@ export function createWorkflowEnginePorts({
       op_id, environment_id, session_id: sessionId, backend,
       ...(harness ? { harness } : {}),
       ...(model ? { model } : {}),
+      ...(permission_mode ? { permission_mode } : {}),
       prompt,
       label: label || 'workflow',
       onRunRegistered: handleRegistered,
@@ -230,12 +246,16 @@ export function createWorkflowEnginePorts({
           tail = (tail + ev.data).slice(-MAX_BUFFER_CHARS);
         } else if (ev?.kind === 'exited') {
           const exitCode = ev.data?.exit_code ?? ev.exit_code;
-          const ok = exitCode === 0 || ev.data?.state === RunState.completed;
+          const st = ev.data?.state;
+          // CP-CLI-08: never treat interrupted/failed/cancelled runs as succeeded even if exit_code === 0.
+          const ok = st
+            ? (st === RunState.completed && (exitCode === undefined || exitCode === null || exitCode === 0))
+            : exitCode === 0;
           const hist = runLineage?.journal?.getRun?.(principal, runId);
           finish({
             ok,
             summary: tail.slice(-2000) || reconstructReplayTail(runLineage, principal, runId),
-            error: ok ? null : (ev.data?.error ?? `exit ${exitCode}`),
+            error: ok ? null : (ev.data?.error ?? (st && st !== RunState.completed ? st : `exit ${exitCode}`)),
             costUsd: hist ? effectiveRunCostUsd(hist) : 0,
           });
         }
@@ -264,9 +284,14 @@ export function createWorkflowEnginePorts({
     cancel: (principal, cpId) => assistantTriage.cancelCheckpoint(principal, cpId),
   } : null;
 
+  const dynamicBudgetGuard = budgetLedger ? {
+    checkAndReserve: opts => budgetLedger.createExtensionPort(opts?.principal ?? store?.principal).checkAndReserve(opts),
+    summarizeAndRecordEvents: opts => budgetLedger.createExtensionPort(opts?.principal ?? store?.principal).summarizeAndRecordEvents(opts),
+  } : null;
+
   return {
     resolveContext, dispatchAgent, waitForRun, inspectRun, cancelRun, runVerifier, checkpoints,
-    budgetGuard: budgetLedger?.createExtensionPort?.(store?.principal) ?? null,
+    budgetGuard: dynamicBudgetGuard,
   };
 }
 
@@ -326,16 +351,20 @@ export async function dispatchWorkflowRpc(method, input, signal, principal, {
     case 'workflow.resume': {
       requireOwnerActor('workflow.resume');
       requireThat(Boolean(workflowEngine), 'workflow-engine-unavailable', 'workflow engine is not mounted');
-      fields(input, ['workflow_run_id', 'current_head_sha', 'allow_head_drift'], ['workflow_run_id']);
+      fields(input, ['workflow_run_id', 'current_head_sha', 'current_git_ref', 'allow_head_drift'], ['workflow_run_id']);
       const wfId = text(input.workflow_run_id, 'workflow_run_id', 128);
       const cur = workflowEngine.getRun(principal, wfId);
-      // Always probe live workspace git HEAD server-side when workspace+git are mounted (never let client spoof HEAD!).
+      // Always probe live workspace git HEAD + branch server-side when workspace+git are mounted (never let client spoof HEAD!).
       const canLiveProbe = Boolean(cur.environment_id && workspaces?.get && git?.for);
       const probed = canLiveProbe
-        ? (await probeGitContext(principal, cur.environment_id, { workspaces, git, signal })).headSha
-        : (input.current_head_sha ? text(input.current_head_sha, 'current_head_sha', 64) : null);
+        ? await probeGitContext(principal, cur.environment_id, { workspaces, git, signal })
+        : {
+          gitRef: input.current_git_ref ? text(input.current_git_ref, 'current_git_ref', 200) : null,
+          headSha: input.current_head_sha ? text(input.current_head_sha, 'current_head_sha', 64) : null,
+        };
       return workflowEngine.resumeWorkflow(principal, wfId, {
-        currentHeadSha: probed,
+        currentHeadSha: probed.headSha,
+        currentGitRef: probed.gitRef,
         allow_head_drift: input.allow_head_drift === true,
       });
     }

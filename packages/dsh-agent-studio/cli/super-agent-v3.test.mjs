@@ -10,6 +10,7 @@ import { SUPER_AGENT_NATIVE_TOOLS, buildSuperAgentAllowlist } from './super-agen
 import {
   STUDIO_SANDBOX_PIPELINE_TOOL, createSandboxPipelineTool, interpolatePipelinePrompt,
 } from './sandbox-pipeline-tool.mjs';
+import { getStructuredSandboxTarget } from './sandbox-subagent-helpers.mjs';
 import {
   buildSuperAgentResumeSummary, resolveSubagentSessionFolder,
 } from './super-agent-cockpit.mjs';
@@ -56,7 +57,7 @@ test('studio_sandbox_pipeline chains parallel Stage 1 -> integrate_into -> Stage
 
   const subagents = {
     async startActivation(req) {
-      activations.push(req);
+      activations.push({ ...req, capturedTarget: getStructuredSandboxTarget() });
       const n = activations.length;
       return {
         childId: `pipe-run-${n}`,
@@ -130,7 +131,8 @@ test('studio_sandbox_pipeline chains parallel Stage 1 -> integrate_into -> Stage
   assert.equal(integrateCalls[0].dry_run, true);
   assert.equal(integrateCalls[1].dry_run, false);
   assert.deepEqual(integrateCalls[1].source_workspace_ids.sort(), ['ws-wt-1', 'ws-wt-2']);
-  assert.match(activations[2].prompt[0].text, /workspace=ws-wt-1/, 'Stage 2 inherited Stage 1 worktree');
+  assert.equal(activations[2].capturedTarget?.workspace, 'ws-wt-1', 'Stage 2 inherited Stage 1 worktree');
+  assert.doesNotMatch(activations[2].prompt[0].text, /\[studio-target:/);
   assert.match(activations[2].prompt[0].text, /Review feat\/a notes: Stage task impl-a completed cleanly\./);
   assert.equal(res.totals.total_tokens, 3000);
   assert.equal(res.totals.additions, 36);

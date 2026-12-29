@@ -31,6 +31,7 @@ import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { ORCHESTRATOR_TOOL_NAMES, installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { installSuperAgentLayer } from './cli/super-agent.mjs';
 import { createThreeLayerRuntime } from './cli/three-layer-runtime.mjs';
+import { resolveDispatchHarness } from './cli/v07-rpc.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, auditRpcFailure, pruneAuditEvents, shouldSkipExternalAudit } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { withDshModelSyncProfiles } from './cli/dsh-model-sync-helpers.mjs';
@@ -296,6 +297,7 @@ export async function apply(ctx, config = {}) {
           attachCheckpointRun: (cpId, runId) => attachCheckpointRunId(store, ws.workspace_id, cpId, runId),
           consumeHandoff: () => consumeWorkspaceHandoff(store, ws.workspace_id),
           consumeForkCarry: () => consumeSessionForkCarry(store, sessionId),
+          resolveHarness: b => resolveDispatchHarness(store.principal, { backend: b, environment_id: ws.workspace_id }, { workspaces, profiles, daemons }),
           checkBudget: threeLayer.createRemoteBudgetChecker(ws.workspace_id),
           ...createBridgeRunLifecycleHooks({ runLineage, principal: store.principal, environmentId: ws.workspace_id }),
           assertBackendAvailable: ws.kind === 'sandbox' && ws.container_id
@@ -427,9 +429,10 @@ export async function apply(ctx, config = {}) {
   // Layer 2 Central Orchestrator `studio_*` tools + DSH Super Agent (`preset-super-agent`) with #162 & USD guardrails (#53).
   superAgentLayer = installSuperAgentLayer(ctx, {
     installOrchestratorTools, studioToolNames: ORCHESTRATOR_TOOL_NAMES, router, acts, anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot,
-    store, principal: store.principal, workspaces, hosts, coordinator, runLineage, budgetLedger,
+    store, principal: store.principal, workspaces, hosts, projects, coordinator, runLineage, budgetLedger,
     invoke: async (method, payload, signal) => {
-      const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
+      const tagged = payload !== null && typeof payload === 'object' && !Array.isArray(payload) ? { ...payload, _via: payload._via ?? 'orchestrator' } : { _via: 'orchestrator' };
+      const res = await rpc(method, tagged, signal, { principal: { kind: 'owner' } });
       if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);
       return res.value;
     },

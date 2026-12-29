@@ -182,20 +182,25 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       || String(item.id ?? '').toLowerCase().includes(q)
       || String(item.provider_label ?? '').toLowerCase().includes(q));
 
+    const sessionIdRef = useRef(sessionId);
+    sessionIdRef.current = sessionId;
+
     const applyPolicy = async patch => {
       if (busy) return;
+      const reqSessionId = sessionId;
       setBusy(true);
       setFeedback(null);
       try {
         const { _closeOnSuccess, ...rpcPatch } = patch;
-        const res = await call('session.policy.set', { session_id: sessionId, ...rpcPatch });
+        const res = await call('session.policy.set', { session_id: reqSessionId, ...rpcPatch });
+        if (sessionIdRef.current !== reqSessionId) return;
         const dshTarget = res?.dsh_select_model ?? null;
         let dshSwitched = false;
         let dshWarn = '';
         if (dshTarget?.provider && dshTarget?.model && typeof selectDshModel === 'function') {
           try {
             const selRes = await selectDshModel({
-              sessionId,
+              sessionId: reqSessionId,
               provider: dshTarget.provider,
               model: dshTarget.model,
               ...(dshTarget.reasoningEffort ? { reasoningEffort: dshTarget.reasoningEffort } : {}),
@@ -210,6 +215,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             console.warn('agent-studio: dsh session.selectModel warning', dshErr);
           }
         }
+        if (sessionIdRef.current !== reqSessionId) return;
         const ms = res?.model_switch;
         if (dshWarn) {
           setFeedback({ tone: 'warn', text: dshWarn });
@@ -224,11 +230,11 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
           const pInfo = CP_PERMS.find(p => p[0] === patch.permission_mode);
           setFeedback({ tone: 'ok', text: `${pInfo?.[1] ?? ''} ${t[pInfo?.[2]] ?? pInfo?.[4] ?? patch.permission_mode}` });
         }
-        onPolicyChanged?.(res);
+        onPolicyChanged?.(res, reqSessionId);
       } catch (err) {
-        setFeedback({ tone: 'bad', text: err?.message || err?.code || String(err) });
+        if (sessionIdRef.current === reqSessionId) setFeedback({ tone: 'bad', text: err?.message || err?.code || String(err) });
       } finally {
-        setBusy(false);
+        if (sessionIdRef.current === reqSessionId) setBusy(false);
       }
     };
 

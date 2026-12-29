@@ -5,7 +5,8 @@ import { randomBytes } from 'node:crypto';
 import { StudioError, requireThat } from '../store.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
 import {
-  assertNotInWorkspaceSession, redactSubagentDiagnostic, resolveSandboxWorkspace, sanitizeSubagentLabel,
+  assertNotInWorkspaceSession, redactSubagentDiagnostic, resolveSandboxWorkspace,
+  runWithStructuredSandboxTarget, sanitizeSubagentLabel,
 } from './sandbox-subagent-helpers.mjs';
 import { buildAutoFixPrompt } from './workspace-autocheck.mjs';
 import { studioPresenters } from './tool-presentation.mjs';
@@ -169,15 +170,26 @@ export async function runSandboxDelegationTask({
       ? { ...task, workspace: derivedWs.workspace_id, host: undefined }
       : task;
 
-    activation = await subagents.startActivation({
+    const structuredTarget = {
+      ...(effectiveTask.workspace ? { workspace: effectiveTask.workspace } : {}),
+      ...(effectiveTask.host ? { host: effectiveTask.host } : {}),
+      ...(effectiveTask.project_id ? { project_id: effectiveTask.project_id } : {}),
+      ...(effectiveTask.backend ? { backend: effectiveTask.backend } : {}),
+      ...(effectiveTask.model ? { model: effectiveTask.model } : {}),
+      ...(effectiveTask.reasoning_effort ? { reasoning_effort: effectiveTask.reasoning_effort } : {}),
+      ...(effectiveTask.timeout_ms !== undefined ? { timeout_ms: effectiveTask.timeout_ms } : {}),
+    };
+
+    // CP-CLI-04: pass routing target strictly out-of-band (never in-band text prefix in prompt).
+    activation = await runWithStructuredSandboxTarget(structuredTarget, () => subagents.startActivation({
       provider: providerName,
       label,
       delivery: 'caller',
       parent,
       signal,
-      prompt: [{ type: 'text', text: `${buildStudioTargetDirective(effectiveTask)}${String(task.prompt ?? '')}` }],
+      prompt: [{ type: 'text', text: String(task.prompt ?? '') }],
       ...(task.output_schema ? { outputSchema: task.output_schema } : {}),
-    });
+    }));
     if (activation?.childId && typeof onChildStarted === 'function') {
       try { onChildStarted(activation.childId); } catch { /* ignore */ }
     }
@@ -239,10 +251,10 @@ export async function runSandboxDelegationTask({
               command: checkRes.command || acCfg.command, exitCode: checkRes.exit_code,
               outputTail: checkRes.output_tail || '', attempt: fixAttempts, maxAttempts: maxFix,
             });
-            const fixAct = await subagents.startActivation({
+            const fixAct = await runWithStructuredSandboxTarget(structuredTarget, () => subagents.startActivation({
               provider: providerName, label: `${label}-fix${fixAttempts}`, delivery: 'caller', parent, signal,
-              prompt: [{ type: 'text', text: `${buildStudioTargetDirective(effectiveTask)}${fixPrompt}` }],
-            });
+              prompt: [{ type: 'text', text: fixPrompt }],
+            }));
             let fixSettled;
             try {
               if (fixAct?.childId && typeof onChildStarted === 'function') {

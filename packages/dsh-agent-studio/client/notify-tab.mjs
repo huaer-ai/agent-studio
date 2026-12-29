@@ -167,7 +167,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
           ? h(Field, { label: t.notifyTelegramChat, wide: true },
             h(TextInput, { value: form.chat_id, onChange: v => set('chat_id', v), placeholder: '123456789', mono: true, testId: 'notify-chat-id' }))
           : h(Field, { label: t.notifyWebhookUrl, wide: true },
-            h(TextInput, { value: form.webhook_url, onChange: v => set('webhook_url', v), placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', mono: true, testId: 'notify-webhook-url' })),
+            h(TextInput, { value: form.webhook_url, onChange: v => set('webhook_url', v), type: 'password', placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', mono: true, testId: 'notify-webhook-url' })),
         h('div', { className: 'as-grid-2' },
           h(Field, { label: t.notifySecretRef },
             h(TextInput, { value: form.secret_ref, onChange: v => set('secret_ref', v.toUpperCase()), placeholder: defaultTokenRef, mono: true, testId: 'notify-secret-ref' })),
@@ -177,7 +177,6 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
             t, compact: true, disabled: busy !== null,
             label: t.ntSecretValue ?? 'Bot token / webhook secret value',
             refName: form.secret_ref, defaultRef: defaultTokenRef,
-            onChangeRef: r => set('secret_ref', r),
             value: secretVal, onChangeValue: setSecretVal,
             configured: credMap[form.secret_ref.trim() || defaultTokenRef]?.configured === true,
             onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
@@ -199,7 +198,6 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
             t, compact: true, disabled: busy !== null,
             label: t.ntSigningSecretValue ?? 'Callback signing key value',
             refName: form.signing_secret_ref, defaultRef: defaultSignRef,
-            onChangeRef: r => set('signing_secret_ref', r),
             value: signingVal, onChangeValue: setSigningVal,
             configured: credMap[form.signing_secret_ref.trim() || defaultSignRef]?.configured === true,
             onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
@@ -283,15 +281,25 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
       }
     };
 
-    const waitForActiveSw = async reg => {
+    const waitForActiveSw = async (reg, timeoutMs = 10_000) => {
       if (reg?.active?.state === 'activated') return reg;
       const sw = reg?.installing || reg?.waiting || reg?.active;
       if (!sw || typeof sw.addEventListener !== 'function') return reg;
       await new Promise((resolve, reject) => {
-        const onState = () => {
-          if (sw.state === 'activated') { sw.removeEventListener?.('statechange', onState); resolve(); }
-          else if (sw.state === 'redundant') { sw.removeEventListener?.('statechange', onState); reject(new Error('Service worker failed to activate')); }
+        let settled = false;
+        const done = err => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          sw.removeEventListener?.('statechange', onState);
+          if (err) reject(err); else resolve();
         };
+        const onState = () => {
+          if (sw.state === 'activated') done(null);
+          else if (sw.state === 'redundant') done(new Error('Service worker failed to activate'));
+        };
+        const timer = setTimeout(() => done(Object.assign(new Error('Service worker activation timed out'), { code: 'sw-activation-timeout' })), timeoutMs);
+        timer.unref?.();
         sw.addEventListener('statechange', onState);
         onState();
       });

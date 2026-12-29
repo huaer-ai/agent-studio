@@ -25,9 +25,9 @@ export function closeQuickModelSetup() {
 
 function scCreateMiniPrimitives(React) {
   const h = React.createElement;
-  function ScButton({ label, onClick, disabled, testId, variant, small, pressed, title, submit, danger }) {
+  function ScButton({ label, onClick, disabled, testId, variant, small, pressed, title, submit, danger, ariaLabel }) {
     const cls = ['as-btn', variant && `as-btn-${variant}`, danger && 'as-btn-danger', small && 'as-btn-small'].filter(Boolean).join(' ');
-    return h('button', { type: submit ? 'submit' : 'button', className: cls, disabled, onClick, title, 'data-testid': testId, ...(pressed === undefined ? {} : { 'aria-pressed': String(pressed) }) }, label);
+    return h('button', { type: submit ? 'submit' : 'button', className: cls, disabled, onClick, title, 'aria-label': ariaLabel, 'data-testid': testId, ...(pressed === undefined ? {} : { 'aria-pressed': String(pressed) }) }, label);
   }
   function ScProblem({ error, testId }) {
     return h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': testId }, error?.message || error?.code || String(error));
@@ -94,7 +94,7 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
         'aria-label': isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup',
         style: { maxWidth: '680px', maxHeight: '86vh', padding: '14px', overflowY: 'auto' },
       },
-        h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
+        globalThis.document?.head?.querySelector?.('link[data-agent-studio-css]') ? null : h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
         h('div', { className: 'as-head', style: { marginBottom: '8px' } },
           h('strong', { className: 'as-title as-grow' }, isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup'),
           h(ScButton, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: closeQuickModelSetup, testId: 'quick-modal-close' })),
@@ -277,7 +277,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         role: 'status', className: 'as-cockpit-dock', 'data-testid': 'super-agent-cockpit',
         style: { position: 'relative', boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))', maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: '12px', lineHeight: 1.4, padding: '4px 10px' },
       },
-        h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
+        globalThis.document?.head?.querySelector?.('link[data-agent-studio-css]') ? null : h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '3px 6px', flexWrap: 'wrap', minWidth: 0 } },
           h('span', { className: 'as-dot', 'data-tone': hostTone ?? 'ok', style: { flex: 'none' } }),
           h('strong', { style: { fontWeight: 550, whiteSpace: 'nowrap', flex: 'none' } }, `⚡ ${t.cockpitSuperAgentDockTitle ?? tr('Super Agent 总控', 'Super Agent')}`),
@@ -355,7 +355,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         background: ok ? undefined : `color-mix(in srgb, ${accent} 12%, transparent)`, overflowWrap: 'anywhere',
       },
     },
-      ok && ws ? h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }) : null,
+      ok && ws && !globalThis.document?.head?.querySelector?.('link[data-agent-studio-css]') ? h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }) : null,
       h('div', { className: 'as-cockpit-bar' },
         h('span', { 'aria-hidden': true, title: `${status} · ${location}`, style: { width: 7, height: 7, borderRadius: '50%', background: accent, flex: 'none' } }),
         h('strong', { className: 'as-cockpit-status-text', 'data-ok': String(ok), style: { flex: 'none', fontWeight: 550 } }, status),
@@ -401,7 +401,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
                 model: (typeof dshSelection?.model === 'string' && dshSelection.model) || rich.context_meter.model,
               } : null,
               pinned: Boolean(rich?.pinned),
-              onPinnedChange: nextPinned => setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, pinned: nextPinned } } : prev)),
+              onPinnedChange: (nextPinned, reqSid) => setCockpit(prev => (prev && (!reqSid || prev.sessionId === reqSid) ? { ...prev, data: { ...prev.data, pinned: nextPinned } } : prev)),
               onCompact: typeof sendDshPrompt === 'function' ? () => sendDshPrompt(sessionId, '/compact', 'queue') : null,
               onOpenUsage: () => (typeof openStudioTab === 'function' ? openStudioTab('runs', { view: 'analytics' }) : openRunsPanel?.()),
             })),
@@ -409,8 +409,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
             key: sessionId, t, sessionId, rich, dshSelection, dshTurnOpen, dshHasTurns, openTick: pickerOpenTick, compact: true,
             onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             onForkSession: ws?.dsh_workspace_id ? forkSessionWithPolicy : null,
-            onPolicyChanged: res => {
-              if (res?.policy) setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, session_policy: res.policy } } : prev));
+            onPolicyChanged: (res, reqSid) => {
+              if (res?.policy) setCockpit(prev => (prev && (!reqSid || prev.sessionId === reqSid) ? { ...prev, data: { ...prev.data, session_policy: res.policy } } : prev));
             },
           }),
           rich?.needs_model_setup ? h('button', {

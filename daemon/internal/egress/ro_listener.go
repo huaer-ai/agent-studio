@@ -89,7 +89,9 @@ func (g *Gateway) closeReadOnlySocket(ctx context.Context) {
 	g.roServer = nil
 	g.mu.Unlock()
 	if srv != nil {
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 	if roPath != "" {
 		removeSocketIfSame(roPath, ownInfo)

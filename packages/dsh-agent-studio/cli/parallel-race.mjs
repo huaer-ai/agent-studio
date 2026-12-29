@@ -12,6 +12,7 @@ import { resolveBareHostBackendEnv } from './code-agents-auth.mjs';
 import { applyWorkspacePatch, captureWorkspacePatch } from './worktree-handoff.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 import { assertSandboxBackendInstalled } from './sandbox-tools-probe.mjs';
+import { resolveDispatchHarness } from '../profiles/harness-presets.mjs';
 
 const RACE_KV_PREFIX = 'parallel_races:';
 const MAX_RACES_PER_WS = 10;
@@ -46,7 +47,7 @@ function findRace(store, workspaceId, raceId) {
 }
 
 /** Launch 2-4 parallel Code Agent candidates in isolated managed Worktrees for side-by-side comparison. */
-export async function startParallelRace(principal, input, { workspaces, hosts, profiles, daemons, codeAgents, router, coordinator, runLineage, scriptRunner, store, ensureFreshSubscription, budgetLedger }) {
+export async function startParallelRace(principal, input, { workspaces, hosts, profiles, daemons, codeAgents, router, coordinator, runLineage, scriptRunner, projects = null, store, ensureFreshSubscription, budgetLedger }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const prompt = text(input.prompt, 'prompt', 8000);
   requireThat(Array.isArray(input.candidates) && input.candidates.length >= 2 && input.candidates.length <= MAX_CANDIDATES,
@@ -54,6 +55,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
   const ws = workspaces.get(principal, wsId);
   requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected,
     'environment-unavailable', 'source workspace must be connected before starting a parallel race');
+  projects?.assertWorkspaceHostAllowed?.(principal, ws, { workspaces, hosts });
   requireThat(Boolean(coordinator && typeof coordinator.dispatchAgentRun === 'function'),
     'coordinator-unavailable', 'agent run coordinator is unavailable');
 
@@ -124,10 +126,12 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
       });
       const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(cand.model, cand.backend, envTarget);
-      const subBinding = (isSubscription && typeof ensureFreshSubscription === 'function')
+      const harness = resolveDispatchHarness(principal, { backend: cand.backend, environment_id: wt.workspace_id }, { workspaces, profiles, daemons });
+      const subBinding = (!harness && isSubscription && typeof ensureFreshSubscription === 'function')
         ? await ensureFreshSubscription(ws.host_id, cand.backend)
         : null;
-      const sessId = parentSessionId ?? `race:${raceId}:${cand.id}`;
+      // CP-CLI-12: always give each race candidate a distinct session_id so concurrent candidates never collide.
+      const sessId = `race:${raceId}:${cand.id}`;
       const meta = { parent_session_id: parentSessionId, label: `Race: ${cand.label}` };
       const onRunRegistered = (runLineage?.recordDispatched || subBinding?.recordRun || hold?.attachRun)
         ? runId => {
@@ -144,6 +148,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         environment_id: wt.workspace_id,
         session_id: sessId,
         backend: cand.backend,
+        ...(harness ? { harness } : {}),
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(cand.reasoning_effort ? { reasoning_effort: cand.reasoning_effort } : {}),
         ...(dispatchEnv ? { env: dispatchEnv } : {}),

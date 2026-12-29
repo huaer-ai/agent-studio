@@ -196,8 +196,11 @@ export function dispatchParamsMatch(a, b) {
     && JSON.stringify(a.argv ?? null) === JSON.stringify(b.argv ?? null);
 }
 
-export const isNormalCompletion = (state, exitCode) =>
-  state === RunState.completed || (state !== RunState.failed && state !== RunState.interrupted && exitCode === 0);
+export const isNormalCompletion = (state, exitCode) => {
+  if (state === RunState.failed || state === RunState.interrupted || state === 'cancelled') return false;
+  if (state === RunState.completed) return exitCode === undefined || exitCode === null || exitCode === 0;
+  return exitCode === 0;
+};
 
 export function hasAttachGap({ truncated, seenSeqsSize, contiguousSeq, fromSeq, runLastSeq }) {
   if (seenSeqsSize > 0) return true;

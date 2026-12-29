@@ -227,7 +227,7 @@ test('Wave 1 S-P1-1, S-P1-2 & P0-10: blocks symlink escape, malicious .git/confi
   };
   const wsMap = new Map([
     ['ws-target', { workspace_id: 'ws-target', host_id: 'h1', name: 'target', state: EnvironmentState.ready, connection: { state: ChannelState.connected }, anchor_path: repo, remote_root: repo }],
-    ['ws-src', { workspace_id: 'ws-src', host_id: 'h1', name: 'src', state: EnvironmentState.ready, connection: { state: ChannelState.connected }, anchor_path: wt, remote_root: wt }],
+    ['ws-src', { workspace_id: 'ws-src', host_id: 'h1', name: 'src', state: EnvironmentState.ready, connection: { state: ChannelState.connected }, anchor_path: wt, remote_root: wt, worktree: { parent_workspace_id: 'ws-target', parent_repo_root: repo } }],
   ]);
   await assert.rejects(() => integrateWorktrees('owner', {
     target_workspace_id: 'ws-target',

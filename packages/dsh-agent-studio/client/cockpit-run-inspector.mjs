@@ -324,12 +324,19 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
       finally { if (aliveRef.current) setBusy(null); }
     };
 
+    useEffect(() => { retryOpIdsRef.current.clear(); }, [run?.run_id]);
+
     const sendControl = async (key, payload, okMsg) => {
       if (busy) return false;
       setBusy(key); setError(null); setNotice(null);
-      const opScope = `${key}:${run.run_id}:${payload.approval_id ?? ''}:${payload.decision ?? ''}`;
+      const scopePrefix = `${key}:${run.run_id}:${payload.command ?? ''}:${payload.approval_id ?? ''}:${payload.decision ?? ''}:`;
+      const opScope = `${scopePrefix}${payload.text ?? ''}:${payload.reason ?? ''}`;
       let opId = retryOpIdsRef.current.get(opScope);
-      if (!opId) { opId = riOpId(key); retryOpIdsRef.current.set(opScope, opId); }
+      if (!opId) {
+        for (const k of [...retryOpIdsRef.current.keys()]) { if (k.startsWith(scopePrefix)) retryOpIdsRef.current.delete(k); }
+        opId = riOpId(key);
+        retryOpIdsRef.current.set(opScope, opId);
+      }
       try {
         await call('agent.control', { op_id: opId, run_id: run.run_id, ...payload });
         retryOpIdsRef.current.delete(opScope);
@@ -420,7 +427,9 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
                     return h('div', { key: f.path, className: 'as-diff-file' },
                       h('div', {
                         className: 'as-list-row as-diff-row as-mono', style: { minHeight: '26px', fontSize: '11.5px' },
+                        role: 'button', tabIndex: 0, 'aria-expanded': String(isExp),
                         'data-testid': `ri-diff-file-${f.path}`, onClick: () => void toggleFilePatch(f.path),
+                        onKeyDown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void toggleFilePatch(f.path); } },
                       },
                         h('span', { style: { opacity: 0.7, flex: 'none' } }, isExp ? '▾' : '▸'),
                         h('span', { className: 'as-name', title: f.path }, f.path),

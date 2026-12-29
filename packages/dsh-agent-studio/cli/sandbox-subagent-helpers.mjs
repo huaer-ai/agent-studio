@@ -1,9 +1,41 @@
 // Pure prompt-directive, schema-validation, secret-redaction, slot-tracking & target-resolution helpers for `studio-sandbox`.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { HARNESS_BACKEND_RE } from '../profiles/harness-presets.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
 import { isUnderAnchorsRoot } from './rpc-validators.mjs';
+
+const structuredSandboxTargetStorage = new AsyncLocalStorage();
+
+/** Validate and normalize out-of-band structured sandbox target routing (CP-CLI-04: never parsed from free-text prompts). */
+export function normalizeStructuredSandboxTarget(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  const ws = raw.workspace ?? raw.environment_id ?? raw.env;
+  if (typeof ws === 'string' && ws.trim()) out.workspace = ws.trim();
+  if (typeof raw.host === 'string' && raw.host.trim()) out.host = raw.host.trim();
+  if (typeof raw.project_id === 'string' && raw.project_id.trim()) out.project_id = raw.project_id.trim();
+  if (typeof raw.backend === 'string' && raw.backend.trim()) out.backend = raw.backend.trim();
+  if (typeof raw.model === 'string' && raw.model.trim()) out.model = raw.model.trim();
+  if (typeof raw.reasoning_effort === 'string' && raw.reasoning_effort.trim()) out.reasoning_effort = raw.reasoning_effort.trim();
+  if (raw.timeout_ms !== undefined && raw.timeout_ms !== null && raw.timeout_ms !== '') {
+    const n = Number(raw.timeout_ms);
+    requireThat(Number.isSafeInteger(n) && n >= MIN_TIMEOUT_MS && n <= MAX_TIMEOUT_MS,
+      'invalid-input', `studio-sandbox timeout_ms must be an integer between ${MIN_TIMEOUT_MS} and ${MAX_TIMEOUT_MS}`);
+    out.timeout_ms = n;
+  }
+  return out;
+}
+
+/** Propagate trusted structured target metadata out-of-band to `studio-sandbox` provider via AsyncLocalStorage (CP-CLI-04). */
+export function runWithStructuredSandboxTarget(target, fn) {
+  return structuredSandboxTargetStorage.run(normalizeStructuredSandboxTarget(target), fn);
+}
+
+export function getStructuredSandboxTarget() {
+  return structuredSandboxTargetStorage.getStore() ?? null;
+}
 
 const BUILTIN_BACKENDS = new Set([
   AgentBackend.claudeCode, AgentBackend.codex, AgentBackend.agy, AgentBackend.opencode,

@@ -378,8 +378,10 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                         onClick: async e => {
                           e.preventDefault(); e.stopPropagation();
                           const msg = `Please investigate and fix failing CI check "${chk.name}" (${chk.conclusion || 'failure'}) on PR #${binding.pr_number}:\n${chk.summary ? `${chk.summary}\n` : ''}${chk.log_tail ? `\n\`\`\`\n${chk.log_tail}\n\`\`\`` : ''}`;
-                          const res = await onSendPrompt(msg, 'queue');
-                          if (res?.ok !== false) setFeedback(typeof t.cockpitPrCiSent === 'function' ? t.cockpitPrCiSent(chk.name) : `Sent CI check "${chk.name}" to Agent.`);
+                          try {
+                            const res = await onSendPrompt(msg, 'queue');
+                            if (aliveRef.current && res?.ok !== false) setFeedback(typeof t.cockpitPrCiSent === 'function' ? t.cockpitPrCiSent(chk.name) : `Sent CI check "${chk.name}" to Agent.`);
+                          } catch (err) { if (aliveRef.current) setError(err); }
                         },
                       }) : null),
                     chk.summary ? h('div', { className: 'as-muted', style: { padding: '2px 8px 4px', fontSize: '11.5px' } }, chk.summary) : null,

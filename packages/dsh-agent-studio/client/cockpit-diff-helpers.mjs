@@ -109,14 +109,18 @@ export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath
         h('span', { className: 'as-split-no', 'data-kind': row.leftKind }, row.leftNo),
         h('span', {
           className: 'as-split-cell', 'data-kind': row.leftKind, 'data-commentable': leftOk ? 'true' : undefined,
+          role: leftOk ? 'button' : undefined, tabIndex: leftOk ? 0 : undefined,
           'data-testid': leftOk ? `diff-split-old-${row.leftNo}` : undefined,
           onClick: leftOk ? () => onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }) : undefined,
+          onKeyDown: leftOk ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }); } } : undefined,
         }, row.leftText || ' '),
         h('span', { className: 'as-split-no', 'data-kind': row.rightKind }, row.rightNo),
         h('span', {
           className: 'as-split-cell', 'data-kind': row.rightKind, 'data-commentable': rightOk ? 'true' : undefined,
+          role: rightOk ? 'button' : undefined, tabIndex: rightOk ? 0 : undefined,
           'data-testid': rightOk ? `diff-split-new-${row.rightNo}` : undefined,
           onClick: rightOk ? () => onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }) : undefined,
+          onKeyDown: rightOk ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }); } } : undefined,
         }, row.rightText || ' '))];
       if (rowComments.length > 0 && renderComments) {
         nodes.push(h('div', { key: `c-${idx}` }, renderComments(rowComments)));
@@ -131,7 +135,7 @@ export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath
 
 export function createCheckpointsSection({ React, call, Button }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useRef } = React;
 
   return function CheckpointsSection({ t, workspaceId, checkpoints, loading, busy, setBusy, onRestored, onCreated, onError, onFeedback }) {
     const [label, setLabel] = useState('');
@@ -139,18 +143,20 @@ export function createCheckpointsSection({ React, call, Button }) {
     const [diffOpenId, setDiffOpenId] = useState(null);
     const [cpDiff, setCpDiff] = useState(null);
     const [cpDiffLoading, setCpDiffLoading] = useState(false);
+    const cpDiffSeqRef = useRef ? useRef(0) : { current: 0 };
     const list = Array.isArray(checkpoints) ? checkpoints : [];
 
     const toggleCpDiff = async cp => {
-      if (diffOpenId === cp.id) { setDiffOpenId(null); setCpDiff(null); return; }
+      const seq = ++cpDiffSeqRef.current;
+      if (diffOpenId === cp.id) { setDiffOpenId(null); setCpDiff(null); setCpDiffLoading(false); return; }
       setDiffOpenId(cp.id); setCpDiff(null); setCpDiffLoading(true);
       try {
         const res = await call('git.checkpoint.diff', { workspace_id: workspaceId, checkpoint_id: cp.id });
-        setCpDiff(res);
+        if (cpDiffSeqRef.current === seq) setCpDiff(res);
       } catch (err) {
-        onError?.(err);
+        if (cpDiffSeqRef.current === seq) onError?.(err);
       } finally {
-        setCpDiffLoading(false);
+        if (cpDiffSeqRef.current === seq) setCpDiffLoading(false);
       }
     };
 

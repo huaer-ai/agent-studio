@@ -119,6 +119,7 @@ func pumpBiDir(stream *Stream, conn net.Conn) {
 			return
 		}
 		_ = stream.CloseWrite()
+		_ = stream.SetReadDeadline(time.Now().Add(bridgeHalfCloseGrace))
 	}()
 	wg.Wait()
 	_ = conn.Close()
