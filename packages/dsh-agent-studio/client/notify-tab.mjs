@@ -1,6 +1,7 @@
 // Mobile Approval PWA, WebPush Device Subscriptions & IM Channel settings tab (Phase C · M7 + v1.1 inline secrets).
 // Inlined into /agent-studio-assets/profiles-tab.mjs by assets.mjs; keep top-level names prefixed with `nt`.
 import { SI_REF_RE, createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
+import { createAssistantPanel } from './assistant-panel.mjs';
 
 const NT_KINDS = [
   ['feishu', 'Feishu / Lark'],
@@ -105,6 +106,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
 
   const SecretRefInput = createSecretRefInput({ React, call, Button });
+  const AssistantPanel = createAssistantPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead });
 
   function ChannelForm({ t, initial, busy, onCancel, onSubmit }) {
     const [form, setForm] = useState(() => initial ? ntFormFromChannel(initial) : ntEmptyChannel());
@@ -217,7 +219,8 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'notify-channel-save' }))));
   }
 
-  return function NotifyTab({ t, run, busy }) {
+  return function NotifyTab({ t, run, busy, intent, consumeIntent, eventTick = 0 }) {
+    const [subView, setSubView] = useState(() => (intent?.view === 'assistant' ? 'assistant' : 'mobile'));
     const [subs, setSubs] = useState([]);
     const [channels, setChannels] = useState([]);
     const [vapidKey, setVapidKey] = useState(null);
@@ -256,6 +259,12 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
         }
       }
     }, []);
+
+    useEffect(() => {
+      if (!intent) return;
+      if (intent.view === 'assistant' || intent.view === 'mobile') setSubView(intent.view);
+      consumeIntent?.();
+    }, [intent]);
 
     useEffect(() => {
       alive.current = true;
@@ -313,8 +322,16 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
     });
 
     const pwaUrl = ntOriginUrl('/agent-studio-mobile/');
+    const subSwitch = h('div', { className: 'as-seg' },
+      h(Button, { label: `📱 ${t.ntSubMobile ?? t.notify}`, small: true, pressed: subView === 'mobile', onClick: () => setSubView('mobile'), testId: 'nt-sub-mobile' }),
+      h(Button, { label: `🧠 ${t.ntSubAssistant ?? 'Assistant · Digest & Memory'}`, small: true, pressed: subView === 'assistant', onClick: () => setSubView('assistant'), testId: 'nt-sub-assistant' }));
+    if (subView === 'assistant') {
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'notify-tab' },
+        subSwitch, h(AssistantPanel, { t, run, busy, eventTick }));
+    }
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'notify-tab' },
+      subSwitch,
       h(SectionHead, { title: t.notify },
         h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: refresh, testId: 'notify-refresh' })),
       h('div', { className: 'as-muted' }, t.notifyHint),

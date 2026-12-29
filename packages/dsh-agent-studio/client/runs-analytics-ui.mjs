@@ -97,7 +97,9 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
     const budget = data?.budget ?? { daily_usd: 0, monthly_usd: 0, daily_pct: 0, monthly_pct: 0, status: 'unset' };
     const daily = Array.isArray(data?.daily) ? data.daily : [];
     const byWs = Array.isArray(data?.by_workspace) ? data.by_workspace : [];
+    const byProject = Array.isArray(data?.by_project) ? data.by_project : [];
     const byModel = Array.isArray(data?.by_model) ? data.by_model : [];
+    const ledgerEntries = Object.entries(data?.ledger_by_source && typeof data.ledger_by_source === 'object' ? data.ledger_by_source : {});
     const hasAnyCost = daily.some(d => d.cost_usd > 0);
     const useCostBars = chartMetric === 'cost' ? true : chartMetric === 'runs' ? false : hasAnyCost;
     const maxMetric = useCostBars
@@ -224,7 +226,24 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
                   h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px', whiteSpace: 'nowrap', flex: 'none' } }, m.backend),
                   h('span', { className: 'as-name as-mono', style: { minWidth: 0, flex: '1 1 70px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: Array.isArray(m.routes) && m.routes.length > 0 ? m.routes.join(', ') : m.model }, m.model.split('/').pop()),
                   h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, `${fmtRunsShort(m.runs)} · ${ranFmtTok(m.tokens)}`),
-                  h('strong', { className: `as-mono${m.cost_usd > 0 ? '' : ' as-muted'}`, style: { whiteSpace: 'nowrap', flex: 'none', textAlign: 'right', minWidth: '48px' }, title: m.cost_usd === 0 && m.tokens > 0 ? unpricedHint : undefined }, ranFmtCostCell(m.cost_usd, m.tokens))))))),
+                  h('strong', { className: `as-mono${m.cost_usd > 0 ? '' : ' as-muted'}`, style: { whiteSpace: 'nowrap', flex: 'none', textAlign: 'right', minWidth: '48px' }, title: m.cost_usd === 0 && m.tokens > 0 ? unpricedHint : undefined }, ranFmtCostCell(m.cost_usd, m.tokens)))))),
+        h('div', { className: 'as-card', 'data-testid': 'analytics-by-project' },
+          h('strong', { style: { fontSize: '12.5px' } }, t.analyticsByProjectsTitle ?? 'By Project'),
+          byProject.length === 0 ? h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, t.analyticsNoProjectsSpend ?? 'No project-attributed runs yet.')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' } },
+                ...byProject.map(p => h('div', { key: p.project_id, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px', flexWrap: 'nowrap', gap: '8px' } },
+                  h('span', { className: 'as-name', style: { minWidth: 0, flex: '1 1 80px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: p.project_id }, p.name),
+                  h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, `${fmtRunsShort(p.runs)} · ${ranFmtTok(p.tokens)}`),
+                  h('strong', { className: `as-mono${p.cost_usd > 0 ? '' : ' as-muted'}`, style: { whiteSpace: 'nowrap', flex: 'none', textAlign: 'right', minWidth: '48px' } }, ranFmtCostCell(p.cost_usd, p.tokens)))))),
+        h('div', { className: 'as-card', 'data-testid': 'analytics-ledger-sources' },
+          h('strong', { style: { fontSize: '12.5px' } }, t.analyticsLedgerTitle ?? 'Full-Stack BudgetLedger (Month)'),
+          h('div', { className: 'as-muted', style: { fontSize: '11px', marginTop: '2px' } }, t.analyticsLedgerHint ?? 'Includes central LLM, read-only triage, :ro Verifier, and remote runs.'),
+          ledgerEntries.length === 0 ? h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, t.analyticsLedgerEmpty ?? 'No central / triage / verifier ledger entries this month.')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' } },
+                ...ledgerEntries.map(([src, row]) => h('div', { key: src, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px', flexWrap: 'nowrap', gap: '8px' } },
+                  h('span', { className: 'as-name', style: { minWidth: 0, flex: '1 1 80px' } }, t.analyticsSources?.[src] ?? src),
+                  h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap', flex: 'none' } }, `${row.count ?? 0}× · ${ranFmtTok(row.tokens)}`),
+                  h('strong', { className: 'as-mono', style: { whiteSpace: 'nowrap', flex: 'none', textAlign: 'right', minWidth: '52px' } }, ranFmtUsd(row.cost_usd))))))),
       sum.unpriced_tokens > 0 ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': 'analytics-unpriced-legend' }, t.analyticsUnpricedLegend ?? '— indicates provider or subscription did not report USD billing.') : null);
   };
 }

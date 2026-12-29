@@ -114,6 +114,37 @@ export function formatResult(argv, value, format) {
         value.pending_approvals ?? 0, cost, value.fleet_tokens ?? 0,
       ]]);
     }
+    case 'project list':
+      return table(['NAME', 'STATE', 'WORKSPACES', 'TAGS', 'PROJECT ID'], (value.projects ?? value).map(p => [
+        p.name, p.state, p.workspace_ids?.length ?? 0, p.allowed_host_tags?.join(', ') || '-', p.project_id,
+      ]));
+    case 'budget status':
+      return table(['SCOPE', 'PROJECT', 'TODAY', 'MONTH', 'LEDGER MO', 'REMOTE MO'], [[
+        value.scope, value.project_name ?? value.project_id ?? 'global',
+        `$${Number(value.today_usd ?? 0).toFixed(4)}`, `$${Number(value.month_usd ?? 0).toFixed(4)}`,
+        `$${Number(value.ledger_month_usd ?? 0).toFixed(4)}`, `$${Number(value.remote_month_usd ?? 0).toFixed(4)}`,
+      ]]);
+    case 'memory list':
+      return table(['SCOPE', 'CATEGORY', 'KEY', 'VALUE', 'MEMORY ID'], (value.entries ?? value).map(m => [
+        m.scope === 'project' ? (m.project_id ?? 'project') : 'global', m.category, m.key, String(m.value ?? '').slice(0, 60), m.memory_id,
+      ]));
+    case 'triage list':
+      return table(['PRIORITY', 'STATE', 'SOURCE', 'TITLE', 'TRIAGE ID'], (value.items ?? value).map(t => [
+        t.priority, t.state, t.source_kind, String(t.title ?? '').slice(0, 60), t.triage_id,
+      ]));
+    case 'checkpoint list':
+      return table(['STATE', 'GIT REF', 'HEAD', 'TITLE', 'CHECKPOINT ID'], (value.checkpoints ?? value).map(c => [
+        c.state, c.git_ref ?? '-', c.expected_head_sha ? c.expected_head_sha.slice(0, 10) : '-', String(c.title ?? '').slice(0, 50), c.checkpoint_id,
+      ]));
+    case 'playbook list':
+      return table(['ID', 'BUILTIN', 'ROLES', 'STAGES', 'MAX USD', 'NAME'], (value.playbooks ?? value).map(p => [
+        p.playbook_id, p.builtin ? 'yes' : 'no', Object.keys(p.roles ?? {}).length, (p.stages ?? []).length,
+        p.constraints?.max_budget_usd ?? '-', p.name,
+      ]));
+    case 'workflow list':
+      return table(['STATUS', 'PLAYBOOK', 'STAGE', 'GOAL', 'WORKFLOW ID'], (value.workflows ?? value).map(w => [
+        status(w.status, w.error_code), w.playbook_id, w.current_stage_id ?? '-', String(w.goal ?? '').slice(0, 48), w.workflow_run_id,
+      ]));
     default: return json();
   }
 }

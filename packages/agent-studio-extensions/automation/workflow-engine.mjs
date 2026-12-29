@@ -19,8 +19,21 @@ export class WorkflowEngine {
   #store; #playbooks; #dispatchAgent; #waitForRun; #inspectRun; #cancelRun;
   #runVerifier; #checkpoints; #budgetGuard; #resolveContext;
   #activeDrivers = new Map();
+  #listeners = new Set();
   #ready = false;
   #disposed = false;
+
+  onEvent(fn) {
+    if (typeof fn !== 'function') return () => {};
+    this.#listeners.add(fn);
+    return () => { this.#listeners.delete(fn); };
+  }
+
+  #emit(ev) {
+    for (const fn of [...this.#listeners]) {
+      try { fn(ev); } catch (err) { console.warn('workflowEngine listener error:', err?.message ?? err); }
+    }
+  }
 
   constructor({
     store, playbooks, dispatchAgent, waitForRun, inspectRun = null, cancelRun = null,
@@ -89,7 +102,9 @@ export class WorkflowEngine {
 
     const playbookId = input.playbook_id ? text(input.playbook_id, 'playbook_id', 64) : DEFAULT_PLAYBOOK_ID;
     const playbook = this.#playbooks.get(principal, playbookId);
-    const goal = sanitizeOutputText(text(input.goal, 'goal', 4000), 4000);
+    requireThat(typeof input.goal === 'string' && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(input.goal), 'invalid-input', 'goal must be a valid string');
+    const goal = sanitizeOutputText(input.goal.trim(), 4000);
+    requireThat(goal.length >= 1 && goal.length <= 4000, 'invalid-input', 'goal must be 1..4000 chars');
     const envId = input.environment_id ? text(input.environment_id, 'environment_id', 128) : null;
     if (playbook.stages.some(s => s.kind !== StageKind.humanGate)) {
       requireThat(Boolean(envId), 'invalid-input', `playbook "${playbookId}" requires environment_id`);
@@ -257,15 +272,18 @@ export class WorkflowEngine {
   #failWorkflowCas(principal, workflowRunId, stageRow, { errorCode, error, summary, verdict }) {
     if (!this.#isStillRunning(workflowRunId)) return;
     const ts = now();
+    const changes = this.#store.db.prepare(
+      "UPDATE studio_workflow_runs SET workflow_status='failed', error_code=?, error_message=?, finished_at=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'",
+    ).run(errorCode || 'workflow-stage-failed', sanitizeOutputText(error ?? 'stage failed', 500), ts, ts, workflowRunId).changes;
+    if (changes !== 1) return;
     if (stageRow) {
       this.#store.db.prepare(
         "UPDATE studio_workflow_stages SET stage_status='failed', output_summary=?, verdict=?, error_message=?, finished_at=?, updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')",
       ).run(sanitizeOutputText(summary ?? ''), verdict ?? 'fail', sanitizeOutputText(error ?? 'stage failed', 500), ts, ts, stageRow.stage_exec_id);
     }
-    this.#store.db.prepare(
-      "UPDATE studio_workflow_runs SET workflow_status='failed', error_code=?, error_message=?, finished_at=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'",
-    ).run(errorCode || 'workflow-stage-failed', sanitizeOutputText(error ?? 'stage failed', 500), ts, ts, workflowRunId);
     this.#store.audit?.(principal, 'workflow.failed', workflowRunId, WorkflowStatus.failed, { stage_id: stageRow?.stage_id ?? null, error_code: errorCode || 'workflow-stage-failed' });
+    const meta = this.#store.db.prepare('SELECT project_id, environment_id FROM studio_workflow_runs WHERE workflow_run_id=?').get(workflowRunId);
+    this.#emit({ type: 'workflow_failed', workflow_run_id: workflowRunId, project_id: meta?.project_id ?? null, environment_id: meta?.environment_id ?? null, stage_id: stageRow?.stage_id ?? null, error_code: errorCode || 'workflow-stage-failed', error: sanitizeOutputText(error ?? 'stage failed', 300) });
   }
 
   #stageRunnerCtx() {
@@ -296,10 +314,13 @@ export class WorkflowEngine {
       const nextStageRow = stages.find(s => s.stage_status === StageStatus.running || s.stage_status === StageStatus.pending);
       if (!nextStageRow) {
         const ts = now();
-        this.#store.db.prepare(
+        const doneChanges = this.#store.db.prepare(
           "UPDATE studio_workflow_runs SET workflow_status='completed', current_stage_id=NULL, finished_at=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'",
-        ).run(ts, ts, workflowRunId);
-        this.#store.audit?.(principal, 'workflow.complete', workflowRunId, WorkflowStatus.completed, {});
+        ).run(ts, ts, workflowRunId).changes;
+        if (doneChanges === 1) {
+          this.#store.audit?.(principal, 'workflow.complete', workflowRunId, WorkflowStatus.completed, {});
+          this.#emit({ type: 'workflow_completed', workflow_run_id: workflowRunId, project_id: row.project_id ?? null, environment_id: row.environment_id ?? null });
+        }
         return;
       }
 
@@ -353,6 +374,7 @@ export class WorkflowEngine {
         this.#store.db.prepare(
           "UPDATE studio_workflow_stages SET stage_status='completed', output_summary=?, verdict=?, error_message=NULL, finished_at=?, updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')",
         ).run(sanitizeOutputText(outcome.summary ?? ''), outcome.verdict ?? null, ts, ts, nextStageRow.stage_exec_id);
+        this.#emit({ type: 'stage_completed', workflow_run_id: workflowRunId, stage_id: nextStageRow.stage_id });
         continue;
       }
 
@@ -401,5 +423,6 @@ export class WorkflowEngine {
     this.#store.db.prepare("UPDATE studio_workflow_stages SET stage_status='sleeping_awaiting_human', updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')")
       .run(ts, stageRow.stage_exec_id);
     this.#store.audit?.(principal, 'workflow.parked', row.workflow_run_id, WorkflowStatus.sleepingAwaitingHuman, { stage_id: stageRow.stage_id, checkpoint_id: cpId });
+    this.#emit({ type: 'workflow_sleeping', workflow_run_id: row.workflow_run_id, project_id: row.project_id ?? null, environment_id: row.environment_id ?? null, stage_id: stageRow.stage_id, checkpoint_id: cpId, title: title || stageRow.stage_id });
   }
 }

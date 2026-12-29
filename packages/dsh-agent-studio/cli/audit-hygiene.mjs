@@ -6,10 +6,10 @@
 export const DEFAULT_AUDIT_RETENTION_DAYS = 30;
 export const AUDIT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-export const READ_ONLY_RPC = /^(?:status|super_agent\.resume)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify|images|ports|commits|show|suggest_commit|screenshot|wait)$/;
+export const READ_ONLY_RPC = /^(?:status|super_agent\.resume)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify|images|ports|commits|show|suggest_commit|screenshot|wait|digest)$/;
 // External write audit (`rpc.external` on success) skips read-only calls and per-chunk upload data windows
 // (upload writes are audited at file.upload.begin / file.upload.commit), while failed chunks remain audited as rpc.failed (#200).
-export const SKIP_EXTERNAL_AUDIT_RPC = /^(?:status|super_agent\.resume)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify|images|ports|commits|show|suggest_commit|screenshot|wait)$/;
+export const SKIP_EXTERNAL_AUDIT_RPC = /^(?:status|super_agent\.resume)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify|images|ports|commits|show|suggest_commit|screenshot|wait|digest)$/;
 
 export const AUTH_DENIED_CODES = Object.freeze(new Set([
   'unauthorized',
@@ -96,4 +96,12 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['skills.save', 'profile'], ['skills.remove', 'profile'], ['skills.sync_workspace', 'workspace'],
   ['usage.budget.set', 'profile'], ['state.backup.run', 'host'], ['state.backup.remove', 'host'], ['state.backup.schedule.set', 'host'],
   ['host.sandbox.prewarm', 'host'], ['host.sandbox.prewarm_policy', 'host'],
+  ['project.create', 'project'], ['project.update', 'project'], ['project.archive', 'project'],
+  ['project.bind_workspace', 'project'], ['project.unbind_workspace', 'project'],
+  ['memory.put', 'assistant'], ['memory.archive', 'assistant'], ['memory.remove', 'assistant'],
+  ['triage.ingest', 'assistant'], ['triage.resolve', 'assistant'],
+  ['checkpoint.park', 'assistant'], ['checkpoint.resume', 'assistant'], ['checkpoint.cancel', 'assistant'],
+  ['session.followup', 'assistant'],
+  ['playbook.register', 'workflow'], ['playbook.remove', 'workflow'],
+  ['workflow.start', 'workflow'], ['workflow.resume', 'workflow'], ['workflow.cancel', 'workflow'], ['workflow.reconcile', 'workflow'],
 ]));

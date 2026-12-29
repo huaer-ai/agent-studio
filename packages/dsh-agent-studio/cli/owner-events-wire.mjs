@@ -13,6 +13,7 @@ import { sharedTerminalManager } from './workspace-terminal.mjs';
 import { sharedScriptRunner } from './workspace-scripts.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
 import { attachDirectTurnAutoCheck } from './workspace-autocheck.mjs';
+import { attachTriageEventHook } from './triage-event-hook.mjs';
 import { MUTATING_RPC_TOPIC } from './audit-hygiene.mjs';
 export { MUTATING_RPC_TOPIC };
 
@@ -330,10 +331,16 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
 }
 
 /** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
-export function wireOwnerEvents({ principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, hub, isDisposed = () => false }) {
+export function wireOwnerEvents({ principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, assistantTriage, projects, workflowEngine, hub, logger, isDisposed = () => false }) {
   const unsubs = [];
   if (store) sharedMissionTracker.bindStore(store);
   if (workspaces && router && store) unsubs.push(attachDirectTurnAutoCheck({ principal, workspaces, router, store, coordinator, daemons, hub, isDisposed }));
+  if (assistantTriage) unsubs.push(attachTriageEventHook({ principal, assistantTriage, projects, workspaces, coordinator, prReactions, autopilot, workflowEngine, hub, logger, isDisposed }));
+  if (typeof workflowEngine?.onEvent === 'function') {
+    unsubs.push(workflowEngine.onEvent(ev => {
+      if (!isDisposed()) hub.publish({ topic: 'workflow', action: ev?.type ?? 'updated', resource_id: ev?.workflow_run_id ?? null });
+    }));
+  }
   unsubs.push(sharedMissionTracker.onChange(ev => { if (!isDisposed()) hub.publish({ topic: 'mission', action: ev?.action ?? 'updated', resource_id: ev?.mission?.mission_id ?? null }); }));
   if (typeof autopilot?.onEvent === 'function') {
     unsubs.push(autopilot.onEvent(ev => {
@@ -425,8 +432,8 @@ export function publishMutatingRpcEvent(hub, method, input, value) {
   if (!hub || typeof hub.publish !== 'function') return;
   const topic = MUTATING_RPC_TOPIC.get(String(method));
   if (!topic || (method === 'agent.control' && input?.command === 'attach')) return;
-  const resourceId = value?.mission_id ?? value?.run_id ?? value?.run?.run_id ?? value?.ap_run_id ?? value?.rule_id ?? value?.verifier_env_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id ?? value?.backup_id ?? value?.backup?.backup_id ?? value?.channel_id ?? value?.channel?.channel_id ?? value?.sub_id ?? value?.subscription?.sub_id
-    ?? input?.mission_id ?? input?.run_id ?? input?.ap_run_id ?? input?.rule_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? input?.backup_id ?? input?.channel_id ?? input?.sub_id ?? null;
+  const resourceId = value?.mission_id ?? value?.run_id ?? value?.run?.run_id ?? value?.ap_run_id ?? value?.rule_id ?? value?.verifier_env_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id ?? value?.backup_id ?? value?.backup?.backup_id ?? value?.channel_id ?? value?.channel?.channel_id ?? value?.sub_id ?? value?.subscription?.sub_id ?? value?.project?.project_id ?? value?.entry?.memory_id ?? value?.item?.triage_id ?? value?.checkpoint?.checkpoint_id ?? value?.playbook?.playbook_id ?? value?.workflow?.workflow_run_id
+    ?? input?.mission_id ?? input?.run_id ?? input?.ap_run_id ?? input?.rule_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? input?.backup_id ?? input?.channel_id ?? input?.sub_id ?? input?.project_id ?? input?.memory_id ?? input?.triage_id ?? input?.checkpoint_id ?? input?.playbook_id ?? input?.workflow_run_id ?? null;
   try {
     hub.publish({
       topic,

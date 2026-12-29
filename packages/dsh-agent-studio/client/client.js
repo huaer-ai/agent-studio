@@ -14,7 +14,7 @@ const READ_TIMEOUT_MS=5000;
 const TABS=[`workspaces`,`hosts`,`agents`,`profiles`,`runs`,`autopilot`,`notify`];
 const NAV_GROUPS=[[`navGroupConnect`,[`workspaces`,`hosts`]],[`navGroupIntelligence`,[`agents`,`profiles`,`runs`]],[`navGroupAutomation`,[`autopilot`,`notify`]]];
 const TAB_GLYPH={workspaces:`📁`,hosts:`🖥️`,agents:`🤖`,profiles:`🔑`,runs:`⚡`,autopilot:`🔁`,notify:`📱`};
-const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`};
+const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,resumed:`ok`,promoted:`ok`,info:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,sleeping_awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,action:`warn`,archived:`warn`,dismissed:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`,expired:`bad`,urgent:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
 let activeUiWorkspace=null,activeDshWorkspaces=null,activeDshSessions=null,activeLayout=null,activeRemote=null,activeRemoteSession=null,activeEventRuntime=null,activePaletteHandlers=null,pendingTabIntent=null;
@@ -362,8 +362,8 @@ function Panel({useWorkspaces}={}) {
             :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,onQuickSetup:mods.openQuickModelSetup,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
             :tab===`agents`?h(mods.AgentsTab,{...common,onOpenQuickSetup:mods.openQuickModelSetup})
             :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
-            :tab===`autopilot`?h(mods.AutopilotTab,{...common,eventTick:`${eventsState.topicAt?.autopilot??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
-            :tab===`notify`?h(mods.NotifyTab,{...common})
+            :tab===`autopilot`?h(mods.AutopilotTab,{...common,eventTick:`${eventsState.topicAt?.autopilot??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
+            :tab===`notify`?h(mods.NotifyTab,{...common,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.notify??0}:${eventsState.resyncSeq??0}`})
             :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))))));
 }
 
