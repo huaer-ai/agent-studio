@@ -1,6 +1,7 @@
 // Autopilot & Mechanical :ro Verifier management tab (Phase B · M6 + v1.1 visual schedule, M8 harnesses & inline secrets).
 // Inlined into /agent-studio-assets/profiles-tab.mjs by assets.mjs; keep top-level names prefixed with `ap`.
 import { SI_REF_RE, createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
+import { createWorkflowsPanel } from './workflows-panel.mjs';
 
 const AP_BACKENDS = ['claude-code', 'codex', 'agy', 'opencode'];
 const AP_DEFAULT_HARNESSES = ['harness:grok-build', 'harness:muse-code', 'harness:cursor-cli', 'harness:kimi-cli', 'harness:pi-cli'];
@@ -104,6 +105,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
 
   const SecretRefInput = createSecretRefInput({ React, call, Button });
+  const WorkflowsPanel = createWorkflowsPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead });
 
   function AutopilotRuleForm({ t, workspaces, profiles = [], initial, busy, onCancel, onSubmit }) {
     const [form, setForm] = useState(() => initial ? apFormFromRule(initial) : apEmptyForm());
@@ -238,7 +240,8 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'autopilot-save' }))));
   }
 
-  return function AutopilotTab({ t, data, run, busy, eventTick = 0 }) {
+  return function AutopilotTab({ t, data, run, busy, intent, consumeIntent, eventTick = 0 }) {
+    const [subView, setSubView] = useState(() => (intent?.view === 'workflows' ? 'workflows' : 'rules'));
     const [rules, setRules] = useState([]);
     const [runs, setRuns] = useState([]);
     const [loaded, setLoaded] = useState(false);
@@ -252,6 +255,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const alive = useRef(true);
     const seqRef = useRef(0);
     const ctrlRef = useRef(null);
+    const lastTickRef = useRef(eventTick);
 
     const refresh = useCallback(async () => {
       ctrlRef.current?.abort();
@@ -284,11 +288,19 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     }, [refresh]);
 
     useEffect(() => {
-      if (!eventTick || eventTick === '0:0:0') return undefined;
+      if (!intent) return;
+      if (intent.view === 'workflows' || intent.view === 'rules') setSubView(intent.view);
+      consumeIntent?.();
+    }, [intent]);
+
+    useEffect(() => {
+      if (subView !== 'rules' || eventTick === lastTickRef.current) return undefined;
+      lastTickRef.current = eventTick;
+      if (!eventTick || eventTick === '0:0:0' || eventTick === '0:0:0:0') return undefined;
       const timer = setTimeout(() => { void refresh(); }, 200);
       timer.unref?.();
       return () => clearTimeout(timer);
-    }, [eventTick, refresh]);
+    }, [eventTick, refresh, subView]);
 
     const toggleRunLog = async item => {
       const id = item.ap_run_id;
@@ -333,7 +345,16 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const wsName = id => data.workspaces?.find(w => w.workspace_id === id)?.name ?? id;
     const ruleName = id => rules.find(r => r.rule_id === id)?.name ?? '';
 
+    const subSwitch = h('div', { className: 'as-seg' },
+      h(Button, { label: `🔁 ${t.apSubRules ?? t.autopilot}`, small: true, pressed: subView === 'rules', onClick: () => setSubView('rules'), testId: 'ap-sub-rules' }),
+      h(Button, { label: `🧩 ${t.apSubWorkflows ?? 'Playbooks & Workflows'}`, small: true, pressed: subView === 'workflows', onClick: () => setSubView('workflows'), testId: 'ap-sub-workflows' }));
+    if (subView === 'workflows') {
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'autopilot-tab' },
+        subSwitch, h(WorkflowsPanel, { t, workspaces: data?.workspaces ?? [], run, busy, eventTick }));
+    }
+
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'autopilot-tab' },
+      subSwitch,
       h(SectionHead, { title: t.autopilot, count: rules.length },
         h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: refresh, testId: 'autopilot-refresh' }),
         h(Button, { label: t.autopilotNewRule, small: true, variant: 'primary', disabled: busy !== null, onClick: () => setEditing('new'), testId: 'autopilot-new' })),

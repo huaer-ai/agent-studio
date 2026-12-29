@@ -94,6 +94,22 @@ export const ORCHESTRATOR_TOOLS=Object.freeze([
     schema:object({workspace_id:id})},
   {name:'autopilot_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'autopilot.list',description:'List configured Autopilot schedules/webhooks and their health state.',
     schema:object({})},
+  {name:'project_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'project.list',description:'List Studio Projects with workspace bindings, host tag/playbook policies, and USD caps.',
+    schema:object({include_archived:{type:'boolean'}})},
+  {name:'budget_status',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'budget.ledger.status',description:'Inspect full-stack BudgetLedger USD spend (central LLM + triage + :ro Verifier + remote runs).',
+    schema:object({project_id:id,workspace_id:id})},
+  {name:'triage_digest',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'triage.digest',description:'Read I17-redacted Morning & Attention Digest compressing open triage items and sleeping checkpoints.',
+    schema:object({project_id:id,max_items:{type:'integer',minimum:1,maximum:25}})},
+  {name:'playbook_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'playbook.list',description:'List declarative zero-eval Layer 2 Playbook packs (including built-in default-general).',
+    schema:object({})},
+  {name:'workflow_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'workflow.list',description:'List detached async Layer 2 WorkflowRuns and their stage states.',
+    schema:object({project_id:id,status:{type:'string',enum:['queued','running','sleeping_awaiting_human','completed','failed','cancelled','all']},limit:{type:'integer',minimum:1,maximum:200}})},
+  {name:'workflow_get',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'workflow.get',description:'Inspect one detached Layer 2 WorkflowRun with all stage executions and verdicts.',
+    schema:object({workflow_run_id:id},['workflow_run_id'])},
+  {name:'workflow_start',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'workflow.start',description:'Start a detached async persistent Layer 2 WorkflowRun from a declarative Playbook; returns workflow_run_id immediately.',
+    schema:object({op_id:id,playbook_id:id,project_id:id,environment_id:id,goal:{type:'string',minLength:1,maxLength:4000}},['goal'])},
+  {name:'workflow_cancel',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'workflow.cancel',description:'Cancel a running or sleeping Layer 2 WorkflowRun and interrupt active child runs. Requires confirm: true.',
+    schema:object({workflow_run_id:id,confirm:{type:'boolean'}},['workflow_run_id','confirm']),map:stripConfirm},
 ]);
 
 const ANNOTATIONS={
@@ -103,13 +119,17 @@ const ANNOTATIONS={
   orchestrator:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},
 };
 
-function matchesRule(rule,value) {
-  if(Array.isArray(rule.oneOf)) return rule.oneOf.some(sub=>matchesRule(sub,value));
+const MULTILINE_FIELDS=new Set(['goal','prompt','text']);
+
+function matchesRule(rule,value,fieldName='') {
+  if(Array.isArray(rule.oneOf)) return rule.oneOf.some(sub=>matchesRule(sub,value,fieldName));
   if(rule.type==='null') return value===null;
   if(rule.type==='string') {
     if(typeof value!=='string' || value.length<(rule.minLength ?? 0) || value.length>(rule.maxLength ?? Infinity)) return false;
     if(value.includes('\0')) return false;
-    if((rule.maxLength ?? 0)<=4096 && /[\u0000-\u001f]/.test(value)) return false;
+    if(MULTILINE_FIELDS.has(fieldName)) {
+      if(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)) return false;
+    } else if((rule.maxLength ?? 0)<=4096 && /[\u0000-\u001f]/.test(value)) return false;
     if(Array.isArray(rule.enum) && !rule.enum.includes(value)) return false;
     if(typeof rule.pattern==='string' && !new RegExp(rule.pattern).test(value)) return false;
     return true;
@@ -136,7 +156,7 @@ function validate(schema,args) {
   for(const key of Object.keys(args)) if(!Object.hasOwn(schema.properties,key)) return `unknown argument: ${key.slice(0,60)}`;
   for(const key of schema.required) if(!Object.hasOwn(args,key)) return `missing argument: ${key}`;
   for(const [key,value] of Object.entries(args)) {
-    if(!matchesRule(schema.properties[key],value)) return `invalid argument: ${key}`;
+    if(!matchesRule(schema.properties[key],value,key)) return `invalid argument: ${key}`;
   }
   return undefined;
 }

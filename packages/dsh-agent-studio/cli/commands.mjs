@@ -15,6 +15,7 @@ import {UsageError,commandKey,parseArgs} from './args.mjs';
 import {ClientError} from './client.mjs';
 import {StateError,backupState,restoreState,verifyBackup} from './state.mjs';
 import {PHASE_B_COMMANDS} from './phase-b-commands.mjs';
+import {THREE_LAYER_COMMANDS} from './three-layer-commands.mjs';
 
 export const CHUNK=512*1024;
 const need=(args,count,usage)=>{if(args.positional.length<count) throw new UsageError(`usage: agent-studio ${usage}`);};
@@ -252,6 +253,7 @@ export const COMMANDS={
     }},
 
   ...PHASE_B_COMMANDS,
+  ...THREE_LAYER_COMMANDS,
 
   // Any method of the RPC, for what has no command of its own.
   'rpc':{usage:'rpc METHOD [JSON|-]',

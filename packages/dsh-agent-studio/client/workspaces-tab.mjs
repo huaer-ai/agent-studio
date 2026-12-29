@@ -4,6 +4,7 @@ import { createWorktreePruneBar, createWorktreeSettleDrawer, createWorktreeSpawn
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createDirectoryPicker, createDockerImagePicker, createPickByTag, woDeriveRepoName, woValidateGitUrl } from './workspace-onboarding-helpers.mjs';
+import { createProjectsPanel } from './projects-panel.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
 export { installAgentCardBadges, formatAgentCardBadge } from './sidebar-agent-badge.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
@@ -38,9 +39,11 @@ const humanKb = kb => {
   return `${kb} KB`;
 };
 
-export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button, Field, TextInput, Problem, Menu, Icon, SectionHead }) {
+export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button, Field, TextInput, Problem, Menu, Icon, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
+  const FallbackEmpty = Empty ?? (({ text }) => h('div', { className: 'as-empty' }, text));
+  const ProjectsPanel = createProjectsPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty: FallbackEmpty, SectionHead });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreePruneBar = createWorktreePruneBar({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
@@ -373,10 +376,13 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     };
     const [hostFilter, setHostFilter] = useState('');
     const [query, setQuery] = useState('');
+    const [subView, setSubView] = useState(intent?.view === 'projects' ? 'projects' : 'workspaces');
     useEffect(() => {
       if (!intent) return;
-      if (intent.clearFilters) { setHostFilter(''); setQuery(''); }
+      if (intent.view === 'projects' || intent.view === 'workspaces') setSubView(intent.view);
+      if (intent.clearFilters) { setSubView('workspaces'); setHostFilter(''); setQuery(''); }
       if (intent.openDirectory) {
+        setSubView('workspaces');
         if (intent.host_id !== undefined) setPreset(intent.host_id);
         if (!workspaceDraft) setAdding(true);
       }
@@ -411,7 +417,14 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
           testId: 'opened-open-session',
         }) : null,
         h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null;
+    const subSwitch = h('div', { className: 'as-seg', style: { marginBottom: '4px' } },
+      h(Button, { label: `📁 ${t.wsSubWorkspaces ?? t.workspaces}`, small: true, pressed: subView === 'workspaces', onClick: () => setSubView('workspaces'), testId: 'ws-sub-workspaces' }),
+      h(Button, { label: `🗂️ ${t.wsSubProjects ?? 'Projects & Budgets'}`, small: true, pressed: subView === 'projects', onClick: () => setSubView('projects'), testId: 'ws-sub-projects' }));
+    if (subView === 'projects') {
+      return h('div', { className: 'as-section' }, subSwitch, h(ProjectsPanel, { t, workspaces: data.workspaces ?? [], run, busy }));
+    }
     return h('div', { className: 'as-section' },
+      subSwitch,
       h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, reconcileBtn, adding || empty ? null : open),
       !inlineOpened ? notice : null,
       !adding && !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint, ' ', t.reconcileHint) : null,

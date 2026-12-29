@@ -9,6 +9,7 @@ import { AUTOMATION_TEXT } from './automation-text.mjs';
 export { AUTOMATION_TEXT };
 import { INBOX_TEXT } from './inbox-text.mjs';
 export { INBOX_TEXT };
+import { THREE_LAYER_TEXT, THREE_LAYER_ERRORS } from './three-layer-text.mjs';
 
 const refreshStatus = { en: 'Refresh status', zh: '刷新并恢复' };
 
@@ -48,6 +49,7 @@ export const TEXT = {
     ...RUN_TEXT.en,
     ...AUTOMATION_TEXT.en,
     ...INBOX_TEXT.en,
+    ...THREE_LAYER_TEXT.en,
     refresh: 'Refresh', remove: 'Remove', saveTags: 'Save tags', editTags: 'Edit tags', cancel: 'Cancel',
     addWorkspace: 'Open a directory as a workspace', host: 'Host', root: 'Directory on the host (absolute path)', workspaceName: 'Workspace name',
     open: 'Open', opening: 'Opening…', reconnect: 'Reconnect', confirmRemoveHost: name => `Remove host “${name}”?`,
@@ -103,7 +105,7 @@ export const TEXT = {
     jsonInvalid: 'Not valid JSON:', startFrom: 'Start from', templateClaude: 'Claude Code', templateCodex: 'Codex', templateBoth: 'Both', templateGit: 'Git push and pull', templateEnterprise: 'Sandbox + 5 Backends',
     nameRule: 'Lower-case letters, digits and hyphens.', tagsHelp: 'Lower-case words, for example gpu, linux.',
     errors: {
-      ...EXTRA_ERRORS.en,
+      ...EXTRA_ERRORS.en, ...THREE_LAYER_ERRORS.en,
       'invalid-origin': 'Enter the central server address including http:// or https://, without a path, query, or fragment.',
       'invalid-environment-root': 'Enter an absolute path on the host, such as /srv/app. Do not use ~ or relative segments.',
       'environment-root-not-directory': 'Choose an existing directory on this host, not a file.',
@@ -263,6 +265,7 @@ export const TEXT = {
     ...RUN_TEXT.zh,
     ...AUTOMATION_TEXT.zh,
     ...INBOX_TEXT.zh,
+    ...THREE_LAYER_TEXT.zh,
     refresh: '刷新', remove: '移除', saveTags: '保存标签', editTags: '编辑标签', cancel: '取消',
     addWorkspace: '把目录打开为工作区', host: '主机', root: '主机上的目录（绝对路径）', workspaceName: '工作区名称',
     open: '打开', opening: '正在打开…', reconnect: '重新连接', confirmRemoveHost: name => `移除主机「${name}」？`,
@@ -318,7 +321,7 @@ export const TEXT = {
     jsonInvalid: '不是有效的 JSON：', startFrom: '从模板开始', templateClaude: 'Claude Code', templateCodex: 'Codex', templateBoth: '两者', templateGit: 'Git 推送与拉取', templateEnterprise: '沙箱全功能（5后端/分流/插件）',
     nameRule: '小写字母、数字和连字符。', tagsHelp: '小写单词，例如 gpu、linux。',
     errors: {
-      ...EXTRA_ERRORS.zh,
+      ...EXTRA_ERRORS.zh, ...THREE_LAYER_ERRORS.zh,
       'invalid-origin': '请填写带 http:// 或 https:// 的中央服务地址，不要包含路径、查询参数或片段。',
       'invalid-environment-root': '请填写主机上的绝对路径，例如 /srv/app。不要使用 ~ 或相对路径片段。',
       'environment-root-not-directory': '请选择这台主机上已有的目录，不能选择文件。',
