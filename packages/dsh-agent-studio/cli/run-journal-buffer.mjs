@@ -205,10 +205,13 @@ export class RunJournalBuffer {
   attachUsageSummaries(formattedRows) {
     this.flush();
     if (!this.#hasTables() || formattedRows.length === 0) return formattedRows;
+    const resolvedAcc = new Map();
     const missing = [];
     for (const r of formattedRows) {
       const cached = this.#usageCache.get(r.run_id);
-      if (!cached || cached.lastSeq !== Number(r.last_seq ?? 0)) {
+      if (cached && cached.lastSeq === Number(r.last_seq ?? 0)) {
+        resolvedAcc.set(r.run_id, cached.acc);
+      } else {
         missing.push(r);
       }
     }
@@ -228,15 +231,14 @@ export class RunJournalBuffer {
         }
       }
       for (const r of missing) {
-        this.#touchUsageCache(r.run_id, {
-          acc: accMap.get(r.run_id) ?? createUsageAccumulator(),
-          lastSeq: Number(r.last_seq ?? 0),
-        });
+        const acc = accMap.get(r.run_id) ?? createUsageAccumulator();
+        resolvedAcc.set(r.run_id, acc);
+        this.#touchUsageCache(r.run_id, { acc, lastSeq: Number(r.last_seq ?? 0) });
       }
     }
     return formattedRows.map(r => ({
       ...r,
-      usage_summary: finalizeUsageSummary(this.#usageCache.get(r.run_id)?.acc, r),
+      usage_summary: finalizeUsageSummary(resolvedAcc.get(r.run_id), r),
     }));
   }
 

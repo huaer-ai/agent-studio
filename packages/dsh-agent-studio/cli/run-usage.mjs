@@ -9,7 +9,7 @@ const MAX_DURATION_MS = 86_400_000 * 30;
 // token counts with cost_usd === 0 (e.g. Codex / OpenCode / Agy). Free/local models always return 0.
 const MODEL_PRICE_RULES = Object.freeze([
   [/deepseek[-_.]?r1|deepseek[-_.]?reasoner/i, [0.55, 2.19, 0.14]],
-  [/deepseek[-_.]?(?:v4|v3|chat|coder)/i, [0.27, 1.10, 0.07]],
+  [/deepseek[-_.]?(?:v4|v3|chat|coder|flash)/i, [0.27, 1.10, 0.07]],
   [/claude[-_.]?(?:opus|4[-_.]?opus)/i, [15.0, 75.0, 1.50]],
   [/claude[-_.]?(?:sonnet|4[-_.]?sonnet|3[-_.]?[57][-_.]?sonnet)/i, [3.0, 15.0, 0.30]],
   [/claude[-_.]?haiku/i, [0.80, 4.0, 0.08]],
@@ -23,25 +23,46 @@ const MODEL_PRICE_RULES = Object.freeze([
   [/qwen/i, [0.40, 1.20, 0.10]],
 ]);
 
+// Conservative fail-closed floor ($ per 1M tokens: [input, output, cacheRead]) for BudgetLedger when a
+// non-free/non-local model is not listed in MODEL_PRICE_RULES (Q16: never meter unknown paid models as $0).
+export const FALLBACK_UNKNOWN_MODEL_RATE = Object.freeze([1.0, 4.0, 0.25]);
+
 /** Estimate reference USD cost from token counts + model name when a backend omits cost_usd. */
 export function estimateTokenCostUsd({
-  model, input_tokens = 0, output_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, total_tokens = 0,
+  model, input_tokens = 0, output_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0,
+  reasoning_tokens = 0, total_tokens = 0, fallbackRate = null,
 } = {}) {
   const m = typeof model === 'string' ? model.trim() : '';
   if (!m || /(?:^|[-_:/])(?:free|local|ollama)(?:$|\b)/i.test(m)) return 0;
   const matched = MODEL_PRICE_RULES.find(([re]) => re.test(m));
-  if (!matched) return 0;
-  const [inRate, outRate, cacheRate] = matched[1];
+  const rate = matched ? matched[1] : (Array.isArray(fallbackRate) && fallbackRate.length === 3 ? fallbackRate : null);
+  if (!rate) return 0;
+  const [inRate, outRate, cacheRate] = rate;
   let inTok = Math.max(0, Number(input_tokens) || 0);
   let outTok = Math.max(0, Number(output_tokens) || 0);
   const cacheR = Math.max(0, Number(cache_read_tokens) || 0);
   const cacheW = Math.max(0, Number(cache_write_tokens) || 0);
+  const reasonTok = Math.max(0, Number(reasoning_tokens) || 0);
   if (inTok === 0 && outTok === 0 && total_tokens > 0) {
     inTok = Math.round(total_tokens * 0.8);
     outTok = Math.max(0, total_tokens - inTok);
   }
-  const usd = ((inTok + cacheW) * inRate + outTok * outRate + cacheR * cacheRate) / 1_000_000;
+  const usd = ((inTok + cacheW) * inRate + (outTok + reasonTok) * outRate + cacheR * cacheRate) / 1_000_000;
   return Number.isFinite(usd) && usd > 0 ? Math.min(MAX_COST_USD, Math.round(usd * 1e6) / 1e6) : 0;
+}
+
+/** Fail-closed budget estimator (Q16): applies FALLBACK_UNKNOWN_MODEL_RATE for unmatched non-free models. */
+export function estimateBudgetCostUsd(usage = {}) {
+  const reported = Number(usage?.cost_usd);
+  if (Number.isFinite(reported) && reported > 0) return Math.min(MAX_COST_USD, Math.round(reported * 1e6) / 1e6);
+  const est = estimateTokenCostUsd({ ...usage, fallbackRate: FALLBACK_UNKNOWN_MODEL_RATE });
+  if (est > 0) return est;
+  // Handle empty model name with positive tokens under strict budget enforcement (unless explicitly free/local).
+  const m = typeof usage?.model === 'string' ? usage.model.trim() : '';
+  if (!m) {
+    return estimateTokenCostUsd({ ...usage, model: 'unknown-paid-model', fallbackRate: FALLBACK_UNKNOWN_MODEL_RATE });
+  }
+  return 0;
 }
 
 function finiteNonNeg(raw, limit) {

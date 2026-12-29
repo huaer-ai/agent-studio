@@ -13,7 +13,7 @@ import { runReadOnlyVerifier } from './verifier-runner.mjs';
 import { executeAutopilotRun } from './autopilot-executor.mjs';
 
 export class AutopilotService {
-  #store; #hosts; #workspaces; #profiles; #daemons; #coordinator; #credentials; #getCentralOrigin; #logger;
+  #store; #hosts; #workspaces; #profiles; #daemons; #coordinator; #credentials; #getCentralOrigin; #logger; #budgetGuard;
   #listeners = new Set();
   #activeTasks = new Map();
   #cronTimer = null;
@@ -25,7 +25,7 @@ export class AutopilotService {
 
   constructor({
     store, hosts, workspaces, profiles, daemons, coordinator, credentials,
-    getCentralOrigin = () => '', logger = console,
+    getCentralOrigin = () => '', logger = console, budgetGuard = null,
     maxGlobalConcurrent = AUTOPILOT_LIMITS.defaultGlobalConcurrent,
     tickMs = 15_000,
   }) {
@@ -38,6 +38,7 @@ export class AutopilotService {
     this.#credentials = credentials;
     this.#getCentralOrigin = getCentralOrigin;
     this.#logger = logger;
+    this.#budgetGuard = budgetGuard;
     this.#maxGlobalConcurrent = Math.min(Math.max(1, Number(maxGlobalConcurrent) || AUTOPILOT_LIMITS.defaultGlobalConcurrent), AUTOPILOT_LIMITS.maxGlobalConcurrent);
     this.#tickMs = Math.max(1000, Number(tickMs) || 15_000);
   }
@@ -416,7 +417,7 @@ export class AutopilotService {
   async runStandaloneVerifier(principal, input, { signal } = {}) {
     return runReadOnlyVerifier({
       store: this.#store, hosts: this.#hosts, workspaces: this.#workspaces,
-      profiles: this.#profiles, daemons: this.#daemons, principal,
+      profiles: this.#profiles, daemons: this.#daemons, principal, budgetGuard: this.#budgetGuard,
       sourceEnvId: input.workspace_id, hostId: input.host_id, workspaceRoot: input.workspace_root,
       image: input.image, backend: input.backend ?? 'codex', model: input.model,
       prompt: input.prompt, approvalTimeoutSec: input.approval_timeout_sec,
@@ -435,6 +436,7 @@ export class AutopilotService {
       store: this.#store, hosts: this.#hosts, workspaces: this.#workspaces,
       profiles: this.#profiles, daemons: this.#daemons, coordinator: this.#coordinator,
       getCentralOrigin: this.#getCentralOrigin, logger: this.#logger, activeTasks: this.#activeTasks,
+      budgetGuard: this.#budgetGuard,
       isDisposed: () => this.#disposed,
       pauseRule: (p, idArg, code) => this.pauseRule(p, idArg, code),
       emit: ev => this.#emit(ev),

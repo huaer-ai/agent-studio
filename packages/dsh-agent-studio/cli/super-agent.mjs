@@ -54,6 +54,11 @@ const FORBIDDEN_SUPER_AGENT_TOOLS = new Set([
 const FORBIDDEN_GOVERNANCE_METHODS = new Set([
   'profile.apply', 'profile.quick_setup', 'profile.test_provider', 'host.profile', 'host.bootstrap_token',
   'session.policy.set', 'host.daemon.upgrade', 'workspace.sandbox.rebuild',
+  'workspace.scripts.run', 'workspace.scripts.save', 'workspace.scripts.remove', 'workspace.autocheck.set',
+  'workspace.worktree.settle', 'pr.create', 'pr.merge', 'usage.budget.set', 'project.archive',
+  'notify.channel.create', 'notify.channel.update', 'notify.channel.remove', 'notify.channel.pause', 'notify.channel.resume',
+  'notify.push.subscribe', 'notify.push.unsubscribe',
+  'autopilot.rule.create', 'autopilot.rule.update', 'autopilot.rule.remove',
 ]);
 const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'agent.retry', 'verifier.run', 'autopilot.trigger']);
 
@@ -167,7 +172,7 @@ export function isSuperAgentExec(ctx, exec) {
   return false;
 }
 
-export function collectFleetMetrics({ coordinator, runLineage, principal }) {
+export function collectFleetMetrics({ coordinator, runLineage, budgetLedger, principal }) {
   const liveRuns = coordinator?.list ? coordinator.list(principal) : [];
   const activeRuns = liveRuns.filter(r => r.state === RunState.running).length;
   const pendingApprovals = liveRuns.filter(r => r.state === RunState.running && Boolean(r.pending_approval_id)).length;
@@ -197,14 +202,18 @@ export function collectFleetMetrics({ coordinator, runLineage, principal }) {
     fleetEstimatedCostUsd = agg.estimated_cost_usd ?? 0;
     fleetTokens = agg.total_tokens ?? 0;
   }
+  const centralLedger = budgetLedger?.getLedgerSpend?.(principal);
+  if (centralLedger && centralLedger.all_time_usd > 0) {
+    fleetCostUsd = Math.round((fleetCostUsd + centralLedger.all_time_usd) * 1e6) / 1e6;
+  }
   return { activeRuns, pendingApprovals, fleetCostUsd, fleetEstimatedCostUsd, fleetTokens };
 }
 
 export function getSuperAgentStatus({
   registered = false, broken = null, subagentProviderRegistered = false, subagentProviderError = null,
-  coordinator, runLineage, principal, limits = resolveSuperAgentLimits(),
+  coordinator, runLineage, budgetLedger, principal, limits = resolveSuperAgentLimits(),
 }) {
-  const m = collectFleetMetrics({ coordinator, runLineage, principal });
+  const m = collectFleetMetrics({ coordinator, runLineage, budgetLedger, principal });
   const effectiveCostUsd = Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
   return {
     preset_id: SUPER_AGENT_PRESET_ID,
@@ -236,7 +245,7 @@ export function getSuperAgentStatus({
  * 2) Enforces shared synchronous fleet maxConcurrentRuns and hardCostUsd before spawning runs.
  */
 export function createSuperAgentGuard({
-  ctx, coordinator, runLineage, store, principal, limits = resolveSuperAgentLimits(), slotTracker = createSuperAgentSlotTracker(),
+  ctx, coordinator, runLineage, budgetLedger, store, principal, limits = resolveSuperAgentLimits(), slotTracker = createSuperAgentSlotTracker(),
 }) {
   const effectivePrincipal = principal ?? store?.principal;
   const fail = (meta, code, message) => {
@@ -251,6 +260,10 @@ export function createSuperAgentGuard({
     if (FORBIDDEN_GOVERNANCE_METHODS.has(method)) {
       fail(meta, 'super-agent-governance-forbidden',
         `Super Agent cannot invoke owner-only governance mutation "${method}"; ask the operator to update host profiles or bootstrap tokens.`);
+    }
+    if (method === 'agent.dispatch' && args.bypass_budget === true) {
+      fail(meta, 'super-agent-governance-forbidden',
+        'Super Agent cannot set bypass_budget=true on agent.dispatch (Q16); ask the operator to raise Budget caps.');
     }
     if (method === 'agent.control' && args.command === 'approve' && args.decision === 'allow') {
       fail(meta, 'super-agent-approval-forbidden',
@@ -282,7 +295,7 @@ export function createSuperAgentGuard({
       }
     }
     if (RUN_SPAWN_METHODS.has(method)) {
-      const m = collectFleetMetrics({ coordinator, runLineage, principal: effectivePrincipal });
+      const m = collectFleetMetrics({ coordinator, runLineage, budgetLedger, principal: effectivePrincipal });
       const occupied = m.activeRuns + slotTracker.unregisteredCount(coordinator);
       if (occupied >= limits.maxConcurrentRuns) {
         fail(meta, 'super-agent-concurrency-limit',
@@ -303,14 +316,14 @@ export function createSuperAgentGuard({
 
 /** Mount Layer 2 `studio_*` tools, `studio-sandbox` SubagentProvider, `studio_sandbox_batch`, AND `super-agent` preset. */
 export function installSuperAgentLayer(ctx, {
-  installOrchestratorTools, studioToolNames, router, acts, anchorsRoot, store, principal, workspaces, hosts, coordinator, runLineage, invoke, limits,
+  installOrchestratorTools, studioToolNames, router, acts, anchorsRoot, store, principal, workspaces, hosts, coordinator, runLineage, budgetLedger, invoke, limits,
 }) {
   const resolvedLimits = resolveSuperAgentLimits(limits);
   const state = { registered: false, broken: null };
   const slotTracker = createSuperAgentSlotTracker();
-  const superGuard = createSuperAgentGuard({ ctx, coordinator, runLineage, store, principal, limits: resolvedLimits, slotTracker });
+  const superGuard = createSuperAgentGuard({ ctx, coordinator, runLineage, budgetLedger, store, principal, limits: resolvedLimits, slotTracker });
 
-  const collectMetrics = () => collectFleetMetrics({ coordinator, runLineage, principal });
+  const collectMetrics = () => collectFleetMetrics({ coordinator, runLineage, budgetLedger, principal });
   const sandboxProvider = installStudioSandboxSubagentProvider(ctx, {
     store, principal, workspaces, hosts, router, acts, workingDirectory: ctx.workingDirectory, anchorsRoot,
     coordinator, runLineage, invoke, limits: resolvedLimits, slotTracker, collectMetrics,
@@ -367,7 +380,7 @@ export function installSuperAgentLayer(ctx, {
       registered: state.registered, broken: state.broken,
       subagentProviderRegistered: sandboxProvider.isRegistered(),
       subagentProviderError: sandboxProvider.getError(),
-      coordinator, runLineage, principal: p ?? principal, limits: resolvedLimits,
+      coordinator, runLineage, budgetLedger, principal: p ?? principal, limits: resolvedLimits,
     }),
   };
 }

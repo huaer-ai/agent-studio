@@ -8,15 +8,22 @@ import {
 import { formatRuleRow, formatRunRow } from './autopilot-helpers.mjs';
 import { createApprovalWatchdog, runReadOnlyVerifier } from './verifier-runner.mjs';
 
-async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envId, prompt, signal, isDisposed = () => false, emit }) {
-  const dispatched = await coordinator.dispatchAgentRun(principal, {
-    op_id: `ap-coder:${apRunId}:${id('r')}`,
-    environment_id: envId,
-    session_id: `autopilot:${apRunId}`,
-    backend: rule.template.coder_backend ?? 'codex',
-    ...(rule.template.coder_model ? { model: rule.template.coder_model } : {}),
-    prompt,
-  });
+async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envId, prompt, signal, budgetGuard = null, isDisposed = () => false, emit }) {
+  const hold = budgetGuard?.checkAndReserve?.({ environment_id: envId, source: 'autopilot', ref_id: apRunId });
+  let dispatched;
+  try {
+    dispatched = await coordinator.dispatchAgentRun(principal, {
+      op_id: `ap-coder:${apRunId}:${id('r')}`,
+      environment_id: envId,
+      session_id: `autopilot:${apRunId}`,
+      backend: rule.template.coder_backend ?? 'codex',
+      ...(rule.template.coder_model ? { model: rule.template.coder_model } : {}),
+      prompt,
+    });
+  } catch (err) {
+    hold?.release?.();
+    throw err;
+  }
   const runId = dispatched.run_id ?? dispatched.run?.run_id;
   if (!isDisposed()) {
     store.db.prepare('UPDATE autopilot_runs SET coder_env_id=?, coder_run_id=? WHERE ap_run_id=?').run(envId, runId, apRunId);
@@ -79,6 +86,7 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
     });
     return { runId, approvalTimedOut: timedOut, exitState, exitCode, exitError };
   } finally {
+    hold?.release?.();
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     try { unsub?.(); } catch (err) { console.warn('autopilot coder unsub failed:', err?.message ?? err); }
     watchdog.dispose();
@@ -87,7 +95,7 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
 
 /** Execute a queued AutopilotRun end-to-end (single_sandbox / verifier_only / coder_verifier). */
 export async function executeAutopilotRun({
-  store, hosts, workspaces, profiles, daemons, coordinator,
+  store, hosts, workspaces, profiles, daemons, coordinator, budgetGuard = null,
   getCentralOrigin, logger, activeTasks, isDisposed = () => false, pauseRule, emit,
 }, apRunId, { contextBlock = '' } = {}) {
   const row = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId);
@@ -151,7 +159,7 @@ export async function executeAutopilotRun({
     if (rule.template_kind === AutopilotTemplateKind.verifierOnly) {
       store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=? AND state=?').run(AutopilotRunState.verifying, apRunId, AutopilotRunState.queued);
       const vRes = await runReadOnlyVerifier({
-        store, hosts, workspaces, profiles, daemons, principal: rule.principal_id,
+        store, hosts, workspaces, profiles, daemons, principal: rule.principal_id, budgetGuard,
         sourceEnvId: rule.target_env_id, hostId: rule.target_host_id, workspaceRoot: rule.target_repo_root,
         image: rule.template.image, backend: rule.template.verifier_backend ?? 'codex', model: rule.template.verifier_model,
         prompt: [rule.template.verifier_prompt ?? rule.template.prompt, contextBlock].filter(Boolean).join('\n\n'),
@@ -197,7 +205,7 @@ export async function executeAutopilotRun({
       );
       const coderPrompt = [rule.template.prompt, feedback].filter(Boolean).join('\n\n');
       const coderRes = await runCoderTurn({
-        store, coordinator, principal: rule.principal_id, apRunId, rule, envId: coderEnvId, prompt: coderPrompt, signal: ctrl.signal, isDisposed, emit,
+        store, coordinator, principal: rule.principal_id, apRunId, rule, envId: coderEnvId, prompt: coderPrompt, signal: ctrl.signal, budgetGuard, isDisposed, emit,
       });
       dispatchedAnyCoder = true;
       if (coderRes.approvalTimedOut) {
@@ -223,7 +231,7 @@ export async function executeAutopilotRun({
       if (ctrl.signal.aborted) throw new StudioError('cancelled', 'autopilot run cancelled');
       store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=? AND state=?').run(AutopilotRunState.verifying, apRunId, AutopilotRunState.coding);
       const vRes = await runReadOnlyVerifier({
-        store, hosts, workspaces, profiles, daemons, principal: rule.principal_id,
+        store, hosts, workspaces, profiles, daemons, principal: rule.principal_id, budgetGuard,
         sourceEnvId: coderEnvId, image: rule.template.image,
         backend: rule.template.verifier_backend ?? 'codex', model: rule.template.verifier_model,
         prompt: rule.template.verifier_prompt, approvalTimeoutSec: rule.approval_timeout_sec,

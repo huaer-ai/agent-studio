@@ -137,6 +137,7 @@ export class DshLlmBridgeAdapter {
     try {
       options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
       let run;
+      const budgetHold = !prevPending ? envTarget.checkBudget?.({ source: 'remote_run', ref_id: opId }) : null;
       try {
         const autoCp = !prevPending ? await maybeAutoTurnCheckpoint(envTarget, { backend, prompt: rawPrompt, signal: options.signal }) : null;
         const dispatchRun = () => this.coordinator.dispatchAgentRun(this.principal, {
@@ -169,7 +170,7 @@ export class DshLlmBridgeAdapter {
           else if (!turnIdentity.stable) pendingEntry.confirmedTerminal = true;
           throw err;
         }
-      } finally { options.signal?.removeEventListener('abort', onAbortDuringDispatch); }
+      } finally { budgetHold?.release?.(); options.signal?.removeEventListener('abort', onAbortDuringDispatch); }
       thisRunId = run.run_id;
       if (run.run_id && run.run_id !== boundSubRunId) subBinding?.recordRun?.(run.run_id);
       envTarget.onRunDispatched?.(run);

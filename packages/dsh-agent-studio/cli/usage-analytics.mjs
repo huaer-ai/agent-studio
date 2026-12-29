@@ -3,6 +3,7 @@
 // workspace/project breakdowns, backend/model breakdowns, and configurable daily/monthly USD alerts.
 import { requireThat, text } from '../store.mjs';
 import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
+import { BudgetLedger, effectiveRunCostUsd } from './budget-ledger.mjs';
 
 const BUDGET_KV_KEY = 'studio_usage_budget';
 const DAY_MS = 86_400_000;
@@ -92,33 +93,14 @@ export function saveUsageBudget(principal, input, { store }) {
   return { budget: next };
 }
 
-/** Check whether hard daily/monthly USD circuit-breaker should block new agent dispatches. */
-export function checkBudgetCircuitBreaker(principal, { store, runLineage, coordinator, daemons, nowMsFn = () => Date.now() } = {}) {
-  const cfg = readUsageBudget(store, principal);
-  if (!cfg.enforce_hard_limit || (cfg.hard_daily_usd <= 0 && cfg.hard_monthly_usd <= 0)) {
-    return { blocked: false, period: null, spent_usd: 0, limit_usd: 0, today_cost_usd: 0, month_cost_usd: 0, ...cfg };
+/** Check whether hard daily/monthly (global or project) USD circuit-breaker should block new dispatches. */
+export function checkBudgetCircuitBreaker(principal, { store, runLineage, coordinator, daemons, budgetLedger, projects, workspaces, project_id, environment_id, reserve_usd, source, ref_id, nowMsFn = () => Date.now() } = {}) {
+  const ledger = budgetLedger ?? new BudgetLedger({ store, projects, workspaces, runLineage, coordinator, nowMsFn });
+  if (budgetLedger && nowMsFn && !budgetLedger.hasCustomClock) {
+    // Use shared ledger directly (holds concurrency reservations across callers).
   }
-  const nowMs = nowMsFn();
-  const todayKey = utcDayKey(nowMs);
-  const monthPrefix = todayKey.slice(0, 7);
-  const allRuns = collectRuns(principal, { runLineage, coordinator, daemons });
-  let todayCost = 0, monthCost = 0;
-  for (const r of allRuns) {
-    const ts = Date.parse(r.started_at || r.updated_at || r.finished_at || '') || 0;
-    const dayKey = ts > 0 ? utcDayKey(ts) : '';
-    const { cost } = extractUsage(r);
-    if (dayKey === todayKey) todayCost += cost;
-    if (dayKey.startsWith(monthPrefix)) monthCost += cost;
-  }
-  todayCost = roundUsd(todayCost);
-  monthCost = roundUsd(monthCost);
-  if (cfg.hard_daily_usd > 0 && todayCost >= cfg.hard_daily_usd) {
-    return { blocked: true, period: 'daily', spent_usd: todayCost, limit_usd: cfg.hard_daily_usd, today_cost_usd: todayCost, month_cost_usd: monthCost, ...cfg };
-  }
-  if (cfg.hard_monthly_usd > 0 && monthCost >= cfg.hard_monthly_usd) {
-    return { blocked: true, period: 'monthly', spent_usd: monthCost, limit_usd: cfg.hard_monthly_usd, today_cost_usd: todayCost, month_cost_usd: monthCost, ...cfg };
-  }
-  return { blocked: false, period: null, spent_usd: 0, limit_usd: 0, today_cost_usd: todayCost, month_cost_usd: monthCost, ...cfg };
+  const verdict = ledger.checkAndReserve(principal, { project_id, environment_id, reserve_usd, source, ref_id });
+  return verdict;
 }
 
 function canonicalModelName(raw) {
@@ -128,7 +110,7 @@ function canonicalModelName(raw) {
   return parts.length > 0 ? parts[parts.length - 1] : s;
 }
 
-function collectRuns(principal, { runLineage, coordinator, daemons, envFilter, hostFilter }) {
+function collectRuns(principal, { runLineage, coordinator, daemons, envFilter, hostFilter, sinceIso = null }) {
   const byId = new Map();
   const rawLive = (typeof coordinator?.list === 'function' ? coordinator.list(principal) : coordinator?.listAgentRuns?.(principal)) ?? [];
   const live = typeof runLineage?.decorateRuns === 'function' ? runLineage.decorateRuns(rawLive, { includeJournal: false }) : rawLive;
@@ -137,13 +119,18 @@ function collectRuns(principal, { runLineage, coordinator, daemons, envFilter, h
     const onlineHostIds = resolveReconciledHostIds(daemons ?? runLineage?.daemons);
     try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds, { onlineHostIds }); }
     catch (err) { console.warn('usage.analytics reconcileStaleRunning skipped:', err?.message ?? err); }
-    const hist = runLineage.journal.listHistory(principal, {
-      ...(envFilter ? { environment_id: envFilter } : {}),
-      ...(hostFilter ? { host_id: hostFilter } : {}),
-      include_read: true,
-      limit: 1000,
-    }) ?? [];
-    for (const r of hist) if (r?.run_id) byId.set(r.run_id, r);
+    const hist = (sinceIso && typeof runLineage.journal.listSince === 'function')
+      ? runLineage.journal.listSince(principal, sinceIso, {
+        ...(envFilter ? { environment_id: envFilter } : {}),
+        ...(hostFilter ? { host_id: hostFilter } : {}),
+      })
+      : runLineage.journal.listHistory(principal, {
+        ...(envFilter ? { environment_id: envFilter } : {}),
+        ...(hostFilter ? { host_id: hostFilter } : {}),
+        include_read: true,
+        limit: 500,
+      });
+    for (const r of hist ?? []) if (r?.run_id) byId.set(r.run_id, r);
   }
   for (const r of live) {
     if (!r?.run_id) continue;
@@ -165,15 +152,16 @@ function collectRuns(principal, { runLineage, coordinator, daemons, envFilter, h
 function extractUsage(run) {
   const u = run?.usage_summary ?? {};
   const tokens = posNum(u.total_tokens) || (posNum(u.input_tokens) + posNum(u.output_tokens));
-  const cost = posNum(u.cost_usd);
+  const reportedCost = posNum(u.cost_usd);
+  const cost = effectiveRunCostUsd(run);
   const start = run?.started_at ? Date.parse(run.started_at) : 0;
   const end = run?.finished_at ? Date.parse(run.finished_at) : 0;
   const durationMs = posNum(u.duration_ms) || (start > 0 && end >= start ? (end - start) : 0);
-  return { tokens, cost, durationMs };
+  return { tokens, cost, reportedCost, durationMs };
 }
 
 /** Build daily trend series, workspace/project breakdown, backend/model breakdown & soft budget status. */
-export function buildUsageAnalytics(principal, input, { store, workspaces, runLineage, coordinator, daemons, nowMsFn = () => Date.now() }) {
+export function buildUsageAnalytics(principal, input, { store, workspaces, projects, budgetLedger, runLineage, coordinator, daemons, nowMsFn = () => Date.now() }) {
   const rawDays = Number(input?.days ?? 14);
   const days = [7, 14, 30].includes(rawDays) ? rawDays : Math.max(1, Math.min(90, Math.floor(rawDays) || 14));
   const envFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
@@ -183,6 +171,8 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
   const todayKey = utcDayKey(nowMs);
   const monthPrefix = todayKey.slice(0, 7);
   const startMs = Date.parse(`${todayKey}T00:00:00.000Z`) - (days - 1) * DAY_MS;
+  const monthStartMs = Date.parse(`${monthPrefix}-01T00:00:00.000Z`);
+  const sinceIso = new Date(Math.min(startMs, monthStartMs)).toISOString();
 
   const dailyMap = new Map();
   for (let i = 0; i < days; i++) {
@@ -195,16 +185,17 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     if (w?.workspace_id) wsNameById.set(w.workspace_id, w.name || w.workspace_id);
   }
 
-  const allRuns = collectRuns(principal, { runLineage, coordinator, daemons, envFilter, hostFilter });
+  const allRuns = collectRuns(principal, { runLineage, coordinator, daemons, envFilter, hostFilter, sinceIso });
   const wsAgg = new Map();
   const modelAgg = new Map();
+  const projectAgg = new Map();
   let totalRuns = 0, completedRuns = 0, failedRuns = 0, totalTokens = 0, totalCost = 0, unpricedTokens = 0;
   let todayCost = 0, monthCost = 0;
 
   for (const r of allRuns) {
     const ts = Date.parse(r.started_at || r.updated_at || r.finished_at || '') || 0;
     const dayKey = ts > 0 ? utcDayKey(ts) : '';
-    const { tokens, cost, durationMs } = extractUsage(r);
+    const { tokens, cost, reportedCost, durationMs } = extractUsage(r);
     if (dayKey === todayKey) todayCost += cost;
     if (dayKey.startsWith(monthPrefix)) monthCost += cost;
     if (ts > 0 && ts < startMs) continue;
@@ -214,7 +205,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     if (r.state === 'failed') failedRuns += 1;
     totalTokens += tokens;
     totalCost += cost;
-    if (tokens > 0 && cost === 0) unpricedTokens += tokens;
+    if (tokens > 0 && reportedCost === 0) unpricedTokens += tokens;
 
     const dBucket = dailyMap.get(dayKey);
     if (dBucket) {
@@ -231,8 +222,19 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     if (r.state === 'failed') wsCur.failed += 1;
     wsCur.tokens += tokens;
     wsCur.cost_usd = roundUsd(wsCur.cost_usd + cost);
-    if (tokens > 0 && cost === 0) wsCur.unpriced_tokens += tokens;
+    if (tokens > 0 && reportedCost === 0) wsCur.unpriced_tokens += tokens;
     wsAgg.set(wsId, wsCur);
+
+    if (projects?.resolveForWorkspace) {
+      const proj = projects.resolveForWorkspace(principal, wsId, { workspaces });
+      if (proj) {
+        const pCur = projectAgg.get(proj.project_id) ?? { project_id: proj.project_id, name: proj.name, runs: 0, tokens: 0, cost_usd: 0 };
+        pCur.runs += 1;
+        pCur.tokens += tokens;
+        pCur.cost_usd = roundUsd(pCur.cost_usd + cost);
+        projectAgg.set(proj.project_id, pCur);
+      }
+    }
 
     const backend = r.backend || 'unknown';
     const rawModel = r.model || 'default';
@@ -244,10 +246,19 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     if (r.state === 'failed') mCur.failed += 1;
     mCur.tokens += tokens;
     mCur.cost_usd = roundUsd(mCur.cost_usd + cost);
-    if (tokens > 0 && cost === 0) mCur.unpriced_tokens += tokens;
+    if (tokens > 0 && reportedCost === 0) mCur.unpriced_tokens += tokens;
     mCur.total_duration_ms += durationMs;
     modelAgg.set(mKey, mCur);
   }
+
+  const ledger = budgetLedger ?? (store?.db ? new BudgetLedger({ store, projects, workspaces, runLineage, coordinator, nowMsFn }) : null);
+  const ledgerSpend = (!envFilter && !hostFilter && ledger)
+    ? ledger.getLedgerSpend(principal, { nowMs })
+    : { today_usd: 0, month_usd: 0, tokens_today: 0, tokens_month: 0, by_source: {} };
+  todayCost = roundUsd(todayCost + ledgerSpend.today_usd);
+  monthCost = roundUsd(monthCost + ledgerSpend.month_usd);
+  totalCost = roundUsd(totalCost + ledgerSpend.month_usd);
+  totalTokens += ledgerSpend.tokens_month;
 
   const budgetCfg = readUsageBudget(store, principal);
   const dailyPct = budgetCfg.daily_usd > 0 ? Math.round((todayCost / budgetCfg.daily_usd) * 100) : 0;
@@ -277,6 +288,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
       unpriced_tokens: unpricedTokens,
       today_cost_usd: roundUsd(todayCost),
       month_cost_usd: roundUsd(monthCost),
+      central_and_verifier_month_usd: ledgerSpend.month_usd,
     },
     budget: {
       ...budgetCfg,
@@ -286,8 +298,10 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
       circuit_tripped: circuitTripped,
       circuit_period: circuitPeriod,
     },
+    ledger_by_source: ledgerSpend.by_source,
     daily: [...dailyMap.values()],
     by_workspace: [...wsAgg.values()].sort(sortDesc).slice(0, 12),
+    by_project: [...projectAgg.values()].sort(sortDesc).slice(0, 12),
     by_model: [...modelAgg.values()].sort(sortDesc).slice(0, 12).map(m => ({
       backend: m.backend,
       model: m.model,

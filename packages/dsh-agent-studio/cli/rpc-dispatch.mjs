@@ -10,6 +10,7 @@ import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineag
 import { dispatchWorkspaceWorktreeRpc } from './worktree-rpc.mjs';
 import { dispatchPhaseBRpc, isPhaseBRpc } from './autopilot-rpc.mjs';
 import { dispatchV07Rpc, isV07Rpc } from './v07-rpc.mjs';
+import { dispatchProjectRpc, isProjectRpc } from './phase1-rpc.mjs';
 import { triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 import { resolveSubagentSessionFolder } from './super-agent-cockpit.mjs';
 
@@ -17,7 +18,7 @@ const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source'
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
-  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, previews, autopilot, notify, syncBoundHosts, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, loadPreStepModules, diagnosticSessions, diagnosticWatches, dshModelSync, codeAgents, ensureFreshSubscription,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, previews, autopilot, notify, syncBoundHosts, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, loadPreStepModules, diagnosticSessions, diagnosticWatches, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger,
 }) {
   const runLineage = providedLineage ?? new RunLineageStore({
     coordinator, workspaces, store,
@@ -61,7 +62,8 @@ export function createRpcDispatcher({
   };
 
   return async function dispatch(method, input, signal, principal) {
-    if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, autopilot, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, dshModelSync, codeAgents, ensureFreshSubscription });
+    if (isProjectRpc(method)) return dispatchProjectRpc(method, input, principal, { projects, budgetLedger, workspaces, store });
+    if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, autopilot, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger });
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync });
     switch (method) {
       case 'status':
@@ -305,6 +307,7 @@ export function createRpcDispatcher({
         transfers.forget(anchor, wsId);
         coordinator?.pruneWorkspace?.(wsId);
         runLineage?.pruneWorkspace?.(wsId);
+        projects?.unbindWorkspace?.(principal, wsId);
         return { workspace_id: wsId, removed: true };
       }
 
@@ -355,7 +358,7 @@ export function createRpcDispatcher({
       case 'agent.list':
       case 'agent.get':
       case 'agent.wait':
-        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, ensureFreshSubscription, store, dshModelSync });
+        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, ensureFreshSubscription, store, dshModelSync, budgetLedger, projects });
       case 'session.switch_model':
         fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
         return switchSessionModel(principal, input, { coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults });

@@ -30,6 +30,8 @@ import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { ORCHESTRATOR_TOOL_NAMES, installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { installSuperAgentLayer } from './cli/super-agent.mjs';
+import { ProjectRegistry } from './cli/project-registry.mjs';
+import { BudgetLedger, createSessionProjectResolver, installCentralBudgetGuard } from './cli/budget-ledger.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, auditRpcFailure, pruneAuditEvents, shouldSkipExternalAudit } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { withDshModelSyncProfiles } from './cli/dsh-model-sync-helpers.mjs';
@@ -210,6 +212,9 @@ export async function apply(ctx, config = {}) {
   }, OPS_PRUNE_INTERVAL_MS);
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
+  const projects = new ProjectRegistry({ store });
+  const budgetLedger = new BudgetLedger({ store, projects, workspaces, runLineage, coordinator });
+  const centralBudgetPort = budgetLedger.createExtensionPort(store.principal);
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
   const spawning = routeHostSubprocess(ctx.subprocess, router);
@@ -248,8 +253,12 @@ export async function apply(ctx, config = {}) {
 
   const sessionDefaults = new Map();
 
-  // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4).
+  // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4) + Q16 llm/stream hard budget guard.
   ctx.inject(['llm'], scope => {
+    const budgetGuard = installCentralBudgetGuard(scope, {
+      ledger: budgetLedger, principal: store.principal, store, logger: ctx.logger,
+      resolveProjectId: createSessionProjectResolver({ ctx, router, workspaces, projects, principal: store.principal }),
+    });
     const reg = installDshLlmBridge(scope, {
       coordinator, principal: store.principal, sessionDefaults,
       withDispatchMeta: (meta, fn) => runLineage.withDispatchMeta(meta, fn),
@@ -291,6 +300,7 @@ export async function apply(ctx, config = {}) {
           attachCheckpointRun: (cpId, runId) => attachCheckpointRunId(store, ws.workspace_id, cpId, runId),
           consumeHandoff: () => consumeWorkspaceHandoff(store, ws.workspace_id),
           consumeForkCarry: () => consumeSessionForkCarry(store, sessionId),
+          checkBudget: opts => centralBudgetPort.checkAndReserve({ environment_id: ws.workspace_id, ...opts }),
           ...createBridgeRunLifecycleHooks({ runLineage, principal: store.principal, environmentId: ws.workspace_id }),
           assertBackendAvailable: ws.kind === 'sandbox' && ws.container_id
             ? (b => assertSandboxBackendInstalled({ daemonClient: dc, containerId: ws.container_id, image: ws.image || ws.name, backend: b }))
@@ -302,7 +312,7 @@ export async function apply(ctx, config = {}) {
         };
       },
     });
-    scope.effect(() => () => reg.dispose());
+    scope.effect(() => () => { budgetGuard.dispose(); reg.dispose(); });
   });
 
   ctx.effect(() => async () => {
@@ -371,15 +381,15 @@ export async function apply(ctx, config = {}) {
     original: () => ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/, ''))?.handler,
   }), 'agent-studio: Sidebar bridge for host workspaces');
 
-  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, ensureFreshSubscription, credentials: () => credentialProvider });
+  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, projects, budgetLedger, ensureFreshSubscription, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
-  const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: withDshModelSyncProfiles(profiles, dshModelSync), daemons, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
-  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
+  const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: withDshModelSyncProfiles(profiles, dshModelSync), daemons, coordinator, budgetLedger, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
+  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, projects, budgetLedger, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
   let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
     getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents, ensureFreshSubscription,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,
@@ -420,7 +430,7 @@ export async function apply(ctx, config = {}) {
   // Layer 2 Central Orchestrator `studio_*` tools + DSH Super Agent (`preset-super-agent`) with #162 & USD guardrails (#53).
   superAgentLayer = installSuperAgentLayer(ctx, {
     installOrchestratorTools, studioToolNames: ORCHESTRATOR_TOOL_NAMES, router, acts, anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot,
-    store, principal: store.principal, workspaces, hosts, coordinator, runLineage,
+    store, principal: store.principal, workspaces, hosts, coordinator, runLineage, budgetLedger,
     invoke: async (method, payload, signal) => {
       const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
       if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);
