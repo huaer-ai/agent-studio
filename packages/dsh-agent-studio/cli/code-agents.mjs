@@ -1,5 +1,6 @@
 // First-class Code Agent registry (T3 Code ProviderInstance model) + remote Subscription/OAuth Login (BYOS).
 import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import { requireThat, text } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
 import { HARNESS_PRESETS } from '../profiles/harness-presets.mjs';
@@ -86,7 +87,8 @@ export class CodeAgentsService {
 
   async #probeFileExists(client, path) {
     try {
-      const st = typeof client.fsLstat === 'function' ? await client.fsLstat(path, '/') : await client.fsStat(path);
+      const root = posix.dirname(path);
+      const st = typeof client.fsLstat === 'function' ? await client.fsLstat(path, root, { root }) : await client.fsStat(path, { root });
       const info = st?.info ?? st;
       return Boolean(info && info.exists !== false && (info.type === 'file' || info.isFile === true));
     } catch (err) { void err; return false; }
@@ -293,7 +295,7 @@ export class CodeAgentsService {
     requireThat(Boolean(client && !client.closed), 'daemon-offline', `host ${host.name} daemon is offline`);
     const authDir = authDirForHost(host, backend, inst);
     if (typeof client.fsRemove === 'function') {
-      try { await client.fsRemove(authDir, true, { timeoutMs: 10000 }); }
+      try { await client.fsRemove(authDir, true, { root: posix.dirname(authDir), timeoutMs: 10000 }); }
       catch (err) { if (!/ENOENT|not-found|no such file/i.test(String(err?.message ?? ''))) throw err; }
     } else {
       await client.call('exec.start', { id: `logout-${randomUUID().slice(0, 8)}`, argv: ['/bin/sh', '-c', `rm -rf ${shellQuote(authDir)}`], cwd: '/tmp' }, { timeoutMs: 10000 });

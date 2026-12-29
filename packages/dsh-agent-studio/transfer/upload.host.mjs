@@ -67,10 +67,9 @@ function begin() {
   }
   try {
     temporary=join(parentReal,`.${spec.name.slice(0,100)}.${randomBytes(6).toString('hex')}.upload`);
-    fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
-    if(existing!==undefined) fchmodSync(fd,existing.mode & 0o7777);
+    fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o600);
   } catch(error) {temporary=undefined;return fail(codeOf(error),`cannot create the temporary file (${error.code})`);}
-  spec.destination=destination;spec.rootReal=rootReal;spec.parentReal=parentReal;spec.replace=existing!==undefined;
+  spec.destination=destination;spec.rootReal=rootReal;spec.parentReal=parentReal;spec.replace=existing!==undefined;spec.mode=existing!==undefined?(existing.mode & 0o777):0o644;
   process.stdout.write('{"event":"ready"}\n');
   process.stdin.on('data',receive);
   process.stdin.on('end',complete);
@@ -92,6 +91,7 @@ function complete() {
   if(finished) return;
   if(written!==spec.size) return fail('size-mismatch',`${written} bytes arrived, ${spec.size} were announced`);
   try {
+    fchmodSync(fd,spec.mode);
     fsyncSync(fd);
     const size=fstatSync(fd).size;
     closeSync(fd);fd=undefined;

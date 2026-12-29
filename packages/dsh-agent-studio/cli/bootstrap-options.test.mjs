@@ -66,22 +66,15 @@ test('#117: warn for explicit and server-selected loopback origins, never for re
   assert.deepEqual(io.calls, [['host.bootstrap_token', { name: 'lab' }]]);
 });
 
-test('#117/I5: orchestrator and MCP cannot self-authorize plaintext, even when called directly or confirmed', async () => {
+test('#117/I5/KC-03: orchestrator and MCP never expose owner-only host_bootstrap', async () => {
   const io = fixture();
   const tool = createOrchestratorTools({ invoke: io.call }).find(t => t.name === 'studio_host_bootstrap');
-  const unsafe = { name: 'lab', origin: lan, allow_insecure: true };
-  assert.ok(!Object.hasOwn(tool.parameters.properties, 'allow_insecure'));
-  await assert.rejects(tool.execute(unsafe, {}), /owner.*CLI/);
+  assert.equal(tool, undefined, 'studio_host_bootstrap is owner-only and must not be exposed in orchestrator tools');
   const mcp = createServer({ allowOrchestrator: true, allowDestructive: true, call: io.call });
   const ask = args => mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'host_bootstrap', arguments: args } });
   await mcp.handle({ jsonrpc: '2.0', id: 0, method: 'initialize' });
-  for (const [input, expected] of [[{ ...unsafe, confirm: true }, /invalid-arguments.*owner/], [{ name: 'lab', confirm: false }, /confirmation-required/]]) {
-    const { result } = await ask(input);
-    assert.equal(result.isError, true);
-    assert.match(result.content[0].text, expected);
-  }
+  const { result } = await ask({ name: 'lab', origin: 'https://studio.example', confirm: true });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /tool-not-available/);
   assert.deepEqual(io.calls, []);
-  assert.match((await ask({ name: 'lab', origin: lan, confirm: true })).result.content[0].text, /insecure-origin.*owner/);
-  assert.equal((await ask({ name: 'lab', origin: 'https://studio.example', confirm: true })).result.isError, false);
-  assert.deepEqual(io.calls.at(-1), ['host.bootstrap_token', { name: 'lab', origin: 'https://studio.example' }]);
 });

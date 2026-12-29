@@ -13,12 +13,21 @@ import {
 import { modelSetupHint } from '../client/model-setup.mjs';
 import { woDeriveRepoName, woValidateGitUrl } from '../client/workspace-onboarding-helpers.mjs';
 
-test('Stage 8: validateGitCloneUrl and deriveCloneFolderName enforce safe protocols and mask credentials', () => {
-  const ok1 = validateGitCloneUrl('https://user:secret@github.com/huaer-ai/agent-studio.git');
-  assert.equal(ok1.sanitized, 'https://user:***@github.com/huaer-ai/agent-studio.git');
+test('Stage 8: validateGitCloneUrl and deriveCloneFolderName enforce safe protocols and reject embedded credentials', () => {
+  const ok1 = validateGitCloneUrl('https://github.com/huaer-ai/agent-studio.git');
+  assert.equal(ok1.sanitized, 'https://github.com/huaer-ai/agent-studio.git');
   assert.equal(deriveCloneFolderName(ok1.url), 'agent-studio');
   assert.equal(woDeriveRepoName('git@github.com:org/my-app.git'), 'my-app');
   assert.equal(woValidateGitUrl('git@github.com:org/my-app.git'), null);
+  assert.equal(validateGitCloneUrl('ssh://git@github.com/org/repo.git').sanitized, 'ssh://git@github.com/org/repo.git');
+
+  for (const badCred of [
+    'https://user:secret@github.com/huaer-ai/agent-studio.git',
+    'https://ghp_secret123@github.com/huaer-ai/agent-studio.git',
+    'ssh://git:secret@github.com/org/repo.git',
+  ]) {
+    assert.throws(() => validateGitCloneUrl(badCred), err => err?.code === 'secret-in-plain-value', `should reject ${badCred}`);
+  }
 
   for (const bad of ['-u/bin/sh', 'file:///etc/passwd', 'ext::sh -c id', 'https://github.com/a b', '']) {
     assert.throws(() => validateGitCloneUrl(bad), `should reject ${bad}`);

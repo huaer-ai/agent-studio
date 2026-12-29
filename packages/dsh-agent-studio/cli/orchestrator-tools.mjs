@@ -195,27 +195,6 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     method: 'host.list',
   },
   {
-    name: 'studio_host_bootstrap',
-    description: 'Generate a short-lived command with a single-use token to install and register the Linux Host Daemon. Use an HTTPS origin reachable from that host; only the owner can opt in to plaintext HTTP via the panel or CLI. Pass replace_host: true explicitly to replace an existing non-removed host with the same name.',
-    map(args) {
-      // I5: the runtime may call execute() directly without validating the tool schema.
-      requireThat(!Object.hasOwn(args, 'allow_insecure'), 'invalid-input', 'Use HTTPS. Plaintext HTTP requires the owner to opt in via the panel or CLI, not a tool argument.');
-      return args;
-    },
-    parameters: {
-      required: ['name'],
-      properties: {
-        name: { type: 'string' },
-        alias: { type: 'string' },
-        tags: { type: 'array', items: { type: 'string' } },
-        profile_id: { type: 'string' },
-        origin: { type: 'string' },
-        replace_host: { type: 'boolean', description: 'Set to true only when intentionally replacing an existing host with the same name.' },
-      },
-    },
-    method: 'host.bootstrap_token',
-  },
-  {
     name: 'studio_host_select',
     description: 'Select the best ready host by tags, Docker requirement, and real-time CPU/memory headroom.',
     parameters: { properties: { tags: { type: 'array', items: { type: 'string' } }, require_docker: { type: 'boolean' } } },
@@ -292,18 +271,6 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     description: 'Get one environment profile definition (never returns plaintext secret values).',
     parameters: { required: ['profile_id'], properties: { profile_id: { type: 'string' } } },
     method: 'profile.get',
-  },
-  {
-    name: 'studio_profile_apply',
-    description: 'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, GitHub/GitLab plugins, sandbox_spec) and immediately sync bound hosts.',
-    parameters: { required: ['name', 'content'], properties: { name: { type: 'string' }, content: { type: 'object', additionalProperties: true } } },
-    method: 'profile.apply',
-  },
-  {
-    name: 'studio_host_assign_profile',
-    description: 'Bind or unbind a profile on a host, triggering immediate isolated config sync and Egress Gateway hot-reload.',
-    parameters: { required: ['host_id', 'profile_id'], properties: { host_id: { type: 'string' }, profile_id: { oneOf: [{ type: 'string' }, { type: 'null' }] } } },
-    method: 'host.profile',
   },
   {
     name: 'studio_profile_check',

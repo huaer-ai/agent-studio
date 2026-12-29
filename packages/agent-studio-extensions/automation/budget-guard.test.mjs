@@ -42,10 +42,11 @@ function makeFixture(t, { budgetGuard, daemonOverrides = {} } = {}) {
     async removeSandbox(cid) { this.removedContainers.push(cid); return { removed: true }; },
     async cancelAgent() { return { cancelled: true }; },
     async startAgent(p) {
+      const nonce = /<verifier_verdict\s+nonce="([a-f0-9]+)">/.exec(String(p.prompt ?? ''))?.[1] ?? '';
       queueMicrotask(() => {
         for (const fn of listeners) {
           fn({ run_id: p.run_id, kind: 'usage', input_tokens: 4000, output_tokens: 1500, total_tokens: 5500, cost_usd: 0.042 });
-          fn({ run_id: p.run_id, kind: 'output', data: '<verifier_verdict>{"verdict":"pass","summary":"Green","findings":[],"commands_run":["npm test"]}</verifier_verdict>' });
+          fn({ run_id: p.run_id, kind: 'output', data: `<verifier_verdict nonce="${nonce}">{"nonce":"${nonce}","verdict":"pass","summary":"Green","findings":[],"commands_run":["npm test"]}</verifier_verdict>` });
           fn({ run_id: p.run_id, kind: 'exited', exit_code: 0 });
         }
       });

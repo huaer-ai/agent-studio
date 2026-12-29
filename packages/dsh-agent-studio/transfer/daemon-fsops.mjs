@@ -73,7 +73,8 @@ function decodeUtf8Strict(bytes) {
 }
 
 async function resolveInside(daemon, root, rel, signal, strictRoot = false) {
-  const rootOpt = strictRoot ? { root } : {};
+  requireThat(typeof root === 'string' && root.startsWith('/'), 'invalid-path', 'managed workspace root is required');
+  const rootOpt = { root };
   const rootTarget = await daemon.fsResolve('.', root, { ...rootOpt, signal });
   if (strictRoot) requireThat(posix.relative(root, rootTarget.targetKey) === '', 'outside-workspace', 'the sandbox root is not canonical');
   const target = rel === '' ? rootTarget : await daemon.fsResolve(rel, root, { ...rootOpt, signal });
@@ -86,8 +87,9 @@ async function resolveInside(daemon, root, rel, signal, strictRoot = false) {
  * `remove`, `write` with strong CAS `expectedMtimeMs`, `search`) via Go Host Daemon with zero Node.js.
  */
 export async function operateViaDaemon(daemon, root, operation, { input, signal, strictRoot = false } = {}) {
+  requireThat(typeof root === 'string' && root.startsWith('/'), 'invalid-path', 'managed workspace root is required');
   const op = operation.op;
-  const rootOpt = strictRoot ? { root } : {};
+  const rootOpt = { root };
   try {
     if (op === 'stat') {
       const rel = normalRel(operation.path);

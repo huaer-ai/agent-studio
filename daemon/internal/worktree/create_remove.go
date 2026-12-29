@@ -324,34 +324,10 @@ func (m *Manager) validateSourceRepo(ctx context.Context, p proto.WorktreeCreate
 		gitDir = gitEntry
 		commonDir = gitEntry
 	} else if fi.Mode().IsRegular() {
-		raw, rerr := os.ReadFile(gitEntry)
-		if rerr != nil || len(raw) > 4096 {
-			return "", "", "", fmt.Errorf("%w: unreadable source .git gitfile", ErrUnsafeSourceRepo)
-		}
-		line := strings.TrimSpace(string(raw))
-		if !strings.HasPrefix(line, "gitdir:") {
-			return "", "", "", fmt.Errorf("%w: malformed source .git gitfile", ErrUnsafeSourceRepo)
-		}
-		target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(realRepo, target)
-		}
-		gitDir, err = filepath.EvalSymlinks(filepath.Clean(target))
-		if err != nil {
-			return "", "", "", fmt.Errorf("%w: invalid source gitdir: %v", ErrUnsafeSourceRepo, err)
-		}
-		commonDir = gitDir
-		if rawCommon, cerr := os.ReadFile(filepath.Join(gitDir, "commondir")); cerr == nil {
-			rel := strings.TrimSpace(string(rawCommon))
-			if rel != "" {
-				cpath := rel
-				if !filepath.IsAbs(cpath) {
-					cpath = filepath.Join(gitDir, rel)
-				}
-				if resolved, rerr := filepath.EvalSymlinks(filepath.Clean(cpath)); rerr == nil {
-					commonDir = resolved
-				}
-			}
+		var rerr error
+		gitDir, commonDir, rerr = m.resolveValidatedSourceGitfile(realRepo, gitEntry, realWorktreesRoot, p)
+		if rerr != nil {
+			return "", "", "", rerr
 		}
 	} else {
 		return "", "", "", fmt.Errorf("%w: unsupported .git entry type", ErrUnsafeSourceRepo)

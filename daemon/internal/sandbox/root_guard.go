@@ -169,8 +169,11 @@ func (m *Manager) ValidateWorkspaceRoot(rawRoot, agentStateDir string, protected
 	addResolvedPair(homeSet, os.Getenv("HOME"))
 
 	protectedSet := make(map[string]struct{})
-	for _, d := range []string{m.stateRoot, m.managedConfigDir, m.egressSocketDir, m.installDir, agentStateDir} {
+	for _, d := range []string{m.stateRoot, m.managedConfigDir, m.egressSocketDir, m.egressROSocketDir, m.installDir, agentStateDir} {
 		addResolvedPair(protectedSet, d)
+	}
+	if strings.TrimSpace(m.managedConfigDir) != "" {
+		addResolvedPair(protectedSet, filepath.Join(filepath.Dir(filepath.Clean(m.managedConfigDir)), "runtime-auth-private"))
 	}
 	for _, d := range m.protectedPaths {
 		addResolvedPair(protectedSet, d)

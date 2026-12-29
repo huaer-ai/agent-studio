@@ -1,11 +1,117 @@
 package syncer
 
 import (
+	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 )
+
+type allowPrivateRFC1918CtxKey struct{}
+
+func withAllowPrivateRFC1918(ctx context.Context, allow bool) context.Context {
+	if !allow {
+		return ctx
+	}
+	return context.WithValue(ctx, allowPrivateRFC1918CtxKey{}, true)
+}
+
+func isAllowPrivateRFC1918(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(allowPrivateRFC1918CtxKey{}).(bool)
+	return v
+}
+
+var blockedGitMetadataHosts = map[string]struct{}{
+	"metadata.google.internal":     {},
+	"metadata.goog":                {},
+	"metadata":                     {},
+	"instance-data":                {},
+	"instance-data.ec2.internal":   {},
+	"metadata.tencentyun.com":      {},
+	"metadata.packet.net":          {},
+	"metadata.platformequinix.com": {},
+	"ip6-localhost":                {},
+	"ip6-loopback":                 {},
+	"localhost.localdomain":        {},
+}
+
+func isBlockedGitMetadataHost(h string) bool {
+	if _, blocked := blockedGitMetadataHosts[h]; blocked {
+		return true
+	}
+	return strings.HasSuffix(h, ".internal") && strings.Contains(h, "metadata")
+}
+
+func isDisallowedResolvedIP(ip net.IP, allowPrivateRFC1918 bool) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.WithZone("").Unmap()
+	if allowPrivateRFC1918 {
+		for _, pfx := range loopbackOrMetadataPrefixes {
+			if pfx.Contains(addr) {
+				return true
+			}
+		}
+		return addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified()
+	}
+	for _, pfx := range nonPublicPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return !addr.IsGlobalUnicast()
+}
+
+// checkGitCloneHostDNS validates host literals and DNS resolution against SSRF / DNS rebinding before host-side git clone (DAEMON-SEC-05).
+func checkGitCloneHostDNS(ctx context.Context, hostPort string, allowPrivateRFC1918 bool, lookup func(context.Context, string) ([]net.IPAddr, error)) error {
+	h := stripHostPortNormalized(hostPort)
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || isBlockedGitMetadataHost(h) {
+		return fmt.Errorf("ssrf-blocked: git clone host %q is forbidden", hostPort)
+	}
+	if allowPrivateRFC1918 {
+		if isLoopbackOrMetadataHost(hostPort) {
+			return fmt.Errorf("ssrf-blocked: git clone host %q targets loopback or metadata address", hostPort)
+		}
+	} else if isPrivateOrLoopbackHost(hostPort) {
+		return fmt.Errorf("ssrf-blocked: git clone host %q targets private or loopback address", hostPort)
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return nil
+	}
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := lookup(lookupCtx, h)
+	if err != nil {
+		if os.Getenv("AGENT_STUDIO_UPSTREAM_PROXY_SKIP_LOCAL_DNS") == "1" {
+			return nil
+		}
+		return fmt.Errorf("ssrf-blocked: dns lookup failed for git clone host %q: %w", h, err)
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("ssrf-blocked: git clone host %q resolved to no addresses", h)
+	}
+	for _, a := range addrs {
+		if isDisallowedResolvedIP(a.IP, allowPrivateRFC1918) {
+			return fmt.Errorf("ssrf-blocked: git clone host %q resolved to disallowed address", h)
+		}
+	}
+	return nil
+}
 
 var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),

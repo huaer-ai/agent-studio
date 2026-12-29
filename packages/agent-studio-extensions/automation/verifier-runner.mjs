@@ -1,171 +1,13 @@
 // Mechanical Read-Only Verifier sandbox runner & Approval Timeout Watchdog (M6, I15, F13).
+import { randomBytes } from 'node:crypto';
 import { EnvironmentState, HostState, StudioError, id, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { AUTOPILOT_LIMITS, ApprovalOnTimeout, VerifierVerdict } from './constants.mjs';
+import {
+  buildVerifierPrompt, createApprovalWatchdog, normalizeApprovalPolicy,
+  parseVerifierVerdict, resolveVerifierDefaultModel,
+} from './verifier-helpers.mjs';
 
-const VERDICT_VALUES = new Set(Object.values(VerifierVerdict));
-const VERIFIER_PROTOCOLS = Object.freeze({
-  'claude-code': ['anthropic-messages'],
-  codex: ['openai-responses'],
-  agy: ['google-generative-ai', 'anthropic-messages', 'openai-responses', 'openai-completions'],
-  opencode: ['anthropic-messages', 'openai-responses', 'openai-completions', 'google-generative-ai'],
-});
-
-function resolveVerifierDefaultModel(profileContent, backend) {
-  const allowed = VERIFIER_PROTOCOLS[backend];
-  const providers = profileContent?.model_config?.providers;
-  if (!allowed || !providers || typeof providers !== 'object') return undefined;
-  const firstModel = prov => (Array.isArray(prov?.models) ? prov.models.map(m => (typeof m === 'string' ? m.trim() : String(m?.id ?? '').trim())).find(Boolean) : '') || '';
-  const bound = profileContent?.model_config?.backend_bindings?.[backend];
-  if (bound?.provider && Object.hasOwn(providers, bound.provider) && allowed.includes(providers[bound.provider]?.api)) {
-    const m = (typeof bound.model === 'string' ? bound.model.trim() : '') || firstModel(providers[bound.provider]);
-    if (m) return m.includes('/') ? m : `${bound.provider}/${m}`;
-  }
-  for (const route of Object.keys(providers).sort()) {
-    const prov = providers[route];
-    if (!prov || !allowed.includes(prov.api)) continue;
-    const m = firstModel(prov);
-    if (m) return m.includes('/') ? m : `${route}/${m}`;
-  }
-  return undefined;
-}
-
-/**
- * Parse a structured Verifier verdict envelope (`<verifier_verdict>{...}</verifier_verdict>`).
- * Missing or malformed verdicts ALWAYS fail closed to `needs_human` (never `pass`).
- */
-export function parseVerifierVerdict(rawOutput) {
-  const text = String(rawOutput ?? '');
-  const tagMatches = [...text.matchAll(/<verifier_verdict>\s*([\s\S]*?)\s*<\/verifier_verdict>/gi)];
-  let jsonText = tagMatches.length > 0 ? tagMatches.at(-1)[1] : null;
-  if (!jsonText) {
-    const fenced = [...text.matchAll(/```json\s*([\s\S]*?)\s*```/gi)].map(m => m[1]).filter(b => /"verdict"/i.test(b));
-    if (fenced.length > 0) jsonText = fenced.at(-1);
-  }
-  if (!jsonText) {
-    return {
-      verdict: VerifierVerdict.needsHuman,
-      summary: 'Verifier did not emit a structured <verifier_verdict> block; human review required.',
-      findings: [],
-      commands_run: [],
-      parse_error: true,
-    };
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    return {
-      verdict: VerifierVerdict.needsHuman,
-      summary: 'Verifier emitted malformed JSON in <verifier_verdict>; human review required.',
-      findings: [],
-      commands_run: [],
-      parse_error: true,
-    };
-  }
-  const verdict = String(parsed?.verdict ?? '').trim().toLowerCase();
-  if (!VERDICT_VALUES.has(verdict)) {
-    return {
-      verdict: VerifierVerdict.needsHuman,
-      summary: `Verifier returned unknown verdict "${verdict}"; human review required.`,
-      findings: [],
-      commands_run: [],
-      parse_error: true,
-    };
-  }
-  const findings = Array.isArray(parsed.findings)
-    ? parsed.findings.slice(0, 30).map(item => (typeof item === 'string' ? item.slice(0, 1000) : JSON.stringify(item).slice(0, 1000)))
-    : [];
-  const commandsRun = Array.isArray(parsed.commands_run)
-    ? parsed.commands_run.slice(0, 30).map(c => String(c).slice(0, 500))
-    : [];
-  return {
-    verdict,
-    summary: String(parsed.summary ?? '').trim().slice(0, 2000) || `Verifier verdict: ${verdict}`,
-    findings,
-    commands_run: commandsRun,
-    parse_error: false,
-  };
-}
-
-/** Validate unattended approval timeout policy (I15: hard-forbids auto_allow). */
-export function normalizeApprovalPolicy({ timeoutSec = AUTOPILOT_LIMITS.defaultApprovalTimeoutSec, onTimeout = ApprovalOnTimeout.deny } = {}) {
-  const sec = Number(timeoutSec);
-  requireThat(
-    Number.isInteger(sec) && sec >= AUTOPILOT_LIMITS.minApprovalTimeoutSec && sec <= AUTOPILOT_LIMITS.maxApprovalTimeoutSec,
-    'invalid-input',
-    `approval_timeout_sec must be between ${AUTOPILOT_LIMITS.minApprovalTimeoutSec} and ${AUTOPILOT_LIMITS.maxApprovalTimeoutSec}`,
-  );
-  const action = String(onTimeout ?? ApprovalOnTimeout.deny).trim();
-  requireThat(
-    action === ApprovalOnTimeout.deny || action === ApprovalOnTimeout.interrupt,
-    'invalid-input',
-    'approval_on_timeout must be "deny" or "interrupt" (auto_allow is forbidden by I15)',
-  );
-  return { timeoutSec: sec, onTimeout: action };
-}
-
-/**
- * Attach a bounded Fail-Closed approval watchdog to a running AgentRun (I15, F13).
- * Whenever an approval request arrives, starts a timer for `timeoutSec`; if unhandled before expiry,
- * invokes `onExpire({ approvalId, opId, onTimeout })` using a deterministic idempotent op_id.
- */
-export function createApprovalWatchdog({ apRunId, timeoutSec, onTimeout, onPending, onExpire }) {
-  const timers = new Map();
-  let disposed = false;
-
-  function clear(approvalId) {
-    if (approvalId !== undefined) {
-      const t = timers.get(approvalId);
-      if (t) { clearTimeout(t); timers.delete(approvalId); }
-      return;
-    }
-    for (const t of timers.values()) clearTimeout(t);
-    timers.clear();
-  }
-
-  function observeEvent(ev) {
-    if (disposed || !ev) return;
-    const rawApprovalId = ev.data?.approval_id ?? ev.approval_id;
-    if (ev.kind === 'approval_request' && rawApprovalId) {
-      const approvalId = String(rawApprovalId);
-      if (timers.has(approvalId)) return;
-      const expiresAt = new Date(Date.now() + timeoutSec * 1000).toISOString();
-      onPending?.({ approval_id: approvalId, expires_at: expiresAt, on_timeout: onTimeout });
-      const timer = setTimeout(() => {
-        timers.delete(approvalId);
-        if (disposed) return;
-        const opId = `ap-timeout:${apRunId}:${approvalId}`;
-        void Promise.resolve(onExpire({ approvalId, opId, onTimeout })).catch(err => console.warn('autopilot approval timeout action failed:', err?.message ?? err));
-      }, timeoutSec * 1000);
-      timer.unref?.();
-      timers.set(approvalId, timer);
-    } else if (ev.kind === 'approval_resolved' && rawApprovalId) {
-      clear(String(rawApprovalId));
-    } else if (ev.kind === 'exited') {
-      clear();
-    }
-  }
-
-  return {
-    observeEvent,
-    clear,
-    dispose() { disposed = true; clear(); },
-  };
-}
-
-function buildVerifierPrompt({ userPrompt, sourceLabel }) {
-  const focus = String(userPrompt ?? '').trim() || 'Inspect the workspace changes, run relevant tests/linters in /tmp if needed, and verify correctness and security.';
-  return [
-    'You are an independent READ-ONLY Verifier running inside a physically read-only Docker sandbox (/workspace is mounted :ro).',
-    'You CANNOT and MUST NOT attempt to modify files under /workspace (writes to /workspace fail with EROFS; use /tmp for scratch caches).',
-    sourceLabel ? `Verification target: ${sourceLabel}` : '',
-    `Verification instructions:\n${focus}`,
-    'When finished, you MUST end your final message with an exact JSON block wrapped in <verifier_verdict> tags:',
-    '<verifier_verdict>',
-    '{"verdict":"pass|fail|needs_human","summary":"short summary","findings":["..."],"commands_run":["..."]}',
-    '</verifier_verdict>',
-  ].filter(Boolean).join('\n\n');
-}
+export { createApprovalWatchdog, normalizeApprovalPolicy, parseVerifierVerdict };
 
 /**
  * Spawn an ephemeral physically read-only (:ro) Docker Verifier sandbox on the target host,
@@ -309,9 +151,9 @@ export async function runReadOnlyVerifier({
       const isStdoutUsage = ev.kind === 'stdout' && typeof (ev.data?.text ?? ev.data?.delta ?? ev.text ?? ev.data) === 'string'
         && /usage|cost_usd|total_tokens|turn\.completed|step_finish/i.test(String(ev.data?.text ?? ev.data?.delta ?? ev.text ?? ev.data));
       if (ev.kind === 'usage' || ev.kind === 'result' || ev.kind === 'exited' || isStdoutUsage) usageEvents.push(ev);
-      if (ev.kind === 'assistant_delta' || ev.kind === 'delta' || ev.kind === 'result' || ev.kind === 'stdout') {
+      if (ev.kind === 'assistant_delta' || ev.kind === 'delta' || ev.kind === 'result') {
         const chunk = ev.data?.text ?? ev.data?.delta ?? ev.data?.result ?? ev.text ?? '';
-        if (typeof chunk === 'string' && chunk) chunks.push(ev.kind === 'stdout' ? `${chunk}\n` : chunk);
+        if (typeof chunk === 'string' && chunk) chunks.push(chunk);
       } else if (ev.kind === 'stderr') {
         const line = String(ev.data?.text ?? ev.data?.delta ?? ev.text ?? '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
         if (line) stderrLines.push(line.slice(0, 260));
@@ -368,6 +210,7 @@ export async function runReadOnlyVerifier({
     const effectiveModel = (typeof model === 'string' && model.trim()) ? model.trim() : resolveVerifierDefaultModel(assignedProfile, backend);
     resolvedModel = effectiveModel || resolvedModel;
 
+    const verdictNonce = randomBytes(12).toString('hex');
     if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
     await daemon.startAgent({
       run_id: runId,
@@ -379,7 +222,7 @@ export async function runReadOnlyVerifier({
       ...(verifierPermissionMode ? { permission_mode: verifierPermissionMode } : {}),
       container_id: created.container_id,
       workdir: '/workspace',
-      prompt: buildVerifierPrompt({ userPrompt: prompt, sourceLabel }),
+      prompt: buildVerifierPrompt({ userPrompt: prompt, sourceLabel, verdictNonce }),
     }, signal ? { signal } : undefined);
     if (typeof daemon.attachAndReplay === 'function') {
       const att = await daemon.attachAndReplay(runId, 0, signal ? { signal } : undefined);
@@ -390,7 +233,7 @@ export async function runReadOnlyVerifier({
     }
 
     await donePromise;
-    const verdict = parseVerifierVerdict(chunks.join('') || stderrLines.join('\n'));
+    const verdict = parseVerifierVerdict(chunks.join(''), { expectedNonce: verdictNonce });
     if (verdict.parse_error) {
       const diag = errorMsgs.at(-1)
         || [...stderrLines].reverse().find(l => /error|fail|not found|denied|reject|127|429|permission/i.test(l))
@@ -398,6 +241,10 @@ export async function runReadOnlyVerifier({
       if (diag) {
         verdict.summary = `${verdict.summary} (${diag})`;
       }
+    }
+    if (exitCode !== 0 && verdict.verdict === VerifierVerdict.pass) {
+      verdict.verdict = VerifierVerdict.needsHuman;
+      verdict.summary = `Verifier exited with non-zero code (${exitCode}); pass verdict refused (I15). ${verdict.summary}`;
     }
     if (approvalTimedOut && verdict.verdict === VerifierVerdict.pass) {
       verdict.verdict = VerifierVerdict.needsHuman;

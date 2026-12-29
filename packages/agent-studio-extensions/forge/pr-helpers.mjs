@@ -97,17 +97,22 @@ export async function readLocalHead(git, ws, signal) {
 }
 
 const SAFE_COMMIT_SHA_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$/;
+const FULL_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
-export async function diffFilesSinceBase(targetGit, baseSha) {
+export async function diffFilesSinceBase(targetGit, baseSha, targetRef = 'HEAD') {
   const sha = typeof baseSha === 'string' ? baseSha.trim() : '';
+  const endRef = typeof targetRef === 'string' ? targetRef.trim() : 'HEAD';
   if (!SAFE_COMMIT_SHA_RE.test(sha)) return ['.github/workflows/_missing-base-sha-fail-closed'];
+  if (endRef !== 'HEAD' && !SAFE_COMMIT_SHA_RE.test(endRef)) return ['.github/workflows/_invalid-target-sha-fail-closed'];
   try {
     const res = await targetGit.run([
-      targetGit.git, ...BASE_CONFIG, '-c', 'core.quotePath=false', 'diff', '--name-only', '-z', `${sha}..HEAD`, '--',
+      targetGit.git, ...BASE_CONFIG, '-c', 'core.quotePath=false', 'diff', '--name-only', '--no-ext-diff', '--no-textconv', '-z', `${sha}..${endRef}`, '--',
     ], {
       cwd: targetGit.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: LIMITS.output,
     });
-    if (res.exitCode !== 0) return ['.github/workflows/_diff-failed-fail-closed'];
+    if (res.exitCode !== 0 || res.truncated === true) {
+      return [res.truncated === true ? '.github/workflows/_diff-truncated-fail-closed' : '.github/workflows/_diff-failed-fail-closed'];
+    }
     const raw = String(res.stdout ?? '');
     if (!raw) return [];
     return (raw.includes('\0') ? raw.split('\0') : raw.split('\n')).filter(s => s.length > 0);
@@ -115,6 +120,21 @@ export async function diffFilesSinceBase(targetGit, baseSha) {
     console.warn('pr protected-path diff probe failed:', err?.message ?? err);
     return ['.github/workflows/_diff-failed-fail-closed'];
   }
+}
+
+export async function resolveVerifiedBranchHead(targetGit, expectedBranch) {
+  const runOpts = { cwd: targetGit.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 4096 };
+  const headRes = await targetGit.run([targetGit.git, ...BASE_CONFIG, 'rev-parse', '--verify', '--quiet', 'HEAD'], runOpts);
+  const headSha = headRes.exitCode === 0 ? String(headRes.stdout ?? '').trim() : '';
+  if (!expectedBranch) return { ok: true, commitSha: FULL_OID_RE.test(headSha) ? headSha : null };
+  const symRes = await targetGit.run([targetGit.git, ...BASE_CONFIG, 'symbolic-ref', '--quiet', '--short', 'HEAD'], runOpts);
+  const symBranch = symRes.exitCode === 0 ? String(symRes.stdout ?? '').trim() : '';
+  const branchRes = await targetGit.run([targetGit.git, ...BASE_CONFIG, 'rev-parse', '--verify', '--quiet', `refs/heads/${expectedBranch}`], runOpts);
+  const branchSha = branchRes.exitCode === 0 ? String(branchRes.stdout ?? '').trim() : '';
+  if (!FULL_OID_RE.test(headSha) || !FULL_OID_RE.test(branchSha) || symBranch !== expectedBranch || headSha !== branchSha) {
+    return { ok: false, commitSha: null, reason: 'branch-mismatch' };
+  }
+  return { ok: true, commitSha: branchSha };
 }
 
 /**
@@ -140,32 +160,41 @@ export function assertCentralDirectHostAllowed({ profiles, principal, hostId, ho
 }
 
 export async function settleCompletedReactionRun({ ws, row, policy, targetGit, profiles }) {
-  const changedFiles = await diffFilesSinceBase(targetGit, row.last_head_sha);
+  const wantsAutoPush = policy.push_policy === 'auto_push_worktree'
+    && ws.worktree?.has_upstream === true
+    && !isProtectedDefaultBranch(ws.worktree.branch, ws.worktree.base_ref);
+  const expectedBranch = ws.worktree?.branch || row.branch || '';
+  let verifiedCommitSha = null;
+  if (wantsAutoPush) {
+    const verified = await resolveVerifiedBranchHead(targetGit, expectedBranch);
+    if (!verified.ok || !verified.commitSha) {
+      return { outcome: 'protected_blocked', files: ['.github/workflows/_branch-mismatch-fail-closed'] };
+    }
+    verifiedCommitSha = verified.commitSha;
+  }
+  const changedFiles = await diffFilesSinceBase(targetGit, row.last_head_sha, verifiedCommitSha ?? 'HEAD');
   const protectedHits = findProtectedPathChanges(changedFiles, policy.protected_paths);
   if (protectedHits.length > 0) {
     return { outcome: 'protected_blocked', files: protectedHits };
   }
-  if (
-    policy.push_policy === 'auto_push_worktree'
-    && ws.worktree?.has_upstream === true
-    && !isProtectedDefaultBranch(ws.worktree.branch, ws.worktree.base_ref)
-  ) {
+  if (wantsAutoPush) {
     const wtStatus = await worktreeStatusOnTarget(targetGit, {
       baseCommit: row.last_head_sha || ws.worktree.base_commit,
       baseRef: ws.worktree.base_ref,
       hasUpstream: true,
       upstreamUrl: ws.worktree.upstream_url ?? null,
     });
-    if (!wtStatus.dirty && wtStatus.head && wtStatus.head !== row.last_head_sha) {
+    if (!wtStatus.dirty && wtStatus.head && wtStatus.head === verifiedCommitSha && wtStatus.head !== row.last_head_sha) {
       try {
         const isSandbox = ws.kind === EnvironmentKind.sandbox;
         await worktreeSettlePush(targetGit, {
           branch: ws.worktree.branch,
+          commitSha: verifiedCommitSha,
           hasUpstream: true,
           gatewayHosts: isSandbox ? (profiles?.gitHosts?.(ws.host_id) ?? []) : undefined,
           credentials: isSandbox ? [] : (profiles?.gitCredentials?.(ws.host_id) ?? []),
         });
-        return { outcome: 'pushed', head: wtStatus.head };
+        return { outcome: 'pushed', head: verifiedCommitSha };
       } catch (err) {
         return { outcome: 'push_failed', code: err?.code ?? 'git-failed' };
       }

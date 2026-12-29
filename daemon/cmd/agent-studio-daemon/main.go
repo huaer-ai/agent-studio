@@ -12,7 +12,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"os/user"
@@ -99,6 +98,8 @@ func run(args []string) int {
 			return 2
 		}
 	}
+	// DAEMON-SEC-10: Scrub host connect token from process env immediately so child processes never inherit it.
+	_ = os.Unsetenv("AGENT_STUDIO_HOST_TOKEN")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -142,19 +143,34 @@ func run(args []string) int {
 		sb.WithProtectedPaths(protected...)
 	}
 	wt := worktree.NewManager(stateDir, sb).WithWorktreesRoot(os.Getenv("AGENT_STUDIO_WORKTREES_ROOT"))
+	// DAEMON-SEC-04: Protect active worktreesRoot (including custom AGENT_STUDIO_WORKTREES_ROOT) from arbitrary cross-env mounting.
+	if wtRoot := wt.WorktreesRoot(); strings.TrimSpace(wtRoot) != "" {
+		sb.WithProtectedPaths(wtRoot)
+	}
 	sb.WithManagedWorktreeLookup(wt.ManagedPathFor)
 	prevMgr := buildPreviewManager(ctx, stateDir, gw, connectURL, hostID, connectToken, allowInsecure)
 	defer prevMgr.Close()
 	sb.WithPreviewHooks(prevMgr.EnsureEnvListener, prevMgr.CloseEnv)
 	restoreRunningSandboxPreviewListeners(ctx, sb, prevMgr)
+	runnerContainerGuard := func(gCtx context.Context, containerID, envID string) (bool, error) {
+		res, gErr := sb.VerifyContainerForExec(gCtx, containerID, envID)
+		if gErr != nil {
+			return false, gErr
+		}
+		return res.WorkspaceReadOnly, nil
+	}
+	execContainerGuard := func(gCtx context.Context, containerID string) error {
+		_, gErr := sb.VerifyContainerForExec(gCtx, containerID, "")
+		return gErr
+	}
 	srv := &rpc.Server{
-		Gateway:    gw,
-		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: gitFetchTimeout()}),
-		Sandbox:    sb,
-		Worktree:   wt,
-		Preview:    prevMgr,
-		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithSandboxCodexSetup(sb.EnsureCodexConfig).WithSandboxAgySetup(sb.EnsureAgyTokenProjection).WithSubTokenCheck(gw.HasSubscriptionToken),
-		Exec:         hostexec.NewManager().WithDockerHost(sb.DockerHost),
+		Gateway:      gw,
+		Syncer:       syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: gitFetchTimeout()}),
+		Sandbox:      sb,
+		Worktree:     wt,
+		Preview:      prevMgr,
+		Supervisor:   runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithContainerGuard(runnerContainerGuard).WithSandboxCodexSetup(sb.EnsureCodexConfig).WithSandboxAgySetup(sb.EnsureAgyTokenProjection).WithSubTokenCheck(gw.HasSubscriptionToken),
+		Exec:         hostexec.NewManager().WithDockerHost(sb.DockerHost).WithContainerGuard(execContainerGuard),
 		Uploads:      hostfs.NewUploadManager(),
 		BinarySHA256: selfSHA256(),
 	}
@@ -284,28 +300,6 @@ func gitFetchTimeout() time.Duration {
 	return 60 * time.Second
 }
 
-var udsWriteTimeout = 15 * time.Second
-
-type deadlineConn struct {
-	net.Conn
-	writeTimeout time.Duration
-}
-
-func (c *deadlineConn) Write(p []byte) (int, error) {
-	wt := c.writeTimeout
-	if wt <= 0 {
-		wt = udsWriteTimeout
-	}
-	if wt > 0 {
-		_ = c.Conn.SetWriteDeadline(time.Now().Add(wt))
-	}
-	n, err := c.Conn.Write(p)
-	if err != nil {
-		_ = c.Conn.Close()
-	}
-	return n, err
-}
-
 func defaultStateDir() string {
 	home := strings.TrimSpace(os.Getenv("HOME"))
 	if home == "" {
@@ -334,107 +328,4 @@ func resolveStateDir(raw string) (string, error) {
 		return "", fmt.Errorf("resolve --state-dir %q: %w", raw, err)
 	}
 	return filepath.Clean(abs), nil
-}
-
-func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	if _, statErr := os.Lstat(path); statErr == nil {
-		if probe, dialErr := net.DialTimeout("unix", path, 500*time.Millisecond); dialErr == nil {
-			_ = probe.Close()
-			return fmt.Errorf("uds socket %s is already served by an active daemon", path)
-		}
-		_ = os.Remove(path)
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return err
-	}
-	if ul, ok := ln.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	ownInfo, _ := os.Lstat(path)
-	var connWG sync.WaitGroup
-	defer func() {
-		_ = ln.Close()
-		if curInfo, statErr := os.Lstat(path); statErr == nil && ownInfo != nil && os.SameFile(ownInfo, curInfo) {
-			_ = os.Remove(path)
-		}
-	}()
-	defer connWG.Wait()
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if errors.Is(err, net.ErrClosed) {
-				return err
-			}
-			fmt.Fprintf(os.Stderr, "agent-studio-daemon: transient uds accept error: %v\n", err)
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(50 * time.Millisecond):
-			}
-			continue
-		}
-		connWG.Add(1)
-		go func(c net.Conn) {
-			defer connWG.Done()
-			dc := &deadlineConn{Conn: c, writeTimeout: udsWriteTimeout}
-			defer func() { _ = dc.Close() }()
-			_ = srv.ServeConn(ctx, dc, dc)
-		}(conn)
-	}
-}
-
-// runConnectUDS bridges SSH stdin/stdout to a persistent host-side agent-studio-daemon Unix socket
-// so disconnecting SSH closes only this tunnel while the host daemon & AgentRuns survive (I11).
-func runConnectUDS(args []string) int {
-	fs := flag.NewFlagSet("connect-uds", flag.ContinueOnError)
-	sock := fs.String("socket", "", "path to persistent daemon.sock")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	if *sock == "" {
-		fmt.Fprintln(os.Stderr, "connect-uds: --socket is required")
-		return 2
-	}
-	conn, err := net.DialTimeout("unix", *sock, 5*time.Second)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "connect-uds: dial %s failed: %v\n", *sock, err)
-		return 1
-	}
-	defer func() { _ = conn.Close() }()
-	bridgeUDSStream(conn, os.Stdin, os.Stdout)
-	return 0
-}
-
-func bridgeUDSStream(conn net.Conn, in io.Reader, out io.Writer) {
-	readDone := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(conn, in)
-		if uc, ok := conn.(interface{ CloseWrite() error }); ok {
-			_ = uc.CloseWrite()
-		}
-	}()
-	go func() {
-		_, _ = io.Copy(out, conn)
-		close(readDone)
-	}()
-	<-readDone
 }

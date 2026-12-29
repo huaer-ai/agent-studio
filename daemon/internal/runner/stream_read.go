@@ -244,6 +244,9 @@ func applyWhitelistedSecrets(cmd *exec.Cmd, containerID string, secrets map[stri
 	env := make([]string, 0, len(base)+len(keys))
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
+		if k == "AGENT_STUDIO_HOST_TOKEN" {
+			continue
+		}
 		if _, drop := override[k]; !drop {
 			env = append(env, kv)
 		}

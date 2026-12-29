@@ -53,6 +53,7 @@ function makePrFixture({ remoteResponses, diffFiles = ['src/app.mjs'], localHead
     async guard() {},
     async status() { return { branch: { head: 'task/fix-ci', oid: curHead }, entries: dirtyEntries }; },
     async run(argv) {
+      if (argv.includes('symbolic-ref')) return { exitCode: 0, stdout: 'task/fix-ci\n', stderr: '' };
       if (argv.includes('rev-parse')) return { exitCode: 0, stdout: `${curHead}\n`, stderr: '' };
       if (argv.includes('diff')) return { exitCode: 0, stdout: `${curDiff.join('\n')}\n`, stderr: '' };
       if (argv.includes('rev-list')) return { exitCode: 0, stdout: '0\t1\n', stderr: '' };

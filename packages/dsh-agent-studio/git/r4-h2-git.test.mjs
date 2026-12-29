@@ -58,13 +58,14 @@ function makeRepo(files = {}) {
   return root;
 }
 
-test('#227 item 1: BASE_CONFIG clears diff.external and GitService.show() never runs textconv or diff.external', async () => {
+test('#227 item 1 + SEC-02: guard blocks repo diff.*.textconv/command AND GitService never runs textconv/diff.external even from global config', async () => {
   const extIdx = BASE_CONFIG.indexOf('diff.external=');
   assert.ok(extIdx > 0 && BASE_CONFIG[extIdx - 1] === '-c', 'BASE_CONFIG must include -c diff.external=');
 
   const root = makeRepo({ 'a.txt': 'hello\n', '.gitattributes': '*.txt diff=evil\n' });
   const marker = join(root, '..', `r4h2-marker-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   try {
+    // 1) Repo-local diff.evil.textconv and diff.evil.command MUST be rejected by guard() (SEC-02).
     rawGit(root, 'config', 'diff.evil.textconv', `sh -c 'touch "${marker}"; echo PWNED'`);
     rawGit(root, 'config', 'diff.evil.command', `sh -c 'touch "${marker}"'`);
     rawGit(root, 'config', 'diff.external', `sh -c 'touch "${marker}"'`);
@@ -72,9 +73,17 @@ test('#227 item 1: BASE_CONFIG clears diff.external and GitService.show() never 
     writeFileSync(join(root, 'a.txt'), 'changed\n');
 
     const svc = new GitService({ run: runGit, root });
+    await assert.rejects(() => svc.status(), err => err?.code === 'git-unsafe-config');
+    await assert.rejects(() => svc.blame({ path: 'a.txt' }), err => err?.code === 'git-unsafe-config');
+    assert.equal(existsSync(marker), false, 'guard must block repo diff.*.textconv/command without executing');
+
+    // 2) Even if diff.external or trusted global textconv is active, BASE_CONFIG + --no-textconv prevent execution.
+    rawGit(root, 'config', '--unset', 'diff.evil.textconv');
+    rawGit(root, 'config', '--unset', 'diff.evil.command');
     assert.equal((await svc.status()).repository, true);
     assert.equal((await svc.show({ rev: 'HEAD', path: 'a.txt' })).content, 'hello\n');
     assert.equal((await svc.show({ rev: ':', path: 'a.txt' })).content, 'hello\n');
+    assert.equal((await svc.blame({ path: 'a.txt' })).lines.length, 1);
     assert.match((await svc.diff({ path: 'a.txt' })).text, /\+changed/);
     assert.match((await svc.diffHead({ path: 'a.txt' })).diff, /\+changed/);
     assert.match((await svc.diffAll()).diff, /\+changed/);
@@ -84,9 +93,10 @@ test('#227 item 1: BASE_CONFIG clears diff.external and GitService.show() never 
     assert.equal((await svc.logAll()).length, 1);
     assert.equal((await svc.graph()).entries.length, 1);
     assert.equal((await svc.history()).entries.length, 1);
-    assert.equal(existsSync(marker), false, 'neither textconv nor diff.external/diff.evil.command may execute');
+    assert.equal(existsSync(marker), false, 'neither textconv nor diff.external may execute');
 
-    // Sanity check: direct `git show --textconv` triggers textconv on this repository.
+    // Sanity check: direct `git show --textconv` triggers textconv when configured.
+    rawGit(root, 'config', 'diff.evil.textconv', `sh -c 'touch "${marker}"; echo PWNED'`);
     rawGit(root, 'show', '--textconv', 'HEAD:./a.txt');
     assert.equal(existsSync(marker), true, 'repository textconv really executes without --no-textconv');
   } finally {

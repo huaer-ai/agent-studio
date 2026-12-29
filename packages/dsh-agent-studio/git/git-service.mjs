@@ -98,8 +98,8 @@ export class GitService {
     this.checkedAt=0;
     const result=await this.run([this.git,...BASE_CONFIG,'config','--no-includes','--show-scope','--list','-z'],{cwd:this.root,env:{...BASE_ENV,GIT_OPTIONAL_LOCKS:'0'},maxBytes:LIMITS.output,signal});
     if(result.exitCode!==0) {
-      const detail=String(result.stderr || result.stdout || '').trim().slice(0,500);
-      throw Object.assign(new StudioError('git-unsafe-config',detail ? `cannot verify repository git configuration: ${detail}` : `cannot verify repository git configuration (exit ${result.exitCode})`),{exitCode:result.exitCode,stderr:String(result.stderr ?? '')});
+      const detail=redact(String(result.stderr || result.stdout || '').trim(),[]).slice(0,500);
+      throw Object.assign(new StudioError('git-unsafe-config',detail ? `cannot verify repository git configuration: ${detail}` : `cannot verify repository git configuration (exit ${result.exitCode})`),{exitCode:result.exitCode,stderr:redact(String(result.stderr ?? ''),[])});
     }
     if(result.truncated===true) {
       throw new StudioError('git-unsafe-config','cannot verify repository git configuration: config output was truncated');
@@ -458,7 +458,7 @@ export class GitService {
     return this.#write(async()=>{
       const result=await this.#git([...config,...args],{signal,secrets,timeoutMs:NETWORK_TIMEOUT_MS,
         env:{...NETWORK_ENV,GIT_ALLOW_PROTOCOL:allowProtocol,...env}});
-      return {output:redact(String(result.stderr||result.stdout).trim().slice(-2000),secrets)};
+      return {output:redact(String(result.stderr||result.stdout),secrets).trim().slice(-2000)};
     },{network:true,signal});
   }
 

@@ -449,6 +449,12 @@ export class PreviewService {
       try { sock.destroy(); } catch (err) { void err; }
     }
     s.activeSockets.clear();
+    if (s.upgradeSockets) {
+      for (const sock of [...s.upgradeSockets]) {
+        try { sock.destroy(); } catch (err) { void err; }
+      }
+      s.upgradeSockets.clear();
+    }
     for (const [code, rec] of this.handoffs) {
       if (rec.preview_id === s.preview_id) this.handoffs.delete(code);
     }

@@ -373,7 +373,9 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
         const ws = workspaces.get(principal, input.environment_id);
         if (ws?.host_id) subBinding = (await ensureFreshSubscription(ws.host_id, input.backend)) ?? null;
       }
-      const meta = runLineage ? await runLineage.validateDispatchLineage(principal, input) : null;
+      const projId = projects?.resolveForWorkspace?.(principal, input.environment_id, { workspaces })?.project_id ?? null;
+      const rawMeta = runLineage ? await runLineage.validateDispatchLineage(principal, input) : null;
+      const meta = projId ? { ...(rawMeta ?? {}), project_id: projId } : rawMeta;
       // Register run_history, subscription slot binding & coordinator listener BEFORE daemon.startAgent emits seq 1..N.
       let registeredRunId = null;
       const onRunRegistered = (runLineage || typeof subBinding?.recordRun === 'function')

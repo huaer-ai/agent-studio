@@ -157,14 +157,15 @@ export async function validatePushEndpoint(rawUrl, opts = {}) {
 export function pinnedHttpsPost({ url, pinnedIp, family, headers, body, timeoutMs = 10_000 }) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
+    const bareHost = u.hostname.replace(/^\[|\]$/g, '');
     const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''), 'utf8');
     const req = https.request({
       protocol: u.protocol,
-      hostname: u.hostname,
+      hostname: bareHost,
       port: u.port ? Number(u.port) : 443,
       path: `${u.pathname}${u.search}`,
       method: 'POST',
-      servername: u.hostname,
+      ...(net.isIP(bareHost) === 0 ? { servername: bareHost } : {}),
       headers: { ...headers, 'content-length': String(bodyBuf.length) },
       timeout: timeoutMs,
       ...(pinnedIp ? { lookup: (_host, opts, cb) => {
@@ -174,10 +175,16 @@ export function pinnedHttpsPost({ url, pinnedIp, family, headers, body, timeoutM
         else fn(null, pinnedIp, family || (net.isIPv6(pinnedIp) ? 6 : 4));
       } } : {}),
     }, res => {
-      // Drain bounded response body so socket closes cleanly; reject redirects.
+      // Bound response reading strictly (never drain unbounded upstream bodies; EXT-SEC-13); reject redirects.
       const status = res.statusCode ?? 0;
-      res.resume();
+      let drained = 0;
+      res.on('data', chunk => {
+        drained += chunk.length;
+        if (drained > 4096) res.destroy();
+      });
+      res.on('error', err => { void err; });
       if ([301, 302, 303, 307, 308].includes(status)) {
+        res.destroy();
         reject(new StudioError('notify-endpoint-forbidden', `redirect blocked (${status})`));
         return;
       }

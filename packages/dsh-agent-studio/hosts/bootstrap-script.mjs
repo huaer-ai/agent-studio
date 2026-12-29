@@ -33,11 +33,14 @@ export const shellQuote = value => `'${String(value ?? '').replaceAll("'", "'\\'
 
 // Do not pipe an in-flight download to bash. A 200 alone cannot distinguish a
 // complete script from a truncated chunked response or a proxy's login page.
-export function renderBootstrapCommand(url, script) {
+export function renderBootstrapCommand(url, script, token) {
   const sha = createHash('sha256').update(script).digest('hex');
+  const download = token
+    ? `r=$(printf 'header = "Authorization: Bearer %s"\\n' ${shellQuote(token)} | curl -qs --max-time 30 -K - -w '%{http_code}' ${shellQuote(url)})`
+    : `r=$(curl -qs --max-time 30 -w '%{http_code}' ${shellQuote(url)})`;
   return [
     '(fail() { echo "$1" >&2; exit 1; };',
-    `r=$(curl -qs --max-time 30 -w '%{http_code}' ${shellQuote(url)}) || fail 'Bootstrap download failed; check the central address, network and TLS.';`,
+    `${download} || fail 'Bootstrap download failed; check the central address, network and TLS.';`,
     `case "$r" in *200) ;; *401|*403) fail ${shellQuote(BOOTSTRAP_HINTS.unauthorized)} ;; *) fail 'Bootstrap download rejected; check the central address and regenerate the command.' ;; esac;`,
     's=${r%???}; hash=$(printf %s "$s" | sha256sum) &&',
     `[ "\${hash%% *}" = ${sha} ] || fail 'Incomplete or invalid bootstrap; check sha256sum and regenerate the command.';`,

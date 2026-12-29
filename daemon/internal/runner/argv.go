@@ -171,6 +171,48 @@ func resolveArgvWithSub(p proto.AgentStartParams, backend proto.BackendName, man
 		return args, nil
 
 	default:
+		if strings.TrimSpace(p.PermissionMode) == PermissionReadOnly {
+			return nil, fmt.Errorf("permission-mode-unsupported: read_only cannot be enforced on backend %s", backend)
+		}
 		return []string{"dsh"}, nil
 	}
+}
+
+func validCLIArgValue(s string) bool {
+	if s == "" || len(s) > 256 || s[0] == '-' {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validReasoningEffortValue(s string) bool {
+	if !validCLIArgValue(s) || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func validateStartArgValues(p proto.AgentStartParams) error {
+	if p.NativeSessionID != "" && !validCLIArgValue(p.NativeSessionID) {
+		return fmt.Errorf("invalid-session-id: unsafe native_session_id")
+	}
+	if p.Model != "" && !validCLIArgValue(p.Model) {
+		return fmt.Errorf("invalid-model: unsafe model value")
+	}
+	if p.ReasoningEffort != "" && !validReasoningEffortValue(p.ReasoningEffort) {
+		return fmt.Errorf("invalid-reasoning-effort: unsafe reasoning_effort value")
+	}
+	return nil
 }

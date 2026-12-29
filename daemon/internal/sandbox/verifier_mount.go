@@ -166,8 +166,8 @@ func verifierLabelArgs(p proto.SandboxCreateParams) []string {
 	return args
 }
 
-// inspectFormatWithReadOnly appends read-only, verify_source_env_id labels and Config.Image before mounts JSON.
-const inspectFormatWithReadOnly = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}|{{index .Config.Labels "agent-studio.read_only"}}|{{index .Config.Labels "agent-studio.verify_source_env_id"}}|{{.Config.Image}}|{{json .Mounts}}`
+// inspectFormatWithReadOnly appends read-only, verify_source_env_id labels, Config.Image, and HostConfig.NetworkMode before mounts JSON.
+const inspectFormatWithReadOnly = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}|{{index .Config.Labels "agent-studio.read_only"}}|{{index .Config.Labels "agent-studio.verify_source_env_id"}}|{{.Config.Image}}|{{.HostConfig.NetworkMode}}|{{json .Mounts}}`
 
 type parsedInspectLine struct {
 	running           bool
@@ -177,10 +177,12 @@ type parsedInspectLine struct {
 	labelReadOnly     bool
 	labelVerifySource string
 	image             string
+	networkMode       string
+	hasNetworkMode    bool
 	mountsJSON        string
 }
 
-// parseInspectOutput parses both the 7-field M6 inspect format and legacy 4/5-field mock outputs in existing tests.
+// parseInspectOutput parses both the 9-field hardened inspect format and legacy 4/5/7-field mock outputs in existing tests.
 func parseInspectOutput(out string) (parsedInspectLine, bool) {
 	trimmed := strings.TrimSpace(out)
 	parts := strings.Split(trimmed, "|")
@@ -218,6 +220,10 @@ func parseInspectOutput(out string) (parsedInspectLine, bool) {
 	}
 	if mountIdx > 6 {
 		res.image = strings.TrimSpace(parts[6])
+	}
+	if mountIdx > 7 {
+		res.networkMode = strings.TrimSpace(parts[7])
+		res.hasNetworkMode = true
 	}
 	return res, true
 }

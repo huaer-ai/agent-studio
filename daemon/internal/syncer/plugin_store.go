@@ -61,7 +61,8 @@ func (s *Syncer) stagePluginGeneration(
 	defer func() { _ = os.RemoveAll(stageGenDir) }()
 
 	stageTreeDir := filepath.Join(stageGenDir, "tree")
-	if err := fetcher.SyncGit(ctx, stageTreeDir, pp.cloneURL, pp.spec.Ref, authHdr); err != nil {
+	fetchCtx := withAllowPrivateRFC1918(ctx, pp.spec.SourceKind == "gitlab")
+	if err := fetcher.SyncGit(fetchCtx, stageTreeDir, pp.cloneURL, pp.spec.Ref, authHdr); err != nil {
 		return stagedPluginPublish{}, err, nil
 	}
 	if !isGitFetcher {

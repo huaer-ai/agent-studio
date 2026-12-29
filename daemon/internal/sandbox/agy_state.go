@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const managedContainerAgyToken = "/etc/agent-studio/managed/runtime-auth/agy/antigravity-oauth-token"
+const managedContainerAgyToken = "/etc/agent-studio/agy-auth/antigravity-oauth-token"
 
 // ensureAgyTokenProjectionNoFollow prepares <agentStateDir>/.gemini/antigravity-cli/antigravity-oauth-token
 // as a symlink pointing strictly at the container read-only managed token path using FD-relative O_NOFOLLOW
@@ -80,8 +80,77 @@ func ensureAgyTokenProjectionNoFollow(agentStateDir string, stateMode os.FileMod
 	return fmt.Errorf("unsafe-sandbox-agy-auth: .gemini/antigravity-cli/antigravity-oauth-token is not a managed symlink (%w)", err)
 }
 
-// EnsureAgyTokenProjection safely projects the read-only managed Antigravity short-lived token
-// into <agentStateDir>/.gemini/antigravity-cli/antigravity-oauth-token without rebuilding the container.
+// agyEnvAuthDir returns the per-sandbox host directory bind-mounted :ro at /etc/agent-studio/agy-auth
+// for writable sandboxes only (empty unless agy is actually run in that sandbox; never mounted on :ro Verifiers).
+func agyEnvAuthDir(agentStateDir string) string {
+	return filepath.Join(filepath.Dir(agentStateDir), "agy-auth")
+}
+
+func privateHostAgyTokenPath(managedConfigDir string) string {
+	if strings.TrimSpace(managedConfigDir) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(filepath.Clean(managedConfigDir)), "runtime-auth-private", "agy", "antigravity-oauth-token")
+}
+
+func copyAgyTokenToEnvNoFollow(envAuthDir, srcTokenPath string, dirMode os.FileMode) error {
+	if strings.TrimSpace(srcTokenPath) == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(srcTokenPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read private agy token: %w", err)
+	}
+	if err := os.MkdirAll(envAuthDir, dirMode); err != nil {
+		return fmt.Errorf("mkdir sandbox agy-auth dir: %w", err)
+	}
+	fi, lerr := os.Lstat(envAuthDir)
+	if lerr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("unsafe-sandbox-agy-auth: refusing symlink or non-directory %s", envAuthDir)
+	}
+	if err := os.Chmod(envAuthDir, dirMode); err != nil {
+		return fmt.Errorf("chmod sandbox agy-auth dir: %w", err)
+	}
+	fileMode := os.FileMode(0o600)
+	if dirMode&0o070 != 0 {
+		fileMode = 0o640
+	}
+	if os.Geteuid() == 0 {
+		_ = os.Chown(envAuthDir, 0, UnprivilegedStudioGID)
+	}
+	target := filepath.Join(envAuthDir, "antigravity-oauth-token")
+	if tfi, serr := os.Lstat(target); serr == nil && tfi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("unsafe-sandbox-agy-auth: refusing symlink at %s", target)
+	}
+	tmp, err := os.CreateTemp(envAuthDir, ".antigravity-oauth-token.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err = tmp.Write(raw); err == nil {
+		err = tmp.Chmod(fileMode)
+	}
+	if err == nil && os.Geteuid() == 0 {
+		_ = tmp.Chown(0, UnprivilegedStudioGID)
+	}
+	err = errors.Join(err, tmp.Close())
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// EnsureAgyTokenProjection safely projects the read-only short-lived Antigravity token
+// exclusively into <stateRoot>/sandboxes/<envID>/agy-auth (never shared managedDir, never :ro Verifiers)
+// and creates the container-side symlink without rebuilding the container (DAEMON-SEC-01).
 func (m *Manager) EnsureAgyTokenProjection(ctx context.Context, envID string) error {
 	cleanID := strings.TrimSpace(envID)
 	if cleanID == "" || cleanID == "." || cleanID == ".." || strings.ContainsAny(cleanID, "/\\") {
@@ -100,7 +169,13 @@ func (m *Manager) EnsureAgyTokenProjection(ctx context.Context, envID string) er
 	if !info.Available {
 		return errors.New("docker-unavailable: cannot determine sandbox identity mode while Docker engine is unreachable")
 	}
-	_, stateMode, _ := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
+	if isRO, roErr := m.hasReadOnlyContainerForEnv(probeCtx, cleanID); roErr == nil && isRO {
+		return fmt.Errorf("unsafe-sandbox-agy-auth: refusing to project agy token into read-only verifier %s", cleanID)
+	}
+	_, stateMode, sharedDirMode := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", cleanID, "agent-state")
+	if err := copyAgyTokenToEnvNoFollow(agyEnvAuthDir(agentStateDir), privateHostAgyTokenPath(m.managedConfigDir), sharedDirMode); err != nil {
+		return err
+	}
 	return ensureAgyTokenProjectionNoFollow(agentStateDir, stateMode)
 }

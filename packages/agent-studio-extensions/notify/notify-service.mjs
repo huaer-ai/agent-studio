@@ -10,10 +10,13 @@ import {
   buildMinimalPushPayload, generateVapidKeyPair, sendWebPush, validatePushEndpoint,
 } from './webpush-crypto.mjs';
 import {
-  answerTelegramCallback, assessApprovalRisk, formatImCardPayload, sendImCard, sendImTextReply, verifyImCallbackRequest,
+  assessApprovalRisk, formatImCardPayload, sendImCard,
 } from './im-adapters.mjs';
-import { IM_COMMAND_LIMITS, claimDurableReplayKey, executeImCommand, parseImCommand, pruneDurableReplayKeys } from './im-commands.mjs';
+import { claimDurableReplayKey, pruneDurableReplayKeys } from './im-commands.mjs';
 import { deliverAssistantEvent } from './notify-assistant-push.mjs';
+import {
+  handleImCallbackFlow, pollTelegramUpdatesFlow, readTelegramOffset, writeTelegramOffset,
+} from './notify-im-inbound.mjs';
 
 const hashNonce = raw => createHash('sha256').update(String(raw ?? ''), 'utf8').digest('hex');
 
@@ -24,6 +27,8 @@ export class NotifyService {
   #sentKeys = new Set(); // dedup `${targetId}:${approvalId}`
   #seenCmdIds = new Map(); // dedup `${channelId}:${messageId}` -> expiresAtMs
   #telegramOffset = new Map();
+  #approvalMeta = new Map(); // `${runId}:${approvalId}` -> { payloadSha256, highRisk }
+  #deniedAuditAt = new Map();
   #pruneTimer = null;
   #pollTimer = null;
   #pollInFlight = false;
@@ -224,13 +229,34 @@ export class NotifyService {
     return { allow, deny, expiresAt };
   }
 
-  /** Cancel any pending grace-window push timers when an approval is resolved on desktop (M7-D4). */
+  #auditDeniedThrottled(principal, target, detail, nowMs = Date.now()) {
+    const key = `${target}:${detail?.reason ?? 'denied'}`;
+    const last = this.#deniedAuditAt.get(key) ?? 0;
+    if (nowMs - last < 60_000) return;
+    if (this.#deniedAuditAt.size > 512) this.#deniedAuditAt.clear();
+    this.#deniedAuditAt.set(key, nowMs);
+    this.#store.audit(principal, 'im.callback.denied', target, 'denied', detail);
+  }
+
+  #getTelegramOffset(channelId) { return readTelegramOffset(this.#store, this.#telegramOffset, channelId); }
+  #setTelegramOffset(channelId, nextOffset) { writeTelegramOffset(this.#store, this.#telegramOffset, channelId, nextOffset); }
+
+  /** Cancel any pending grace-window push timers and revoke all unused SQLite approval nonces when resolved (M7-D4, EXT-SEC-07). */
   cancelPendingApproval(approvalId) {
     const key = String(approvalId ?? '');
     const timers = this.#pendingTimers.get(key);
-    if (!timers) return;
-    for (const t of timers) clearTimeout(t);
-    this.#pendingTimers.delete(key);
+    if (timers) {
+      for (const t of timers) clearTimeout(t);
+      this.#pendingTimers.delete(key);
+    }
+    if (key && this.#store?.db) {
+      try {
+        this.#store.db.prepare('UPDATE approval_nonces SET used_at=? WHERE approval_id=? AND used_at IS NULL').run(now(), key);
+      } catch (err) { void err; }
+    }
+    for (const k of [...this.#approvalMeta.keys()]) {
+      if (k.endsWith(`:${key}`)) this.#approvalMeta.delete(k);
+    }
   }
 
   /** Dispatch mobile WebPush + IM notifications with dedup, #162 risk check, and desktop grace delay (M7-D4, I17). */
@@ -240,8 +266,12 @@ export class NotifyService {
     const minimal = buildMinimalPushPayload({ ...event, approval_id: approvalId });
     const base = String(this.#getCentralOrigin() ?? '').replace(/\/+$/, '');
     const pwaUrl = base ? `${base}${minimal.path}` : '';
-    const risk = assessApprovalRisk({ command: event.command, toolName: event.tool_name, previewTruncated: event.preview_truncated, filePaths: event.file_paths });
+    const risk = assessApprovalRisk({ command: event.command, summary: event.summary, toolName: event.tool_name, previewTruncated: event.preview_truncated, filePaths: event.file_paths });
     const payloadSha256 = createHash('sha256').update(String(event.command ?? event.summary ?? '')).digest('hex');
+    if (event.run_id && event.approval_id) {
+      if (this.#approvalMeta.size > 1024) this.#approvalMeta.delete(this.#approvalMeta.keys().next().value);
+      this.#approvalMeta.set(`${event.run_id}:${event.approval_id}`, { payloadSha256, highRisk: risk.highRisk });
+    }
 
     const subs = this.#store.db.prepare('SELECT * FROM push_subscriptions WHERE principal_id=? AND state=?').all(principal, PushSubscriptionState.active);
     const channels = this.#store.db.prepare('SELECT * FROM notification_channels WHERE principal_id=? AND state=?').all(principal, NotificationChannelState.enabled).map(r => formatChannelRow(r, base));
@@ -283,8 +313,8 @@ export class NotifyService {
         if (this.#disposed) return { ok: false, skipped: 'disposed' };
         const secret = await this.#resolveSecret(ch.secret_ref);
         if (this.#disposed) return { ok: false, skipped: 'disposed' };
-        const allowEnabled = !(risk.highRisk && ch.high_risk_require_pwa !== false);
-        const nonces = (ch.callback_mode === ApprovalCallbackMode.interactiveCallback && event.run_id && event.approval_id)
+        const allowEnabled = !risk.highRisk;
+        const nonces = (ch.callback_mode === ApprovalCallbackMode.interactiveCallback && ch.kind !== NotificationChannelKind.dingtalk && event.run_id && event.approval_id)
           ? this.#mintApprovalNonces({ channelId: ch.channel_id, principal, runId: event.run_id, approvalId: event.approval_id, payloadSha256, allowEnabled })
           : null;
         const cardPayload = formatImCardPayload({ channel: ch, event, pwaUrl, nonces, risk, secrets: secret ? [secret] : [] });
@@ -326,8 +356,12 @@ export class NotifyService {
 
   /** Atomically consume a single-use approval nonce and delegate to coordinator.controlAgentRun (I11, I17, F14). */
   async #consumeNonceAndApprove({ channel, actorUserId, actionNonce }) {
+    if (channel.kind === NotificationChannelKind.dingtalk) {
+      this.#auditDeniedThrottled(channel.principal_id, channel.channel_id, { reason: 'dingtalk-callback-forbidden' });
+      return { status: 403, body: { ok: false, error: 'forbidden', reason: 'dingtalk-callback-forbidden' } };
+    }
     if (!actorUserId || !channel.allowed_user_ids.includes(actorUserId)) {
-      this.#store.audit(channel.principal_id, 'im.callback.denied', channel.channel_id, 'denied', { reason: 'operator-not-allowed', actor_user_id: actorUserId || 'empty' });
+      this.#auditDeniedThrottled(channel.principal_id, channel.channel_id, { reason: 'operator-not-allowed', actor_user_id: actorUserId || 'empty' });
       return { status: 403, body: { ok: false, error: 'forbidden', reason: 'operator-not-allowed' } };
     }
     const nHash = hashNonce(actionNonce);
@@ -342,8 +376,36 @@ export class NotifyService {
       return row;
     });
     if (!consumed) {
-      this.#store.audit(channel.principal_id, 'im.callback.denied', channel.channel_id, 'rejected', { reason: 'nonce-expired-or-replayed', actor_user_id: actorUserId });
+      this.#auditDeniedThrottled(channel.principal_id, channel.channel_id, { reason: 'nonce-expired-or-replayed', actor_user_id: actorUserId });
       return { status: 410, body: { ok: false, error: 'nonce-expired-or-replayed' } };
+    }
+    // Verify payload_sha256 binding & #162 high-risk/truncated refusal on server side before acting (EXT-SEC-05, EXT-SEC-07).
+    const meta = this.#approvalMeta.get(`${consumed.run_id}:${consumed.approval_id}`);
+    if (meta && consumed.payload_sha256 && meta.payloadSha256 !== consumed.payload_sha256) {
+      this.#store.audit(channel.principal_id, 'im.callback.denied', consumed.run_id, 'payload-mismatch', { channel_id: channel.channel_id, approval_id: consumed.approval_id });
+      return { status: 409, body: { ok: false, error: 'payload-mismatch' } };
+    }
+    if (consumed.decision === 'allow') {
+      let liveDetail = null;
+      try { liveDetail = this.#coordinator?.get?.(channel.principal_id, consumed.run_id)?.pending_approval_detail ?? null; }
+      catch (err) { void err; }
+      const liveRisk = liveDetail ? assessApprovalRisk({
+        command: liveDetail.command ?? '', summary: liveDetail.summary ?? '',
+        toolName: liveDetail.tool ?? liveDetail.tool_name ?? '',
+        previewTruncated: Boolean(liveDetail.details_truncated || liveDetail.preview_truncated),
+        filePaths: Array.isArray(liveDetail.file_paths) ? liveDetail.file_paths : [],
+      }) : null;
+      if (meta?.highRisk || liveRisk?.highRisk) {
+        this.#store.audit(channel.principal_id, 'im.callback.denied', consumed.run_id, 'high-risk-requires-pwa', { channel_id: channel.channel_id, approval_id: consumed.approval_id });
+        return { status: 403, body: { ok: false, error: 'high-risk-requires-pwa' } };
+      }
+      if (liveDetail && consumed.payload_sha256) {
+        const liveSha = createHash('sha256').update(String(liveDetail.command ?? liveDetail.summary ?? '')).digest('hex');
+        if (liveSha !== consumed.payload_sha256) {
+          this.#store.audit(channel.principal_id, 'im.callback.denied', consumed.run_id, 'payload-mismatch', { channel_id: channel.channel_id, approval_id: consumed.approval_id });
+          return { status: 409, body: { ok: false, error: 'payload-mismatch' } };
+        }
+      }
     }
     const opId = `im:${nHash.slice(0, 16)}`;
     let ctrlRes;
@@ -371,106 +433,32 @@ export class NotifyService {
     return claimDurableReplayKey({ store: this.#store, cache: this.#seenCmdIds, scope, channelId, rawKey, ttlMs, nowMs, logger: this.#logger });
   }
 
-  async #handleImCommand({ channel, actorUserId, messageText, messageId = '', chatId = '', isBotMessage = false, signingSecret = '', nowMs = Date.now() }) {
-    if (isBotMessage) return { status: 200, body: { ok: true, ignored: 'bot-message' } };
-    if (channel.config?.commands_enabled !== true) {
-      this.#store.audit(channel.principal_id, 'im.command.denied', channel.channel_id, 'denied', { reason: 'commands-disabled', actor_user_id: actorUserId || 'empty' });
-      return { status: 403, body: { ok: false, error: 'forbidden', reason: 'commands-disabled' } };
-    }
-    const parsed = parseImCommand(messageText);
-    if (!parsed) return { status: 200, body: { ok: true, ignored: 'not-a-command' } };
-    if (!actorUserId || !channel.allowed_user_ids.includes(actorUserId)) {
-      this.#store.audit(channel.principal_id, 'im.command.denied', channel.channel_id, 'denied', { reason: 'operator-not-allowed', actor_user_id: actorUserId || 'empty', command: parsed.command });
-      return { status: 403, body: { ok: false, error: 'forbidden', reason: 'operator-not-allowed' } };
-    }
-    if (messageId && !this.#claimReplay('cmd', channel.channel_id, messageId, IM_COMMAND_LIMITS.dedupTtlMs, nowMs)) {
-      return { status: 200, body: { ok: true, deduplicated: true, command: parsed.command } };
-    }
-    const secret = await this.#resolveSecret(channel.secret_ref);
-    const res = await executeImCommand({
-      parsed, channel, actorUserId, messageId, chatId, commandHost: this.#commandHost, secrets: [secret, signingSecret].filter(Boolean),
-    });
-    this.#store.audit(channel.principal_id, `im.command.${res.command}`, res.run_id ?? channel.channel_id, res.auditOutcome, {
-      channel_id: channel.channel_id, actor_user_id: actorUserId, message_id: messageId || null, ...(res.op_id ? { op_id: res.op_id } : {}),
-    });
-    if (res.reply && channel.config?.reply_via_webhook !== false && (channel.kind === NotificationChannelKind.telegram ? Boolean(secret) : Boolean(channel.config?.webhook_url))) {
-      await sendImTextReply({ channel, secret: secret ?? '', text: res.reply, chatId, fetchImpl: this.#fetchImpl }).catch(err => {
-        this.#logger?.warn?.('im command reply delivery failed for %s: %s', channel.channel_id, err?.message ?? err);
-      });
-    }
+  #imInboundDeps() {
     return {
-      status: res.status,
-      body: { ok: res.ok, command: res.command, reply: res.reply, ...(res.run_id ? { run_id: res.run_id } : {}), ...(res.op_id ? { op_id: res.op_id } : {}) },
+      store: this.#store,
+      commandHost: this.#commandHost,
+      getCentralOrigin: this.#getCentralOrigin,
+      fetchImpl: this.#fetchImpl,
+      logger: this.#logger,
+      resolveSecret: ref => this.#resolveSecret(ref),
+      auditDeniedThrottled: (p, t, d, ms) => this.#auditDeniedThrottled(p, t, d, ms),
+      claimReplay: (scope, cid, key, ttl, ms) => this.#claimReplay(scope, cid, key, ttl, ms),
+      getTelegramOffset: cid => this.#getTelegramOffset(cid),
+      setTelegramOffset: (cid, next) => this.#setTelegramOffset(cid, next),
+      consumeNonceAndApprove: args => this.#consumeNonceAndApprove(args),
     };
   }
 
   /** Handle Mode 7B signed IM interactive callback & M7.2 commands (`POST /agent-studio/im-callback/:channel_id`; I17, F14). */
-  async handleImCallback({ channelId, headers, rawBody, nowMs = Date.now() }) {
-    const row = this.#store.db.prepare('SELECT * FROM notification_channels WHERE channel_id=? AND state=? AND callback_mode=?').get(
-      channelId, NotificationChannelState.enabled, ApprovalCallbackMode.interactiveCallback,
-    );
-    if (!row) {
-      this.#store.audit(this.#store.principal, 'im.callback.denied', String(channelId).slice(0, 80), 'denied', { reason: 'channel-unavailable' });
-      return { status: 401, body: { ok: false, error: 'unauthorized' } };
-    }
-    const channel = formatChannelRow(row, this.#getCentralOrigin());
-    const signingSecret = await this.#resolveSecret(channel.signing_secret_ref);
-    const verified = verifyImCallbackRequest({ kind: channel.kind, signingSecret, headers, rawBody, nowMs });
-    if (!verified.ok) {
-      this.#store.audit(channel.principal_id, 'im.callback.denied', channel.channel_id, 'denied', { reason: verified.reason });
-      return { status: verified.status ?? 401, body: { ok: false, error: 'unauthorized', reason: verified.reason } };
-    }
-    if (verified.challenge) return { status: 200, body: { challenge: verified.challenge } };
-    if (!verified.actionNonce && (verified.messageText || verified.isBotMessage)) {
-      if (channel.kind === NotificationChannelKind.telegram && verified.updateId !== undefined) {
-        const minNext = this.#telegramOffset.get(channel.channel_id) ?? 0;
-        if (verified.updateId < minNext || !this.#claimReplay('tg_upd', channel.channel_id, String(verified.updateId), IM_COMMAND_LIMITS.dedupTtlMs, nowMs)) {
-          return { status: 200, body: { ok: true, deduplicated: true } };
-        }
-        this.#telegramOffset.set(channel.channel_id, verified.updateId + 1);
-      }
-      if (!verified.messageId && verified.replayNonce && !this.#claimReplay('feishu_nonce', channel.channel_id, verified.replayNonce, NOTIFY_LIMITS.callbackSkewSec * 2 * 1000, nowMs)) {
-        this.#store.audit(channel.principal_id, 'im.callback.denied', channel.channel_id, 'denied', { reason: 'replay-nonce-reused' });
-        return { status: 401, body: { ok: false, error: 'unauthorized', reason: 'replay-nonce-reused' } };
-      }
-      return this.#handleImCommand({ channel, actorUserId: verified.actorUserId, messageText: verified.messageText, messageId: verified.messageId, chatId: verified.chatId, isBotMessage: verified.isBotMessage, signingSecret, nowMs });
-    }
-    const res = await this.#consumeNonceAndApprove({ channel, actorUserId: verified.actorUserId, actionNonce: verified.actionNonce });
-    if (channel.kind === NotificationChannelKind.telegram && verified.callbackQueryId) {
-      await answerTelegramCallback({ secret: await this.#resolveSecret(channel.secret_ref), callbackQueryId: verified.callbackQueryId, res, fetchImpl: this.#fetchImpl, logger: this.#logger });
-    }
-    return res;
+  handleImCallback(args) {
+    return handleImCallbackFlow(this.#imInboundDeps(), args);
   }
 
   /** Optional NAT-friendly outbound Telegram Long-Polling (`getUpdates`) handler (M7-D3, M7.2). */
-  async pollTelegramUpdatesOnce(principal, channelId) {
-    const ch = formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
-    requireThat(ch.state === NotificationChannelState.enabled, 'invalid-state', 'notification channel is not enabled');
-    requireThat(ch.kind === NotificationChannelKind.telegram && ch.config?.telegram_polling === true, 'invalid-input', 'telegram_polling is not enabled on this channel');
-    const secret = await this.#resolveSecret(ch.secret_ref);
-    requireThat(Boolean(secret), 'credential-not-configured', 'telegram bot token not configured');
-    const offset = this.#telegramOffset.get(channelId) ?? 0;
-    const res = await this.#fetchImpl(`https://api.telegram.org/bot${encodeURIComponent(secret)}/getUpdates?timeout=0&offset=${offset}`, { method: 'GET', redirect: 'error' });
-    if (!res.ok) return { processed: 0, status: res.status };
-    const data = await res.json();
-    const updates = Array.isArray(data?.result) ? data.result : [];
-    let processed = 0;
-    for (const upd of updates) {
-      if (Number.isInteger(upd.update_id) && upd.update_id >= offset) this.#telegramOffset.set(channelId, upd.update_id + 1);
-      const cq = upd?.callback_query;
-      if (cq && typeof cq.data === 'string' && cq.data.startsWith('as:') && ch.callback_mode === ApprovalCallbackMode.interactiveCallback) {
-        const outcome = await this.#consumeNonceAndApprove({ channel: ch, actorUserId: String(cq.from?.id ?? ''), actionNonce: cq.data.slice(3) });
-        if (cq.id) await answerTelegramCallback({ secret, callbackQueryId: cq.id, res: outcome, fetchImpl: this.#fetchImpl, logger: this.#logger });
-        processed += 1;
-      } else if (upd?.message?.text && ch.config?.commands_enabled === true) {
-        await this.#handleImCommand({
-          channel: ch, actorUserId: String(upd.message.from?.id ?? ''), messageText: upd.message.text,
-          messageId: String(upd.message.message_id ?? upd.update_id ?? ''), chatId: String(upd.message.chat?.id ?? ''), isBotMessage: upd.message.from?.is_bot === true,
-        });
-        processed += 1;
-      }
-    }
-    return { processed };
+  pollTelegramUpdatesOnce(principal, channelId, nowMs = Date.now()) {
+    return pollTelegramUpdatesFlow(this.#imInboundDeps(), {
+      principal, channelId, rawChannel: (p, cid) => this.#rawChannel(p, cid), nowMs,
+    });
   }
 
   pruneExpiredNonces(hours = NOTIFY_LIMITS.nonceRetentionHours, nowMs = Date.now()) {

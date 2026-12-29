@@ -48,13 +48,25 @@ export class RunLineageStore {
   #disposed = false;
   #hookedClientSet = new Set();
 
-  constructor({ coordinator, workspaces, store, verifySessionOwner } = {}) {
+  constructor({ coordinator, workspaces, store, verifySessionOwner, resolveProjectId } = {}) {
     Object.assign(this, {
       coordinator: coordinator ?? null, workspaces: workspaces ?? null, store: store ?? null,
       verifySessionOwner: typeof verifySessionOwner === 'function' ? verifySessionOwner : null,
+      resolveProjectIdFn: typeof resolveProjectId === 'function' ? resolveProjectId : null,
       dispatchStorage: new AsyncLocalStorage(), entries: new Map(), order: [], runUnsubs: new Map(), clientHooks: new WeakSet(),
     });
     this.journal = new RunJournal({ store: this.store });
+  }
+
+  setProjectResolver(fn) {
+    this.resolveProjectIdFn = typeof fn === 'function' ? fn : null;
+  }
+
+  #projectIdForEnv(principal, envId, explicitProjectId = null) {
+    if (typeof explicitProjectId === 'string' && explicitProjectId.trim()) return explicitProjectId.trim();
+    if (!envId || !this.resolveProjectIdFn) return null;
+    try { return this.resolveProjectIdFn(principal, envId) ?? null; }
+    catch { return null; }
   }
 
   /** Validate optional dispatch lineage fields and enforce central principal ownership on parent references. */
@@ -200,11 +212,14 @@ export class RunLineageStore {
       if (meta.label) rec.label = meta.label;
     }
     if (typeof runView.last_seq === 'number' && runView.last_seq > rec.last_seq) rec.last_seq = runView.last_seq;
+    const projectId = rec.project_id ?? this.#projectIdForEnv(principal, runView.environment_id, meta?.project_id ?? runView?.project_id);
+    if (projectId && !rec.project_id) rec.project_id = projectId;
     // Upsert run_history BEFORE trackRun so early startup events satisfy run_events FK immediately.
     try {
       this.journal?.upsertRun(principal, runView, {
         ...(meta ?? {}),
         host_id: this.#hostIdForEnv(principal, runView.environment_id),
+        ...(projectId ? { project_id: projectId } : {}),
       });
     } catch (err) { console.warn('run_journal upsertRun failed:', err?.message ?? err); }
     if (runView.state === RunState.running) this.trackRun(runId, principal, runView.environment_id);
@@ -293,6 +308,7 @@ export class RunLineageStore {
         parent_run_id: rec.parent_run_id,
         label: rec.label,
         host_id: this.#hostIdForEnv(authoritativePrincipal, resolvedEnvId),
+        project_id: rec.project_id ?? this.#projectIdForEnv(authoritativePrincipal, resolvedEnvId),
       });
     } catch (err) { console.warn('run_journal ingest upsert failed:', err?.message ?? err); }
 
@@ -375,7 +391,8 @@ export class RunLineageStore {
       } catch (err) { console.warn('run_journal getRun failed:', err?.message ?? err); hist = null; }
     }
     const hostId = hist?.host_id ?? (principal && view.environment_id ? this.#hostIdForEnv(principal, view.environment_id) : null);
-    if (!rec && !hist && !hostId) return view;
+    const projectId = hist?.project_id ?? rec?.project_id ?? null;
+    if (!rec && !hist && !hostId && !projectId) return view;
     const parentSession = rec?.parent_session_id ?? hist?.parent_session_id;
     const parentRun = rec?.parent_run_id ?? hist?.parent_run_id;
     const rootRun = hist?.root_run_id;
@@ -407,6 +424,7 @@ export class RunLineageStore {
     return {
       ...view,
       ...(hostId ? { host_id: hostId } : {}),
+      ...(projectId ? { project_id: projectId } : {}),
       ...(parentSession ? { parent_session_id: parentSession } : {}),
       ...(parentRun ? { parent_run_id: parentRun } : {}),
       ...(rootRun ? { root_run_id: rootRun } : {}),

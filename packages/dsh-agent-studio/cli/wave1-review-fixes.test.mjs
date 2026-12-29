@@ -287,13 +287,14 @@ describe('PR #380 Adversarial Fixes: Checkpoint P0-3/P1-6 & Accounting/Project/V
 
     // Verifier trailing-slash normalization: workspaceRoot '/srv/repo' matches workspace remote_root '/srv/repo/'!
     const seenEnv = [];
+    let capturedNonce = '';
     const fakeDaemon = {
       createSandbox: async () => ({ container_id: 'c1', workspace_read_only: true }),
       removeSandbox: async () => ({}),
-      startAgent: async () => ({}),
+      startAgent: async p => { capturedNonce = /<verifier_verdict\s+nonce="([a-f0-9]+)">/.exec(String(p.prompt ?? ''))?.[1] ?? ''; return {}; },
       attachAndReplay: async runId => ({
         events: [
-          { seq: 1, run_id: runId, kind: 'assistant_delta', data: { text: '<verifier_verdict>{"verdict":"pass","summary":"ok"}</verifier_verdict>' } },
+          { seq: 1, run_id: runId, kind: 'assistant_delta', data: { text: `<verifier_verdict nonce="${capturedNonce}">{"nonce":"${capturedNonce}","verdict":"pass","summary":"ok"}</verifier_verdict>` } },
           { seq: 2, run_id: runId, kind: 'exited', data: { exit_code: 0 } },
         ],
       }),

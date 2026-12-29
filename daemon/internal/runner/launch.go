@@ -202,7 +202,10 @@ func buildCommandWithSub(setupCtx, runCtx context.Context, p proto.AgentStartPar
 	}
 	if backend == proto.BackendOpencode {
 		if permJSON, ok := opencodePermissionEnv(p.PermissionMode, p.Prompt != ""); ok {
-			if _, explicit := sanitizedExplicit["OPENCODE_PERMISSION"]; !explicit {
+			// DAEMON-SEC-09: read_only MUST override any caller-supplied OPENCODE_PERMISSION to prevent bypass.
+			if strings.TrimSpace(p.PermissionMode) == PermissionReadOnly {
+				merged["OPENCODE_PERMISSION"] = permJSON
+			} else if _, explicit := sanitizedExplicit["OPENCODE_PERMISSION"]; !explicit {
 				merged["OPENCODE_PERMISSION"] = permJSON
 			}
 		}
@@ -248,27 +251,29 @@ func buildCommandWithSub(setupCtx, runCtx context.Context, p proto.AgentStartPar
 	if p.Workdir != "" {
 		cmd.Dir = p.Workdir
 	}
-	if len(merged) > 0 {
-		base := os.Environ()
-		env := make([]string, 0, len(base)+len(merged))
-		for _, kv := range base {
-			k, _, _ := strings.Cut(kv, "=")
-			if _, overridden := merged[k]; !overridden {
-				env = append(env, kv)
-			}
+	// DAEMON-SEC-10: Always build a scrubbed env for bare-host children so AGENT_STUDIO_HOST_TOKEN is never inherited.
+	base := os.Environ()
+	env := make([]string, 0, len(base)+len(merged))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == "AGENT_STUDIO_HOST_TOKEN" {
+			continue
 		}
-		keys := make([]string, 0, len(merged))
-		for k := range merged {
-			if validEnvKey(k) {
-				keys = append(keys, k)
-			}
+		if _, overridden := merged[k]; !overridden {
+			env = append(env, kv)
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			env = append(env, k+"="+merged[k])
-		}
-		cmd.Env = env
 	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		if validEnvKey(k) && k != "AGENT_STUDIO_HOST_TOKEN" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		env = append(env, k+"="+merged[k])
+	}
+	cmd.Env = env
 	return cmd, boundRoute, "", nil
 }
 
@@ -283,7 +288,12 @@ func managedEnvForBackendSub(ctx context.Context, managedDir string, backend pro
 	out := make(map[string]string)
 	if managedDir == "" {
 		if inContainer && isSubscriptionRoute(selectedRoute) {
-			if backend == proto.BackendAgy { return nil, prepareSandboxAgyAuth(ctx, "", envID, subOpts.sandboxAgySetup) }
+			if backend == proto.BackendAgy {
+				if subOpts.readOnlyContainer {
+					return nil, errors.New("unsafe-sandbox-agy-auth: refusing agy OAuth token projection in read-only verifier")
+				}
+				return nil, prepareSandboxAgyAuth(ctx, "", envID, subOpts.sandboxAgySetup)
+			}
 			if subEntry, ok := subscriptionManagedEntry(selectedRoute); ok { applyModelRouteEnv(out, subEntry, true) }
 		} else if !inContainer && isSubscriptionRoute(selectedRoute) {
 			if _, err := applyBareHostSubAuth(out, "", backend, selectedRoute, hostGW, subOpts.hasSubToken, explicitEnv); err != nil { return nil, err }
@@ -423,6 +433,9 @@ func managedEnvForBackendSub(ctx context.Context, managedDir string, backend pro
 		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
 	case proto.BackendAgy:
 		if isSubscriptionRoute(selectedRoute) {
+			if subOpts.readOnlyContainer {
+				return nil, errors.New("unsafe-sandbox-agy-auth: refusing agy OAuth token projection in read-only verifier")
+			}
 			if err := prepareSandboxAgyAuth(ctx, managedDir, envID, subOpts.sandboxAgySetup); err != nil { return nil, err }
 		}
 		if _, stErr := os.Stat(filepath.Join(managedDir, "backends", "agy", "config.json")); stErr == nil { out["AGENT_STUDIO_AGY_CONFIG"] = root + "/backends/agy/config.json" }

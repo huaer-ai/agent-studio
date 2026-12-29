@@ -127,7 +127,8 @@ func rejectVerifierReadOnly(g *Gateway, w http.ResponseWriter, target, reason st
 
 func (g *Gateway) serveReadOnlyHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
-		g.handleConnect(w, r)
+		// DAEMON-SEC-07: Raw CONNECT tunnels bypass HTTP method inspection and allow arbitrary exfiltration on :ro Verifiers.
+		rejectVerifierReadOnly(g, w, r.Host, "CONNECT tunneling is disabled in read-only verifier containers")
 		return
 	}
 	isReverse := (r.URL.Host == "" && (isReverseGatewayPath(r.URL.Path) || extractHost(r.Host) == GatewayHost)) ||

@@ -389,7 +389,18 @@ function sendStatic(req, res, contentType, body, extraHeaders = {}) {
 }
 
 /** Create Mobile Approval PWA and Mode 7B IM Callback HTTP handlers mounted via `dsh` official `webServer.register` (N4). */
-export function createMobileApprovalHttp({ notifyService, admit }) {
+export function createMobileApprovalHttp({ notifyService, admit, rateLimitMax = 60, rateLimitWindowMs = 60_000 }) {
+  const rateBuckets = new Map();
+  function allowRate(key, nowMs = Date.now()) {
+    let b = rateBuckets.get(key);
+    if (!b || nowMs - b.windowStart >= rateLimitWindowMs) {
+      if (rateBuckets.size > 4096) rateBuckets.clear();
+      b = { windowStart: nowMs, count: 0 };
+      rateBuckets.set(key, b);
+    }
+    b.count += 1;
+    return b.count <= rateLimitMax;
+  }
   function handlePwa(req, res) {
     if (req.method !== 'GET' && req.method !== 'HEAD') { res.setHeader('allow', 'GET, HEAD'); res.statusCode = 405; res.end('method not allowed'); return; }
     const pathname = String(req.url ?? '').split('?')[0];
@@ -419,6 +430,8 @@ export function createMobileApprovalHttp({ notifyService, admit }) {
     if (req.method !== 'POST') { res.setHeader('allow', 'POST'); writeJson(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
     const m = String(req.url ?? '').match(/^\/agent-studio\/im-callback\/([a-zA-Z0-9_-]{4,80})(?:\?.*)?$/);
     if (!m) { writeJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
+    const remoteKey = `${req.socket?.remoteAddress ?? 'unknown'}:${m[1]}`;
+    if (!allowRate(remoteKey)) { writeJson(res, 429, { ok: false, error: 'rate-limited' }); return; }
     let rawBody;
     try { rawBody = await readBoundedBody(req, NOTIFY_LIMITS.maxCallbackBodyBytes, NOTIFY_LIMITS.callbackReadTimeoutMs); }
     catch (err) { writeJson(res, err?.status ?? 400, { ok: false, error: err?.message ?? 'bad-request' }); return; }

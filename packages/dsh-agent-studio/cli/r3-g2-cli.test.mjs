@@ -96,10 +96,9 @@ test('#217-3: wrapTool rejects undeclared args & preserves allow_insecure error;
   await assert.rejects(dispatchTool.execute({ ...validArgs, _via: 'cli' }), { code: 'invalid-input' });
   await assert.rejects(dispatchTool.execute(['bad']), { code: 'invalid-input' });
   await assert.rejects(dispatchTool.execute(null), { code: 'invalid-input' });
-  await assert.rejects(
-    tools.get('studio_host_bootstrap').execute({ name: 'h1', allow_insecure: true }),
-    err => err.code === 'invalid-input' && /Use HTTPS\. Plaintext HTTP requires the owner/.test(err.message),
-  );
+  assert.equal(tools.has('studio_host_bootstrap'), false, 'owner-only studio_host_bootstrap must not be exposed to orchestrator tools');
+  assert.equal(tools.has('studio_profile_apply'), false, 'owner-only studio_profile_apply must not be exposed to orchestrator tools');
+  assert.equal(tools.has('studio_host_assign_profile'), false, 'owner-only studio_host_assign_profile must not be exposed to orchestrator tools');
   assert.equal(invoked.length, 0);
 
   await dispatchTool.execute(validArgs);

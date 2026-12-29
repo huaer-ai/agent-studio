@@ -31,9 +31,10 @@ function safeEqualHex(actualHex, expectedHex) {
  * Cryptographically verify an inbound Webhook BEFORE JSON parsing (I16, F13).
  * Returns { ok: true, deliveryId, event } or { ok: false, reason }.
  */
-export function verifyWebhookRequest({ provider, secret, headers, rawBody, nowMs = Date.now() }) {
+export function verifyWebhookRequest({ provider, secret, headers, rawBody, ruleId = '', nowMs = Date.now() }) {
   if (typeof secret !== 'string' || secret.length < 8) return { ok: false, reason: 'secret-not-configured' };
   const bodyBuf = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody ?? ''), 'utf8');
+  const bodySha256 = createHash('sha256').update(bodyBuf).digest('hex');
 
   if (provider === WebhookProvider.github) {
     const sig = headerOf(headers, 'x-hub-signature-256');
@@ -43,22 +44,23 @@ export function verifyWebhookRequest({ provider, secret, headers, rawBody, nowMs
     const deliveryId = headerOf(headers, 'x-github-delivery');
     const event = headerOf(headers, 'x-github-event') || 'unknown';
     if (!deliveryId || deliveryId.length > 128) return { ok: false, reason: 'missing-delivery-id' };
-    return { ok: true, deliveryId, event };
+    return { ok: true, deliveryId, event, bodySha256 };
   }
 
   if (provider === WebhookProvider.gitlab) {
     const tok = headerOf(headers, 'x-gitlab-token');
     if (!tok || !safeEqualStrings(tok, secret)) return { ok: false, reason: 'invalid-token' };
     const deliveryId = headerOf(headers, 'x-gitlab-event-uuid') || headerOf(headers, 'x-gitlab-webhook-uuid')
-      || createHash('sha256').update(bodyBuf).digest('hex').slice(0, 32);
+      || bodySha256.slice(0, 32);
     const event = headerOf(headers, 'x-gitlab-event') || 'unknown';
-    return { ok: true, deliveryId: deliveryId.slice(0, 128), event };
+    return { ok: true, deliveryId: deliveryId.slice(0, 128), event, bodySha256 };
   }
 
   if (provider === WebhookProvider.genericSigned) {
     const tsRaw = headerOf(headers, 'x-agent-studio-timestamp');
     const sig = headerOf(headers, 'x-agent-studio-signature');
     const deliveryId = headerOf(headers, 'x-agent-studio-delivery');
+    const event = headerOf(headers, 'x-agent-studio-event') || 'custom';
     if (!/^\d{9,13}$/.test(tsRaw) || !sig.startsWith('sha256=') || !deliveryId || deliveryId.length > 128) {
       return { ok: false, reason: 'missing-signed-headers' };
     }
@@ -67,14 +69,42 @@ export function verifyWebhookRequest({ provider, secret, headers, rawBody, nowMs
     if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > AUTOPILOT_LIMITS.webhookSkewSec) {
       return { ok: false, reason: 'timestamp-out-of-window' };
     }
-    const signedPayload = Buffer.concat([Buffer.from(`${tsRaw}.`, 'utf8'), bodyBuf]);
+    // Bind ruleId, deliveryId, event, timestamp, and raw body under the HMAC so unsigned header mutation or cross-rule replay is impossible (EXT-SEC-03).
+    const signedPayload = Buffer.concat([Buffer.from(`${ruleId}.${tsRaw}.${deliveryId}.${event}.`, 'utf8'), bodyBuf]);
     const expected = createHmac('sha256', secret).update(signedPayload).digest('hex');
     if (!safeEqualHex(sig.slice(7), expected)) return { ok: false, reason: 'invalid-signature' };
-    const event = headerOf(headers, 'x-agent-studio-event') || 'custom';
-    return { ok: true, deliveryId, event };
+    return { ok: true, deliveryId, event, bodySha256 };
   }
 
   return { ok: false, reason: 'unsupported-provider' };
+}
+
+/** Cross-check unsigned GitHub/GitLab event header against signed JSON payload shape to block header-spoof bypasses (EXT-SEC-03). */
+export function verifyEventMatchesPayload(provider, event, payload) {
+  const obj = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : null;
+  if (!obj) return false;
+  const ev = String(event ?? '').trim().toLowerCase();
+  if (provider === WebhookProvider.github) {
+    if (ev === 'issues') return Boolean(obj.issue && typeof obj.issue === 'object');
+    if (ev === 'pull_request') return Boolean(obj.pull_request && typeof obj.pull_request === 'object');
+    if (ev === 'issue_comment') return Boolean(obj.comment && typeof obj.comment === 'object');
+    if (ev === 'pull_request_review' || ev === 'pull_request_review_comment') return Boolean(obj.pull_request && (obj.review || obj.comment));
+    if (ev === 'push') return Boolean(obj.ref || obj.head_commit || Array.isArray(obj.commits));
+    if (ev === 'check_run') return Boolean(obj.check_run && typeof obj.check_run === 'object');
+    if (ev === 'check_suite') return Boolean(obj.check_suite && typeof obj.check_suite === 'object');
+    if (ev === 'workflow_run') return Boolean(obj.workflow_run && typeof obj.workflow_run === 'object');
+    if (ev === 'release') return Boolean(obj.release && typeof obj.release === 'object');
+    return true;
+  }
+  if (provider === WebhookProvider.gitlab) {
+    const kind = String(obj.object_kind ?? '').trim().toLowerCase();
+    if (!kind) return true;
+    if (ev.includes('issue') && kind !== 'issue' && kind !== 'note') return false;
+    if (ev.includes('merge request') && kind !== 'merge_request' && kind !== 'note') return false;
+    if (ev.includes('push') && kind !== 'push' && kind !== 'tag_push') return false;
+    return true;
+  }
+  return true;
 }
 
 function truncateUtf8(str, maxBytes) {
@@ -244,7 +274,19 @@ function writeJson(res, status, payload) {
 }
 
 /** Mount `POST /agent-studio/webhooks/:rule_id` on dsh's official `webServer.register` (N4, I16). */
-export function createWebhookHttpHandler({ autopilotService }) {
+export function createWebhookHttpHandler({ autopilotService, rateLimitMax = 60, rateLimitWindowMs = 60_000 }) {
+  const rateBuckets = new Map();
+  function allowRate(key, nowMs = Date.now()) {
+    let b = rateBuckets.get(key);
+    if (!b || nowMs - b.windowStart >= rateLimitWindowMs) {
+      if (rateBuckets.size > 4096) rateBuckets.clear();
+      b = { windowStart: nowMs, count: 0 };
+      rateBuckets.set(key, b);
+    }
+    b.count += 1;
+    return b.count <= rateLimitMax;
+  }
+
   async function handler(req, res) {
     if (req.method !== 'POST') { writeJson(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
     const ct = headerOf(req.headers, 'content-type').toLowerCase();
@@ -253,6 +295,8 @@ export function createWebhookHttpHandler({ autopilotService }) {
     const m = rawUrl.match(/^\/agent-studio\/webhooks\/([a-zA-Z0-9_-]{4,80})(?:\?.*)?$/);
     if (!m) { writeJson(res, 401, { ok: false, error: 'unauthorized' }); return; }
     const ruleId = m[1];
+    const remoteKey = `${req.socket?.remoteAddress ?? 'unknown'}:${ruleId}`;
+    if (!allowRate(remoteKey)) { writeJson(res, 429, { ok: false, error: 'rate-limited' }); return; }
 
     let rawBody;
     try {

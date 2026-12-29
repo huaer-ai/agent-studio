@@ -30,16 +30,16 @@ class DaemonFileSystem {
     this.applyPatchHunks = applyPatchHunks;
   }
   #mapSandboxPath(raw) {
-    return mapSandboxPath(this.hostRoot, raw);
+    return this.sandboxMode === 'workspace-write' && this.hostRoot ? mapSandboxPath(this.hostRoot, raw) : raw;
   }
   #rootOpt() {
-    return this.sandboxMode === 'workspace-write' && this.hostRoot ? { root: this.hostRoot } : {};
+    return this.hostRoot ? { root: this.hostRoot } : {};
   }
   #assertConfined(resolvedPath, signal) {
-    if (this.sandboxMode !== 'workspace-write' || !this.hostRoot) return;
+    if (!this.hostRoot) return;
     const rel = posix.relative(this.hostRoot, posix.normalize(String(resolvedPath)));
     if (rel === '..' || rel.startsWith('../') || posix.isAbsolute(rel)) {
-      throw makeFsError(new Error(`path escapes sandbox root: ${resolvedPath}`), signal, 'FS_PERMISSION_DENIED');
+      throw makeFsError(new Error(`path escapes workspace root: ${resolvedPath}`), signal, 'FS_PERMISSION_DENIED');
     }
   }
   processPath(target) {
@@ -178,7 +178,7 @@ class DaemonSandbox {
 
 /** Open a zero-SSH, zero-Node dsh environment on a host with a live Go Host Daemon connection. */
 export function openDaemonEnvironment({ daemon, host_id, root, key, generation, container_id, applyPatchHunks }) {
-  const fs = new DaemonFileSystem(daemon, { sandboxMode: container_id ? 'workspace-write' : 'off', hostRoot: container_id ? root : null, applyPatchHunks });
+  const fs = new DaemonFileSystem(daemon, { sandboxMode: container_id ? 'workspace-write' : 'off', hostRoot: root ?? null, applyPatchHunks });
   const subprocess = new DaemonSubprocess(daemon, { container_id, root });
   const sandbox = new DaemonSandbox({ container_id });
   const lost = Promise.withResolvers();

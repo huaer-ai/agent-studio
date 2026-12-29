@@ -100,8 +100,15 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
         () => tools.get('studio_agent_control').execute({ op_id: 'op-2', run_id: 'r1', command: 'input', text: 'yes' }, superExec),
         err => err?.code === 'approval-pending',
       );
-      await assert.rejects(
-        () => tools.get('studio_profile_apply').execute({ name: 'p', content: {} }, superExec),
+      assert.equal(tools.has('studio_profile_apply'), false, 'owner-only studio_profile_apply must not be registered');
+      assert.equal(tools.has('studio_host_assign_profile'), false, 'owner-only studio_host_assign_profile must not be registered');
+      assert.equal(tools.has('studio_host_bootstrap'), false, 'owner-only studio_host_bootstrap must not be registered');
+      assert.throws(
+        () => guard(superExec, { method: 'profile.apply', name: 'studio_profile_apply', args: { name: 'p', content: {} } }),
+        err => err?.code === 'super-agent-governance-forbidden',
+      );
+      assert.throws(
+        () => guard(superExec, { method: 'project.create', name: 'project.create', args: { name: 'p' } }),
         err => err?.code === 'super-agent-governance-forbidden',
       );
       await assert.rejects(
@@ -123,8 +130,8 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
         () => tools.get('studio_agent_control').execute({ op_id: 'op-5', run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'allow' }, stdExec),
         err => err?.code === 'super-agent-approval-forbidden',
       );
-      await assert.rejects(
-        () => tools.get('studio_profile_apply').execute({ name: 'p', content: {} }, stdExec),
+      assert.throws(
+        () => guard(stdExec, { method: 'profile.apply', name: 'studio_profile_apply', args: { name: 'p', content: {} } }),
         err => err?.code === 'super-agent-governance-forbidden',
       );
       await tools.get('studio_agent_control').execute({ op_id: 'op-5b', run_id: 'r1', command: 'interrupt' }, stdExec);

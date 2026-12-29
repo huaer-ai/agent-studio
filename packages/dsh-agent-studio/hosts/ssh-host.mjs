@@ -55,7 +55,7 @@ function safePath(value,code) {requireThat(typeof value==='string' && SAFE_PATH.
 export function sshScript(alias,script,{timeoutMs=120000,ssh='ssh'}={}) {
   requireThat(SSH_ALIAS.test(alias ?? ''),'invalid-ssh-alias');
   return new Promise((resolve,reject)=>{
-    const child=execFile(ssh,['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no',alias,'sh -s'],
+    const child=execFile(ssh,['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','--',alias,'sh -s'],
       {timeout:timeoutMs,maxBuffer:1024*1024,killSignal:'SIGKILL'},(error,stdout,stderr)=>{
         if(error) {
           const last=String(stderr).trim().split('\n').slice(-1)[0];
@@ -187,7 +187,7 @@ tar -xzf - -C "$tmp"
 mv "$tmp" "$root"`;
   return new Promise((resolve,reject)=>{
     const pack=spawn('tar',['-czf','-','-C',dirname(modules),'node_modules'],{stdio:['ignore','pipe','pipe']});
-    const child=spawn(ssh,['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no',alias,remote],{stdio:['pipe','ignore','pipe']});
+    const child=spawn(ssh,['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','--',alias,remote],{stdio:['pipe','ignore','pipe']});
     let stderr='',packStderr='',pipeAborted=false,settled=false;
     const timer=setTimeout(()=>{pipeAborted=true;child.kill('SIGKILL');pack.kill('SIGKILL');finish(new StudioError('ssh-timeout','helper upload timed out'));},timeoutMs);
     const finish=error=>{if(settled) return;settled=true;clearTimeout(timer);error?reject(error):resolve();};
@@ -260,7 +260,7 @@ if [ ! -f "$entry" ]; then
   mkdir -p "$root"
   cd "$root"
   [ -f package.json ] || printf '{"private":true}' > package.json
-  "$npm" install --no-audit --no-fund --loglevel=error "${HELPER_PACKAGE}@${version}" >&2
+  "$npm" install --ignore-scripts --no-audit --no-fund --loglevel=error "${HELPER_PACKAGE}@${version}" >&2
 fi
 printf 'node=%s\\n' "$node"
 printf 'nodeVersion=%s\\n' "$("$node" --version)"

@@ -314,14 +314,13 @@ describe('#173: explicit host replacement confirmation and no silent workspace a
     assert.deepEqual(calls.at(-1), ['host.bootstrap_token', { name: 'lab', replace_host: true }]);
 
     const tool = createOrchestratorTools({ invoke: io.call }).find(t => t.name === 'studio_host_bootstrap');
-    await tool.execute({ name: 'lab', replace_host: true });
-    assert.deepEqual(calls.at(-1), ['host.bootstrap_token', { name: 'lab', replace_host: true, _via: 'orchestrator' }]);
+    assert.equal(tool, undefined, 'studio_host_bootstrap is owner-only and must not be exposed to orchestrators');
 
     const mcp = createMcpServer({ call: io.call, allowOrchestrator: true });
     await mcp.handle({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
     const mcpRes = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'host_bootstrap', arguments: { name: 'lab', replace_host: true, confirm: true } } });
-    assert.equal(mcpRes.result.isError, false);
-    assert.deepEqual(calls.at(-1), ['host.bootstrap_token', { name: 'lab', replace_host: true }]);
+    assert.equal(mcpRes.result.isError, true);
+    assert.match(mcpRes.result.content[0].text, /tool-not-available/);
 
     // RegisterHost UI shows duplicate warning + identity prefix + workspace count, blocks submit until checked, resets on name change.
     const existing = { host_id: 'h-existing', name: 'lab', identity: 'abcdef1234567890'.repeat(4), transport: 'daemon', daemon_online: true, state: 'ready', tags: [] };

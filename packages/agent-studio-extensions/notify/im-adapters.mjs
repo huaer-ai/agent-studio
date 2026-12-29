@@ -5,17 +5,19 @@ import { ApprovalCallbackMode, NOTIFY_LIMITS, NotificationChannelKind } from './
 import { pinnedHttpsPost, resolvePinnedPushEndpoint } from './webpush-crypto.mjs';
 
 const HIGH_RISK_CMD_PATTERNS = [
-  /\brm\s+[^\n]*(?:-[a-zA-Z]*[rf][a-zA-Z]*\b|--recursive\b|--force\b)/,
-  /\bsudo\b/,
-  /\bchmod\s+[^\n]*(?:0?777\b|a\+rwx\b|[ug]?\+s\b)/,
-  /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh)\b/,
-  /\bgit\s+push\b[^\n]*(?:\s-f\b|--force(?:-with-lease)?\b)/,
-  /\bgit\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*f)/,
-  /\bfind\b[^\n]*\s-delete\b/,
-  /\b(?:sh|bash|zsh|python3?|perl|ruby)\s+-c\b|\bnode\s+-e\b/,
-  /\b(?:mkfs|dd\s+if=|shutdown|reboot|kubectl\s+delete)\b/,
-  /(?:\.github\/workflows\/|\.gitlab-ci\.yml|kernel\.yaml|KERNEL\.md|\.ssh\/|\.env\b)/,
+  /\brm\s+[^\n]*(?:-[a-zA-Z]*[rf][a-zA-Z]*\b|--recursive\b|--force\b)/i,
+  /\bsudo\b/i,
+  /\bchmod\s+[^\n]*(?:0?777\b|a\+rwx\b|[ug]?\+s\b)/i,
+  /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh)\b/i,
+  /\bgit\s+push\b/i,
+  /\bgit\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*f)/i,
+  /\bfind\b[^\n]*\s-delete\b/i,
+  /\b(?:sh|bash|zsh|python3?|perl|ruby)\s+-c\b|\bnode\s+-e\b|\beval\b|\bbase64\s+-d\b/i,
+  /\b(?:mkfs|dd\s+if=|shutdown|reboot|kubectl\s+delete|docker\s+(?:run|exec|rm)|systemctl|nc|ncat|socat)\b/i,
+  /(?:\.github\/workflows\/|\.gitlab-ci\.yml|kernel\.yaml|KERNEL\.md|\.ssh\/|\.env\b|\/etc\/)/i,
+  /(?:\$\(|`|>|\bprintenv\b|\benv\b)/,
 ];
+const RISKY_TOOL_RE = /(?:bash|sh|exec|shell|command|terminal|run|write|edit|patch|delete|destroy|remove)/i;
 
 function headerOf(headers, name) {
   if (!headers || typeof headers !== 'object') return '';
@@ -36,23 +38,28 @@ function safeEqualStr(a, b) {
  * Evaluate whether an approval request is high-risk or has a truncated preview (#162, I17).
  * High-risk / truncated approvals MUST NOT expose an Allow button on IM cards (redirect to PWA for full review).
  */
-export function assessApprovalRisk({ command = '', toolName = '', previewTruncated = false, filePaths = [] } = {}) {
+export function assessApprovalRisk({ command = '', summary = '', toolName = '', previewTruncated = false, filePaths = [] } = {}) {
   const reasons = [];
-  if (previewTruncated === true || String(command).length > NOTIFY_LIMITS.maxImSummaryChars) {
+  const cmdText = String(command ?? '');
+  const sumText = String(summary ?? '');
+  if (previewTruncated === true || cmdText.length > NOTIFY_LIMITS.maxImSummaryChars || sumText.length > NOTIFY_LIMITS.maxImSummaryChars) {
     reasons.push('preview-truncated');
   }
-  const cmdText = String(command ?? '');
+  const inspectText = `${cmdText}\n${sumText}`;
   for (const re of HIGH_RISK_CMD_PATTERNS) {
-    if (re.test(cmdText)) { reasons.push('high-risk-command'); break; }
+    if (re.test(inspectText)) { reasons.push('high-risk-command'); break; }
   }
   for (const p of Array.isArray(filePaths) ? filePaths : []) {
-    if (/(?:\.github\/workflows\/|\.gitlab-ci\.yml|kernel\.yaml|KERNEL\.md|\.ssh\/|\.env\b)/.test(String(p))) {
+    if (/(?:\.github\/workflows\/|\.gitlab-ci\.yml|kernel\.yaml|KERNEL\.md|\.ssh\/|\.env\b|\/etc\/)/i.test(String(p))) {
       reasons.push('protected-path');
       break;
     }
   }
-  if (String(toolName).toLowerCase().includes('delete') || String(toolName).toLowerCase().includes('destroy')) {
+  const lowerTool = String(toolName ?? '').toLowerCase();
+  if (lowerTool.includes('delete') || lowerTool.includes('destroy')) {
     reasons.push('destructive-tool');
+  } else if (!cmdText.trim() && !sumText.trim() && RISKY_TOOL_RE.test(lowerTool)) {
+    reasons.push('opaque-risky-tool');
   }
   return { highRisk: reasons.length > 0, reasons: [...new Set(reasons)] };
 }
@@ -78,7 +85,7 @@ export function formatImCardPayload({ channel, event, pwaUrl, nonces = null, ris
     secrets,
   );
   const interactive = channel.callback_mode === ApprovalCallbackMode.interactiveCallback && nonces;
-  const allowInIm = interactive && !(risk.highRisk && channel.high_risk_require_pwa !== false);
+  const allowInIm = interactive && Boolean(nonces?.allow) && !risk.highRisk;
   const riskNote = risk.highRisk && interactive && !allowInIm
     ? 'High-risk or truncated approval: open PWA to inspect full command before allowing.'
     : '';

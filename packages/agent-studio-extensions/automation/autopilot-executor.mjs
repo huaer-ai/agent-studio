@@ -8,20 +8,26 @@ import {
 import { formatRuleRow, formatRunRow } from './autopilot-helpers.mjs';
 import { createApprovalWatchdog, runReadOnlyVerifier } from './verifier-runner.mjs';
 
-async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envId, prompt, signal, budgetGuard = null, isDisposed = () => false, emit }) {
-  const hold = budgetGuard?.checkAndReserve?.({ environment_id: envId, source: 'autopilot', ref_id: apRunId });
+async function runCoderTurn({ store, coordinator, dispatchRun = null, principal, apRunId, rule, envId, prompt, signal, budgetGuard = null, isDisposed = () => false, emit }) {
+  // CP-01: When dispatchRun (standard agent.dispatch) is mounted, it owns BudgetLedger reservation + RunLineage + allowed_host_tags;
+  // fall back to direct budgetGuard + coordinator.dispatchAgentRun only in standalone extension tests.
+  const hold = dispatchRun ? null : budgetGuard?.checkAndReserve?.({ environment_id: envId, source: 'autopilot', ref_id: apRunId });
   let unsub = null;
   let onAbort = null;
   let watchdog = null;
   try {
-    const dispatched = await coordinator.dispatchAgentRun(principal, {
+    const req = {
       op_id: `ap-coder:${apRunId}:${id('r')}`,
       environment_id: envId,
       session_id: `autopilot:${apRunId}`,
       backend: rule.template.coder_backend ?? 'codex',
       ...(rule.template.coder_model ? { model: rule.template.coder_model } : {}),
       prompt,
-    });
+      ...(dispatchRun ? { label: `autopilot:${rule.name}` } : {}),
+    };
+    const dispatched = dispatchRun
+      ? await dispatchRun({ principal, ...req })
+      : await coordinator.dispatchAgentRun(principal, req);
     const runId = dispatched.run_id ?? dispatched.run?.run_id;
     if (!isDisposed()) {
       store.db.prepare('UPDATE autopilot_runs SET coder_env_id=?, coder_run_id=? WHERE ap_run_id=?').run(envId, runId, apRunId);
@@ -91,7 +97,7 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
 
 /** Execute a queued AutopilotRun end-to-end (single_sandbox / verifier_only / coder_verifier). */
 export async function executeAutopilotRun({
-  store, hosts, workspaces, profiles, daemons, coordinator, budgetGuard = null,
+  store, hosts, workspaces, profiles, daemons, coordinator, budgetGuard = null, dispatchRun = null, assertHostAllowed = null,
   getCentralOrigin, logger, activeTasks, isDisposed = () => false, pauseRule, emit,
 }, apRunId, { contextBlock = '' } = {}) {
   const row = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId);
@@ -123,7 +129,7 @@ export async function executeAutopilotRun({
         if ((ruleAfter?.consecutive_failures ?? 0) >= AUTOPILOT_LIMITS.circuitBreakerFailures) {
           pauseRule(rule.principal_id, rule.rule_id, 'autopilot-circuit-open');
         }
-      } else if (finalState === AutopilotRunState.completed || finalState === AutopilotRunState.awaitingHuman) {
+      } else if (finalState === AutopilotRunState.completed) {
         store.db.prepare('UPDATE autopilot_rules SET consecutive_failures=0, updated_at=? WHERE rule_id=?').run(ts, rule.rule_id);
       }
       const view = formatRunRow(latest);
@@ -151,6 +157,9 @@ export async function executeAutopilotRun({
 
   try {
     store.db.prepare('UPDATE autopilot_runs SET started_at=? WHERE ap_run_id=?').run(startedAt, apRunId);
+    if (typeof assertHostAllowed === 'function') {
+      assertHostAllowed(rule.principal_id, { environment_id: rule.target_env_id, host_id: rule.target_host_id });
+    }
 
     if (rule.template_kind === AutopilotTemplateKind.verifierOnly) {
       store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=? AND state=?').run(AutopilotRunState.verifying, apRunId, AutopilotRunState.queued);
@@ -201,7 +210,7 @@ export async function executeAutopilotRun({
       );
       const coderPrompt = [rule.template.prompt, feedback].filter(Boolean).join('\n\n');
       const coderRes = await runCoderTurn({
-        store, coordinator, principal: rule.principal_id, apRunId, rule, envId: coderEnvId, prompt: coderPrompt, signal: ctrl.signal, budgetGuard, isDisposed, emit,
+        store, coordinator, dispatchRun, principal: rule.principal_id, apRunId, rule, envId: coderEnvId, prompt: coderPrompt, signal: ctrl.signal, budgetGuard, isDisposed, emit,
       });
       dispatchedAnyCoder = true;
       if (coderRes.approvalTimedOut) {

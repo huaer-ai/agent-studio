@@ -58,12 +58,17 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	defer connCancel()
 
 	var writeMu sync.Mutex
+	var connClosed bool
 	send := func(v any) {
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return
 		}
 		writeMu.Lock()
+		if connClosed {
+			writeMu.Unlock()
+			return
+		}
 		if dw, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
 			wt := s.WriteTimeout
 			if wt <= 0 {
@@ -118,6 +123,9 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		}
 		connCancel()
 		subs.cleanup()
+		writeMu.Lock()
+		connClosed = true
+		writeMu.Unlock()
 		s.uploadManager().AbortOwner(connID)
 	}()
 	agentSem := make(chan struct{}, 128)

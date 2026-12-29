@@ -117,6 +117,8 @@ const MODE_5B_BLOCKED_RESPONSE_HEADERS = new Set([
   'accept-ch', 'critical-ch', 'service-worker-allowed', 'origin-agent-cluster',
   'cross-origin-opener-policy', 'cross-origin-embedder-policy', 'cross-origin-resource-policy',
   'permissions-policy', 'feature-policy', 'referrer-policy', 'x-content-type-options',
+  'access-control-allow-origin', 'access-control-allow-credentials', 'access-control-allow-methods',
+  'access-control-allow-headers', 'access-control-expose-headers',
 ]);
 
 /** Build downstream response headers enforcing Mode 5B forced CSP sandbox & origin-wide header stripping (I14). */
@@ -194,7 +196,7 @@ export function createPreviewProxy({ previewService, admit }) {
       const parsed = new URL(route.upstreamPath, 'https://preview.local');
       const code = parsed.searchParams.get('code') ?? '';
       const rawNext = parsed.searchParams.get('next') ?? '/';
-      const nextLoc = (rawNext.startsWith('/') && !rawNext.startsWith('//') && !/[\r\n]/.test(rawNext)) ? rawNext : '/';
+      const nextLoc = (rawNext.startsWith('/') && !rawNext.startsWith('//') && !rawNext.includes('\\') && !/[\r\n]/.test(rawNext)) ? rawNext : '/';
       const cookieTok = previewService.exchangeHandoffCode(route.previewId, code);
       if (!cookieTok) { res.writeHead(401, { 'content-type': 'text/plain' }); res.end('invalid or expired handoff code'); return; }
       const isLocal = previewService.previewDomain === 'localhost';
@@ -358,8 +360,10 @@ export function createPreviewProxy({ previewService, admit }) {
       try { muxStream.destroy(); } catch { /* ignore */ }
       return;
     }
-    session.activeSockets.add(socket);
-    const untrack = () => session.activeSockets.delete(socket);
+    // Track browser upgrade socket separately from muxStream so activeSockets quota is never double-counted (EXT-REL-11).
+    if (!session.upgradeSockets) session.upgradeSockets = new Set();
+    session.upgradeSockets.add(socket);
+    const untrack = () => session.upgradeSockets.delete(socket);
     socket.once('close', untrack);
     socket.once('error', untrack);
 
@@ -411,10 +415,10 @@ export function createPreviewProxy({ previewService, admit }) {
       } else muxStream.destroy();
     };
     muxStream.on('data', onUpstreamData);
-    socket.on('error', () => { clearHandshakeTimer(); muxStream.destroy(); });
-    muxStream.on('error', () => { clearHandshakeTimer(); socket.destroy(); });
-    muxStream.once('close', () => { clearHandshakeTimer(); if (!handshakeDone && !socket.destroyed) socket.destroy(); });
-    socket.once('close', () => { clearHandshakeTimer(); if (!handshakeDone) muxStream.destroy(); });
+    socket.on('error', () => { clearHandshakeTimer(); if (!muxStream.destroyed) muxStream.destroy(); });
+    muxStream.on('error', () => { clearHandshakeTimer(); if (!socket.destroyed) socket.destroy(); });
+    muxStream.once('close', () => { clearHandshakeTimer(); if (!socket.destroyed) socket.destroy(); });
+    socket.once('close', () => { clearHandshakeTimer(); if (!muxStream.destroyed) muxStream.destroy(); });
   }
 
   function mount(webServer, { listen = process.env.AGENT_STUDIO_PREVIEW_LISTEN } = {}) {

@@ -2,7 +2,7 @@
 // (host.git.clone), and local Docker image discovery (host.docker.images) over existing daemon exec RPC.
 import { posix } from 'node:path';
 import { HostState, StudioError, fields, requireThat, text } from '../store.mjs';
-import { BASE_CONFIG } from '../git/git-parse.mjs';
+import { BASE_CONFIG, redact } from '../git/git-parse.mjs';
 import { isLoopbackOrMetadataPluginHost } from '../profiles/host-guard.mjs';
 
 export const HOST_ONBOARDING_RPC_METHODS = Object.freeze([
@@ -117,10 +117,10 @@ export function validateGitCloneUrl(raw) {
   }
   requireThat(['https:', 'http:', 'ssh:'].includes(parsed.protocol), 'invalid-input', `unsupported git protocol "${parsed.protocol}"`);
   requireThat(Boolean(parsed.hostname), 'invalid-input', 'repo_url must include a host');
+  const hasEmbeddedSecret = Boolean(parsed.password) || (parsed.protocol !== 'ssh:' && Boolean(parsed.username));
+  requireThat(!hasEmbeddedSecret, 'secret-in-plain-value', 'repo_url must not embed credentials; configure Git credentials in Profile instead');
   requireThat(!isLoopbackOrMetadataPluginHost(parsed.hostname), 'egress-ssrf-blocked', `repo_url host "${parsed.hostname}" is forbidden`);
-  const safe = new URL(parsed.href);
-  if (safe.password) safe.password = '***';
-  return { url, sanitized: safe.href };
+  return { url: parsed.href, sanitized: parsed.href };
 }
 
 export function deriveCloneFolderName(repoUrl) {
@@ -261,7 +261,7 @@ export async function handleHostGitClone(principal, input, deps, execCmd) {
   const env = resolveCloneProxyEnv(deps.profiles, principal, host);
   const cloned = await execCmd(daemon, argv, { cwd: parentDir, env, timeoutMs: 120_000 });
   if (cloned.timedOut) throw new StudioError('git-clone-timeout', 'git clone timed out after 120s');
-  requireThat(cloned.exitCode === 0, 'git-clone-failed', (cloned.stderr || cloned.stdout).trim().slice(0, 400) || `git clone exited ${cloned.exitCode}`);
+  requireThat(cloned.exitCode === 0, 'git-clone-failed', redact(cloned.stderr || cloned.stdout, []).trim().slice(0, 400) || `git clone exited ${cloned.exitCode}`);
 
   deps.store?.audit?.(principal, 'host.git.clone', hostId, 'cloned', { path: target, repo_url: sanitized, branch: branch || null });
   return { host_id: hostId, path: target, name: folderName, repo_url: sanitized, branch: branch || null };

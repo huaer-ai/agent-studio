@@ -86,7 +86,7 @@ export function parseBlame(stdout) {
 export function blameArgs(target, startLine, endLine) {
   const s = Number.isInteger(startLine) && startLine > 0 ? startLine : null;
   const e = Number.isInteger(endLine) && endLine >= (s ?? 1) ? Math.min(endLine, (s ?? 1) + MAX_BLAME_LINES - 1) : null;
-  return ['blame', '--line-porcelain', ...(s ? ['-L', `${s},${e ?? s + MAX_BLAME_LINES - 1}`] : []), '--', target];
+  return ['blame', '--no-textconv', '--line-porcelain', ...(s ? ['-L', `${s},${e ?? s + MAX_BLAME_LINES - 1}`] : []), '--', target];
 }
 
 export async function runWorktrees(repoCheck, runGit, signal) {

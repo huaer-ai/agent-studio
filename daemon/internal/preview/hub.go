@@ -158,6 +158,10 @@ func (m *Manager) EnsureEnvListener(envID string) (string, error) {
 	if err := os.MkdirAll(previewDir, dirMode); err != nil {
 		return "", err
 	}
+	// DAEMON-SEC-06: Refuse pre-created symlinks or foreign-owned directories in /tmp fallback before Chmod/Listen.
+	if err := verifyPreviewDirOwner(previewDir); err != nil {
+		return "", err
+	}
 	if err := os.Chmod(previewDir, dirMode); err != nil {
 		return "", err
 	}
@@ -216,19 +220,25 @@ func (m *Manager) acceptEnvLoop(ep *envEndpoint) {
 		if err != nil {
 			return
 		}
-		sess := NewMuxSession(m.ctx, conn, true, DefaultMaxStreams, nil)
+		if !verifyPreviewPeer(conn) {
+			_ = conn.Close()
+			continue
+		}
 		ep.mu.Lock()
 		if ep.closed {
 			ep.mu.Unlock()
-			_ = sess.Close()
+			_ = conn.Close()
 			return
 		}
-		prev := ep.sess
+		// DAEMON-SEC-06: Refuse hijacking an already-live healthy container bridge from a second rogue process.
+		if ep.sess != nil && !ep.sess.IsClosed() {
+			ep.mu.Unlock()
+			_ = conn.Close()
+			continue
+		}
+		sess := NewMuxSession(m.ctx, conn, true, DefaultMaxStreams, nil)
 		ep.sess = sess
 		ep.mu.Unlock()
-		if prev != nil {
-			_ = prev.Close()
-		}
 	}
 }
 

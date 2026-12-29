@@ -23,8 +23,9 @@ type SandboxAgySetupFunc func(ctx context.Context, envID string) error
 type HasSubTokenFunc func(route string) bool
 
 type launchSubOpts struct {
-	sandboxAgySetup SandboxAgySetupFunc
-	hasSubToken     HasSubTokenFunc
+	sandboxAgySetup   SandboxAgySetupFunc
+	hasSubToken       HasSubTokenFunc
+	readOnlyContainer bool
 }
 
 func validateProjectedAgyToken(managedDir string, now time.Time) (string, error) {
@@ -153,4 +154,24 @@ func codexHostLoopbackSubscriptionFlags(route, baseURL string) []string {
 		"-c", "model_providers." + codexSubscriptionProviderID + `.wire_api="responses"`,
 		"-c", "model_providers." + codexSubscriptionProviderID + `.env_key="OPENAI_API_KEY"`,
 	}
+}
+
+// enforceContainerGuard verifies managed container ownership, --network none, egress mount,
+// and forces read_only permission mode on :ro Verifier containers (DAEMON-SEC-02/03).
+func (s *Supervisor) enforceContainerGuard(ctx context.Context, launchParams *proto.AgentStartParams) (bool, error) {
+	if launchParams.ContainerID == "" || s.containerGuard == nil {
+		return false, nil
+	}
+	ro, err := s.containerGuard(ctx, launchParams.ContainerID, launchParams.EnvID)
+	if err != nil {
+		return false, err
+	}
+	if ro {
+		if strings.TrimSpace(launchParams.PermissionMode) == "" {
+			launchParams.PermissionMode = PermissionReadOnly
+		} else if strings.TrimSpace(launchParams.PermissionMode) != PermissionReadOnly {
+			return false, fmt.Errorf("verifier-permission-mode-forbidden: read-only verifier container requires permission_mode=read_only")
+		}
+	}
+	return ro, nil
 }

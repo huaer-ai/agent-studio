@@ -175,7 +175,7 @@ test('#7 (cross-transport): concurrent SSH/Node fsops.host.mjs and Go Host Daemo
     symlinkSync(docPath, join(d.workDir, 'alias.txt'));
     const realDoc = realpathSync(docPath);
     const sshTransfer = new FileTransfer({ fs: null, subprocess: localSubprocess(), root: d.workDir, node: process.execPath, limits: LIMITS });
-    const resolvedDoc = await d.client.fsResolve('doc.txt', d.workDir);
+    const resolvedDoc = await d.client.fsResolve('doc.txt', d.workDir, { root: d.workDir });
 
     // 1. 12 concurrent rounds racing real SSH/Node fsops.host.mjs against real Go Host Daemon
     //    (operateViaDaemon doc.txt, operateViaDaemon symlink alias.txt, and daemon fs.writeText) with same expectedVersion.
@@ -187,7 +187,7 @@ test('#7 (cross-transport): concurrent SSH/Node fsops.host.mjs and Go Host Daemo
         ? operateViaDaemon(d.client, d.workDir, { op: 'write', path: 'doc.txt', expectedVersion: r0.version }, { input: Buffer.from(goText) })
         : round < 9
           ? operateViaDaemon(d.client, d.workDir, { op: 'write', path: 'alias.txt', expectedVersion: r0.version }, { input: Buffer.from(goText) })
-          : d.client.fsWrite(resolvedDoc, goText, { kind: 'replaceIfVersion', version: r0.version });
+          : d.client.fsWrite(resolvedDoc, goText, { kind: 'replaceIfVersion', version: r0.version }, { root: d.workDir });
       const nodeWrite = sshTransfer.operate(
         { op: 'write', path: 'doc.txt', maxBytes: 1024 * 1024, expectedVersion: r0.version },
         { input: Buffer.from(nodeText) },
