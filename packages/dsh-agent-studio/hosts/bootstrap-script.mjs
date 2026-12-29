@@ -153,7 +153,14 @@ elif command -v systemctl >/dev/null 2>&1 && { systemctl --user is-system-runnin
   fi
 fi
 
-jstr() { printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g'; }
+jstr() {
+  local v="\${1//\\\\/\\\\\\\\}"
+  v="\${v//\\"/\\\\\\"}"
+  v="\${v//\$'\\r'/}"
+  v="\${v//\$'\\n'/}"
+  v="\${v//\$'\\t'/ }"
+  printf '%s' "$v"
+}
 PAYLOAD="$(cat <<JSON
 {
   "token": "$(jstr "$TOKEN")",
@@ -259,6 +266,10 @@ sd_esc() {
 SD_PATH="$(sd_esc "$PATH")"
 SD_HOME="$(sd_esc "$HOME")"
 SD_DOCKER_HOST="$(sd_esc "\${DOCKER_HOST:-}")"
+SD_BIN_PATH="$(sd_esc "$BIN_PATH")"
+SD_STATE_DIR="$(sd_esc "$STATE_DIR")"
+SD_SOCK_PATH="$(sd_esc "$SOCK_PATH")"
+SD_TOKEN_FILE="$(sd_esc "$TOKEN_FILE")"
 echo "==> Starting persistent Go Host Daemon (mode=$PERSIST_MODE, Reverse WS -> $WS_URL, UDS: $SOCK_PATH)"
 if [ "$PERSIST_MODE" = "systemd-system" ]; then
   cat > /etc/systemd/system/agent-studio-daemon.service <<UNIT
@@ -271,7 +282,7 @@ KillMode=process
 Environment="HOME=$SD_HOME"
 Environment="PATH=$SD_PATH"
 \${SD_DOCKER_HOST:+Environment="DOCKER_HOST=$SD_DOCKER_HOST"}
-ExecStart="$BIN_PATH" --state-dir "$STATE_DIR" --listen-uds "$SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$TOKEN_FILE"${insecureFlag}
+ExecStart="$SD_BIN_PATH" --state-dir "$SD_STATE_DIR" --listen-uds "$SD_SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$SD_TOKEN_FILE"${insecureFlag}
 Restart=always
 RestartSec=2
 
@@ -294,7 +305,7 @@ KillMode=process
 Environment="HOME=$SD_HOME"
 Environment="PATH=$SD_PATH"
 \${SD_DOCKER_HOST:+Environment="DOCKER_HOST=$SD_DOCKER_HOST"}
-ExecStart="$BIN_PATH" --state-dir "$STATE_DIR" --listen-uds "$SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$TOKEN_FILE"${insecureFlag}
+ExecStart="$SD_BIN_PATH" --state-dir "$SD_STATE_DIR" --listen-uds "$SD_SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$SD_TOKEN_FILE"${insecureFlag}
 Restart=always
 RestartSec=2
 

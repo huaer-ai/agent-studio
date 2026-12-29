@@ -34,7 +34,7 @@ agent-studio status
 
 > **架构唯一真相源**：根系统地图 [kernel.yaml](kernel.yaml) / [KERNEL.md](KERNEL.md)（3 子系统无截断拆分：[daemon/KERNEL.md](daemon/KERNEL.md) · [packages/dsh-agent-studio/KERNEL.md](packages/dsh-agent-studio/KERNEL.md) · [packages/agent-studio-extensions/KERNEL.md](packages/agent-studio-extensions/KERNEL.md)）。
 
-## 当前状态（v0.9 · M1–M8 + DSH Super Agent Phase 2）
+## 当前状态（v1.0 · 三层业务架构 Q13–Q17 + M1–M8）
 
 | 模块 / 阶段 | 内容 | 状态 |
 | --- | --- | --- |
@@ -43,21 +43,22 @@ agent-studio status
 | **Phase A（M1–M3 + D6-B + v0.8 UX）管理与审阅体验闭环** | M1 实时 SSE 事件流与多标签页 Web Locks 收件箱；M2 安全 `git worktree` / 沙箱克隆及 **批量安全清理已完成 Worktree**（`worktree prune`）；M3 电平触发 `agent.wait`、**D6-B 持久化 Run 日志与跨重启父子 Run 树/事件回放/工作区变更审阅卡**（`agent history/replay/diff`）；**多主机 4 列 Kanban 任务看板、全局 `Cmd+K` 命令面板与单次/舰队 Token·费用·时长汇总**（`agent usage`）；0 行修改 `dsh` 核心源码（`N4`） | **已完成并验证**（含 Chromium 真浏览器 E2E） |
 | **Phase B（M4–M6）自动化与交付闭环** | M4 GitHub + 自建 GitLab PR/CI 自动反应（防注入、受保护路径守卫、跨 `head_sha` 累计预算、禁自动合并）；M5 零打洞端口预览（Mode 5A 独立域 / Mode 5B 强 CSP、硬禁 `18080`、挂起瞬时 `410`）；M6 Cron/验签 Webhook Autopilot 与 Linux VFS `:ro` 物理只读 Verifier 编排 | **已完成并验证**（Node↔Go 集成 + 桌面 Tab + CLI/MCP） |
 | **Phase C（M7 + M7.2）随身审批与双向 IM 闭环** | 纯 Node 零第三方依赖 RFC 8291/8292 WebPush + 认证 Mobile PWA（`/agent-studio-mobile/`）；飞书 / Slack / Telegram 交互审批卡片（含 Telegram 免入站长轮询与 `answerCallbackQuery`）与钉钉 PWA 链接通知卡片（防 SSRF、零密文推送、单次 Nonce CAS、`#162` 高危回退 PWA）及 **M7.2 验签双向轻指令**（`/help` `/status` `/runs` `/dispatch` `/ask` `/cancel`，硬禁纯文本绕过 `#162` 审批） | **已完成并验证**（含 390×844 移动视口 Chromium E2E） |
-| **M8 声明式 ACP/CLI Harness & DSH Super Agent（Phase 1 + 2）** | 内置 `grok-build` / `muse-code` / `cursor-cli` / `kimi-cli` / `pi-cli` 预设与 Profile 自定义 `harnesses`（零改代码复用 Go 原生 ACP/NDJSON 引擎与 `--network none` + 外置 `EgressGateway` 边界，并支持单会话 `studio:harness` 直驱）；**DSH Super Agent（`preset-super-agent`）**零魔改注册为 `dsh` 一等模式，接入原生 `@deepseek-ai/dsh-subagent` 外部 Provider **`studio-sandbox`**（`studio_sandbox_subagent`、`[studio-target: ...]`、结构化 `output_schema` 与零 `eval` 声明式并发扇出 **`studio_sandbox_batch`**），中央宿主严格机械无 shell / 无 workflow-vm / 无 schedule / 无 web_fetch（`I3`）、共享并发与 USD 预算护栏及 `#162` 禁自批/禁治理篡改门禁 | **已完成并验证**（Go `-race` + 真 `dsh 0.4.0-rc.1` 全链路实测 + 全面安全与并发审查修复） |
+| **M8 声明式 ACP/CLI Harness & 三层业务架构（L1 助手 / L2 编排壳 / L3 执行底座）** | 内置 `grok-build` / `muse-code` / `cursor-cli` / `kimi-cli` / `pi-cli` 预设与 Profile 自定义 `harnesses`（零改代码复用 Go 原生 ACP/NDJSON 引擎与 `--network none` + 外置 `EgressGateway` 边界，并支持单会话 `studio:harness` 直驱）；**Layer 1 常驻个人助手**（`dsh-schedule` 管定时巡检、无工具 `dsh-auxiliary-model` 管外部事件只读分诊、长期记忆、注意力压缩与 Project 级 `BudgetLedger` + `llm/stream` 同步硬熔断）；**Layer 2 分离异步通用编排壳**（确定性 `op_id` 重启续跑、纯声明式零 `eval` 外部 Playbook 配置包与零活进程过夜检查点 `sleeping_awaiting_human`）；**DSH Super Agent** 接入带外 `studio-sandbox` 子代理与声明式 `studio_sandbox_batch`，严格机械无 shell / 无 workflow-vm / 无 web_fetch（`I3`）及 `#162` 禁自批/禁治理篡改门禁 | **已完成并验证**（Go `-race` + 真 `dsh 0.4.0-rc.1` 全链路实测 + 全面安全与并发审查修复） |
 | **多架构沙箱镜像与真机验收** | [Dockerfile](daemon/sandbox/Dockerfile) 与 [build-multiarch.sh](daemon/sandbox/build-multiarch.sh) 支持 `linux/amd64` + `linux/arm64`。已在 Linux arm64 跑通[双容器编程回归](daemon/sandbox/verify-coding-session.mjs)与[零 SSH 反向 WS 验收](daemon/sandbox/verify-zero-ssh.mjs) | **待跨主机、真实模型与外部 IM/Forge 真机实战** |
 
 ## 核心设计
 
-- **一个中央 `dsh` 宿主（零 Core Fork）**：主对话历史、搜索、凭据库与双层控制面统一在中央 `dsh`；执行主机仅运行单文件静态 Go `Host Daemon`，不部署完整 `dsh`。
+- **一个中央 `dsh` 宿主（零 Core Fork）**：主对话历史、搜索、凭据库与单面板控制面统一在中央 `dsh`；执行主机仅运行单文件静态 Go `Host Daemon`，不部署完整 `dsh`。
 - **零手动主机接入（`dsh` 插件内双模式，首选零 SSH、零 Node）**：
-  - **一键 Bash 命令接入（推荐）**：在「主机 → 注册主机 → 一键 Bash 命令接入」（或 CLI `agent-studio host bootstrap --name lab --origin https://studio.example.com` / 总控工具 `studio_host_bootstrap`）签发 10 分钟一次性令牌，生成接入命令，粘贴到目标机执行：自动下载并校验静态 Go `Host Daemon`、领取持久主机令牌，守护进程**主动反向 WebSocket 外连**中央 `/agent-studio/daemon-ws`（穿透 NAT/防火墙，无需入站 SSH、无需主机 Node.js）。文件读写/编辑/搜索、分片上传、Git、终端与命令、`host.browse`、`host.select`、Profile 与 Egress 同步、AgentRun 全部走这一条链路，断线后主机重连并自动恢复工作区（失效期间 fail-closed）；
+  - **一键 Bash 命令接入（推荐）**：在「主机 → 注册主机 → 一键 Bash 命令接入」（或所有者 CLI `agent-studio host bootstrap --name lab --origin https://studio.example.com`；严格仅限人类所有者触发）签发 10 分钟一次性令牌，生成接入命令，粘贴到目标机执行：自动下载并校验静态 Go `Host Daemon`、领取持久主机令牌，守护进程**主动反向 WebSocket 外连**中央 `/agent-studio/daemon-ws`（穿透 NAT/防火墙，无需入站 SSH、无需主机 Node.js）。文件读写/编辑/搜索、分片上传、Git、终端与命令、`host.browse`、`host.select`、Profile 与 Egress 同步、AgentRun 全部走这一条链路，断线后主机重连并自动恢复工作区（失效期间 fail-closed）；
   - **SSH 自动部署（可选回退）**：在「主机 → 注册主机」填写名称与 SSH 别名，按架构上传并校验 SHA-256 静态 Go `Host Daemon`、拉起守护进程并下发 Profile。
   - 端到端验收：`node daemon/sandbox/verify-zero-ssh.mjs`（真实 `dsh` + 真实静态守护进程，PATH 中无 `ssh`、无 `node`）。
 - **容器外 `Egress Gateway` 防绕过与零明文密钥入容器**：Docker 沙箱强制 `--network none` 并仅挂载宿主机 UDS；分流规则、上游代理账密、LLM/Git/远程 MCP 凭据仅在宿主机内存外置注入，容器内绝不落真实密钥。
 - **进程保活与 `last_seq` 无缝续播**：中央断线或重启不终止正在运行的沙箱 Code Agent，重连按 `last_seq` 补齐全部输出与待审批卡片且不重放已提交副作用。
-- **双层控制面**：
-  - **层 1（单会话直驱）**：在单个工作区/沙箱会话中直接切换 5 类后端，同后端内无缝切模型与推理档位；
-  - **层 2（总控全局调度）**：中央总控 Agent 通过 `studio_*` 工具统一完成选机、档案/插件/分流规则下发、沙箱启停与多沙箱 Agent 派发控制。
+- **三层业务架构（`Q13`–`Q17`，维持单库单插件单面板）**：
+  - **Layer 1（常驻个人助手）**：复用 `dsh-schedule` 管定时巡检、无工具 `dsh-auxiliary-model` 管外部高频事件只读分诊、受控跨会话推进，Studio 补齐长期记忆、注意力压缩与安全隔离；
+  - **Layer 2（分离异步通用编排壳）**：确定性 `op_id` 重启续跑、纯声明式零 `eval` 权限只减不增的外部 Playbook 配置包与零活进程过夜检查点（`sleeping_awaiting_human`）；
+  - **Layer 3（跨订阅安全执行底座）**：在单个工作区/沙箱会话中直驱 5 类后端 + M8 Harness，同后端内无缝切模型与推理档位，由全栈 `BudgetLedger` 与 `llm/stream` 同步硬熔断统一兜底成本边界。
 - **单版本 `Profile` 统一配置下发**：统一声明网络分流、多协议模型目录、全局 `skills` / `mcp_servers` / 执行端 `plugins`（支持 GitHub & GitLab 含自建 GitLab）与 `AGENT_STUDIO_*` 凭据引用，变更立即同步并热重载网关。
 
 ## 文档

@@ -79,7 +79,7 @@ jobs:
         run: |
           export AGENT_STUDIO_SDK="$PWD/.deps/lib/node_modules/@deepseek-ai/dsh"
           shopt -s nullglob
-          unit_tests=(daemon/sandbox/bridge-ready.test.mjs packages/agent-studio-extensions/*/*.test.mjs scripts/deploy/*.test.mjs)
+          unit_tests=(daemon/sandbox/bridge-ready.test.mjs packages/agent-studio-extensions/*.test.mjs packages/agent-studio-extensions/*/*.test.mjs scripts/deploy/*.test.mjs)
           for f in packages/dsh-agent-studio/*/*.test.mjs; do
             case "$f" in
               packages/dsh-agent-studio/client/*) ;;

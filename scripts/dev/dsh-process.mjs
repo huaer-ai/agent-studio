@@ -1,7 +1,7 @@
 // Boots a REAL dsh process (the pinned SDK's web profile) with the Agent Studio
 // plugin, in a private temporary DSH_HOME, and exposes its authenticated RPC.
 // Used by end-to-end tests; needs scripts/ci/setup-deps.sh.
-import {mkdirSync,symlinkSync,writeFileSync,existsSync,readFileSync,cpSync,rmSync} from 'node:fs';
+import {mkdirSync,symlinkSync,writeFileSync,existsSync,readFileSync,cpSync,rmSync,openSync,closeSync} from 'node:fs';
 import {join} from 'node:path';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -75,11 +75,16 @@ export async function startDsh({root,sdk,modules,env={},backends=false,extraPlug
   writeFileSync(join(profile,'cordis.patch.yml'),PATCH({root:stateRoot,modules,retry:{minMs:100,maxMs:400},watch:{intervalMs:200}},[...(backends?backendPlugins(shims):[]),...extraPlugins]));
   // A previous run's readiness files describe a process that no longer exists.
   for(const stale of ['ready.json','login.url']) rmSync(join(root,'state',stale),{force:true});
-  const log=join(root,'dsh.log'),logFd=(await import('node:fs')).openSync(log,'a');
-  const child=spawn(process.execPath,[join(sdk,'lib/bin.js'),'--profile',PROFILE,'--host','127.0.0.1','--port','0','--no-open'],{
-    cwd:join(root,'cwd'),stdio:['ignore',logFd,logFd],
-    env:{PATH:process.env.PATH,HOME:join(root,'home'),DSH_HOME:home,XDG_CONFIG_HOME:join(root,'xdg/config'),XDG_CACHE_HOME:join(root,'xdg/cache'),
-      XDG_DATA_HOME:join(root,'xdg/data'),TMPDIR:join(root,'tmp'),LANG:'C.UTF-8',DSH_TELEMETRY_DISABLED:'1',...env}});
+  const log=join(root,'dsh.log'),logFd=openSync(log,'a');
+  let child;
+  try {
+    child=spawn(process.execPath,[join(sdk,'lib/bin.js'),'--profile',PROFILE,'--host','127.0.0.1','--port','0','--no-open'],{
+      cwd:join(root,'cwd'),stdio:['ignore',logFd,logFd],
+      env:{PATH:process.env.PATH,HOME:join(root,'home'),DSH_HOME:home,XDG_CONFIG_HOME:join(root,'xdg/config'),XDG_CACHE_HOME:join(root,'xdg/cache'),
+        XDG_DATA_HOME:join(root,'xdg/data'),TMPDIR:join(root,'tmp'),LANG:'C.UTF-8',DSH_TELEMETRY_DISABLED:'1',...env}});
+  } finally {
+    closeSync(logFd);
+  }
   let exited;
   const abort=async error=>{child.kill('SIGKILL');await sleep(250);throw error;};
   child.once('exit',(code,signal)=>{exited={code,signal};});

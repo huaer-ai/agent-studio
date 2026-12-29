@@ -1,33 +1,34 @@
 #!/usr/bin/env bash
-# Turnkey deployment of Agent Studio to a remote central dsh server (default: 10.147.18.30:3091)
-# via a local SOCKS5/HTTP proxy (default: 127.0.0.1:1080) and SSH jump host (default: ubuntu@10.147.18.22).
+# Turnkey deployment of Agent Studio to a remote central dsh server via optional
+# local SOCKS5/HTTP proxy and/or SSH jump host.
 #
-# Usage (from your host terminal with access to 127.0.0.1:1080):
-#   bash scripts/deploy/deploy-via-jump.sh
-#   bash scripts/deploy/deploy-via-jump.sh --proxy 127.0.0.1:1080 --jump ubuntu@10.147.18.22 --target ubuntu@10.147.18.30 --port 3091
+# Usage:
+#   bash scripts/deploy/deploy-via-jump.sh --target ubuntu@central.example.com --port 3091
+#   bash scripts/deploy/deploy-via-jump.sh --proxy 127.0.0.1:1080 --jump ubuntu@bastion.example.com --target ubuntu@central.example.com
 set -euo pipefail
 
-PROXY_ADDR="${PROXY_ADDR:-127.0.0.1:1080}"
-USE_PROXY=1
-JUMP_SPEC="${JUMP_SPEC:-ubuntu@10.147.18.22}"
-TARGET_SPEC="${TARGET_SPEC:-ubuntu@10.147.18.30}"
+PROXY_ADDR="${PROXY_ADDR:-}"
+USE_PROXY=0
+if [ -n "$PROXY_ADDR" ]; then USE_PROXY=1; fi
+JUMP_SPEC="${JUMP_SPEC:-}"
+TARGET_SPEC="${TARGET_SPEC:-}"
 REMOTE_DIR="${REMOTE_DIR:-\$HOME/agent-studio}"
 DSH_PORT="${DSH_PORT:-3091}"
-DSH_BIND="${DSH_BIND:-0.0.0.0}"
+DSH_BIND="${DSH_BIND:-127.0.0.1}"
 DSH_PROFILE_NAME="${DSH_PROFILE_NAME:-agent-studio}"
 SSH_IDENTITY=""
 
 usage() {
   cat <<'EOF'
-Usage: bash scripts/deploy/deploy-via-jump.sh [options]
+Usage: bash scripts/deploy/deploy-via-jump.sh --target [user@]host[:port] [options]
 
 Options:
-  --target [user@]host[:port]   Target central dsh host (default: ubuntu@10.147.18.30)
-  --jump [user@]host[:port]     Jump / bastion host (default: ubuntu@10.147.18.22; "" to disable)
-  --proxy host:port             Local SOCKS5 / HTTP CONNECT proxy for jump host (default: 127.0.0.1:1080)
-  --no-proxy                    Connect directly to jump/target without local proxy
+  --target [user@]host[:port]   Target central dsh host (required; or set TARGET_SPEC)
+  --jump [user@]host[:port]     Optional jump / bastion host (or set JUMP_SPEC; "" to disable)
+  --proxy host:port             Optional local SOCKS5 / HTTP CONNECT proxy (or set PROXY_ADDR)
+  --no-proxy                    Connect directly to jump/target without local proxy (default)
   --port PORT                   Central dsh web port on target (default: 3091)
-  --bind ADDR                   Central dsh listen address on target (default: 0.0.0.0)
+  --bind ADDR                   Central dsh listen address on target (default: 127.0.0.1)
   --remote-dir DIR              Checkout directory on target (default: $HOME/agent-studio)
   --profile NAME                DSH profile name on target (default: agent-studio)
   -i, --identity FILE           Optional SSH private key path
@@ -50,6 +51,15 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [ -z "$TARGET_SPEC" ]; then
+  echo "ERROR: --target (or TARGET_SPEC env var) is required." >&2
+  usage >&2
+  exit 2
+fi
+if [ "$DSH_BIND" = "0.0.0.0" ] || [ "$DSH_BIND" = "::" ]; then
+  echo "WARNING: Binding central dsh directly to ${DSH_BIND}:${DSH_PORT} exposes plaintext HTTP; prefer --bind 127.0.0.1 behind HTTPS reverse proxy." >&2
+fi
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO"
@@ -233,10 +243,23 @@ if [ -x "$DAEMON_BIN" ]; then
   install -m 0755 "$DAEMON_BIN" "$HOME/.agent-studio/daemon/agent-studio-daemon"
 fi
 
-# 2) Back up SQLite state DB (bindings.sqlite / studio.db) before stopping
+# 2) Atomic VACUUM INTO hot backup of SQLite state DB (bindings.sqlite / studio.db) before stopping (N2)
 for dbfile in "$STATE_DIR/bindings.sqlite" "$STATE_DIR/studio.db"; do
   if [ -f "$dbfile" ]; then
-    cp -f "$dbfile" "${dbfile}.bak.$(date +%Y%m%d-%H%M%S)"
+    bak="${dbfile}.bak.$(date +%Y%m%d-%H%M%S)"
+    node --input-type=module -e '
+      import { chmodSync } from "node:fs";
+      import { DatabaseSync } from "node:sqlite";
+      const [src, dst] = process.argv.slice(1);
+      const db = new DatabaseSync(src);
+      try {
+        db.exec("PRAGMA busy_timeout=5000");
+        db.prepare("VACUUM INTO ?").run(dst);
+      } finally {
+        db.close();
+      }
+      chmodSync(dst, 0o600);
+    ' "$dbfile" "$bak"
     ls -1t "${dbfile}".bak.* 2>/dev/null | tail -n +6 | xargs -r rm -f
   fi
 done
@@ -266,10 +289,15 @@ if [ -f "$PATCH_FILE" ]; then
     const yaml = req("yaml");
     const items = yaml.parse(readFileSync(process.argv[1], "utf8"));
     const managed = new Set(["connection", "workspace-controller", "ui-cua", "cua-runtime"]);
-    const extras = Array.isArray(items)
-      ? items.filter(it => it && typeof it === "object" && !("insert" in it) && !managed.has(it.id))
-      : [];
-    process.stdout.write(JSON.stringify(extras));
+    const dedup = new Map();
+    if (Array.isArray(items)) {
+      for (const it of items) {
+        if (!it || typeof it !== "object" || ("insert" in it) || managed.has(it.id)) continue;
+        const key = typeof it.id === "string" && it.id ? `id:${it.id}` : `json:${JSON.stringify(it)}`;
+        dedup.set(key, it);
+      }
+    }
+    process.stdout.write(JSON.stringify([...dedup.values()]));
   ' "$PATCH_FILE" "$DSH_HOME/profiles/$DSH_PROFILE_NAME/package.json" 2>/dev/null || echo '[]')"
 fi
 
@@ -322,7 +350,19 @@ if [ "$CUSTOM_OVERLAY_JSON" != "[]" ] && [ -f "$PATCH_FILE" ]; then
     const base = yaml.parse(readFileSync(process.argv[1], "utf8"));
     const extras = JSON.parse(process.argv[2]);
     if (Array.isArray(base) && Array.isArray(extras) && extras.length > 0) {
-      writeFileSync(process.argv[1], JSON.stringify([...base, ...extras], null, 2) + "\n", { mode: 0o600 });
+      const keyOf = it => (it && typeof it === "object" && typeof it.id === "string" && it.id) ? `id:${it.id}` : `json:${JSON.stringify(it)}`;
+      const seen = new Set(base.map(keyOf));
+      const uniqueExtras = [];
+      for (const it of extras) {
+        if (!it || typeof it !== "object") continue;
+        const key = keyOf(it);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        uniqueExtras.push(it);
+      }
+      if (uniqueExtras.length > 0) {
+        writeFileSync(process.argv[1], JSON.stringify([...base, ...uniqueExtras], null, 2) + "\n", { mode: 0o600 });
+      }
     }
   ' "$PATCH_FILE" "$CUSTOM_OVERLAY_JSON" "$DSH_HOME/profiles/$DSH_PROFILE_NAME/package.json"
   echo "  Preserved custom user overlays in $PATCH_FILE."
@@ -353,7 +393,8 @@ for _ in $(seq 1 120); do
   if [ -f "$STATE_DIR/ready.json" ]; then
     echo "  Ready: $(cat "$STATE_DIR/ready.json")"
     if [ -f "$STATE_DIR/login.url" ]; then
-      echo "  Login URL: $(cat "$STATE_DIR/login.url")"
+      chmod 600 "$STATE_DIR/login.url" 2>/dev/null || true
+      echo "  Login URL saved (0600, redacted): $STATE_DIR/login.url"
     fi
     exit 0
   fi
@@ -368,4 +409,9 @@ fi
 exit 1
 REMOTE_SH
 
-echo "==> Done! Open http://${T_HOST}:${DSH_PORT} and hard-refresh (Cmd+Shift+R / Ctrl+F5)."
+if [ "$DSH_BIND" = "127.0.0.1" ] || [ "$DSH_BIND" = "::1" ]; then
+  echo "==> Done! Central dsh bound to loopback ${DSH_BIND}:${DSH_PORT} on ${TARGET_SPEC}."
+  echo "    Forward locally via SSH tunnel or open via your HTTPS reverse proxy."
+else
+  echo "==> Done! Open http://${T_HOST}:${DSH_PORT} (or your HTTPS reverse proxy) and hard-refresh (Cmd+Shift+R / Ctrl+F5)."
+fi
