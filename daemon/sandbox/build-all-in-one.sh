@@ -152,6 +152,28 @@ case "${SOURCE_MODE}" in
     case "${PUSH_MODE}" in
       --push)
         validate_push_tag "${IMAGE}"
+        SMOKE_TAG="agent-studio-sandbox:all-in-one-prepush-smoke-$$"
+        trap 'docker image rm -f "${SMOKE_TAG}" >/dev/null 2>&1 || true; rm -rf "${TMP_CTX}"' EXIT
+        echo "=== Pre-push local build & --network none smoke check (${SMOKE_TAG}) ==="
+        DOCKER_BUILDKIT=1 docker build \
+          -f "${TMP_CTX}/Dockerfile.all-in-one" \
+          --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
+          --build-arg "CLI_SOURCE=npm" \
+          --build-arg "BAKED_CLIS=claude,codex,opencode" \
+          -t "${SMOKE_TAG}" \
+          "${TMP_CTX}"
+        docker run --rm --network none --entrypoint /bin/sh "${SMOKE_TAG}" -c '
+          set -eu
+          [ "$(id -u)" = "10001" ]
+          [ "$(whoami)" = "agent" ]
+          ! command -v sshd >/dev/null 2>&1
+          node --version | grep -Eq "^v22\."
+          for c in claude codex opencode; do
+            p="$(command -v "$c")"
+            [ -n "$("$p" --version 2>&1 | head -n 1)" ]
+          done
+        '
+        docker image rm -f "${SMOKE_TAG}" >/dev/null 2>&1 || true
         docker buildx build \
           --platform linux/amd64,linux/arm64 \
           -f "${TMP_CTX}/Dockerfile.all-in-one" \

@@ -12,3 +12,15 @@ updates:
     directory: /daemon
     schedule:
       interval: weekly
+  - package-ecosystem: npm
+    directory: /scripts/ci/locks/sdk
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /scripts/ci/locks/sidebar
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /scripts/ci/locks/ssh
+    schedule:
+      interval: weekly

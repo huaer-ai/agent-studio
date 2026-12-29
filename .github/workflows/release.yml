@@ -44,12 +44,87 @@ jobs:
           scripts/ci/run-offline.sh
           node daemon/sandbox/verify-zero-ssh.mjs
 
-  release-daemon:
+  node-client-browser:
     needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .deps
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci/deps.lock.json', 'scripts/ci/setup-deps.sh', 'scripts/ci/locks/**/package-lock.json') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: pw-cache
+        with:
+          path: |
+            .playwright-cli
+            ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-1.63.0
+      - name: Setup SDK dependencies and Chromium
+        run: |
+          scripts/ci/setup-deps.sh
+          if [ ! -x .playwright-cli/node_modules/.bin/playwright ]; then
+            mkdir -p .playwright-cli
+            npm install --prefix .playwright-cli --no-audit --no-fund --loglevel=error playwright@1.63.0
+          fi
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            .playwright-cli/node_modules/.bin/playwright install-deps chromium
+          else
+            .playwright-cli/node_modules/.bin/playwright install --with-deps chromium
+          fi
+      - name: Client UI & Chromium browser E2E release gate
+        run: |
+          export AGENT_STUDIO_SDK="$PWD/.deps/lib/node_modules/@deepseek-ai/dsh"
+          export AGENT_STUDIO_PLAYWRIGHT="$PWD/.playwright-cli/node_modules"
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+            NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
+            node --test --test-concurrency=1 packages/dsh-agent-studio/client/*.test.mjs
+
+  sandbox-smoke:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: daemon/go.mod
+      - name: Build static Go Host Daemon binary
+        run: make -C daemon verify-static
+      - name: Build hardened base sandbox image (real Docker)
+        run: DOCKER_BUILDKIT=1 docker build -f daemon/sandbox/Dockerfile -t agent-studio-sandbox:release-smoke daemon
+      - name: Verify --network none isolation, non-root agent UID & zero sshd
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh agent-studio-sandbox:release-smoke -c '
+            set -eu
+            [ "$(id -u)" = "10001" ]
+            [ "$(whoami)" = "agent" ]
+            ! command -v sshd >/dev/null 2>&1
+            [ -x /usr/local/bin/agent-studio-daemon ]
+            ! python3 -c "import socket; socket.create_connection((\"1.1.1.1\", 443), timeout=2)" 2>/dev/null
+          '
+      - name: Real Docker sandbox E2E (I10 Egress Gateway, I11 AgentRun, I15 :ro Verifier EROFS)
+        run: node daemon/sandbox/verify-docker-sandbox.mjs --image agent-studio-sandbox:release-smoke
+
+  release-daemon:
+    needs: [verify, node-client-browser, sandbox-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -72,20 +147,25 @@ jobs:
           sha256sum agent-studio-daemon-linux-amd64 agent-studio-daemon-linux-arm64 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Publish GitHub Release
+      - name: Attest SLSA build provenance for release binaries and checksums
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            daemon/dist/agent-studio-daemon-linux-amd64
+            daemon/dist/agent-studio-daemon-linux-arm64
+            daemon/dist/SHA256SUMS.txt
+      - name: Publish immutable GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber \
-              daemon/dist/agent-studio-daemon-linux-amd64 \
-              daemon/dist/agent-studio-daemon-linux-arm64 \
-              daemon/dist/SHA256SUMS.txt
-          else
-            gh release create "$TAG" --generate-notes \
-              daemon/dist/agent-studio-daemon-linux-amd64 \
-              daemon/dist/agent-studio-daemon-linux-arm64 \
-              daemon/dist/SHA256SUMS.txt
+            echo "Refusing to overwrite existing immutable GitHub Release for tag $TAG." >&2
+            exit 1
           fi
+          gh release create "$TAG" --generate-notes \
+            daemon/dist/agent-studio-daemon-linux-amd64 \
+            daemon/dist/agent-studio-daemon-linux-arm64 \
+            daemon/dist/SHA256SUMS.txt

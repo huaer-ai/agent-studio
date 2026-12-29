@@ -6,14 +6,14 @@
 
 | 东西 | 在哪里 | 升级时 | 回滚时 |
 |---|---|---|---|
-| Agent Studio 的状态（主机、工作区、单版本档案、审计） | 状态目录里的 `bindings.sqlite` | 新版本启动时**自动向前迁移**，没有向后迁移 | 用升级前的备份**恢复** |
+| Agent Studio 的状态（主机、工作区、单版本档案、审计） | 状态目录里的 `bindings.sqlite`（及反向 WS 主机令牌摘要 `daemon-tokens.json`，权限 `0600`） | 新版本启动时**自动向前迁移**，没有向后迁移 | 用升级前的备份**恢复** |
 | 插件代码 | dsh 加载的插件目录 | 换成新版本目录 | 换回旧版本目录，**同时**恢复旧状态（旧版本拒绝打开更新的数据库） |
 | helper / Go Host Daemon | 每台主机上独立安装的静态二进制与托管目录，内容由 SHA-256 摘要锁定 | `host refresh` 或重新一键接入 | 换回旧插件后 `host refresh` 校验或重新接入 |
-| 档案 | 状态库里，**单版本原地更新**（内核 `Q9=A` / `K1`，不维护多版本历史表） | `profile apply` / `profile update` 立即同步已绑定主机与外置网关（`Q1=C`） | 使用变更前 `profile export` 导出并纳入 Git 管理的声明式档案文件重新 `profile import` / `profile apply` |
+| 档案 | 状态库里，**单版本原地更新**（内核 `Q9=A` / `K1`，不维护多版本历史表） | `profile apply` / `profile update` 立即同步已绑定主机与外置网关（`Q1=B`） | 使用变更前 `profile export` 导出并纳入 Git 管理的声明式档案文件重新 `profile import` / `profile apply` |
 | 凭据的**值** | **dsh 自己的**凭据库（dsh 主目录），不在本包的状态里 | 保留并单独备份 | 随 dsh 主目录还原；Studio 状态备份不含它 |
 | 会话、dsh 自己的工作区登记 | dsh 主目录 | 沿用原目录并检查已有会话 | 和 Studio 状态恢复到同一停机点 |
 
-所以一次完整的备份是**两样**：Agent Studio 的状态（下面的命令），加上 dsh 的主目录（凭据值、会话、工作区登记在里面；用你平时备份目录的办法即可，停着 dsh 备份最稳）。本包的备份**不含**凭据值、helper 安装、就绪与登录文件。
+所以一次完整的备份是**两样**：Agent Studio 的状态（下面的命令），加上 dsh 的主目录（凭据值、会话、工作区登记在里面；用你平时备份目录的办法即可，停着 dsh 备份最稳）。本包的备份**包含** `bindings.sqlite`、存在时的 `daemon-tokens.json` 与 `manifest.json`，**不含**凭据值、helper 安装、就绪与登录文件。
 
 ## 2. 备份与恢复
 
@@ -23,7 +23,7 @@ agent-studio --state <状态目录> state verify <备份目录>             # �
 agent-studio --state <状态目录> state restore --from <备份目录> --yes   # 先停 dsh
 ```
 
-- **备份**用 SQLite 的 `VACUUM INTO` 取一致快照，dsh 正在写（包括还在预写日志里的数据）也一致；目录里只有 `bindings.sqlite` 和 `manifest.json`（格式、时间、插件版本、schema 版本、校验和、各表行数、没有包含什么）。目标目录必须不存在或为空。
+- **备份**用 SQLite 的 `VACUUM INTO` 取一致快照，dsh 正在写（包括还在预写日志里的数据）也一致；目录里包含 `bindings.sqlite`、存在时的反向 WS 主机令牌摘要 `daemon-tokens.json`（`0600`）和 `manifest.json`（格式、时间、插件版本、schema 版本、校验和、各表行数、没有包含什么）。目标目录必须不存在或为空。
 - **检查**会核对清单、校验和、数据库完整性、清单里的 schema 版本与文件一致，以及备份是不是**更新的版本**做的（`newer-database`：请用做它的版本或更新的版本恢复）。
 - **恢复**先做同样的检查；**dsh 在运行就拒绝**（`dsh-running`，残留的就绪文件指向已经死掉的进程则不算）；备份是在别的路径做的就拒绝（`state-moved`：工作区的锚点路径是绝对路径，dsh 自己的登记里重复了它们，所以状态得回到原处，或者把 dsh 主目录一起搬）；通过后把现有的数据库**挪到** `previous-<时间>/`（**从不删除**），放入备份，并把已就绪工作区的锚点目录重建出来。恢复两次，两次被替换的状态都留着。
 - 权限：备份目录 0700，文件 0600。

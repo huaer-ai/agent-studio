@@ -76,7 +76,7 @@ if [ "$MODE" = "remote" ]; then
     REMOTE_DIR_EXPR="$REMOTE_DIR_Q"
   fi
   ssh -o BatchMode=yes -- "$REMOTE_TARGET" "mkdir -p -- ${REMOTE_DIR_EXPR}"
-  git archive --format=tar HEAD | ssh -o BatchMode=yes -- "$REMOTE_TARGET" "tar -xf - -C ${REMOTE_DIR_EXPR}"
+  git archive --format=tar HEAD | ssh -o BatchMode=yes -- "$REMOTE_TARGET" "cd -- ${REMOTE_DIR_EXPR} && rm -rf packages/dsh-agent-studio packages/agent-studio-extensions daemon/internal daemon/cmd daemon/proto scripts && tar -xf -"
 
   remote_flags="--local --image $(printf '%q' "$SANDBOX_IMAGE")"
   [ "$INSTALL_DSH_PROFILE" -eq 1 ] && remote_flags+=" --install-dsh-profile"

@@ -57,7 +57,7 @@ DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin
 | 跨机，推荐 HTTPS | 中央机可继续只监听回环地址。让同机 HTTPS 反向代理把 `/agent-studio/` 下的下载和注册请求转发到 `http://127.0.0.1:3081`，保留路径、查询参数和认证头；为 `/agent-studio/daemon-ws` 支持 WebSocket Upgrade 和长连接。填实际可达且证书受信的地址，如 `https://studio.example.com`。浏览器仍可经隧道管理，无需公开整个控制台。 |
 | 仅可信、受限私网 | 如确实接受明文传输风险，将启动命令的 `--host 127.0.0.1` 换成中央机的具体私网地址，限制入站来源，填 `http://<中央机私网地址>:3081`，在面板显式勾选允许明文 HTTP。HTTP/WS 可能暴露令牌、下发的凭据和操作内容，不要在公网这样做。 |
 
-不要在代理日志记录带令牌的查询串。只在信任中央机和下载来源时运行生成的命令。
+不要在代理日志记录带令牌的查询串（模板 [nginx-agent-studio.conf](ops/nginx-agent-studio.conf) 已定义 `agent_studio_no_query` 日志格式，仅记录 `$request_method $uri $server_protocol` 而不记录 `$request`/`$args`）。只在信任中央机和下载来源时运行生成的命令。
 
 1. 点 **主机 → 注册主机 → 一键 Bash 命令接入**。名称用未占用的小写短名，如 `lab`；SSH 别名可留空，档案先选「（无）」。确认上面的地址，点「生成接入命令」。
 2. 将完整命令复制到**执行主机**，用能访问项目的普通账号运行。命令包含一次性令牌，默认 10 分钟有效；过期、已用或地址填错时重新生成，不要转发给别人。
