@@ -24,9 +24,14 @@ self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
 self.addEventListener('push', event => {
   let data = {};
   try { data = event.data ? event.data.json() : {}; } catch (err) { console.warn('[agent-studio-sw] invalid push payload', err); }
-  const title = data.workspace_name ? ('Approval · ' + data.workspace_name) : 'Agent Studio Approval';
-  const body = (data.tool_name ? data.tool_name + ' on ' : '') + (data.host_name || 'host');
-  const tag = data.approval_id || data.run_id || 'agent-studio-approval';
+  const isAssistant = data.type === 'urgent_triage' || data.type === 'checkpoint_parked' || data.type === 'morning_digest';
+  const title = isAssistant
+    ? (data.title || 'Agent Studio Assistant')
+    : (data.workspace_name ? ('Approval · ' + data.workspace_name) : 'Agent Studio Approval');
+  const body = isAssistant
+    ? (data.body || title)
+    : ((data.tool_name ? data.tool_name + ' on ' : '') + (data.host_name || 'host'));
+  const tag = data.tag || data.approval_id || data.checkpoint_id || data.triage_id || data.run_id || 'agent-studio-approval';
   const rawPath = typeof data.path === 'string' && data.path.startsWith('${MOBILE_PWA_PREFIX}') ? data.path : '${MOBILE_PWA_PREFIX}/';
   event.waitUntil(self.registration.showNotification(title, { body, tag, data: { path: rawPath } }));
 });
@@ -130,6 +135,7 @@ export const MOBILE_HTML = `<!doctype html>
 </header>
 <nav id="mobile-tabs" class="tabs" data-testid="mobile-tabs">
   <button type="button" class="tab-btn" data-tab="approvals" data-active="1" data-testid="mobile-tab-approvals">Approvals</button>
+  <button type="button" class="tab-btn" data-tab="assistant" data-active="0" data-testid="mobile-tab-assistant">Assistant</button>
   <button type="button" class="tab-btn" data-tab="runs" data-active="0" data-testid="mobile-tab-runs">Remote Runs</button>
 </nav>
 <div id="status" class="muted" role="status" aria-live="polite" style="margin-bottom:12px;">Loading pending approvals…</div>
@@ -137,6 +143,11 @@ export const MOBILE_HTML = `<!doctype html>
 <div id="approvals-pane">
   <main id="list"></main>
   <section id="overview"></section>
+</div>
+<div id="assistant-pane" hidden>
+  <section id="assistant-digest"></section>
+  <section id="assistant-checkpoints"></section>
+  <section id="assistant-triage"></section>
 </div>
 <div id="runs-pane" hidden>
   <section id="runs-list"></section>
@@ -165,7 +176,15 @@ const COPY = {
     fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
     runningRuns: n => n + ' running', failedRuns: n => n + ' failed',
     noRecentRuns: 'No recent agent runs.', desktopTip: 'Tap any run to inspect output/diff or steer; open Desktop Console above for full controls.',
-    tabApprovals: 'Approvals', tabRuns: 'Remote Runs', highRiskTag: 'High Risk', confirmHighRisk: 'Tap again to confirm Allow',
+    tabApprovals: 'Approvals', tabAssistant: 'Assistant', tabRuns: 'Remote Runs', highRiskTag: 'High Risk', confirmHighRisk: 'Tap again to confirm Allow',
+    asDigestTitle: 'Morning & Attention Digest', asDigestClear: 'All clear — no open triage or checkpoints.',
+    asUrgentCnt: n => n + ' urgent', asActionCnt: n => n + ' action', asCpCnt: n => n + ' checkpoint(s)',
+    asPriority: { urgent: 'urgent', action: 'action', info: 'info', noise: 'noise' },
+    asCpTitle: 'Overnight Checkpoints', asCpEmpty: 'No sleeping checkpoints.', asCpResume: 'Resume', asCpResumeDrift: 'Confirm HEAD drift & Resume', asCpCancel: 'Cancel', asCpConfirmCancel: 'Confirm Cancel', asCpDriftWarn: 'Git HEAD changed since park — verify before resuming.',
+    asCpResumed: id => id + ' resumed.', asCpCancelled: id => id + ' cancelled.',
+    asTriageTitle: 'Read-Only Event Triage', asTriageEmpty: 'No open triage items.', asTriagePromote: 'Send to Assistant', asTriageDismiss: 'Dismiss', asFallbackTag: 'regex fallback',
+    asTriagePromoted: id => id + ' sent to Assistant.', asTriageDismissed: id => id + ' dismissed.',
+    asTriageNeedsSession: 'No live Resident Assistant session yet — open Personal Assistant on Desktop once to initialize it, then retry.',
     rawPayload: 'Raw approval JSON', diffLabel: 'Changed files', diffFiles: n => n + ' file(s)', noDiff: 'No workspace diff summary yet.',
     tailLabel: 'Live output tail', loadingTail: 'Loading run output & diff…', noTail: 'No output events recorded yet.',
     steerPlaceholder: 'Send follow-up instruction to this run…', steerSend: 'Steer', steerSent: 'Follow-up instruction sent.',
@@ -190,7 +209,15 @@ const COPY = {
     fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
     runningRuns: n => '运行中 ' + n, failedRuns: n => '失败 ' + n,
     noRecentRuns: '暂无近期运行记录。', desktopTip: '点击任意运行可实时查看输出/Diff 或远程 Steer；如需新建会话或调整档案，可点击上方「桌面端」。',
-    tabApprovals: '待审批', tabRuns: '远程运行', highRiskTag: '高危操作', confirmHighRisk: '再次点击确认批准',
+    tabApprovals: '待审批', tabAssistant: '助手摘要', tabRuns: '远程运行', highRiskTag: '高危操作', confirmHighRisk: '再次点击确认批准',
+    asDigestTitle: '晨间摘要与注意力队列', asDigestClear: '全部清空 — 暂无待处理分诊或过夜检查点。',
+    asUrgentCnt: n => '紧急 ' + n, asActionCnt: n => '待处理 ' + n, asCpCnt: n => '过夜检查点 ' + n,
+    asPriority: { urgent: '紧急', action: '待处理', info: '提示', noise: '低优' },
+    asCpTitle: '过夜人工检查点', asCpEmpty: '暂无等待恢复的检查点。', asCpResume: '恢复继续', asCpResumeDrift: '确认 HEAD 漂移并恢复', asCpCancel: '取消', asCpConfirmCancel: '再次点击确认取消', asCpDriftWarn: '仓库 HEAD 已变化，请复核后再恢复。',
+    asCpResumed: id => id + ' 已恢复继续。', asCpCancelled: id => id + ' 已取消。',
+    asTriageTitle: '只读事件分诊队列', asTriageEmpty: '暂无待处理分诊事件。', asTriagePromote: '发给常驻助手', asTriageDismiss: '忽略', asFallbackTag: '规则兜底',
+    asTriagePromoted: id => id + ' 已转入常驻助手。', asTriageDismissed: id => id + ' 已忽略。',
+    asTriageNeedsSession: '尚无活跃常驻助手会话 — 请先在桌面端打开一次常驻助手初始化会话后再重试。',
     rawPayload: '查看原始审批 JSON', diffLabel: '代码改动摘要', diffFiles: n => n + ' 个改动文件', noDiff: '暂无工作区 Diff 摘要。',
     tailLabel: '实时输出尾部', loadingTail: '正在加载输出与改动摘要…', noTail: '暂无输出事件。',
     steerPlaceholder: '向运行中的 Agent 发送追加指令…', steerSend: '发送指令', steerSent: '已发送追加指令。',

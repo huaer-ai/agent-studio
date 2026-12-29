@@ -82,10 +82,31 @@ export function ewBackgroundAlertForChange(payload, isZh) {
       body: String(detail.ap_run_id || payload.ap_run_id || payload.resource_id || payload.id || ''),
     };
   }
+  if (topic === 'assistant' && action === 'triage_ingested' && String(detail.priority ?? '').toLowerCase() === 'urgent' && detail.suppress_alert !== true) {
+    return {
+      tone: 'warn',
+      title: zh ? '个人助手：收到紧急分诊事件' : 'Personal Assistant: urgent triage alert',
+      body: String(detail.source_kind || payload.resource_id || ''),
+      tab: 'notify',
+      intent: { view: 'assistant' },
+      resourceId: String(detail.triage_id || payload.resource_id || ''),
+    };
+  }
+  if ((topic === 'assistant' && action === 'park') || (topic === 'workflow' && action === 'workflow_sleeping')) {
+    const rid = String(detail.checkpoint_id || detail.workflow_run_id || payload.resource_id || '');
+    return {
+      tone: 'warn',
+      title: zh ? '过夜检查点等待人工审阅' : 'Overnight checkpoint awaiting human review',
+      body: rid,
+      tab: 'notify',
+      intent: { view: 'assistant' },
+      resourceId: rid,
+    };
+  }
   return null;
 }
 
-export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
+export function createEventRuntime({ isZh, onOpenRuns, onOpenTab, onSnapshot, onChange }) {
   let notifyEnabled = ewLoadNotifyPref();
   let bgUnread = 0;
   let lastApprovalsCount = 0;
@@ -143,8 +164,9 @@ export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
           syncTitle();
           if (notifyEnabled && typeof globalThis.Notification === 'function' && globalThis.Notification.permission === 'granted') {
             try {
-              const n = new globalThis.Notification(alert.title, { body: alert.body || undefined, tag: `as-bg-${alert.title}` });
-              n.onclick = () => { try { globalThis.window?.focus?.(); onOpenRuns?.(); } catch { /* ignore */ } };
+              const tagId = alert.resourceId || payload?.resource_id || alert.title;
+              const n = new globalThis.Notification(alert.title, { body: alert.body || undefined, tag: `as-bg-${tagId}` });
+              n.onclick = () => { try { globalThis.window?.focus?.(); if (alert.tab && onOpenTab) onOpenTab(alert.tab, alert.intent); else onOpenRuns?.(); } catch { /* ignore */ } };
             } catch (err) { void err; }
           }
         }
@@ -187,60 +209,88 @@ export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
 
 /** Build safe navigation/palette actions that respect I5 non-anchor Super Agent targeting & #47 readiness checks. */
 export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspace, getDshWorkspaces, openStudioTab, sessionReady, selectDshModel }) {
-  return {
-    async startSuperAgent() {
-      const uiWs = getUiWorkspace?.();
-      if (!uiWs?.startSession) { openStudioTab?.('runs'); return; }
-      const dshWs = getDshWorkspaces?.();
+  let inFlightStart = null;
+  async function runStartSuperAgent({ newThread = false } = {}) {
+    const uiWs = getUiWorkspace?.();
+    if (!uiWs?.startSession && !uiWs?.openSession && !uiWs?.openWorkspace) { openStudioTab?.('runs'); return null; }
+    const dshWs = getDshWorkspaces?.();
+    let home = null;
+    try {
+      home = await call('assistant.home.open', { ...(newThread ? { new_thread: true } : {}) }, { timeoutMs: readTimeoutMs });
+    } catch (err) { console.warn('agent-studio: assistant.home.open fallback:', err); }
+    if (!newThread && home?.session_id && typeof uiWs?.openSession === 'function') {
+      try { await uiWs.openSession(home.session_id); return { sessionId: home.session_id, workspaceId: home.dsh_workspace_id ?? null }; }
+      catch (err) { console.warn('agent-studio: reopen resident assistant session fallback:', err); }
+    }
+    let centralId = home?.dsh_workspace_id || null;
+    if (!centralId) {
       let studioDshIds = new Set();
+      let workspaceListOk = false;
       try {
         const list = await call('workspace.list', { include_failed: true }, { timeoutMs: readTimeoutMs });
-        if (Array.isArray(list)) studioDshIds = new Set(list.map(w => w?.dsh_workspace_id).filter(Boolean));
-      } catch { /* proceed with best available dsh workspace snapshot */ }
-      const snapItems = dshWs?.list?.getSnapshot?.()?.items ?? [];
-      let centralId = snapItems.find(it => it?.workspaceId && !studioDshIds.has(it.workspaceId))?.workspaceId;
+        if (Array.isArray(list)) {
+          studioDshIds = new Set(list.map(w => w?.dsh_workspace_id).filter(Boolean));
+          workspaceListOk = true;
+        }
+      } catch (err) { console.warn('agent-studio: workspace.list fallback:', err); }
+      if (workspaceListOk) {
+        const snapItems = dshWs?.list?.getSnapshot?.()?.items ?? [];
+        centralId = snapItems.find(it => it?.workspaceId && !studioDshIds.has(it.workspaceId))?.workspaceId;
+      }
       if (!centralId) {
         try {
           const ensured = await call('super_agent.ensure_workspace', {}, { timeoutMs: readTimeoutMs });
           if (ensured?.dsh_workspace_id && !studioDshIds.has(ensured.dsh_workspace_id)) centralId = ensured.dsh_workspace_id;
-        } catch { /* fall back below */ }
+        } catch (err) { console.warn('agent-studio: ensure_workspace fallback:', err); }
       }
-      if (!centralId && typeof dshWs?.initializeDefault === 'function') {
-        try {
-          const init = await dshWs.initializeDefault();
-          const candidate = init?.workspaceId ?? (typeof init === 'string' ? init : null);
-          if (candidate && !studioDshIds.has(candidate)) centralId = candidate;
-        } catch { /* fall back below */ }
-      }
-      if (centralId) {
-        if (typeof uiWs.openWorkspace === 'function' && typeof selectDshModel === 'function') {
-          let targetSel = null;
+    }
+    if (centralId) {
+      if (typeof uiWs.openWorkspace === 'function') {
+        let targetSel = null;
+        if (typeof selectDshModel === 'function') {
           try {
             const snap = await call('dsh.models.list', { refresh: false }, { timeoutMs: readTimeoutMs });
-            const prov = (snap?.providers ?? []).find(p => p?.configured && Array.isArray(p.models) && p.models.length > 0 && !String(p.route ?? '').startsWith('studio:'));
+            const prov = (snap?.providers ?? []).find(p => p?.configured && Array.isArray(p.models) && p.models.length > 0 && !String(p.route ?? '').toLowerCase().startsWith('studio:') && String(p.route ?? '').toLowerCase() !== 'studio-harness');
             const firstModel = prov?.models?.[0];
             const modelId = typeof firstModel === 'string' ? firstModel : firstModel?.id;
             if (prov?.route && modelId) targetSel = { provider: prov.route, model: modelId };
           } catch (err) { console.warn('agent-studio: super-agent native model lookup skipped', err); }
-          let openedSessionId = null;
-          try {
-            await uiWs.openWorkspace(centralId, sid => { openedSessionId = sid; }, { agentPreset: 'super-agent' });
-          } catch (err) {
-            console.warn('agent-studio: super-agent openWorkspace failed, falling back to runs tab', err);
-            openStudioTab?.('runs');
-            return;
-          }
-          if (openedSessionId && targetSel) {
-            await selectDshModel({ sessionId: openedSessionId, ...targetSel }).catch(err => console.warn('agent-studio: super-agent model select skipped', err));
-          }
-          return;
         }
-        uiWs.startSession(centralId, { clearPreviousDraft: false, agentPreset: 'super-agent' });
-        return;
+        let openedSessionId = null;
+        try {
+          await uiWs.openWorkspace(centralId, sid => { openedSessionId = sid; }, { agentPreset: 'super-agent' });
+        } catch (err) {
+          console.warn('agent-studio: super-agent openWorkspace failed, falling back to runs tab', err);
+          openStudioTab?.('runs');
+          return null;
+        }
+        if (openedSessionId) {
+          if (!newThread) {
+            try { await call('assistant.home.bind', { dsh_workspace_id: centralId, session_id: openedSessionId }, { timeoutMs: readTimeoutMs }); }
+            catch (err) { console.warn('agent-studio: assistant.home.bind skipped', err); }
+          }
+          if (targetSel && typeof selectDshModel === 'function') {
+            try { await selectDshModel({ sessionId: openedSessionId, ...targetSel }); }
+            catch (err) { console.warn('agent-studio: super-agent model select skipped', err); }
+          }
+        }
+        return { sessionId: openedSessionId, workspaceId: centralId };
       }
-      // Never pass undefined if every known workspace is a Studio anchor (would trigger I5 forbidden-in-workspace-session).
-      openStudioTab?.('runs');
+      uiWs.startSession?.(centralId, { clearPreviousDraft: false, agentPreset: 'super-agent' });
+      return { sessionId: null, workspaceId: centralId };
+    }
+    // Never pass undefined if every known workspace is a Studio anchor (would trigger I5 forbidden-in-workspace-session).
+    openStudioTab?.('runs');
+    return null;
+  }
+  return {
+    startSuperAgent(opts = {}) {
+      if (inFlightStart) return inFlightStart;
+      const p = runStartSuperAgent(opts).finally(() => { if (inFlightStart === p) inFlightStart = null; });
+      inFlightStart = p;
+      return p;
     },
+    newSuperAgentThread() { return this.startSuperAgent({ newThread: true }); },
     openTab: (name, nextIntent = null) => openStudioTab?.(name, nextIntent),
     openInbox: () => { if (!openSidebarWorkbench(null, 'inbox')) openStudioTab?.('runs'); },
     openWorkbenchSection: section => { if (!openSidebarWorkbench(null, section)) openStudioTab?.('workspaces'); },
@@ -293,9 +343,15 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
 
   function SidebarApprovalBadge() {
     const events = useGlobalEvents();
-    const count = events.mode === 'unauthorized' ? 0 : (events.pendingApprovals?.length ?? 0);
+    const apCount = events.mode === 'unauthorized' ? 0 : (events.pendingApprovals?.length ?? 0);
+    const asSum = events.mode === 'unauthorized' ? null : (events.summary?.assistant ?? null);
+    const cpCount = Number(asSum?.sleeping_checkpoints) || 0;
+    const urgCount = Number(asSum?.urgent_triage) || 0;
+    const count = apCount + cpCount + urgCount;
     if (count <= 0) return null;
-    const label = isZh() ? `${count} 项待审批` : `${count} pending approval${count === 1 ? '' : 's'}`;
+    const label = isZh()
+      ? `${apCount} 待审批 · ${cpCount} 过夜检查点 · ${urgCount} 紧急分诊`
+      : `${apCount} approvals · ${cpCount} checkpoints · ${urgCount} urgent triage`;
     return h('span', {
       className: 'as-sidebar-badge', role: 'status', 'aria-label': label, title: label,
       'data-testid': 'studio-sidebar-approvals-badge',

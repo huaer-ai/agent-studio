@@ -231,6 +231,7 @@ describe('owner_events: OwnerEventHub auth, streaming, replay, overflow resync &
       prs: { total: 0, watching: 0, reacting: 0, awaiting_human: 0, ready_to_merge: 0, paused: 0 },
       previews: { active: 0 },
       autopilots: { enabled: 0, running: 0, awaiting_human: 0 },
+      assistant: { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 },
     });
     assert.equal(snap.pending_approvals.length, 1);
     assert.equal(snap.pending_approvals[0].workspace_name, 'app');

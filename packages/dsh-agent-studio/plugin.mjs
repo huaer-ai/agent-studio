@@ -211,7 +211,7 @@ export async function apply(ctx, config = {}) {
   }, OPS_PRUNE_INTERVAL_MS);
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
-  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, ensureFreshSubscription, deferWorkflowReconcile: true, logger: ctx.logger });
+  const threeLayer = createThreeLayerRuntime({ ctx, router, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, ensureFreshSubscription, deferWorkflowReconcile: true, logger: ctx.logger });
   const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, playbooks, workflowEngine } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
@@ -380,7 +380,7 @@ export async function apply(ctx, config = {}) {
   const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, projects, budgetLedger, ensureFreshSubscription, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
   const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: withDshModelSyncProfiles(profiles, dshModelSync), daemons, coordinator, budgetLedger, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
-  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, projects, budgetLedger, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
+  const notifyRuntime = createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage, projects, budgetLedger, assistantTriage, workflowEngine, ensureFreshSubscription, getSessionPersistence: () => sessionPersistence, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger, isDisposed: () => disposed });
   let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
@@ -392,10 +392,10 @@ export async function apply(ctx, config = {}) {
   });
 
   ownerEvents = new OwnerEventHub({
-    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service }),
+    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage }),
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
-  const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, projects, workflowEngine, hub: ownerEvents, logger: ctx.logger, isDisposed: () => disposed });
+  const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, projects, workflowEngine, notifyRuntime, hub: ownerEvents, logger: ctx.logger, isDisposed: () => disposed });
   threeLayer.enableWorkflowReconciliation();
 
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);
@@ -414,7 +414,7 @@ export async function apply(ctx, config = {}) {
       }
       const value = await dispatch(method, input, signal, principal, via);
       if (via !== undefined && !shouldSkipExternalAudit(method, input)) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
-      if (!disposed) { publishMutatingRpcEvent(ownerEvents, method, input, value); notifyRuntime.onRpc?.(method, input); }
+      if (!disposed) { publishMutatingRpcEvent(ownerEvents, method, input, value); notifyRuntime.onRpc?.(method, input, value); }
       return { ok: true, value };
     } catch (error) {
       const code = error instanceof StudioError ? error.code : 'internal';

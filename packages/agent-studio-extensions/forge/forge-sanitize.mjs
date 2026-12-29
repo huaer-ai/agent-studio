@@ -32,6 +32,12 @@ const GENERIC_SECRET_PATTERNS = [
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
   /\bglpat-[A-Za-z0-9._-]{16,}\b/g,
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@[^\s]+/gi,
   /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}\b/gi,
 ];
 

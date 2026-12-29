@@ -14,11 +14,12 @@ import {
 } from './budget-ledger.mjs';
 import { dispatchProjectRpc, isProjectRpc } from './phase1-rpc.mjs';
 import { createStudioTriageBridge } from './assistant-dsh-bridge.mjs';
+import { installStudioMemoryContext } from './assistant-home.mjs';
 import { dispatchAssistantRpc, isAssistantRpc } from './phase2-assistant-rpc.mjs';
 import { createWorkflowEnginePorts, dispatchWorkflowRpc, isWorkflowRpc } from './phase3-workflow-rpc.mjs';
 
 export function createThreeLayerRuntime({
-  ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, git, getGit,
+  ctx, router, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, git, getGit,
   ensureFreshSubscription, deferWorkflowReconcile = false, logger,
 } = {}) {
   const projects = new ProjectRegistry({ store });
@@ -26,6 +27,9 @@ export function createThreeLayerRuntime({
   const centralBudgetPort = budgetLedger.createExtensionPort(store.principal);
   const assistantMemory = new AssistantMemoryService({ store });
   const assistantTriage = new AssistantTriageService({ store, budgetGuard: centralBudgetPort });
+  const memoryPromptHook = installStudioMemoryContext(ctx, {
+    assistantMemory, router, workspaces, projects, principal: store.principal, logger,
+  });
   const playbooks = new PlaybookRegistry({ store });
   const workflowEngine = new WorkflowEngine({
     store,
@@ -82,7 +86,7 @@ export function createThreeLayerRuntime({
       resolveSessionScope: createSessionEnvScopeResolver({ ctx, router, workspaces, projects, principal: store.principal }),
     });
     triageBridge?.dispose?.();
-    triageBridge = createStudioTriageBridge(scope, { logger });
+    triageBridge = createStudioTriageBridge(scope, { store, principal: store.principal, logger });
     assistantTriage.setTriageRunner(triageBridge.runTriage);
     return {
       dispose() {
@@ -110,6 +114,7 @@ export function createThreeLayerRuntime({
     dispose() {
       workflowReconcileReady = false;
       try { unsubWorkspaceConn?.(); } catch (err) { logger?.debug?.('agent-studio: three-layer ws unsub skipped: %s', err?.message ?? err); }
+      memoryPromptHook?.dispose?.();
       workflowEngine.dispose();
       assistantTriage.setTriageRunner(null);
       triageBridge?.dispose?.();
@@ -148,6 +153,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       workflowEngine: deps.workflowEngine,
       coordinator: deps.coordinator,
       runLineage: deps.runLineage,
+      notify: deps.notify,
       dshModelSync: deps.dshModelSync,
       ensureFreshSubscription: deps.ensureFreshSubscription,
       getTriageStatus: deps.getTriageStatus,

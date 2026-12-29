@@ -71,6 +71,7 @@ export function ensureAssistantTriageTables(store) {
       requires_human INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','dismissed','promoted')),
       triage_model TEXT,
+      promoted_ref TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       resolved_at TEXT
@@ -78,6 +79,11 @@ export function ensureAssistantTriageTables(store) {
     CREATE INDEX IF NOT EXISTS studio_triage_principal_state ON studio_triage_items(principal_id, state, updated_at);
     CREATE INDEX IF NOT EXISTS studio_triage_dedupe ON studio_triage_items(principal_id, dedupe_key, updated_at);
   `);
+  // Idempotent column migration for existing DBs created before promoted_ref was added.
+  const cols = store.db.prepare('PRAGMA table_info(studio_triage_items)').all();
+  if (!cols.some(c => c.name === 'promoted_ref')) {
+    store.db.exec('ALTER TABLE studio_triage_items ADD COLUMN promoted_ref TEXT');
+  }
   ensureHumanCheckpointsTable(store);
   return true;
 }
@@ -98,6 +104,7 @@ function formatTriageRow(row) {
     requires_human: Boolean(row.requires_human),
     state: row.state,
     triage_model: row.triage_model ?? null,
+    promoted_ref: row.promoted_ref ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     resolved_at: row.resolved_at ?? null,
@@ -277,14 +284,50 @@ export class AssistantTriageService {
     return rows.sort((a, b) => (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9));
   }
 
-  resolveTriage(principal, triageId, state = TriageState.dismissed) {
+  getTriage(principal, triageId) {
+    this.#ensure();
+    const tid = text(triageId, 'triage_id', 128);
+    const row = this.#store.db.prepare('SELECT * FROM studio_triage_items WHERE triage_id=? AND principal_id=?').get(tid, principal);
+    requireThat(Boolean(row), 'triage-not-found', `triage item ${tid} not found`);
+    return formatTriageRow(row);
+  }
+
+  getAttentionCounts(principal) {
+    if (!this.#store?.db || typeof this.#store.db.exec !== 'function') {
+      return { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 };
+    }
+    this.#ensure();
+    const tRows = this.#store.db.prepare(
+      "SELECT priority, COUNT(*) AS cnt FROM studio_triage_items WHERE principal_id=? AND state='open' GROUP BY priority",
+    ).all(principal);
+    let urgent = 0, action = 0, open = 0;
+    for (const r of tRows) {
+      const n = Number(r?.cnt) || 0;
+      open += n;
+      if (r?.priority === TriagePriority.urgent) urgent += n;
+      else if (r?.priority === TriagePriority.action) action += n;
+    }
+    const nowIso = new Date(this.#nowMsFn()).toISOString();
+    const cpRow = this.#store.db.prepare(
+      "SELECT COUNT(*) AS cnt FROM studio_human_checkpoints WHERE principal_id=? AND state='sleeping_awaiting_human' AND (expires_at IS NULL OR expires_at>?)",
+    ).get(principal, nowIso);
+    return {
+      urgent_triage: urgent,
+      action_triage: action,
+      open_triage: open,
+      sleeping_checkpoints: Number(cpRow?.cnt) || 0,
+    };
+  }
+
+  resolveTriage(principal, triageId, state = TriageState.dismissed, { promoted_ref = null } = {}) {
     this.#ensure();
     requireThat(VALID_TRIAGE_RESOLVE.has(state), 'invalid-input', 'state must be dismissed or promoted');
     const tid = text(triageId, 'triage_id', 128);
+    const ref = promoted_ref ? text(promoted_ref, 'promoted_ref', 200) : null;
     const ts = new Date(this.#nowMsFn()).toISOString();
     const changes = this.#store.db.prepare(
-      'UPDATE studio_triage_items SET state=?, resolved_at=?, updated_at=? WHERE triage_id=? AND principal_id=?',
-    ).run(state, ts, ts, tid, principal).changes;
+      'UPDATE studio_triage_items SET state=?, promoted_ref=COALESCE(?, promoted_ref), resolved_at=?, updated_at=? WHERE triage_id=? AND principal_id=?',
+    ).run(state, ref, ts, ts, tid, principal).changes;
     requireThat(changes > 0, 'triage-not-found', `triage item ${tid} not found`);
     return formatTriageRow(this.#store.db.prepare('SELECT * FROM studio_triage_items WHERE triage_id=?').get(tid));
   }

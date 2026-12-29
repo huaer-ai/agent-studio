@@ -21,11 +21,21 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
     items.push({
       id: 'act-super-agent',
       group: tr('快捷操作', 'Quick Actions'),
-      title: tr('新建 Super Agent 总控会话', 'New Super Agent Fleet Session'),
-      subtitle: tr('跨主机/沙箱编排模式（免选本地目录、中央宿主只读、内置预算与安全审批护栏）', 'Fleet orchestrator preset (no local folder, read-only central host, budget & approval guardrails)'),
-      keywords: 'super agent orchestrator fleet 总控 超级 编排 舰队',
+      title: tr('打开常驻个人助手（Super Agent）', 'Open Resident Personal Assistant (Super Agent)'),
+      subtitle: tr('复用单例常驻会话（自动注入长期记忆、定时巡检、受控跨会话推进与多机编排）', 'Reopen singleton resident assistant (live memory, schedules, controlled followup & fleet orchestration)'),
+      keywords: 'super agent assistant orchestrator fleet 常驻 助手 总控 超级 编排',
       tone: 'ok',
       run: () => handlers.startSuperAgent(),
+    });
+  }
+  if (handlers.newSuperAgentThread) {
+    items.push({
+      id: 'act-super-agent-new',
+      group: tr('快捷操作', 'Quick Actions'),
+      title: tr('新建独立 Super Agent 会话线程', 'New Independent Super Agent Thread'),
+      subtitle: tr('在常驻助手工作区中开启一个全新的并行编排线程', 'Start a fresh parallel orchestration thread in the assistant workspace'),
+      keywords: 'new super agent thread fresh 新建 独立 总控 线程',
+      run: () => handlers.newSuperAgentThread(),
     });
   }
   if (handlers.openInbox) {

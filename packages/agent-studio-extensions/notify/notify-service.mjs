@@ -13,6 +13,7 @@ import {
   answerTelegramCallback, assessApprovalRisk, formatImCardPayload, sendImCard, sendImTextReply, verifyImCallbackRequest,
 } from './im-adapters.mjs';
 import { IM_COMMAND_LIMITS, claimDurableReplayKey, executeImCommand, parseImCommand, pruneDurableReplayKeys } from './im-commands.mjs';
+import { deliverAssistantEvent } from './notify-assistant-push.mjs';
 
 const hashNonce = raw => createHash('sha256').update(String(raw ?? ''), 'utf8').digest('hex');
 
@@ -297,6 +298,16 @@ export class NotifyService {
     if (desktopActive && !bypassDelay) return { scheduled: promises.length };
     const results = await Promise.all(promises);
     return { delivered: results.filter(r => r?.ok).length, total: results.length };
+  }
+
+  /** Dispatch an I17-redacted Layer 1 Assistant notification (urgent triage, overnight checkpoint, morning digest). */
+  async notifyAssistantEvent(principal, event) {
+    if (this.#disposed) return { delivered: 0, total: 0 };
+    return deliverAssistantEvent({
+      store: this.#store, principal, event, getCentralOrigin: this.#getCentralOrigin, formatChannelRow,
+      resolveSecret: ref => this.#resolveSecret(ref), deliverWebPush: (sub, payload) => this.#deliverWebPush(sub, payload),
+      sentKeys: this.#sentKeys, evictSentKeys: () => this.#evictSentKeys(), fetchImpl: this.#fetchImpl, logger: this.#logger,
+    });
   }
 
   /** Test an IM notification channel by sending a harmless Mode 7A test card. */

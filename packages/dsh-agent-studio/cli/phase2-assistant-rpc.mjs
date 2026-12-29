@@ -1,12 +1,21 @@
 // Phase 2 Layer 1 Personal Assistant RPC handlers & Orchestrator Tools (Q14, Q16, Q17).
 import { StudioError, fields, requireThat, text } from '../store.mjs';
+import { readDigestSchedule, saveDigestSchedule } from '../../agent-studio-extensions/index.mjs';
 import { deliverSessionFollowup } from './assistant-dsh-bridge.mjs';
+import {
+  ensureResidentAssistantHome, isVerifiedResidentAssistantCaller, promoteTriageItem,
+  saveResidentAssistantSession, saveTriageModelOverride,
+} from './assistant-home.mjs';
 import { resolveSessionWorkspaceAndProject } from './budget-ledger.mjs';
 import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
 import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
 import { saveRunPromptDigest } from './collab-rpc.mjs';
 
 export const ASSISTANT_RPC_METHODS = Object.freeze([
+  'assistant.home.open',
+  'assistant.home.bind',
+  'assistant.digest_schedule.get',
+  'assistant.digest_schedule.set',
   'memory.list',
   'memory.get',
   'memory.put',
@@ -14,9 +23,12 @@ export const ASSISTANT_RPC_METHODS = Object.freeze([
   'memory.remove',
   'triage.list',
   'triage.status',
+  'triage.config.set',
   'triage.ingest',
   'triage.resolve',
+  'triage.promote',
   'triage.digest',
+  'triage.digest.push',
   'checkpoint.park',
   'checkpoint.list',
   'checkpoint.get',
@@ -103,7 +115,7 @@ async function resolveCheckpointDispatchTarget(principal, envId, { workspaces, p
 }
 
 export async function dispatchAssistantRpc(method, input, signal, principal, {
-  ctx, router, store, hosts, workspaces, profiles, git, projects, budgetLedger, assistantMemory, assistantTriage, workflowEngine, coordinator, runLineage, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via = null,
+  ctx, router, store, hosts, workspaces, profiles, git, projects, budgetLedger, assistantMemory, assistantTriage, workflowEngine, coordinator, runLineage, notify, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via = null,
 } = {}) {
   const serverActor = (via === 'orchestrator' || via === 'mcp') ? 'assistant_action' : 'owner';
   const requireOwnerActor = opName => {
@@ -114,6 +126,25 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     );
   };
   switch (method) {
+    case 'assistant.home.open': {
+      fields(input, ['new_thread']);
+      return ensureResidentAssistantHome(principal, {
+        ctx, workspaces, store, getSessionPersistence, forceNewSession: input.new_thread === true,
+      });
+    }
+    case 'assistant.home.bind': {
+      requireOwnerActor('assistant.home.bind');
+      fields(input, ['dsh_workspace_id', 'session_id']);
+      return saveResidentAssistantSession(store, principal, input, { ctx, workspaces });
+    }
+    case 'assistant.digest_schedule.get': {
+      fields(input, []);
+      return { schedule: readDigestSchedule(store, principal) };
+    }
+    case 'assistant.digest_schedule.set': {
+      requireOwnerActor('assistant.digest_schedule.set');
+      return { schedule: saveDigestSchedule(store, principal, input ?? {}) };
+    }
     case 'memory.list': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
       fields(input, ['project_id', 'scope', 'category', 'query', 'include_archived', 'limit']);
@@ -167,6 +198,39 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
         ...bridgeStatus,
         last_runner_error: assistantTriage?.getLastRunnerError?.() ?? null,
       };
+    }
+    case 'triage.config.set': {
+      requireOwnerActor('triage.config.set');
+      const override = saveTriageModelOverride(store, principal, input ?? {}, { ctx });
+      const status = typeof getTriageStatus === 'function' ? await getTriageStatus(signal) : { configured: Boolean(override), override };
+      return { override, status: { ...status, last_runner_error: assistantTriage?.getLastRunnerError?.() ?? null } };
+    }
+    case 'triage.promote': {
+      requireOwnerActor('triage.promote');
+      return promoteTriageItem(principal, input ?? {}, {
+        ctx, router, store, workspaces, projects, assistantTriage, workflowEngine,
+        getSessionPersistence, deliverFollowup: deliverSessionFollowup, signal,
+      });
+    }
+    case 'triage.digest.push': {
+      requireOwnerActor('triage.digest.push');
+      requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
+      requireThat(Boolean(notify && typeof notify.notifyAssistantEvent === 'function'), 'notify-unavailable', 'notification service is not mounted');
+      fields(input, ['project_id']);
+      const projectId = input.project_id ? text(input.project_id, 'project_id', 128) : null;
+      const ledgerSpend = budgetLedger?.getLedgerSpend?.(principal, { project_id: projectId });
+      const remoteSpend = budgetLedger?.getRemoteRunSpend?.(principal, { project_id: projectId });
+      const budgetSummary = (ledgerSpend || remoteSpend)
+        ? { today_usd: Math.round(((ledgerSpend?.today_usd ?? 0) + (remoteSpend?.today_usd ?? 0)) * 1e6) / 1e6 }
+        : null;
+      const digest = assistantTriage.buildMorningDigest(principal, { project_id: projectId, maxItems: 10, budgetSummary });
+      const delivered = await notify.notifyAssistantEvent(principal, {
+        type: 'morning_digest',
+        dedupe_key: `digest-manual:${Date.now()}`,
+        title: 'Studio Morning Digest',
+        summary: digest.headline,
+      });
+      return { digest, ...delivered };
     }
     case 'triage.list': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
@@ -366,11 +430,18 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       return { checkpoint: assistantTriage.cancelCheckpoint(principal, cpId) };
     }
     case 'session.followup': {
-      fields(input, ['target_session_id', 'message', 'caller_session_id'], ['target_session_id', 'message']);
+      fields(input, ['target_session_id', 'message', 'caller_session_id', 'project_id'], ['target_session_id', 'message']);
+      const callerSid = input.caller_session_id ? text(input.caller_session_id, 'caller_session_id', 160) : null;
+      const explicitProject = input.project_id ? text(input.project_id, 'project_id', 128) : null;
+      const isResident = serverActor !== 'owner'
+        && via !== 'mcp'
+        && isVerifiedResidentAssistantCaller({ ctx, store, principal, callerSessionId: callerSid });
       return deliverSessionFollowup({
         ctx, router, workspaces, projects, store, principal,
         sessionPersistence: getSessionPersistence,
-        callerSessionId: input.caller_session_id ? text(input.caller_session_id, 'caller_session_id', 160) : null,
+        callerSessionId: callerSid,
+        callerIsResidentAssistant: isResident,
+        projectId: explicitProject,
         targetSessionId: input.target_session_id,
         message: input.message,
         actor: serverActor,

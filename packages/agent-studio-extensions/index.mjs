@@ -35,6 +35,12 @@ export {
   ensureWorkflowTables,
 } from './automation/workflow-helpers.mjs';
 export { NotifyService } from './notify/notify-service.mjs';
+export {
+  buildMinimalAssistantPushPayload,
+  readDigestSchedule,
+  saveDigestSchedule,
+  createDigestPushScheduler,
+} from './notify/notify-assistant-push.mjs';
 export { parseImCommand, executeImCommand, IM_COMMAND_HELP } from './notify/im-commands.mjs';
 export { createMobileApprovalHttp } from './notify/mobile-pwa.mjs';
 export {

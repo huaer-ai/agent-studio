@@ -13,7 +13,7 @@ const dshLlmErrorLoadPromise = import('@deepseek-ai/dsh-llm')
 
 /** True for all Agent Studio remote sandbox/host code-agent providers (including M8 declarative harnesses). */
 export function isStudioRemoteProvider(provider) {
-  const p = String(provider ?? '').trim();
+  const p = String(provider ?? '').trim().toLowerCase();
   return p.startsWith('studio:') || p === 'studio-harness' || p.startsWith('studio-harness:');
 }
 

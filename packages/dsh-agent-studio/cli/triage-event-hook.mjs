@@ -7,7 +7,7 @@ const DEFAULT_MAX_IN_FLIGHT = 4;
 
 export function attachTriageEventHook({
   principal, assistantTriage, projects, workspaces, coordinator, prReactions, autopilot, workflowEngine,
-  hub = null, logger = null, maxInFlight = DEFAULT_MAX_IN_FLIGHT, isDisposed = () => false,
+  hub = null, onUrgentTriage = null, logger = null, maxInFlight = DEFAULT_MAX_IN_FLIGHT, isDisposed = () => false,
 } = {}) {
   if (!assistantTriage || typeof assistantTriage.ingestEvent !== 'function') return () => {};
   const unsubs = [];
@@ -47,11 +47,19 @@ export function attachTriageEventHook({
       }))
       .then(res => {
         if (!closed && !isDisposed() && res && !res.deduplicated) {
+          const item = res.item;
+          const isWorkflowSleep = String(item?.dedupe_key ?? dedupeKey ?? '').startsWith('wf:workflow_sleeping:');
           hub?.publish?.({
             topic: 'assistant',
             action: 'triage_ingested',
-            resource_id: res.item?.triage_id ?? null,
+            resource_id: item?.triage_id ?? null,
+            detail: item ? {
+              triage_id: item.triage_id, priority: item.priority, source_kind: item.source_kind,
+              state: item.state, project_id: item.project_id ?? null, environment_id: item.environment_id ?? null,
+              ...(isWorkflowSleep ? { suppress_alert: true } : {}),
+            } : undefined,
           });
+          if (item?.priority === 'urgent' && !isWorkflowSleep) onUrgentTriage?.(item);
         }
       })
       .catch(err => {

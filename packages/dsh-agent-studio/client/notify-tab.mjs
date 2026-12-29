@@ -219,7 +219,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'notify-channel-save' }))));
   }
 
-  return function NotifyTab({ t, run, busy, intent, consumeIntent, eventTick = 0 }) {
+  return function NotifyTab({ t, run, busy, go, intent, consumeIntent, eventTick = 0, onOpenAssistant }) {
     const [subView, setSubView] = useState(() => (intent?.view === 'assistant' ? 'assistant' : 'mobile'));
     const [subs, setSubs] = useState([]);
     const [channels, setChannels] = useState([]);
@@ -327,7 +327,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
       h(Button, { label: `🧠 ${t.ntSubAssistant ?? 'Assistant · Digest & Memory'}`, small: true, pressed: subView === 'assistant', onClick: () => setSubView('assistant'), testId: 'nt-sub-assistant' }));
     if (subView === 'assistant') {
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'notify-tab' },
-        subSwitch, h(AssistantPanel, { t, run, busy, eventTick }));
+        subSwitch, h(AssistantPanel, { t, run, busy, eventTick, onOpenAssistant, onOpenWorkflows: () => go?.('autopilot', { view: 'workflows' }) }));
     }
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'notify-tab' },

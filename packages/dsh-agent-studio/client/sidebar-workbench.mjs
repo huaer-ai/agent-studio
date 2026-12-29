@@ -134,10 +134,10 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
 
-  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, refreshTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInspectRun, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
+  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, refreshTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInspectRun, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onOpenAssistant, onSpawnedSession, onClose }) {
     if (!section) return null;
     if (section === 'inbox') {
-      return h(CockpitInboxDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenWorkspace: onSpawnedSession, onOpenRuns, onInspectRun, onOpenPrTab, onCounts: onInboxCounts, onClose });
+      return h(CockpitInboxDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenAssistant, onOpenWorkspace: onSpawnedSession, onOpenRuns, onInspectRun, onOpenPrTab, onCounts: onInboxCounts, onClose });
     }
     if (section === 'runs') {
       return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, fleet: rich?.fleet ?? null, eventTick: eventTick + refreshTick, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: (refreshDiff = false) => onChanged?.(Boolean(refreshDiff)), onOpenRuns, onOpenSession, onOpenWorkspace: onSpawnedSession, onClose });
@@ -159,7 +159,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   };
 }
 
-export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs, React, call, isZh, readTimeoutMs, useGlobalEvents, openRunsPanel, sendDshPrompt, getUiWorkspace }) {
+export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs, React, call, isZh, readTimeoutMs, useGlobalEvents, openRunsPanel, onOpenAssistant, sendDshPrompt, getUiWorkspace }) {
   if (!slots || !sidebarRight || !sidebarRightTabs) return () => {};
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
@@ -214,7 +214,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const moreBtnRef = useRef(null);
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
     const wbTopicTick = events.topicAt
-      ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.autopilot ?? 0, events.topicAt.host ?? 0)
+      ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.autopilot ?? 0, events.topicAt.host ?? 0, events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0)
       : (events.lastEventAt ?? 0);
 
     useEffect(() => {
@@ -250,7 +250,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         const res = await call('inbox.summary', {}, { timeoutMs: readTimeoutMs });
         if (!aliveRef.current || inboxSeqRef.current !== seq || !res?.counts) return;
         const failedUnread = (Array.isArray(res.unread) ? res.unread : []).filter(u => u?.state === 'failed' || u?.state === 'interrupted').length;
-        const urgent = (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
+        const urgent = (res.counts.approvals ?? 0) + (res.counts.checkpoints ?? 0) + (res.counts.triage_urgent ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
         setInboxCounts({ ...res.counts, failed_unread: failedUnread, urgent, actionable: urgent + failedUnread });
       } catch (err) { void err; }
     };
@@ -335,7 +335,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
 
     const globalApprovals = Array.isArray(events.pendingApprovals) ? events.pendingApprovals.length : 0;
     const inboxUrgent = inboxCounts
-      ? (typeof inboxCounts.urgent === 'number' ? inboxCounts.urgent : (inboxCounts.approvals ?? 0) + (inboxCounts.prs ?? 0) + (inboxCounts.autopilot ?? 0))
+      ? (typeof inboxCounts.urgent === 'number' ? inboxCounts.urgent : (inboxCounts.approvals ?? 0) + (inboxCounts.checkpoints ?? 0) + (inboxCounts.triage_urgent ?? 0) + (inboxCounts.prs ?? 0) + (inboxCounts.autopilot ?? 0))
       : globalApprovals;
     const inboxFailedUnread = inboxCounts?.failed_unread ?? 0;
     const inboxTotalUnread = inboxCounts?.unread ?? 0;
@@ -440,7 +440,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
               onInspectRun: inspectRunInWb,
               onInboxCounts: setInboxCounts,
               onChanged: handleChanged, onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById,
-              onSpawnedSession: openSpawnedSession, onClose: closeTab,
+              onOpenAssistant, onSpawnedSession: openSpawnedSession, onClose: closeTab,
             })));
   }
 

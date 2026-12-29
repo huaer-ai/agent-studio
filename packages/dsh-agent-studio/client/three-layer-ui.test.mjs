@@ -188,7 +188,11 @@ test('Layer 1 UI: NotifyTab -> AssistantPanel renders Digest, handles checkpoint
   const call = async (method, payload) => {
     calls.push([method, payload]);
     if (method === 'triage.digest') return { headline: 'Studio Digest: 1 overnight checkpoint(s) · 1 urgent', counts: { urgent: 1, action: 0, info: 0, sleeping_checkpoints: 1 } };
-    if (method === 'triage.list') return { items: [{ triage_id: 'trg-1', title: 'CI failed on PR #9', priority: 'urgent', source_kind: 'ci_event', state: 'open', summary: 'unit tests failed', suggested_action: 'Inspect CI logs' }] };
+    if (method === 'triage.status') return { slot_id: 'studio-triage', bound: true, configured: false, degraded_to_regex: true, error_code: 'triage-unavailable', error_message: 'no aux model', route: null };
+    if (method === 'dsh.models.list') return { providers: [{ route: 'deepseek-official', configured: true, models: ['deepseek-flash'] }, { route: 'studio:codex', configured: true, models: ['o3'] }] };
+    if (method === 'assistant.digest_schedule.get') return { schedule: { enabled: false, hour_utc: 1, minute_utc: 0, send_when_clear: false } };
+    if (method === 'triage.list') return { items: [{ triage_id: 'trg-1', title: 'CI failed on PR #9', priority: 'urgent', source_kind: 'ci_event', state: 'open', triage_model: 'deterministic-fallback', summary: 'unit tests failed', suggested_action: 'Inspect CI logs' }] };
+    if (method === 'triage.promote') return { mode: payload.mode, item: { triage_id: payload.triage_id, state: 'promoted', promoted_ref: 'sess-res-1' }, promoted_ref: 'sess-res-1' };
     if (method === 'checkpoint.list') return { checkpoints: [{ checkpoint_id: 'hcp-1', title: 'Overnight Refactor', state: 'sleeping_awaiting_human', git_ref: 'feat/x', expected_head_sha: 'abcdef123456', summary: 'Ready for morning sign-off' }] };
     if (method === 'memory.list') return { entries: [{ memory_id: 'mem-1', scope: 'global', category: 'preference', key: 'test_cmd', value: 'npm test' }] };
     if (method === 'project.list') return { projects: [] };
@@ -211,6 +215,19 @@ test('Layer 1 UI: NotifyTab -> AssistantPanel renders Digest, handles checkpoint
 
   assert.ok(byId(tree, 'assistant-panel'));
   assert.match(textOf(byId(tree, 'as1-digest-headline')), /1 overnight checkpoint/);
+  assert.ok(byId(tree, 'as1-triage-status-pill'), 'triage status diagnostic pill must render');
+  assert.ok(byId(tree, 'as1-triage-fb-trg-1'), 'fallback triage badge must render for deterministic-fallback item');
+
+  // Open triage model picker -> lists ONLY central non-studio:* models and saves via triage.config.set
+  byId(tree, 'as1-triage-config-toggle').props.onClick();
+  tree = h.render(h.React.createElement(NotifyTab, { t: TEXT.en, run, busy: null }));
+  const selText = textOf(byId(tree, 'as1-triage-model-select'));
+  assert.match(selText, /deepseek-official \/ deepseek-flash/);
+  assert.doesNotMatch(selText, /studio:codex/);
+  byId(tree, 'as1-triage-model-select').props.onChange({ target: { value: 'deepseek-official::deepseek-flash' } });
+  tree = h.render(h.React.createElement(NotifyTab, { t: TEXT.en, run, busy: null }));
+  await byId(tree, 'as1-triage-model-save').props.onClick();
+  assert.ok(calls.some(([m, p]) => m === 'triage.config.set' && p.provider === 'deepseek-official' && p.model === 'deepseek-flash'));
 
   // Click Resume -> triggers checkpoint-head-drift -> displays explicit drift warning + exact SHA detail
   await byId(tree, 'as1-cp-resume-hcp-1').props.onClick();
@@ -221,10 +238,10 @@ test('Layer 1 UI: NotifyTab -> AssistantPanel renders Digest, handles checkpoint
   await flush();
   assert.ok(calls.some(([m, p]) => m === 'checkpoint.resume' && p.checkpoint_id === 'hcp-1' && p.allow_head_drift === true));
 
-  // Promote triage item
+  // Promote triage item -> real triage.promote RPC (not hollow resolve!)
   tree = h.render(h.React.createElement(NotifyTab, { t: TEXT.en, run, busy: null }));
   await byId(tree, 'as1-triage-promote-trg-1').props.onClick();
-  assert.ok(calls.some(([m, p]) => m === 'triage.resolve' && p.triage_id === 'trg-1' && p.state === 'promoted'));
+  assert.ok(calls.some(([m, p]) => m === 'triage.promote' && p.triage_id === 'trg-1' && p.mode === 'assistant'));
 
   // Add long-term memory entry
   byId(tree, 'as1-mem-add').props.onClick();

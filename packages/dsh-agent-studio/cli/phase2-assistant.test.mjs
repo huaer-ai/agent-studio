@@ -189,14 +189,14 @@ describe('Phase 2.5: Super Agent allowlist/guards + N2 backup with Layer 1 table
       'studio_memory_list', 'studio_memory_put', 'studio_memory_archive',
       'studio_triage_list', 'studio_triage_digest', 'studio_triage_resolve',
       'studio_checkpoint_park', 'studio_checkpoint_list',
+      'studio_session_followup', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
     ]) {
       assert.ok(allow.has(tool), `Super Agent allowlist must include ${tool}`);
     }
-    assert.equal(allow.has('studio_session_followup'), false, 'Super Agent must NOT have studio_session_followup (I3 central-host escape)');
 
     const guard = createSuperAgentGuard({ ctx: {}, store, principal });
     const superExec = { agent: { agentPreset: 'super-agent' } };
-    for (const forbidden of ['checkpoint.resume', 'memory.remove', 'session.followup']) {
+    for (const forbidden of ['checkpoint.resume', 'memory.remove', 'triage.config.set', 'assistant.digest_schedule.set']) {
       assert.throws(
         () => guard(superExec, { method: forbidden, args: {} }),
         err => err instanceof StudioError && err.code === 'super-agent-governance-forbidden',
