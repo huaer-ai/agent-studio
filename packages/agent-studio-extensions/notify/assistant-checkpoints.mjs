@@ -126,7 +126,7 @@ export function listHumanCheckpoints(store, principal, { project_id = null, stat
 }
 
 export async function resumeHumanCheckpoint(store, principal, checkpointId, {
-  currentHeadSha = null, allow_head_drift = false, budgetGuard = null, onResume = null, nowMsFn = () => Date.now(),
+  currentHeadSha = null, allow_head_drift = false, budgetGuard = null, onResume = null, beforeCommit = null, nowMsFn = () => Date.now(),
 } = {}) {
   const cp = getHumanCheckpoint(store, principal, checkpointId);
   requireThat(cp.state === HumanCheckpointState.sleepingAwaitingHuman, 'checkpoint-not-sleeping', `checkpoint ${cp.checkpoint_id} is ${cp.state}`);
@@ -155,19 +155,25 @@ export async function resumeHumanCheckpoint(store, principal, checkpointId, {
   const hold = budgetGuard?.checkAndReserve?.({
     project_id: cp.project_id, environment_id: cp.environment_id, source: 'checkpoint_resume', ref_id: cp.checkpoint_id,
   });
+  let transferHold = false;
   try {
-    const changes = store.db.prepare(
-      'UPDATE studio_human_checkpoints SET state=?, resolved_at=?, updated_at=? WHERE checkpoint_id=? AND principal_id=? AND state=?',
-    ).run(HumanCheckpointState.resumed, ts, ts, cp.checkpoint_id, principal, HumanCheckpointState.sleepingAwaitingHuman).changes;
-    requireThat(changes === 1, 'checkpoint-not-sleeping', `checkpoint ${cp.checkpoint_id} was already resolved`);
+    const commit = () => {
+      const changes = store.db.prepare(
+        'UPDATE studio_human_checkpoints SET state=?, resolved_at=?, updated_at=? WHERE checkpoint_id=? AND principal_id=? AND state=?',
+      ).run(HumanCheckpointState.resumed, ts, ts, cp.checkpoint_id, principal, HumanCheckpointState.sleepingAwaitingHuman).changes;
+      requireThat(changes === 1, 'checkpoint-not-sleeping', `checkpoint ${cp.checkpoint_id} was already resolved`);
+      if (typeof beforeCommit === 'function') beforeCommit(ts);
+    };
+    if (typeof store.transaction === 'function') store.transaction(commit);
+    else commit();
     store.audit?.(principal, 'checkpoint.resume', cp.checkpoint_id, HumanCheckpointState.resumed, {
       project_id: cp.project_id, head_sha: currentHeadSha ?? cp.expected_head_sha,
     });
     const updated = getHumanCheckpoint(store, principal, cp.checkpoint_id);
-    const outcome = typeof onResume === 'function' ? await onResume(updated) : null;
-    return { checkpoint: updated, ...(outcome ? { outcome } : {}) };
+    const outcome = typeof onResume === 'function' ? await onResume(updated, { hold, retainHold: () => { transferHold = true; } }) : null;
+    return { checkpoint: updated, ...(outcome ? { outcome } : {}), ...(transferHold ? { hold } : {}) };
   } finally {
-    hold?.release?.();
+    if (!transferHold) hold?.release?.();
   }
 }
 

@@ -167,43 +167,59 @@ export class WorkflowEngine {
   async resumeWorkflow(principal, workflowRunId, { currentHeadSha = null, allow_head_drift = false } = {}) {
     const row = this.#rawRun(principal, workflowRunId);
     requireThat(row.workflow_status === WorkflowStatus.sleepingAwaitingHuman, 'workflow-not-sleeping', `workflow ${row.workflow_run_id} is ${row.workflow_status}`);
+    const applyWorkflowCas = ts => {
+      const changes = this.#store.db.prepare(
+        'UPDATE studio_workflow_runs SET workflow_status=?, checkpoint_id=NULL, updated_at=? WHERE workflow_run_id=? AND principal_id=? AND workflow_status=?',
+      ).run(WorkflowStatus.running, ts, row.workflow_run_id, principal, WorkflowStatus.sleepingAwaitingHuman).changes;
+      requireThat(changes === 1, 'workflow-not-sleeping', `workflow ${row.workflow_run_id} was already resumed or cancelled`);
+      const sleepingStage = this.#stagesFor(row.workflow_run_id).find(s => s.stage_status === StageStatus.sleepingAwaitingHuman);
+      if (sleepingStage) {
+        if (sleepingStage.kind === StageKind.humanGate) {
+          this.#store.db.prepare(
+            'UPDATE studio_workflow_stages SET stage_status=?, verdict=?, finished_at=?, updated_at=? WHERE stage_exec_id=?',
+          ).run(StageStatus.completed, 'approved', ts, ts, sleepingStage.stage_exec_id);
+        } else {
+          this.#store.db.prepare(
+            "UPDATE studio_workflow_stages SET stage_status='pending', remote_run_id=NULL, deterministic_op_id=NULL, task_state_json='{}', verdict=NULL, error_message=NULL, finished_at=NULL, updated_at=? WHERE stage_exec_id=?",
+          ).run(ts, sleepingStage.stage_exec_id);
+        }
+      }
+    };
     let resumeHold = null;
     if (row.checkpoint_id && this.#checkpoints?.resume) {
-      await this.#checkpoints.resume(principal, row.checkpoint_id, {
-        currentHeadSha, allow_head_drift, budgetGuard: this.#budgetGuard,
+      let casAppliedInTx = false;
+      const res = await this.#checkpoints.resume(principal, row.checkpoint_id, {
+        currentHeadSha,
+        allow_head_drift,
+        budgetGuard: this.#budgetGuard,
+        beforeCommit: ts => { applyWorkflowCas(ts); casAppliedInTx = true; },
+        onResume: (_cp, ctx) => { ctx?.retainHold?.(); return null; },
       });
+      resumeHold = res?.hold ?? null;
+      if (!casAppliedInTx) {
+        try {
+          const ts = now();
+          if (typeof this.#store.transaction === 'function') this.#store.transaction(() => applyWorkflowCas(ts));
+          else applyWorkflowCas(ts);
+        } catch (err) {
+          resumeHold?.release?.();
+          throw err;
+        }
+      }
     } else {
       resumeHold = this.#budgetGuard?.checkAndReserve?.({
         project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_resume', ref_id: row.workflow_run_id,
       });
+      try {
+        const ts = now();
+        if (typeof this.#store.transaction === 'function') this.#store.transaction(() => applyWorkflowCas(ts));
+        else applyWorkflowCas(ts);
+      } catch (err) {
+        resumeHold?.release?.();
+        throw err;
+      }
     }
-    const ts = now();
-    try {
-      const tx = () => {
-        const changes = this.#store.db.prepare(
-          'UPDATE studio_workflow_runs SET workflow_status=?, checkpoint_id=NULL, updated_at=? WHERE workflow_run_id=? AND principal_id=? AND workflow_status=?',
-        ).run(WorkflowStatus.running, ts, row.workflow_run_id, principal, WorkflowStatus.sleepingAwaitingHuman).changes;
-        requireThat(changes === 1, 'workflow-not-sleeping', `workflow ${row.workflow_run_id} was already resumed or cancelled`);
-        const sleepingStage = this.#stagesFor(row.workflow_run_id).find(s => s.stage_status === StageStatus.sleepingAwaitingHuman);
-        if (sleepingStage) {
-          if (sleepingStage.kind === StageKind.humanGate) {
-            this.#store.db.prepare(
-              'UPDATE studio_workflow_stages SET stage_status=?, verdict=?, finished_at=?, updated_at=? WHERE stage_exec_id=?',
-            ).run(StageStatus.completed, 'approved', ts, ts, sleepingStage.stage_exec_id);
-          } else {
-            this.#store.db.prepare(
-              "UPDATE studio_workflow_stages SET stage_status='pending', remote_run_id=NULL, deterministic_op_id=NULL, task_state_json='{}', verdict=NULL, error_message=NULL, finished_at=NULL, updated_at=? WHERE stage_exec_id=?",
-            ).run(ts, sleepingStage.stage_exec_id);
-          }
-        }
-      };
-      if (typeof this.#store.transaction === 'function') this.#store.transaction(tx);
-      else tx();
-      this.#store.audit?.(principal, 'workflow.resume', row.workflow_run_id, WorkflowStatus.running, { checkpoint_id: row.checkpoint_id });
-    } catch (err) {
-      resumeHold?.release?.();
-      throw err;
-    }
+    this.#store.audit?.(principal, 'workflow.resume', row.workflow_run_id, WorkflowStatus.running, { checkpoint_id: row.checkpoint_id });
     this.#launchDriver(principal, row.workflow_run_id, resumeHold);
     return { workflow: this.getRun(principal, row.workflow_run_id) };
   }

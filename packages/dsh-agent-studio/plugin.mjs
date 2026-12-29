@@ -211,7 +211,7 @@ export async function apply(ctx, config = {}) {
   }, OPS_PRUNE_INTERVAL_MS);
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
-  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, ensureFreshSubscription, logger: ctx.logger });
+  const threeLayer = createThreeLayerRuntime({ ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, ensureFreshSubscription, deferWorkflowReconcile: true, logger: ctx.logger });
   const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, playbooks, workflowEngine } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
@@ -278,6 +278,7 @@ export async function apply(ctx, config = {}) {
         }
         await workspaceChanges?.waitReadyForTurn(sessionId);
         const hostRow = hosts.get(store.principal, ws.host_id);
+        projects.assertWorkspaceHostAllowed(store.principal, ws, { workspaces, hosts });
         const dc = daemons.getClient?.(ws.host_id);
         let dInfo = dc?.sandboxInfo ?? null;
         if (!dInfo && typeof dc?.info === 'function') {
@@ -295,7 +296,7 @@ export async function apply(ctx, config = {}) {
           attachCheckpointRun: (cpId, runId) => attachCheckpointRunId(store, ws.workspace_id, cpId, runId),
           consumeHandoff: () => consumeWorkspaceHandoff(store, ws.workspace_id),
           consumeForkCarry: () => consumeSessionForkCarry(store, sessionId),
-          checkBudget: opts => centralBudgetPort.checkAndReserve({ environment_id: ws.workspace_id, ...opts }),
+          checkBudget: threeLayer.createRemoteBudgetChecker(ws.workspace_id),
           ...createBridgeRunLifecycleHooks({ runLineage, principal: store.principal, environmentId: ws.workspace_id }),
           assertBackendAvailable: ws.kind === 'sandbox' && ws.container_id
             ? (b => assertSandboxBackendInstalled({ daemonClient: dc, containerId: ws.container_id, image: ws.image || ws.name, backend: b }))
@@ -384,7 +385,7 @@ export async function apply(ctx, config = {}) {
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, getTriageStatus: threeLayer.getTriageStatus,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
     getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents, ensureFreshSubscription,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,
@@ -395,6 +396,7 @@ export async function apply(ctx, config = {}) {
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
   const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, projects, workflowEngine, hub: ownerEvents, logger: ctx.logger, isDisposed: () => disposed });
+  threeLayer.enableWorkflowReconciliation();
 
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);
   const principalOf = peer => { requireThat(peer?.principal?.kind === 'owner', 'unauthorized'); return store.principal; };
@@ -448,7 +450,7 @@ export async function apply(ctx, config = {}) {
 
   void ctx.loader.await().then(() => {
     if (disposed) return;
-    threeLayer.reconcilePendingWorkflows({ envlessOnly: true });
+    threeLayer.enableWorkflowReconciliation();
     const origin = ctx.webServer.getOrigin();
     const loginFile = join(root, 'login.url');
     const loginTemp = join(root, 'login.url.tmp');

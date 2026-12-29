@@ -53,10 +53,11 @@ async function executeVerifyStage(ctx, { principal, row, playbook, spec, stageRo
 async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow, renderedPrompt, signal, releaseInitialHold }) {
   let hold = null;
   try {
+    // Release parent workflow start/resume hold BEFORE reserving stage hold (prevents nested-hold self-deadlock on small headroom).
+    releaseInitialHold();
     hold = ctx.budgetGuard?.checkAndReserve?.({
       project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_agent', ref_id: `${row.workflow_run_id}:${spec.id}`,
     });
-    releaseInitialHold();
     requireThat(typeof ctx.dispatchAgent === 'function' && typeof ctx.waitForRun === 'function', 'agent-dispatch-unavailable', 'agent dispatch port is not configured');
 
     const isRecovery = stageRow.stage_status === StageStatus.running && stageRow.attempt > 0;
@@ -139,13 +140,14 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
     }
 
     const pendingTasks = spec.tasks.filter(tk => taskState[tk.id]?.status !== StageStatus.completed);
+    // Release parent workflow start/resume hold BEFORE reserving per-task holds (prevents nested-hold self-deadlock).
+    releaseInitialHold();
     for (const tk of pendingTasks) {
       const h = ctx.budgetGuard?.checkAndReserve?.({
         project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_parallel', ref_id: `${row.workflow_run_id}:${spec.id}:${tk.id}`,
       });
       if (h) taskHolds.push(h);
     }
-    releaseInitialHold();
 
     const stagesById = Object.fromEntries(ctx.stagesFor(row.workflow_run_id).map(s => [s.stage_id, s]));
     const artifacts = safeJsonParse(row.artifacts_json, {});

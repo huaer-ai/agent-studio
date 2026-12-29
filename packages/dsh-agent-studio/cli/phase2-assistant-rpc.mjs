@@ -9,6 +9,7 @@ export const ASSISTANT_RPC_METHODS = Object.freeze([
   'memory.archive',
   'memory.remove',
   'triage.list',
+  'triage.status',
   'triage.ingest',
   'triage.resolve',
   'triage.digest',
@@ -64,9 +65,16 @@ function resolveConsistentProjectId(principal, { project_id = null, environment_
 }
 
 export async function dispatchAssistantRpc(method, input, signal, principal, {
-  ctx, router, store, workspaces, git, projects, budgetLedger, assistantMemory, assistantTriage, getSessionPersistence, via = null,
+  ctx, router, store, workspaces, git, projects, budgetLedger, assistantMemory, assistantTriage, workflowEngine, coordinator, runLineage, getTriageStatus, getSessionPersistence, via = null,
 } = {}) {
-  const serverActor = via === 'orchestrator' ? 'assistant_action' : 'owner';
+  const serverActor = (via === 'orchestrator' || via === 'mcp') ? 'assistant_action' : 'owner';
+  const requireOwnerActor = opName => {
+    requireThat(
+      serverActor === 'owner',
+      'owner-only-governance',
+      `${opName} requires direct human owner confirmation (cannot be triggered via ${via || 'agent'})`,
+    );
+  };
   switch (method) {
     case 'memory.list': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
@@ -97,9 +105,30 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       return { entry: assistantMemory.archive(principal, text(input.memory_id, 'memory_id', 128), { actor: serverActor, triageMode: false }) };
     }
     case 'memory.remove': {
+      requireOwnerActor('memory.remove');
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
       fields(input, ['memory_id'], ['memory_id']);
       return assistantMemory.remove(principal, text(input.memory_id, 'memory_id', 128), { actor: 'owner', triageMode: false });
+    }
+    case 'triage.status': {
+      fields(input, []);
+      const bridgeStatus = typeof getTriageStatus === 'function'
+        ? await getTriageStatus(signal)
+        : {
+          slot_id: 'studio-triage',
+          bound: false,
+          configured: false,
+          degraded_to_regex: true,
+          provider: null,
+          model: null,
+          route: null,
+          error_code: 'triage-unavailable',
+          error_message: 'dsh-auxiliary-model studio-triage bridge is not mounted',
+        };
+      return {
+        ...bridgeStatus,
+        last_runner_error: assistantTriage?.getLastRunnerError?.() ?? null,
+      };
     }
     case 'triage.list': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
@@ -156,6 +185,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       return { checkpoint: assistantTriage.getCheckpoint(principal, text(input.checkpoint_id, 'checkpoint_id', 128)) };
     }
     case 'checkpoint.resume': {
+      requireOwnerActor('checkpoint.resume');
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
       fields(input, ['checkpoint_id', 'current_head_sha', 'allow_head_drift'], ['checkpoint_id']);
       const cpId = text(input.checkpoint_id, 'checkpoint_id', 128);
@@ -165,16 +195,73 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       const currentHeadSha = canLiveProbe
         ? await probeWorkspaceHeadSha(principal, existing.environment_id, { workspaces, git, signal })
         : (input.current_head_sha ? text(input.current_head_sha, 'current_head_sha', 64) : null);
+      // Workflow-owned checkpoints MUST resume through WorkflowEngine so checkpoint + workflow stay atomically in sync.
+      if (existing.workflow_run_id) {
+        requireThat(Boolean(workflowEngine), 'workflow-engine-unavailable', 'workflow engine is not mounted for workflow-owned checkpoint');
+        const wfRes = await workflowEngine.resumeWorkflow(principal, existing.workflow_run_id, {
+          currentHeadSha,
+          allow_head_drift: input.allow_head_drift === true,
+        });
+        return {
+          checkpoint: assistantTriage.getCheckpoint(principal, cpId),
+          workflow: wfRes.workflow,
+          delegated_to_workflow: true,
+        };
+      }
       return assistantTriage.resumeCheckpoint(principal, cpId, {
         currentHeadSha,
         allow_head_drift: input.allow_head_drift === true,
         budgetGuard: budgetLedger?.createExtensionPort?.(principal) ?? null,
+        onResume: async (cp, { hold, retainHold } = {}) => {
+          const prompt = cp.resume_prompt || `Resuming checkpoint: ${cp.title}`;
+          const controller = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
+          if (cp.native_session_id && controller && typeof controller.resolveAgent === 'function') {
+            const relayed = await deliverSessionFollowup({
+              ctx, router, workspaces, projects, store, principal,
+              sessionPersistence: getSessionPersistence,
+              targetSessionId: cp.native_session_id,
+              message: prompt,
+              actor: 'owner',
+              signal,
+            });
+            return { mode: 'session_followup', ...relayed };
+          }
+          if (cp.environment_id && cp.resume_prompt && coordinator && typeof coordinator.dispatchAgentRun === 'function') {
+            const opId = `hcp-resume:${cp.checkpoint_id}`;
+            const sessionId = `hcp-${cp.checkpoint_id}`;
+            const run = await coordinator.dispatchAgentRun(principal, {
+              op_id: opId,
+              environment_id: cp.environment_id,
+              session_id: sessionId,
+              backend: 'codex',
+              prompt,
+              label: `checkpoint:${cp.checkpoint_id}`,
+            });
+            runLineage?.recordDispatched?.(principal, run, { label: `checkpoint:${cp.checkpoint_id}` });
+            if (run?.run_id && hold?.attachRun) {
+              retainHold?.();
+              hold.attachRun(run.run_id);
+            }
+            return { mode: 'agent_dispatch', run_id: run?.run_id ?? null, environment_id: cp.environment_id };
+          }
+          return { mode: 'acknowledged' };
+        },
       });
     }
     case 'checkpoint.cancel': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
       fields(input, ['checkpoint_id'], ['checkpoint_id']);
-      return { checkpoint: assistantTriage.cancelCheckpoint(principal, text(input.checkpoint_id, 'checkpoint_id', 128)) };
+      const cpId = text(input.checkpoint_id, 'checkpoint_id', 128);
+      const existing = assistantTriage.getCheckpoint(principal, cpId);
+      if (existing.workflow_run_id && workflowEngine) {
+        const wfRes = await workflowEngine.cancelWorkflow(principal, existing.workflow_run_id);
+        return {
+          checkpoint: assistantTriage.getCheckpoint(principal, cpId),
+          workflow: wfRes.workflow,
+          delegated_to_workflow: true,
+        };
+      }
+      return { checkpoint: assistantTriage.cancelCheckpoint(principal, cpId) };
     }
     case 'session.followup': {
       fields(input, ['target_session_id', 'message', 'caller_session_id'], ['target_session_id', 'message']);

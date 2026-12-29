@@ -171,7 +171,7 @@ export function attachTriageEventHook({
         if (!wfId) return;
         const isSleep = ev.type === 'workflow_sleeping';
         enqueue({
-          source_kind: 'autopilot',
+          source_kind: 'workflow',
           ...(ev.project_id ? { project_id: ev.project_id } : {}),
           ...(ev.environment_id ? { environment_id: ev.environment_id } : {}),
           dedupe_key: isSleep

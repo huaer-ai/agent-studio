@@ -448,7 +448,7 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
       fields(input, ['session_id', 'action', 'item_id', 'text', 'mode', 'direction'], ['session_id', 'action']);
       return mutateSessionPromptQueue(principal, input, deps);
     case 'usage.analytics':
-      fields(input, ['days', 'workspace_id', 'host_id'], []);
+      fields(input, ['days', 'workspace_id', 'host_id', 'project_id'], []);
       return buildUsageAnalytics(principal, input, deps);
     case 'usage.budget.set':
       fields(input, ['daily_usd', 'monthly_usd', 'hard_daily_usd', 'hard_monthly_usd', 'enforce_hard_limit'], []);

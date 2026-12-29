@@ -4,6 +4,7 @@ import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { runReadOnlyVerifier } from '../../agent-studio-extensions/index.mjs';
 import { resolveDispatchHarness } from './v07-rpc.mjs';
 import { effectiveRunCostUsd } from './budget-ledger.mjs';
+import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 
 export const WORKFLOW_RPC_METHODS = Object.freeze([
   'playbook.list',
@@ -166,7 +167,24 @@ export function createWorkflowEnginePorts({
     }
     const hist = runLineage?.journal?.getRun?.(principal, runId);
     if (!hist) return { missing: true };
-    if (hist.state === RunState.running) return { done: false };
+    if (hist.state === RunState.running) {
+      // If the host daemon is currently online & reconciled yet coordinator no longer has this run live,
+      // the daemon died and lost the process — reconcile stale journal immediately instead of hanging until timeout_sec!
+      let hostId = hist.host_id ?? null;
+      if (!hostId && hist.environment_id && workspaces?.get) {
+        try { hostId = workspaces.get(principal, hist.environment_id)?.host_id ?? null; }
+        catch { hostId = null; }
+      }
+      const onlineHostIds = resolveReconciledHostIds(daemons ?? runLineage?.daemons);
+      if (hostId && onlineHostIds?.has(hostId)) {
+        const liveRuns = coordinator?.list?.(principal) ?? [];
+        const activeIds = new Set(liveRuns.filter(r => r?.state === RunState.running).map(r => r.run_id));
+        try { runLineage?.journal?.reconcileStaleRunning?.(principal, activeIds, { onlineHostIds }); }
+        catch (err) { console.warn('agent-studio: workflow stale-run reconcile skipped:', err?.message ?? err); }
+        return { missing: true };
+      }
+      return { done: false };
+    }
     return {
       done: true, ok: hist.state === RunState.completed,
       summary: reconstructReplayTail(runLineage, principal, runId),
@@ -253,8 +271,15 @@ export function createWorkflowEnginePorts({
 }
 
 export async function dispatchWorkflowRpc(method, input, signal, principal, {
-  playbooks, workflowEngine, workspaces, git,
+  playbooks, workflowEngine, workspaces, git, via = null,
 } = {}) {
+  const requireOwnerActor = opName => {
+    requireThat(
+      via !== 'mcp' && via !== 'orchestrator',
+      'owner-only-governance',
+      `${opName} requires direct human owner confirmation (cannot be triggered via ${via || 'agent'})`,
+    );
+  };
   switch (method) {
     case 'playbook.list': {
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
@@ -267,11 +292,13 @@ export async function dispatchWorkflowRpc(method, input, signal, principal, {
       return { playbook: playbooks.get(principal, text(input.playbook_id, 'playbook_id', 64)) };
     }
     case 'playbook.register': {
+      requireOwnerActor('playbook.register');
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, ['spec'], ['spec']);
       return { playbook: playbooks.register(principal, input.spec) };
     }
     case 'playbook.remove': {
+      requireOwnerActor('playbook.remove');
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, ['playbook_id'], ['playbook_id']);
       return playbooks.remove(principal, text(input.playbook_id, 'playbook_id', 64));
@@ -297,6 +324,7 @@ export async function dispatchWorkflowRpc(method, input, signal, principal, {
       return { workflow: workflowEngine.getRun(principal, text(input.workflow_run_id, 'workflow_run_id', 128)) };
     }
     case 'workflow.resume': {
+      requireOwnerActor('workflow.resume');
       requireThat(Boolean(workflowEngine), 'workflow-engine-unavailable', 'workflow engine is not mounted');
       fields(input, ['workflow_run_id', 'current_head_sha', 'allow_head_drift'], ['workflow_run_id']);
       const wfId = text(input.workflow_run_id, 'workflow_run_id', 128);

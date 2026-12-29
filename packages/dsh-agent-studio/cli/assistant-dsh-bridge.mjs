@@ -4,7 +4,7 @@
 // 2) Controlled cross-session `session.followup` via `ctx.get('sessionController').resolveAgent()` + `agent.followup()`
 //    (never `steer()`, cold-session Project ACL, zero central-host escape, strict actor allowlist).
 import { StudioError, requireThat, text } from '../store.mjs';
-import { resolveSessionWorkspaceAndProject, withCentralBudgetScope } from './budget-ledger.mjs';
+import { isStudioRemoteProvider, resolveSessionWorkspaceAndProject, withCentralBudgetScope } from './budget-ledger.mjs';
 
 export const STUDIO_TRIAGE_SLOT_ID = 'studio-triage';
 const ALLOWED_FOLLOWUP_ACTORS = new Set(['owner', 'assistant_action']);
@@ -58,7 +58,7 @@ export function createStudioTriageBridge(ctx, {
   let disposed = false;
 
   const bindPromise = (ctx && typeof ctx.inject === 'function')
-    ? Promise.resolve(loadAuxiliaryModel()).then(mod => {
+    ? Promise.resolve(loadAuxiliaryModel()).then(async mod => {
       if (disposed || !mod?.AuxiliaryModel?.bindSlot) return;
       try {
         const bind = targetCtx => mod.AuxiliaryModel.bindSlot(targetCtx, {
@@ -68,7 +68,19 @@ export function createStudioTriageBridge(ctx, {
           defaultEffort: 'lowest',
         }, 'builtin');
         if (typeof ctx.plugin === 'function') {
-          slotDisposer = ctx.plugin(child => { slot = bind(child); });
+          let resolvePluginReady;
+          const pluginReady = new Promise(resolve => { resolvePluginReady = resolve; });
+          slotDisposer = ctx.plugin(child => {
+            try { slot = bind(child); }
+            finally { resolvePluginReady(); }
+          });
+          // Real Cordis defers ctx.plugin() callbacks to a microtask; wait until the callback runs or fork settles.
+          await Promise.race([
+            pluginReady,
+            typeof slotDisposer?.await === 'function'
+              ? slotDisposer.await().catch(err => { logger?.debug?.('agent-studio: triage plugin await skipped: %s', err?.message ?? err); })
+              : pluginReady,
+          ]);
         } else {
           slot = bind(ctx);
         }
@@ -80,7 +92,7 @@ export function createStudioTriageBridge(ctx, {
     })
     : Promise.resolve();
 
-  async function runTriage({ systemPrompt, userPrompt, project_id = null, environment_id = null, signal } = {}) {
+  async function resolveValidRoute(signal) {
     await bindPromise;
     if (disposed) throw new StudioError('triage-disposed', 'studio-triage bridge is disposed');
     const llm = typeof ctx?.get === 'function' ? (ctx.get('llm') ?? ctx.llm) : ctx?.llm;
@@ -93,24 +105,28 @@ export function createStudioTriageBridge(ctx, {
     if (!provider || !model) {
       throw new StudioError('triage-unavailable', 'studio-triage auxiliary model route is empty');
     }
-    if (provider.startsWith('studio:')) {
+    if (isStudioRemoteProvider(provider)) {
       throw new StudioError(
         'triage-invalid-provider',
         `studio-triage slot cannot target remote code-agent provider "${provider}" (Q14); select a lightweight central auxiliary model`,
       );
     }
+    return { llm, selected, provider, model };
+  }
 
+  async function runTriage({ systemPrompt, userPrompt, project_id = null, environment_id = null, signal } = {}) {
+    const { llm, selected, provider, model } = await resolveValidRoute(signal);
     const userMsg = {
       role: 'user',
       content: [{ type: 'text', text: String(userPrompt ?? '') }],
-      source: { kind: 'studio-triage' },
     };
     const stream = await withCentralBudgetScope(
       { project_id, environment_id, source: 'auxiliary_triage' },
       async () => {
         if (typeof llm.prepareCall === 'function') {
           const call = await llm.prepareCall({ provider, model, maxTokens: 1024 }, signal, selected.configure);
-          return call.stream({ system: systemPrompt, messages: [userMsg], tools: [], signal });
+          const baseConfig = call?.config && typeof call.config === 'object' ? call.config : { provider, model, maxTokens: 1024 };
+          return call.stream({ ...baseConfig, system: systemPrompt, messages: [userMsg], tools: [], signal });
         }
         return llm.stream({ provider, model, system: systemPrompt, messages: [userMsg], tools: [], signal });
       },
@@ -142,8 +158,38 @@ export function createStudioTriageBridge(ctx, {
     };
   }
 
+  async function getStatus(signal) {
+    try {
+      const { provider, model } = await resolveValidRoute(signal);
+      return {
+        slot_id: STUDIO_TRIAGE_SLOT_ID,
+        bound: Boolean(slot),
+        configured: true,
+        degraded_to_regex: false,
+        provider,
+        model,
+        route: `${provider}/${model}`,
+        error_code: null,
+        error_message: null,
+      };
+    } catch (err) {
+      return {
+        slot_id: STUDIO_TRIAGE_SLOT_ID,
+        bound: Boolean(slot),
+        configured: false,
+        degraded_to_regex: true,
+        provider: null,
+        model: null,
+        route: null,
+        error_code: err?.code ?? err?.failure?.code ?? 'triage-unavailable',
+        error_message: err?.message ?? String(err),
+      };
+    }
+  }
+
   return {
     runTriage,
+    getStatus,
     ready: () => bindPromise,
     isBound: () => Boolean(slot),
     dispose() {

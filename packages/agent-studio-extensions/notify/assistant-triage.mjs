@@ -17,6 +17,7 @@ export const TriageSourceKind = Object.freeze({
   webhook: 'webhook',
   runTerminal: 'run_terminal',
   autopilot: 'autopilot',
+  workflow: 'workflow',
   manual: 'manual',
 });
 
@@ -38,6 +39,20 @@ const VALID_PRIORITIES = new Set(Object.values(TriagePriority));
 const VALID_TRIAGE_RESOLVE = new Set([TriageState.dismissed, TriageState.promoted]);
 const PRIORITY_RANK = Object.freeze({ urgent: 0, action: 1, info: 2, noise: 3 });
 const DEFAULT_DEDUPE_WINDOW_MS = 120_000;
+const MAX_INGEST_PAYLOAD_BYTES = 32_768;
+const MAX_CONCURRENT_TRIAGE_CALLS = 8;
+
+function serializeBoundedPayload(payload) {
+  if (payload === undefined || payload === null) return '';
+  if (typeof payload === 'string') return payload.slice(0, MAX_INGEST_PAYLOAD_BYTES);
+  let out = '';
+  try {
+    out = JSON.stringify(payload, (_k, v) => (typeof v === 'string' && v.length > 4096 ? v.slice(0, 4096) : v));
+  } catch {
+    out = String(payload);
+  }
+  return String(out ?? '').slice(0, MAX_INGEST_PAYLOAD_BYTES);
+}
 
 export function ensureAssistantTriageTables(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
@@ -143,6 +158,8 @@ export class AssistantTriageService {
   #nowMsFn;
   #dedupeWindowMs;
   #ready = false;
+  #inFlightRunner = 0;
+  #lastRunnerError = null;
 
   constructor({
     store, triageRunner = null, budgetGuard = null,
@@ -158,6 +175,10 @@ export class AssistantTriageService {
 
   setTriageRunner(fn) {
     this.#triageRunner = typeof fn === 'function' ? fn : null;
+  }
+
+  getLastRunnerError() {
+    return this.#lastRunnerError ? { ...this.#lastRunnerError } : null;
   }
 
   #ensure() {
@@ -177,7 +198,7 @@ export class AssistantTriageService {
     const projectId = input.project_id ? text(input.project_id, 'project_id', 128) : null;
     const envId = input.environment_id ? text(input.environment_id, 'environment_id', 128) : null;
     const dedupeKey = input.dedupe_key ? text(input.dedupe_key, 'dedupe_key', 200) : null;
-    const rawPayload = typeof input.payload === 'string' ? input.payload : JSON.stringify(input.payload ?? {});
+    const rawPayload = serializeBoundedPayload(input.payload);
     const sanitizedPayload = sanitizeCommentBody(rawPayload, { maxBytes: 4096 });
     const nowMs = this.#nowMsFn();
     const ts = new Date(nowMs).toISOString();
@@ -194,11 +215,13 @@ export class AssistantTriageService {
     }
 
     let classified = null;
-    if (typeof this.#triageRunner === 'function') {
+    if (typeof this.#triageRunner === 'function' && this.#inFlightRunner < MAX_CONCURRENT_TRIAGE_CALLS) {
+      this.#inFlightRunner += 1;
       try {
         const prompts = buildTriagePrompts({ source_kind: sourceKind, title, sanitizedPayload });
         const out = await this.#triageRunner({ ...prompts, project_id: projectId, environment_id: envId, signal });
         if (out && VALID_PRIORITIES.has(out.priority)) {
+          this.#lastRunnerError = null;
           classified = {
             priority: out.priority,
             summary: sanitizeDigestLine(out.summary || title, 400),
@@ -208,7 +231,14 @@ export class AssistantTriageService {
           };
         }
       } catch (err) {
+        this.#lastRunnerError = {
+          code: err?.code ?? err?.failure?.code ?? 'triage-runner-failed',
+          message: sanitizeDigestLine(err?.message ?? String(err), 200),
+          at: new Date(this.#nowMsFn()).toISOString(),
+        };
         console.warn('agent-studio: auxiliary triage runner fallback:', err?.message ?? err);
+      } finally {
+        this.#inFlightRunner = Math.max(0, this.#inFlightRunner - 1);
       }
     }
     if (!classified) classified = fallbackClassify({ source_kind: sourceKind, title, payloadText: sanitizedPayload });

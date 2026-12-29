@@ -182,12 +182,10 @@ export async function runReadOnlyVerifier({
   if (signal?.aborted) throw new StudioError('cancelled', 'verifier run cancelled');
   const approvalPolicy = normalizeApprovalPolicy({ timeoutSec: approvalTimeoutSec, onTimeout: approvalOnTimeout });
   requireThat(backend !== 'dsh', 'invalid-backend', 'backend "dsh" cannot run inside a :ro verifier container; use "codex", "claude-code", "opencode", or "agy"');
-  const budgetHold = budgetGuard?.checkAndReserve?.({ environment_id: sourceEnvId, source: 'verifier', ref_id: apRunId });
-  let enteredRunTry = false;
-  try {
 
   let resolvedHostId = hostId;
   let resolvedRoot = workspaceRoot;
+  let effectiveBudgetEnvId = sourceEnvId ?? null;
   let verifySourceEnvId;
   let sourceLabel = '';
 
@@ -202,7 +200,16 @@ export async function runReadOnlyVerifier({
       requireThat(wtMode !== 'host-worktree', 'verifier-host-worktree-unsupported', 'read-only Docker verifier requires a sandbox-clone worktree or standalone sandbox');
       verifySourceEnvId = src.workspace_id;
     }
+  } else if (resolvedHostId && resolvedRoot && typeof workspaces?.list === 'function') {
+    const match = (workspaces.list(principal, { include_failed: true }) ?? []).find(
+      w => w && w.host_id === resolvedHostId && (w.remote_root === resolvedRoot || w.worktree?.parent_repo_root === resolvedRoot),
+    );
+    if (match?.workspace_id) effectiveBudgetEnvId = match.workspace_id;
   }
+
+  const budgetHold = budgetGuard?.checkAndReserve?.({ environment_id: effectiveBudgetEnvId, source: 'verifier', ref_id: apRunId });
+  let enteredRunTry = false;
+  try {
 
   requireThat(Boolean(resolvedHostId) && Boolean(resolvedRoot), 'invalid-input', 'source_env_id or (host_id + workspace_root) is required');
   const host = hosts.get(principal, resolvedHostId);
@@ -258,6 +265,20 @@ export async function runReadOnlyVerifier({
   const chunks = [], stderrLines = [], errorMsgs = [], usageEvents = [];
   let approvalTimedOut = false, exitCode = null, unsub = null;
   let retained = false, hardTimer = null, unsubClose = null, onAbort = null, resolvedModel = model || '';
+  let usageRecorded = false;
+  const recordVerifierUsage = () => {
+    if (usageRecorded || usageEvents.length === 0 || !budgetGuard?.summarizeAndRecordEvents) return 0;
+    usageRecorded = true;
+    try {
+      const rec = budgetGuard.summarizeAndRecordEvents({
+        source: 'verifier', ref_id: runId, environment_id: effectiveBudgetEnvId, model: resolvedModel, events: usageEvents,
+      });
+      return Number(rec?.cost_usd || 0);
+    } catch (err) {
+      console.warn('verifier budget usage record failed:', err?.message ?? err);
+      return 0;
+    }
+  };
   const watchdog = createApprovalWatchdog({
     apRunId, timeoutSec: approvalPolicy.timeoutSec, onTimeout: approvalPolicy.onTimeout,
     onPending: info => onEvent?.({ type: 'verifier_approval_pending', verifier_env_id: verifierEnvId, run_id: runId, ...info }),
@@ -390,6 +411,7 @@ export async function runReadOnlyVerifier({
       approval_timed_out: approvalTimedOut,
       retained,
     });
+    const recordedCostUsd = recordVerifierUsage();
     return {
       verifier_env_id: verifierEnvId,
       verifier_run_id: runId,
@@ -398,19 +420,12 @@ export async function runReadOnlyVerifier({
       exit_code: exitCode,
       approval_timed_out: approvalTimedOut,
       retained,
+      cost_usd: recordedCostUsd,
       ...verdict,
     };
   } finally {
     budgetHold?.release?.();
-    if (usageEvents.length > 0 && budgetGuard?.summarizeAndRecordEvents) {
-      try {
-        budgetGuard.summarizeAndRecordEvents({
-          source: 'verifier', ref_id: runId, environment_id: sourceEnvId, model: resolvedModel, events: usageEvents,
-        });
-      } catch (err) {
-        console.warn('verifier budget usage record failed:', err?.message ?? err);
-      }
-    }
+    recordVerifierUsage();
     if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     watchdog.dispose();

@@ -11,16 +11,13 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  offline:
+  go-and-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2 # Include both parents of the pull_request merge commit.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
@@ -39,25 +36,160 @@ jobs:
             exit 1
           fi
           python3 .kernel-map/bin/check_alignment.py --root . --base "$parent"
+      - name: Kernel-map alignment (push)
+        if: github.event_name != 'pull_request'
+        run: python3 .kernel-map/bin/check_alignment.py --root . --base HEAD
+      - name: Documentation and Python checks
+        run: |
+          python3 -I scripts/check_docs.py
+          python3 -I scripts/test_check_docs.py
+          for file in scripts/dev/test_*.py; do echo "-- $file"; python3 -I "$file"; done
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: daemon-dist-cache
+        with:
+          path: daemon/dist
+          key: daemon-dist-${{ runner.os }}-${{ hashFiles('daemon/go.mod', 'daemon/go.sum', 'daemon/**/*.go', 'daemon/Makefile') }}
+      - name: Go Host Daemon tests (-race) and dual-arch static build
+        run: |
+          make -C daemon test
+          if [ "${{ steps.daemon-dist-cache.outputs.cache-hit }}" != "true" ]; then
+            make -C daemon verify-static
+          fi
+
+  node-unit:
+    needs: [go-and-checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .deps
           key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci/deps.lock.json', 'scripts/ci/setup-deps.sh', 'scripts/ci/locks/**/package-lock.json') }}
-      - name: SSH host fixture
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: daemon/dist
+          key: daemon-dist-${{ runner.os }}-${{ hashFiles('daemon/go.mod', 'daemon/go.sum', 'daemon/**/*.go', 'daemon/Makefile') }}
+      - name: Setup SDK dependencies
+        run: scripts/ci/setup-deps.sh
+      - name: Server, extensions & deployment unit tests
         run: |
+          export AGENT_STUDIO_SDK="$PWD/.deps/lib/node_modules/@deepseek-ai/dsh"
+          shopt -s nullglob
+          unit_tests=(daemon/sandbox/bridge-ready.test.mjs packages/agent-studio-extensions/*/*.test.mjs scripts/deploy/*.test.mjs)
+          for f in packages/dsh-agent-studio/*/*.test.mjs; do
+            case "$f" in
+              packages/dsh-agent-studio/client/*) ;;
+              *) unit_tests+=("$f") ;;
+            esac
+          done
+          shopt -u nullglob
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+            NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
+            node --test --test-concurrency=1 "${unit_tests[@]}"
+
+  node-client-browser:
+    needs: [go-and-checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .deps
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci/deps.lock.json', 'scripts/ci/setup-deps.sh', 'scripts/ci/locks/**/package-lock.json') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: daemon/dist
+          key: daemon-dist-${{ runner.os }}-${{ hashFiles('daemon/go.mod', 'daemon/go.sum', 'daemon/**/*.go', 'daemon/Makefile') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: pw-cache
+        with:
+          path: |
+            .deps/browser
+            ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-1.63.0
+      - name: Setup SDK dependencies and Chromium
+        run: |
+          scripts/ci/setup-deps.sh
+          if [ ! -x .deps/browser/node_modules/.bin/playwright ]; then
+            mkdir -p .deps/browser
+            npm install --prefix .deps/browser --no-audit --no-fund --loglevel=error playwright@1.63.0
+          fi
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            .deps/browser/node_modules/.bin/playwright install-deps chromium
+          else
+            .deps/browser/node_modules/.bin/playwright install --with-deps chromium
+          fi
+      - name: Client UI & Chromium browser tests
+        run: |
+          export AGENT_STUDIO_SDK="$PWD/.deps/lib/node_modules/@deepseek-ai/dsh"
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+            NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
+            node --test --test-concurrency=1 packages/dsh-agent-studio/client/*.test.mjs
+
+  node-e2e-and-bench:
+    needs: [go-and-checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .deps
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci/deps.lock.json', 'scripts/ci/setup-deps.sh', 'scripts/ci/locks/**/package-lock.json') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: daemon/dist
+          key: daemon-dist-${{ runner.os }}-${{ hashFiles('daemon/go.mod', 'daemon/go.sum', 'daemon/**/*.go', 'daemon/Makefile') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: pw-cache
+        with:
+          path: |
+            .deps/browser
+            ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-1.63.0
+      - name: SSH host fixture and Chromium
+        run: |
+          scripts/ci/setup-deps.sh
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends openssh-server ripgrep
           scripts/ci/ssh-host-fixture.sh start 2
-      - name: Browser for the management panel test
+          if [ ! -x .deps/browser/node_modules/.bin/playwright ]; then
+            mkdir -p .deps/browser
+            npm install --prefix .deps/browser --no-audit --no-fund --loglevel=error playwright@1.63.0
+          fi
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            .deps/browser/node_modules/.bin/playwright install-deps chromium
+          else
+            .deps/browser/node_modules/.bin/playwright install --with-deps chromium
+          fi
+      - name: Integration & real-DSH E2E tests
         run: |
-          mkdir -p .deps/browser
-          npm install --prefix .deps/browser --no-audit --no-fund --loglevel=error playwright@1.63.0
-          .deps/browser/node_modules/.bin/playwright install --with-deps chromium
-      - run: scripts/ci/run-offline.sh
+          export AGENT_STUDIO_SDK="$PWD/.deps/lib/node_modules/@deepseek-ai/dsh"
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+            NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
+            node --test --test-concurrency=1 scripts/dev/*.test.mjs
       - name: Zero-SSH Reverse WebSocket E2E (Q12)
         run: node daemon/sandbox/verify-zero-ssh.mjs
       - name: Workspace latency benchmark (round-trip ceilings enforced)
         run: node scripts/bench/workspace-latency.mjs --rtt 0,100 --iterations 10 --check-round-trips --json bench.json
+
+  offline:
+    needs: [go-and-checks, node-unit, node-client-browser, node-e2e-and-bench]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "All offline checks passed."
 
   sandbox-smoke:
     runs-on: ubuntu-latest
