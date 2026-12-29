@@ -41,15 +41,20 @@ export const RELAYED_METHODS=Object.freeze(['changes.ops','media.list']);
 
 // ---- the Sidebar's `explorerExclude` patterns, in the subset that matters for a file tree (names and `**/name`)
 
-const globToRegExp=glob=>new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g,'\\$&').replace(/\*\*/g,'\u0000').replace(/\*/g,'[^/]*').replace(/\u0000/g,'.*').replace(/\?/g,'[^/]')}$`);
+const globToRegExp=glob=>{
+  const collapsed=glob.replace(/\*{3,}/g,'**').replace(/(\*\*\/)+/g,'**/');
+  if(collapsed.length>200 || (collapsed.match(/\*/g)?.length ?? 0)>8) return null;
+  return new RegExp(`^${collapsed.replace(/[.+^${}()|[\]\\]/g,'\\$&').replace(/\*\*/g,'\u0000').replace(/\*/g,'[^/]*').replace(/\u0000/g,'.*').replace(/\?/g,'[^/]')}$`);
+};
 function parseExclude(raw) {
   const names=[],paths=[];
   if(!Array.isArray(raw)) return {names,paths};
   for(const item of raw.slice(0,200)) {
-    if(typeof item!=='string' || item==='') continue;
+    if(typeof item!=='string' || item==='' || item.length>200) continue;
     const body=item.replace(/^\*\*\//,'').replace(/\/+$/,'');
     if(body==='') continue;
-    (body.includes('/')?paths:names).push(globToRegExp(body));
+    const re=globToRegExp(body);
+    if(re) (body.includes('/')?paths:names).push(re);
   }
   return {names,paths};
 }

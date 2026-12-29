@@ -75,7 +75,7 @@ export async function worktreeStatusOnTarget(gitService, { baseCommit, baseRef, 
     const runOpts = { cwd: gitService.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: LIMITS.output, signal };
     const ab = await gitService.run([gitService.git, ...BASE_CONFIG, 'rev-list', '--left-right', '--count', `${baseSpec}...HEAD`], runOpts);
     if (ab.exitCode === 0) ({ ahead, behind } = parseAheadBehind(ab.stdout));
-    const log = await gitService.run([gitService.git, ...BASE_CONFIG, 'log', '--format=%H%x1f%h%x1f%aI%x1f%s', '-n', '50', `${baseSpec}..HEAD`], runOpts);
+    const log = await gitService.run([gitService.git, ...BASE_CONFIG, 'log', '--no-ext-diff', '--no-textconv', '--format=%H%x1f%h%x1f%aI%x1f%s', '-n', '50', `${baseSpec}..HEAD`], runOpts);
     if (log.exitCode === 0) commits = parseWorktreeCommits(log.stdout);
   }
 
@@ -103,6 +103,7 @@ export async function worktreeStatusOnTarget(gitService, { baseCommit, baseRef, 
  */
 export async function worktreeSettlePush(gitService, {
   branch,
+  commitSha,
   hasUpstream = false,
   remote = 'origin',
   setUpstream = true,
@@ -115,6 +116,9 @@ export async function worktreeSettlePush(gitService, {
     throw new StudioError('worktree-no-upstream', 'This worktree was created from a local repository without a remote upstream; configure a remote or export patches manually.');
   }
   requireThat(typeof branch === 'string' && branch !== 'HEAD' && BRANCH.test(branch) && !branch.startsWith('-') && !branch.includes('..') && !branch.includes('@{'), 'invalid-git-ref', 'invalid branch name');
+  if (commitSha !== undefined && commitSha !== null) {
+    requireThat(typeof commitSha === 'string' && OID.test(commitSha), 'invalid-git-ref', 'invalid commitSha');
+  }
   requireThat(typeof remote === 'string' && REMOTE_NAME.test(remote), 'invalid-git-ref', 'invalid remote name');
 
   const execPush = async () => {
@@ -135,7 +139,8 @@ export async function worktreeSettlePush(gitService, {
     }
 
     const allowProtocol = gitService.protocols ?? (useGateway ? 'http:https' : NETWORK_ENV.GIT_ALLOW_PROTOCOL);
-    const refspec = `refs/heads/${branch}:refs/heads/${branch}`;
+    const srcRef = commitSha ? commitSha : `refs/heads/${branch}`;
+    const refspec = `${srcRef}:refs/heads/${branch}`;
     const pushArgs = [
       ...auth.config,
       'push',
@@ -152,14 +157,14 @@ export async function worktreeSettlePush(gitService, {
       timeoutMs: NETWORK_TIMEOUT_MS,
       signal,
     });
-    const output = redact(String(result.stderr || result.stdout || '').trim().slice(-2000), auth.secrets);
+    const output = redact(String(result.stderr || result.stdout || ''), auth.secrets).trim().slice(-2000);
     if (result.exitCode !== 0) {
       throw Object.assign(new StudioError('git-failed', output || `git push exited ${result.exitCode}`), {
         exitCode: result.exitCode,
         stderr: redact(String(result.stderr ?? ''), auth.secrets),
       });
     }
-    return { pushed: true, remote, branch, output };
+    return { pushed: true, remote, branch, ...(commitSha ? { commit_sha: commitSha } : {}), output };
   };
 
   if (gitService.queue && typeof gitService.queue.then === 'function') {

@@ -45,6 +45,7 @@ function formatHistoryRow(row) {
   const diffSummary = safeJsonParse(row.diff_summary_json, null);
   return {
     run_id: row.run_id, principal_id: row.principal_id, environment_id: row.environment_id,
+    ...(row.project_id ? { project_id: row.project_id } : {}),
     ...(row.host_id ? { host_id: row.host_id } : {}),
     session_id: row.session_id,
     ...(row.parent_session_id ? { parent_session_id: row.parent_session_id } : {}),
@@ -151,6 +152,13 @@ export class RunJournal {
     try {
       const rows = this.#store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('run_history','run_events')").all();
       this.#ready = rows.length === 2;
+      if (this.#ready) {
+        // CP-02: Ensure immutable project_id snapshot column exists on run_history (idempotent).
+        const cols = this.#store.db.prepare('PRAGMA table_info(run_history)').all();
+        if (!cols.some(c => c.name === 'project_id')) {
+          this.#store.db.exec('ALTER TABLE run_history ADD COLUMN project_id TEXT; CREATE INDEX IF NOT EXISTS run_history_project_updated ON run_history(principal_id, project_id, updated_at);');
+        }
+      }
     } catch {
       this.#ready = false;
     }
@@ -212,6 +220,9 @@ export class RunJournal {
     const rawLabel = meta.label ?? runView.label ?? existing?.label ?? null;
     const label = rawLabel ? redactText(String(rawLabel)).slice(0, 200) : null;
     const hostId = meta.host_id ?? existing?.host_id ?? null;
+    // CP-02: Persist immutable project_id snapshot on first observation so later worktree cleanup/unbind never zeroes Project spend.
+    const rawProjectId = existing?.project_id || meta.project_id || runView.project_id || null;
+    const projectId = typeof rawProjectId === 'string' && rawProjectId.trim() ? rawProjectId.trim().slice(0, 128) : null;
     const envId = existing?.environment_id || runView.environment_id || '';
     const sessId = existing?.session_id || runView.session_id || '';
     let rootRunId = meta.root_run_id ?? existing?.root_run_id ?? null;
@@ -236,22 +247,22 @@ export class RunJournal {
     if (existing) {
       db.prepare(`
         UPDATE run_history SET
-          environment_id=?, session_id=?, host_id=?, parent_session_id=?, parent_run_id=?, root_run_id=?, label=?, model=?,
+          environment_id=?, session_id=?, host_id=?, project_id=COALESCE(project_id, ?), parent_session_id=?, parent_run_id=?, root_run_id=?, label=?, model=?,
           state=?, exit_code=?, error_code=?, last_seq=?, finished_at=?, updated_at=?
         WHERE run_id=? AND principal_id=?
       `).run(
-        envId, sessId, hostId, parentSessionId, parentRunId, rootRunId, label, runView.model ?? existing.model ?? '',
+        envId, sessId, hostId, projectId, parentSessionId, parentRunId, rootRunId, label, runView.model ?? existing.model ?? '',
         state, exitCode, errorCode, lastSeq, finishedAt, ts, runId, principal,
       );
     } else {
       db.prepare(`
         INSERT INTO run_history(
-          run_id, principal_id, environment_id, host_id, session_id, parent_session_id, parent_run_id,
+          run_id, principal_id, environment_id, host_id, project_id, session_id, parent_session_id, parent_run_id,
           root_run_id, label, backend, model, state, exit_code, error_code, last_seq,
           diff_summary_json, read_at, started_at, finished_at, created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?)
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?)
       `).run(
-        runId, principal, envId, hostId, sessId,
+        runId, principal, envId, hostId, projectId, sessId,
         parentSessionId, parentRunId, rootRunId, label, runView.backend ?? 'dsh', runView.model ?? '',
         state, exitCode, errorCode, lastSeq, startedAt, finishedAt, createdAt, ts,
       );

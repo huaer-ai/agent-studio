@@ -275,3 +275,68 @@ export function recoverOrphanedAutopilotRuns({ store, activeTasks, daemons, coor
   }
   return recovered;
 }
+
+const MAX_HELD_AWAITING_PER_RULE = 20;
+
+export function checkAutopilotQuotas({ store, rule, maxGlobalConcurrent, nowMs = Date.now(), ignoreCooldown = false }) {
+  const [q1, q2, q3] = ACTIVE_AUTOPILOT_RUN_STATES;
+  const ruleActive = store.db.prepare('SELECT COUNT(*) AS n FROM autopilot_runs WHERE rule_id=? AND state IN (?,?,?)').get(rule.rule_id, q1, q2, q3).n;
+  if (ruleActive >= rule.max_concurrent_runs) return { ok: false, code: 'autopilot-quota-exceeded', reason: 'rule-concurrency-limit' };
+  const globalActive = store.db.prepare('SELECT COUNT(*) AS n FROM autopilot_runs WHERE principal_id=? AND state IN (?,?,?)').get(rule.principal_id, q1, q2, q3).n;
+  if (globalActive >= maxGlobalConcurrent) return { ok: false, code: 'autopilot-quota-exceeded', reason: 'global-concurrency-limit' };
+  const dayStart = `${new Date(nowMs).toISOString().slice(0, 10)}T00:00:00.000Z`;
+  const dailyCount = store.db.prepare(
+    "SELECT COUNT(*) AS n FROM autopilot_runs WHERE rule_id=? AND created_at>=? AND (error_code IS NULL OR error_code != 'untrusted-webhook-sender')",
+  ).get(rule.rule_id, dayStart).n;
+  if (dailyCount >= rule.daily_run_cap) return { ok: false, code: 'autopilot-quota-exceeded', reason: 'daily-run-cap' };
+  if (!ignoreCooldown && rule.min_interval_sec > 0 && rule.last_run_at) {
+    const lastMs = Date.parse(rule.last_run_at);
+    if (Number.isFinite(lastMs) && (nowMs - lastMs) < rule.min_interval_sec * 1000) {
+      return { ok: false, code: 'autopilot-quota-exceeded', reason: 'cooldown-active' };
+    }
+  }
+  return { ok: true };
+}
+
+export function insertAutopilotRunAtomic({
+  store, rule, maxGlobalConcurrent, idFn,
+  triggerKind, triggerKey, altTriggerKey = null, initialState, summary = null, errorCode = null,
+  nowMs = Date.now(), ignoreCooldown = false, requireEnabled = false,
+}) {
+  return store.transaction(() => {
+    const fresh = store.db.prepare('SELECT * FROM autopilot_rules WHERE rule_id=?').get(rule.rule_id);
+    if (!fresh || fresh.state === AutopilotRuleState.removed) return { inserted: false, code: 'autopilot-rule-not-found' };
+    if (requireEnabled && fresh.state !== AutopilotRuleState.enabled) return { inserted: false, code: 'autopilot-rule-paused', reason: fresh.error_code ?? 'rule-paused' };
+    const existing = altTriggerKey
+      ? store.db.prepare('SELECT * FROM autopilot_runs WHERE rule_id=? AND (trigger_key=? OR trigger_key=?)').get(rule.rule_id, triggerKey, altTriggerKey)
+      : store.db.prepare('SELECT * FROM autopilot_runs WHERE rule_id=? AND trigger_key=?').get(rule.rule_id, triggerKey);
+    if (existing) return { inserted: false, deduplicated: true, run: formatRunRow(existing) };
+
+    const isHeldUntrusted = initialState === AutopilotRunState.awaitingHuman;
+    if (isHeldUntrusted) {
+      const heldCount = store.db.prepare('SELECT COUNT(*) AS n FROM autopilot_runs WHERE rule_id=? AND state=?').get(fresh.rule_id, AutopilotRunState.awaitingHuman).n;
+      if (heldCount >= MAX_HELD_AWAITING_PER_RULE) {
+        return { inserted: false, code: 'autopilot-quota-exceeded', reason: 'held-queue-full' };
+      }
+    } else {
+      const quota = checkAutopilotQuotas({ store, rule: fresh, maxGlobalConcurrent, nowMs, ignoreCooldown });
+      if (!quota.ok) return { inserted: false, code: quota.code, reason: quota.reason };
+    }
+
+    const apRunId = idFn('aprun');
+    const ts = new Date(nowMs).toISOString();
+    const tpl = formatRuleRow(fresh).template;
+    store.db.prepare(`
+      INSERT INTO autopilot_runs(
+        ap_run_id,rule_id,principal_id,trigger_kind,trigger_key,state,
+        verify_round,max_verify_rounds,summary,error_code,created_at
+      ) VALUES(?,?,?,?,?,?,0,?,?,?,?)
+    `).run(apRunId, fresh.rule_id, fresh.principal_id, triggerKind, triggerKey, initialState, tpl.max_verify_rounds ?? 1, summary, errorCode, ts);
+    // Never refresh rule cooldown (last_run_at) for untrusted held webhooks (EXT-SEC-04).
+    if (!isHeldUntrusted) {
+      store.db.prepare('UPDATE autopilot_rules SET last_run_at=?, updated_at=? WHERE rule_id=?').run(ts, ts, fresh.rule_id);
+    }
+    const row = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId);
+    return { inserted: true, run: formatRunRow(row) };
+  });
+}

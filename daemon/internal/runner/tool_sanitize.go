@@ -20,8 +20,9 @@ const (
 
 var (
 	toolPrivateKeyRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	toolSecretRe     = regexp.MustCompile(`(?i)(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,})`)
+	toolSecretRe     = regexp.MustCompile(`(?i)(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9._-]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,})`)
 	toolEnvSecretRe  = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|COOKIE|AUTHORIZATION))\s*([:=])\s*(['"]?)([^\s'"\\]{6,})(['"]?)`)
+	toolJSONSecretRe = regexp.MustCompile(`(?i)("[A-Za-z0-9_.-]*(?:api_?key|secret|token|password|passwd|private_?key|cookie|authorization)"\s*:\s*")([^"\\]{6,})(")`)
 	agyExitCodeRe    = regexp.MustCompile(`^Command exited with code (-?\d+)\.`)
 )
 
@@ -70,6 +71,7 @@ func redactToolString(s string) string {
 	}
 	out := toolPrivateKeyRe.ReplaceAllString(s, "[redacted-private-key]")
 	out = toolSecretRe.ReplaceAllString(out, "[redacted]")
+	out = toolJSONSecretRe.ReplaceAllString(out, "$1[redacted]$3")
 	out = toolEnvSecretRe.ReplaceAllString(out, "$1$2$3[redacted]$5")
 	return out
 }

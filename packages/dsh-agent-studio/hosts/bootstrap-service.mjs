@@ -135,11 +135,11 @@ export class BootstrapService {
       registration_id, principal, name, alias: alias || null, tags: cleanTags, profile_id: profile_id || null,
       origin: resolvedOrigin, allow_insecure: insecure && allow_insecure === true, replace_host: replace_host === true, digests, expiresAt,
     });
-    const script_url = `${resolvedOrigin}/agent-studio/bootstrap.sh?token=${token}`;
+    const script_url = `${resolvedOrigin}/agent-studio/bootstrap.sh`;
     return {
       registration_id,
       token, expires_at: new Date(expiresAt).toISOString(), origin: resolvedOrigin, ws_url: wsUrlFromOrigin(resolvedOrigin),
-      script_url, command: renderBootstrapCommand(script_url, this.renderScript(token)), available_arches: Object.keys(digests),
+      script_url, command: renderBootstrapCommand(script_url, this.renderScript(token), token), available_arches: Object.keys(digests),
       ...(insecure ? { insecure_transport: true } : {}),
     };
   }
@@ -316,7 +316,7 @@ function respondError(res, err) {
 function extractBootstrapToken(req) {
   const auth = String(req?.headers?.authorization ?? '').trim();
   if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
-  return new URL(req.url ?? '/', 'http://localhost').searchParams.get('token');
+  return null;
 }
 
 export function installBootstrapRoutes({ webServer, bootstrap }) {

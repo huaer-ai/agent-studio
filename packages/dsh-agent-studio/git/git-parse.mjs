@@ -241,14 +241,17 @@ export function parseConfigList(text) {
   return entries;
 }
 
-const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^diff\..+\.driver$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$|^submodule\.recurse$|^submodule\..+\.update$|^alias\..+$/;
-const NETWORK_KEYS = /^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs|proxy)$|^credential\.(?:.+\.)?helper$|^protocol\..+\.allow$|^http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects)$|^url\..+\.(?:push)?insteadof$/;
+const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^diff\..+\.(?:command|textconv|driver)$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$|^submodule\.recurse$|^submodule\..+\.update$|^alias\..+$/s;
+const NETWORK_KEYS = /^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs|proxy)$|^credential\.(?:.+\.)?helper$|^protocol\.(?:.+\.)?allow$|^http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslkey|sslcert|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects)$|^url\..+\.(?:push)?insteadof$/s;
+const UNSAFE_KEY_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
+const FILTER_KEY = /^filter\..+\.(?:clean|smudge|process)$/s;
 
 export function unsafeConfigKeys(entries, { network = false } = {}) {
   const bad = [];
   for (const { scope, key, value } of entries) {
     if (scope !== 'local' && scope !== 'worktree') continue;
-    if (/^filter\..+\.(?:clean|smudge|process)$/.test(key)) { if (!LFS_FILTERS.has(value.trim())) bad.push(key); }
+    if (UNSAFE_KEY_CHARS.test(key)) { bad.push(key.replace(UNSAFE_KEY_CHARS, '?')); continue; }
+    if (FILTER_KEY.test(key)) { if (!LFS_FILTERS.has(value.trim())) bad.push(key); }
     else if (ALWAYS_UNSAFE_KEYS.test(key)) bad.push(key);
     else if (network && NETWORK_KEYS.test(key)) bad.push(key);
   }
@@ -257,7 +260,22 @@ export function unsafeConfigKeys(entries, { network = false } = {}) {
 
 const REMOTE_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
-export const redact = (text, secrets) => secrets.reduce((out, secret) => secret ? out.split(secret).join('***') : out, String(text));
+const GENERIC_SECRET_PATTERNS = [
+  [/((?:https?|ssh):\/\/[^/\s:@]+:)[^/\s@]+@/gi, '$1***@'],
+  [/(Authorization:\s*(?:Bearer|Basic|Token)\s+)[^\s'"]+/gi, '$1***'],
+  [/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-(?:ant-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{16,})\b/g, '***'],
+];
+export const redact = (text, secrets = []) => {
+  let out = String(text ?? '');
+  for (const secret of Array.isArray(secrets) ? secrets : []) {
+    if (!secret) continue;
+    out = out.split(secret).join('***');
+    const encoded = encodeURIComponent(secret);
+    if (encoded && encoded !== secret) out = out.split(encoded).join('***');
+  }
+  for (const [re, rep] of GENERIC_SECRET_PATTERNS) out = out.replace(re, rep);
+  return out;
+};
 
 /** Scoped per-host Git credential helper passed via env only (bare host only — NEVER used in Docker sandboxes). */
 export function credentialConfig(credentials, scheme = 'https') {

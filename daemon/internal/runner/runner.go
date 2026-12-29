@@ -86,6 +86,10 @@ type ManagedProcess struct {
 	sensitiveToolIDs         map[string]bool
 }
 
+// ContainerGuardFunc verifies that containerID is a running, managed sandbox container before `docker exec`,
+// returning workspaceReadOnly=true when the container is a :ro Verifier (DAEMON-SEC-02, DAEMON-SEC-03).
+type ContainerGuardFunc func(ctx context.Context, containerID, envID string) (workspaceReadOnly bool, err error)
+
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
 type Supervisor struct {
 	mu           sync.RWMutex
@@ -97,12 +101,19 @@ type Supervisor struct {
 	managedDir         string
 	hostGateway        HostGatewayFunc
 	dockerHost         DockerHostFunc
+	containerGuard     ContainerGuardFunc
 	sandboxCodexSetup  SandboxCodexSetupFunc
 	sandboxAgySetup    SandboxAgySetupFunc
 	hasSubToken        HasSubTokenFunc
 	whitelistedSecrets map[string]string
 	switchTimeout      time.Duration
 	acpInitTimeout     time.Duration
+}
+
+// WithContainerGuard registers a strict managed-container check invoked before every `docker exec` (DAEMON-SEC-03).
+func (s *Supervisor) WithContainerGuard(fn ContainerGuardFunc) *Supervisor {
+	s.containerGuard = fn
+	return s
 }
 
 // NewSupervisor creates a process supervisor.
@@ -130,6 +141,10 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 	launchParams := p
 	launchParams.Model = upstreamModel
 	launchParams.ReasoningEffort = effectiveEffort
+	isROContainer, gErr := s.enforceContainerGuard(ctx, &launchParams)
+	if gErr != nil {
+		return nil, gErr
+	}
 	argv, argvErr := resolveArgvWithSub(launchParams, backend, s.managedDir, selectedRoute, s.hostGateway, s.hasSubToken)
 	if argvErr != nil {
 		return nil, argvErr
@@ -137,8 +152,8 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 	if len(argv) == 0 {
 		return nil, errors.New("empty command argv")
 	}
-	cmd, _, _, err := buildCommandWithSub(ctx, ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, launchSubOpts{sandboxAgySetup: s.sandboxAgySetup, hasSubToken: s.hasSubToken}, "")
-	if err == nil {
+	cmd, _, _, err := buildCommandWithSub(ctx, ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, launchSubOpts{sandboxAgySetup: s.sandboxAgySetup, hasSubToken: s.hasSubToken, readOnlyContainer: isROContainer}, "")
+	if err == nil && !isROContainer && strings.TrimSpace(launchParams.PermissionMode) != PermissionReadOnly {
 		applyWhitelistedSecrets(cmd, launchParams.ContainerID, s.snapshotWhitelistedSecrets())
 	}
 	return cmd, err
@@ -198,8 +213,16 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		return proto.AgentRunSummary{}, errors.New("run-canceled-during-startup")
 	}
 
-	// Perform slow setup (Docker probe, host config) OUTSIDE s.mu with a cancellable bounded timeout.
-	argv, argvErr := resolveArgvWithSub(res.launchParams, res.backend, s.managedDir, res.selectedRoute, s.hostGateway, s.hasSubToken)
+	// Perform slow setup (Docker probe, container guard, host config) OUTSIDE s.mu with a cancellable bounded timeout.
+	launchParams := res.launchParams
+	isROContainer, gErr := s.enforceContainerGuard(res.setupCtx, &launchParams)
+	if gErr != nil {
+		if s.isStartingCanceled(sr) {
+			return proto.AgentRunSummary{}, errors.New("run-canceled-during-startup")
+		}
+		return proto.AgentRunSummary{}, gErr
+	}
+	argv, argvErr := resolveArgvWithSub(launchParams, res.backend, s.managedDir, res.selectedRoute, s.hostGateway, s.hasSubToken)
 	if argvErr != nil {
 		return proto.AgentRunSummary{}, argvErr
 	}
@@ -212,7 +235,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	if p.ContainerID != "" && p.RunID != "" {
 		pgidFile = containerPGIDFile(p.RunID)
 	}
-	cmd, boundRoute, resolvedDockerHost, cmdErr := buildCommandWithSub(res.setupCtx, runCtx, res.launchParams, res.backend, argv, s.managedDir, res.selectedRoute, res.upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, launchSubOpts{sandboxAgySetup: s.sandboxAgySetup, hasSubToken: s.hasSubToken}, pgidFile)
+	cmd, boundRoute, resolvedDockerHost, cmdErr := buildCommandWithSub(res.setupCtx, runCtx, launchParams, res.backend, argv, s.managedDir, res.selectedRoute, res.upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, launchSubOpts{sandboxAgySetup: s.sandboxAgySetup, hasSubToken: s.hasSubToken, readOnlyContainer: isROContainer}, pgidFile)
 	if cmdErr != nil {
 		cancel()
 		if s.isStartingCanceled(sr) {
@@ -220,7 +243,10 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		}
 		return proto.AgentRunSummary{}, cmdErr
 	}
-	applyWhitelistedSecrets(cmd, res.launchParams.ContainerID, s.snapshotWhitelistedSecrets())
+	// DAEMON-SEC-02: Never inject Profile.secrets into :ro Verifier containers or permission_mode=read_only runs.
+	if !isROContainer && strings.TrimSpace(launchParams.PermissionMode) != PermissionReadOnly {
+		applyWhitelistedSecrets(cmd, launchParams.ContainerID, s.snapshotWhitelistedSecrets())
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()

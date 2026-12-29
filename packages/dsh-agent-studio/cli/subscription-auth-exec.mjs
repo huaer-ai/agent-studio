@@ -1,6 +1,7 @@
 // Ephemeral host-side stdin-piped token refresh runners for SubscriptionAuthHub (v1.5).
 // Guarantees refresh_token NEVER appears in argv, env, or persistent host files (I1/I10).
 import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import { StudioError, requireThat } from '../store.mjs';
 import { shellQuote } from './code-agents-auth.mjs';
 import {
@@ -119,12 +120,13 @@ export async function refreshOAuthViaHostProxy({ backend, client, proxyEnv = {},
 /** Read a small UTF-8 auth file from an execution host via Daemon RPC without throwing on ENOENT. */
 export async function readHostAuthTextFile(client, path) {
   try {
+    const root = posix.dirname(path);
     if (typeof client.fsReadText === 'function') {
-      const res = await client.fsReadText({ targetKey: path, displayPath: path }, { timeoutMs: 8000 });
+      const res = await client.fsReadText({ targetKey: path, displayPath: path }, { root, timeoutMs: 8000 });
       if (typeof res?.text === 'string' && res.text.trim()) return res.text;
       if (typeof res?.content === 'string' && res.content.trim()) return res.content;
     } else if (typeof client.call === 'function') {
-      const res = await client.call('fs.readText', { target: { targetKey: path, displayPath: path } }, { timeoutMs: 8000 });
+      const res = await client.call('fs.readText', { target: { targetKey: path, displayPath: path }, root }, { timeoutMs: 8000 });
       if (typeof res?.text === 'string' && res.text.trim()) return res.text;
     }
   } catch (err) {

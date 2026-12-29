@@ -271,6 +271,10 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"-e", "HTTPS_PROXY=http://127.0.0.1:18080",
 		"-e", "NO_PROXY=127.0.0.1,localhost",
 	)
+	if !p.WorkspaceReadOnly {
+		// Per-sandbox empty :ro mountpoint; populated strictly on demand ONLY when agy runs in this sandbox (DAEMON-SEC-01).
+		args = append(args, "-v", agyEnvAuthDir(agentStateDir)+":/etc/agent-studio/agy-auth:ro")
+	}
 	args = append(args, m.previewMountArgs(p.EnvID)...)
 	args = append(args, img)
 	return args, nil
@@ -340,6 +344,29 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.Chmod(m.egressSocketDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
+	if p.WorkspaceReadOnly && strings.TrimSpace(m.egressROSocketDir) != "" {
+		if err := os.MkdirAll(m.egressROSocketDir, sharedDirMode); err != nil {
+			return proto.SandboxCreateResult{}, err
+		}
+		if err := os.Chmod(m.egressROSocketDir, sharedDirMode); err != nil {
+			return proto.SandboxCreateResult{}, err
+		}
+		if os.Geteuid() == 0 {
+			_ = os.Chown(m.egressROSocketDir, 0, UnprivilegedStudioGID)
+		}
+	}
+	if !p.WorkspaceReadOnly {
+		envAgyDir := agyEnvAuthDir(agentStateDir)
+		if err := os.MkdirAll(envAgyDir, sharedDirMode); err != nil {
+			return proto.SandboxCreateResult{}, err
+		}
+		if err := os.Chmod(envAgyDir, sharedDirMode); err != nil {
+			return proto.SandboxCreateResult{}, err
+		}
+		if os.Geteuid() == 0 {
+			_ = os.Chown(envAgyDir, 0, UnprivilegedStudioGID)
+		}
+	}
 	if os.Geteuid() == 0 {
 		_ = os.Chown(m.managedConfigDir, 0, UnprivilegedStudioGID)
 		_ = os.Chown(m.egressSocketDir, 0, UnprivilegedStudioGID)
@@ -390,44 +417,6 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 }
 
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).
-// Only an explicit Docker not-found error reports Exists=false; daemon restarts, socket errors, or timeouts return an error.
-func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.SandboxInspectResult, error) {
-	return m.InspectWithGuard(ctx, proto.SandboxInspectParams{ContainerID: containerID})
-}
-
-func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInspectParams) (proto.SandboxInspectResult, error) {
-	id, err := validateContainerID(params.ContainerID)
-	if err != nil {
-		return proto.SandboxInspectResult{}, err
-	}
-	host, _ := m.resolveDockerHost(ctx)
-	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", inspectFormatWithReadOnly, "--", id)...)
-	if err != nil {
-		if isDockerNotFoundError(stderr) {
-			return proto.SandboxInspectResult{Exists: false, Running: false, Status: "missing", ContainerID: id}, nil
-		}
-		return proto.SandboxInspectResult{}, fmt.Errorf("docker-inspect-failed: %s (%w)", strings.TrimSpace(stderr), err)
-	}
-	meta, ok := parseInspectOutput(out)
-	if !ok || !meta.managed {
-		return proto.SandboxInspectResult{}, errors.New("container-not-managed: expected agent-studio.managed=true")
-	}
-	if err := m.validateWorkspaceMount(meta.mountsJSON, params, meta); err != nil {
-		return proto.SandboxInspectResult{}, err
-	}
-	if m.previewPrepare != nil && meta.running && safeIDRe.MatchString(meta.containerEnvID) {
-		_, _ = m.previewPrepare(meta.containerEnvID)
-	}
-	return proto.SandboxInspectResult{
-		Exists:            true,
-		Running:           meta.running,
-		Status:            meta.status,
-		ContainerID:       id,
-		Image:             meta.image,
-		WorkspaceReadOnly: meta.labelReadOnly,
-	}, nil
-}
-
 // Remove stops and deletes a managed sandbox container and reclaims its host <stateRoot>/sandboxes/<env_id> dir (#58, #198).
 func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (proto.SandboxRemoveResult, error) {
 	return m.RemoveEnv(ctx, containerID, "", force)

@@ -392,19 +392,16 @@ describe('PR #73 Review Round-2 Fixes (B1, B2, B3, B4, N-a, N-d, #74, #75)', () 
     const byName = new Map(listed.map(x => [x.name, x]));
     assert.ok(byName.has('workspace_create'), '--allow-orchestrator must imply write tier');
     assert.equal(byName.has('host_remove'), false, '--allow-orchestrator alone does not expose destructive host_remove');
-    for (const hi of ['host_bootstrap', 'profile_apply', 'host_assign_profile', 'agent_control']) {
-      assert.equal(byName.get(hi).annotations.destructiveHint, true, `${hi} must carry destructiveHint: true`);
+    for (const removed of ['host_bootstrap', 'profile_apply', 'host_assign_profile']) {
+      assert.equal(byName.has(removed), false, `${removed} is owner-only and must NOT be exposed via --allow-orchestrator (KC-03/I5/K6)`);
     }
+    assert.equal(byName.get('agent_control').annotations.destructiveHint, true, 'agent_control must carry destructiveHint: true');
     assert.equal(byName.get('egress_status').annotations.readOnlyHint, true);
 
-    // profile_apply without confirm: true is rejected; with confirm: true succeeds and strips confirm!
-    const noConf = await orch.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'profile_apply', arguments: { name: 'p1', content: {}, confirm: false } } });
-    assert.equal(noConf.result.isError, true);
-    assert.match(noConf.result.content[0].text, /confirmation-required/);
-
-    const okApply = await orch.handle({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'profile_apply', arguments: { name: 'p1', content: {}, confirm: true } } });
-    assert.equal(okApply.result.isError, false);
-    assert.equal('confirm' in calls.at(-1)[1], false, 'confirm must be stripped before RPC');
+    // Calling owner-only profile_apply via MCP is refused even with confirm: true.
+    const blockedApply = await orch.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'profile_apply', arguments: { name: 'p1', content: {}, confirm: true } } });
+    assert.equal(blockedApply.result.isError, true);
+    assert.match(blockedApply.result.content[0].text, /tool-not-available/);
 
     // agent_control interrupt requires confirm: true.
     const noIntConf = await orch.handle({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'agent_control', arguments: { op_id: 'op1', run_id: 'r1', command: 'interrupt' } } });

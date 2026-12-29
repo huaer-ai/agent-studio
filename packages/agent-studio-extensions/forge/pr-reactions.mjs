@@ -145,7 +145,7 @@ export class PrReactionService {
     const bindingId = id('prb'), at = now();
     try {
       this.store.transaction(() => {
-        const prior = this.store.db.prepare('SELECT COALESCE(MAX(auto_rounds_used), 0) AS used FROM pr_bindings WHERE principal_id=? AND host=? AND repo=? AND pr_number=?').get(principal, target.host, target.repo, prNumber);
+        const prior = this.store.db.prepare('SELECT COALESCE(MAX(auto_rounds_used), 0) AS used FROM pr_bindings WHERE principal_id=? AND LOWER(host)=LOWER(?) AND LOWER(repo)=LOWER(?) AND pr_number=?').get(principal, target.host, target.repo, prNumber);
         const carriedRounds = Number(prior?.used ?? 0);
         this.store.db.prepare(`INSERT INTO pr_bindings(binding_id,principal_id,environment_id,provider,host,repo,pr_number,branch,last_head_sha,state,ci_state,review_state,mergeable_state,auto_policy_json,auto_rounds_used,active_run_id,etag,next_poll_at,last_polled_at,error_code,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,NULL,?,?)`)
           .run(bindingId, principal, ws.workspace_id, target.provider, target.host, target.repo, prNumber, branch, snap.head_sha || null, PrBindingState.watching, snap.ci_state, snap.review_state, snap.mergeable_state, JSON.stringify(policy), carriedRounds, snap.etag || null, this.nowFn() + policy.poll_interval_sec * 1000, at, at, at);
@@ -173,7 +173,11 @@ export class PrReactionService {
     const policy = JSON.parse(row.auto_policy_json);
     if (row.state === PrBindingState.closed) return { unchanged: true, binding: formatBindingView(row) };
     if (row.state === PrBindingState.paused && !force) return { unchanged: true, binding: formatBindingView(row) };
-    if (row.state === PrBindingState.reacting && row.active_run_id && this.#isRunActive(row.active_run_id, principal)) {
+    if (this.settlingBindings.has(bindingId) || row.state === PrBindingState.reacting) {
+      if (this.settlingBindings.has(bindingId) || (row.active_run_id && this.#isRunActive(row.active_run_id, principal))) {
+        return { unchanged: true, binding: formatBindingView(row) };
+      }
+      // Run finished but settlement hasn't completed yet: let reconcile/settle handle transition, never jump reacting -> ready_to_merge (EXT-REL-10).
       return { unchanged: true, binding: formatBindingView(row) };
     }
 
@@ -224,6 +228,7 @@ export class PrReactionService {
     if (this.disposed) return { unchanged: true };
     if (localHead && snap.head_sha && localHead !== snap.head_sha) {
       this.#setBindingState(bindingId, PrBindingState.awaitingHuman, {
+        expectedState: row.state,
         headSha: snap.head_sha, ciState: snap.ci_state, reviewState: snap.review_state,
         mergeableState: snap.mergeable_state, etag: snap.etag, lastPolledAt: at,
         nextPollAt: nowMs + adaptiveMs, errorCode: 'pr-head-diverged',
@@ -277,11 +282,11 @@ export class PrReactionService {
     }
 
     if (snap.ci_state === 'passing' && snap.review_state !== 'changes_requested' && snap.mergeable_state !== 'conflict' && row.state !== PrBindingState.awaitingHuman && row.state !== PrBindingState.paused) {
-      this.#setBindingState(bindingId, PrBindingState.readyToMerge, { errorCode: null });
-      return { unchanged: false, ready_to_merge: true, binding: this.get(principal, bindingId) };
+      const updated = this.#setBindingState(bindingId, PrBindingState.readyToMerge, { expectedState: row.state, errorCode: null });
+      return { unchanged: !updated, ready_to_merge: Boolean(updated), binding: this.get(principal, bindingId) };
     }
     if (row.state === PrBindingState.readyToMerge && (snap.ci_state === 'failing' || snap.ci_state === 'pending' || snap.review_state === 'changes_requested')) {
-      this.#setBindingState(bindingId, PrBindingState.watching, { errorCode: null });
+      this.#setBindingState(bindingId, PrBindingState.watching, { expectedState: PrBindingState.readyToMerge, errorCode: null });
     }
     return { unchanged: false, binding: this.get(principal, bindingId) };
   }

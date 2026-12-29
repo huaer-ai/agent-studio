@@ -18,16 +18,20 @@ import { attachAssistantProactivePush, createNotifyCommandHost } from './notify-
 import { MUTATING_RPC_TOPIC } from './audit-hygiene.mjs';
 export { MUTATING_RPC_TOPIC };
 
+const makeAgentDispatcher = opts => (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
+  coordinator: opts.coordinator, runLineage: opts.runLineage, hosts: opts.hosts, workspaces: opts.workspaces, profiles: opts.profiles, daemons: opts.daemons, store: opts.store, budgetLedger: opts.budgetLedger, projects: opts.projects, dshModelSync: opts.dshModelSync, ensureFreshSubscription: opts.ensureFreshSubscription,
+}));
+
 export function createPrReactions(opts = {}) {
-  const dispatchRun = opts.dispatchRun ?? (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
-    coordinator: opts.coordinator, runLineage: opts.runLineage, workspaces: opts.workspaces, profiles: opts.profiles, daemons: opts.daemons, store: opts.store, budgetLedger: opts.budgetLedger, projects: opts.projects, ensureFreshSubscription: opts.ensureFreshSubscription,
-  }));
-  return new PrReactionService({ ...opts, dispatchRun });
+  return new PrReactionService({ ...opts, dispatchRun: opts.dispatchRun ?? makeAgentDispatcher(opts) });
 }
 
-export function createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetLedger, getCentralOrigin, logger } = {}) {
+export function createAutopilotRuntime(opts = {}) {
+  const { store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetLedger, projects, getCentralOrigin, logger } = opts;
   const budgetGuard = budgetLedger?.createExtensionPort?.(store?.principal) ?? null;
-  const service = new AutopilotService({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetGuard, getCentralOrigin, logger });
+  const dispatchRun = opts.dispatchRun ?? (coordinator ? makeAgentDispatcher(opts) : null);
+  const assertHostAllowed = projects?.assertWorkspaceHostAllowed ? (p, { environment_id } = {}) => { if (environment_id) projects.assertWorkspaceHostAllowed(p, environment_id, { workspaces, hosts }); } : null;
+  const service = new AutopilotService({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetGuard, dispatchRun, assertHostAllowed, getCentralOrigin, logger });
   const webhook = createWebhookHttpHandler({ autopilotService: service });
   const unsubs = [];
   if (typeof hosts?.onEvent === 'function') {
@@ -52,7 +56,8 @@ export function createAutopilotRuntime({ store, hosts, workspaces, profiles, dae
 
 function extractApprovalPaths(detail) {
   if (!detail || typeof detail !== 'object') return [];
-  const raw = detail.file_paths ?? detail.paths ?? (detail.path ? [detail.path] : (detail.file_path ? [detail.file_path] : []));
+  const raw = detail.file_paths ?? detail.paths
+    ?? [detail.path, detail.file_path, detail.args?.path, detail.input?.path, detail.args?.file_path, detail.input?.file_path].filter(Boolean);
   return Array.isArray(raw) ? raw.filter(p => typeof p === 'string' && p.length > 0).slice(0, 20) : [];
 }
 
@@ -86,9 +91,9 @@ export function createNotifyRuntime({ ctx, router, store, hosts, workspaces, pro
       workspace_name: ws?.name ?? '',
       host_name: host?.name ?? '',
       tool_name: detail?.tool ?? detail?.tool_name ?? '',
-      command: detail?.command ?? '',
-      summary: detail?.summary ?? detail?.command ?? '',
-      preview_truncated: Boolean(detail?.details_truncated || detail?.preview_truncated),
+      command: detail?.command ?? detail?.cmd ?? (Array.isArray(detail?.argv) ? detail.argv.join(' ') : ''),
+      summary: detail?.summary ?? detail?.command ?? detail?.cmd ?? '',
+      preview_truncated: Boolean(detail?.details_truncated || detail?.preview_truncated || detail?.truncated),
       file_paths: extractApprovalPaths(detail),
     }).catch(err => logger?.warn?.('mobile approval notify failed: %s', err?.message ?? err));
   };

@@ -1,19 +1,5 @@
-// One file operation, the half of the program that runs ON the host (the Sidebar's file tree and editor on host workspaces).
-//
-// Central starts it with `node --input-type=module -e <this text> <spec JSON>` (document bytes, for a save, on stdin) and
-// reads back exactly one JSON line on stdout: {"ok":true,"value":…} or {"ok":false,"code":…,"message":…}.
-//
-// What it guarantees on the host, whatever the workspace contains:
-//  - every path is relative to the workspace root and is resolved there: the directory that holds the entry, once symbolic
-//    links are resolved, lies inside the root (a link in the workspace cannot lead an operation out of it), and a file that
-//    is read or written is itself resolved inside the root;
-//  - a row that is a symbolic link is renamed and removed as the link, never through it;
-//  - the workspace root itself is never renamed or removed;
-//  - a save goes to a hidden temporary file in the same directory (created exclusively) and replaces the file by rename, so
-//    a reader never sees half a document; with `expectedMtimeMs` it refuses when the file changed or disappeared since it was
-//    read (`fs-conflict`); the file's mode, its line ending style (CRLF) and its byte order mark are kept;
-//  - creating never replaces: a name that exists is `fs-conflict`.
-// It uses only node: built-ins and prints nothing but the one result line.
+// Host-side single-op file helper for Sidebar file tree/editor (node --input-type=module -e <src> <spec>).
+// Confines all resolved paths inside workspace root; atomic temp-file writes with strong CAS and mode/CRLF/BOM preservation.
 import {closeSync,constants,fchmodSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,renameSync,rmSync,statSync,unlinkSync,utimesSync,writeSync} from 'node:fs';
 import {basename,dirname,join,posix,sep} from 'node:path';
 import {createHash,randomBytes} from 'node:crypto';
@@ -270,9 +256,9 @@ function performLockedWrite(found,{existing,target,prevInfo,prevStatBig}) {
   const temporary=join(directoryReal,`.${found.name.slice(0,100)}.${randomBytes(6).toString('hex')}.write`);
   let fd;
   try {
-    fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
+    fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o600);
     writeAllSync(fd,bytes);
-    if(prevInfo!==undefined) fchmodSync(fd,prevInfo.mode & 0o7777);
+    fchmodSync(fd,prevInfo!==undefined?(prevInfo.mode & 0o777):0o644);
     fsyncSync(fd);closeSync(fd);fd=undefined;
     renameSync(temporary,target);
   } catch(error) {
@@ -310,20 +296,23 @@ function overlongLine(text,probe,limit) {
   return false;
 }
 
+const bound=(val,def,max)=>Number.isSafeInteger(val) && val>0?Math.min(val,max):def;
+const compileSafeRegex=src=>{if(typeof src!=='string'||!src||src.length>256||/(\([^)]*[+*][^)]*\)[+*]|(\.\*){2,})/.test(src)) return null;try {return new RegExp(src);} catch {return null;}};
 const OPERATIONS={
   /** One file for the editor: its text, or why it is not text, or why it is too big to edit. */
   read() {
     const found=file(spec.path);
     if(found.info.isDirectory()) refuse('fs-directory',`"${spec.path}" is a directory`);
     if(!found.info.isFile()) refuse('not-a-file','that is not a regular file');
-    const {size,mtimeMs}=found.info,version=versionOf(found.real),head=bytes=>bytes.subarray(0,spec.head).toString('base64');
-    if(size>spec.maxEditable) return {kind:'too-large',size,mtimeMs,version,head:head(readBytes(found.real,0,spec.head)),reason:'size'};
+    const maxEditable=bound(spec.maxEditable,5*1024*1024,20*1024*1024),headLen=bound(spec.head,4096,65536),lineProbe=bound(spec.lineProbe,65536,262144),maxLine=bound(spec.maxLine,20000,200000);
+    const {size,mtimeMs}=found.info,version=versionOf(found.real),head=bytes=>bytes.subarray(0,headLen).toString('base64');
+    if(size>maxEditable) return {kind:'too-large',size,mtimeMs,version,head:head(readBytes(found.real,0,headLen)),reason:'size'};
     const bytes=readBytes(found.real,0,size);
     if(bytes.subarray(0,8000).includes(0)) return {kind:'binary',size,mtimeMs,version,head:head(bytes)};
     let text=utf8(bytes);
     if(text===undefined) return {kind:'binary',size,mtimeMs,version,head:head(bytes)};
     if(text.charCodeAt(0)===0xFEFF) text=text.slice(1);
-    if(overlongLine(text,spec.lineProbe,spec.maxLine)) return {kind:'too-large',size,mtimeMs,version,head:head(bytes),reason:'line'};
+    if(overlongLine(text,lineProbe,maxLine)) return {kind:'too-large',size,mtimeMs,version,head:head(bytes),reason:'line'};
     return {kind:'text',content:text,size,mtimeMs,version};
   },
   /** A byte window of a large text file, ending at a line break where there is one. */
@@ -331,9 +320,9 @@ const OPERATIONS={
     const found=file(spec.path);
     if(found.info.isDirectory()) refuse('fs-directory',`"${spec.path}" is a directory`);
     if(!found.info.isFile()) refuse('not-a-file','that is not a regular file');
-    const {size,mtimeMs}=found.info,offset=Math.max(0,Math.floor(Number(spec.offset) || 0));
+    const {size,mtimeMs}=found.info,offset=Math.max(0,Math.floor(Number(spec.offset) || 0)),pageBytes=bound(spec.pageBytes,128*1024,1024*1024);
     if(offset>=size) return {kind:'text',text:'',offset,nextOffset:size,eof:true,size,mtimeMs,encoding:'utf8'};
-    let window=readBytes(found.real,offset,Math.min(spec.pageBytes,size-offset)),next=offset+window.length;
+    let window=readBytes(found.real,offset,Math.min(pageBytes,size-offset)),next=offset+window.length;
     if(next<size) {
       const last=window.lastIndexOf(0x0A);
       if(last>=0) {window=window.subarray(0,last+1);next=offset+last+1;}
@@ -407,7 +396,9 @@ const OPERATIONS={
   search() {
     const query=String(spec.query ?? '').toLowerCase();
     if(query==='' || query.length>500) refuse('bad-request','the query is empty or too long');
-    const names=(spec.exclude?.names ?? []).map(source=>new RegExp(source)),paths=(spec.exclude?.paths ?? []).map(source=>new RegExp(source));
+    const maxVisited=bound(spec.maxVisited,100000,200000),maxMatches=bound(spec.maxMatches,200,500);
+    const names=(Array.isArray(spec.exclude?.names)?spec.exclude.names.slice(0,200):[]).map(compileSafeRegex).filter(Boolean);
+    const paths=(Array.isArray(spec.exclude?.paths)?spec.exclude.paths.slice(0,200):[]).map(compileSafeRegex).filter(Boolean);
     const byPath=query.includes('/'),matches=[],dirs=[];
     let visited=0,truncated=false,incomplete=false,skippedDirs=0;
     const queue=[''];
@@ -419,13 +410,13 @@ const OPERATIONS={
         incomplete=true;skippedDirs++;continue;
       }
       for(const item of entries) {
-        if(++visited>spec.maxVisited) {truncated=true;break walk;}
+        if(++visited>maxVisited) {truncated=true;break walk;}
         const relative=joined(dir,item.name);
         if(names.some(regex=>regex.test(item.name)) || paths.some(regex=>regex.test(relative))) continue;
         if((byPath?relative:item.name).toLowerCase().includes(query)) {
           matches.push(relative);
           if(item.isDirectory()) dirs.push(relative);
-          if(matches.length>=spec.maxMatches) {truncated=true;break walk;}
+          if(matches.length>=maxMatches) {truncated=true;break walk;}
         }
         if(item.isDirectory()) queue.push(relative);
       }
@@ -440,10 +431,11 @@ async function main() {
   if(spec===null || typeof spec!=='object' || typeof spec.root!=='string' || typeof spec.op!=='string' || !Object.hasOwn(OPERATIONS,spec.op)) return finish({ok:false,code:'bad-request',message:'malformed file operation'},1);
   try {rootReal=realpathSync(spec.root);} catch(error) {return finish({ok:false,code:'not-found',message:`the workspace directory is not there (${error.code})`},1);}
   if(spec.op==='write') {
+    const maxBytes=bound(spec.maxBytes,5*1024*1024,100*1024*1024);
     let size=0;
     for await (const chunk of process.stdin) {
       size+=chunk.length;
-      if(size>spec.maxBytes) return finish({ok:false,code:'too-large',message:`larger than the ${spec.maxBytes} byte limit`},1);
+      if(size>maxBytes) return finish({ok:false,code:'too-large',message:`larger than the ${maxBytes} byte limit`},1);
       chunks.push(chunk);
     }
     input=Buffer.concat(chunks);

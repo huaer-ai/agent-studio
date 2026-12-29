@@ -1,7 +1,7 @@
 // v2.8 Git Hunk-Level Stage/Unstage/Revert & Commit History / Per-Commit Diff Browser:
 // Pure unified diff hunk extraction + zero-SSH remote/sandbox `git apply` & `git log/show`.
 import { StudioError, requireThat } from '../store.mjs';
-import { BASE_CONFIG, BASE_ENV } from './git-parse.mjs';
+import { BASE_CONFIG, BASE_ENV, redact } from './git-parse.mjs';
 
 const SAFE_HASH_RE = /^[0-9a-fA-F]{7,40}$/;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
@@ -10,6 +10,15 @@ const GIT_SAFE_ENV = Object.freeze({
   ...BASE_ENV,
   GIT_OPTIONAL_LOCKS: '0',
 });
+
+function enqueueGitWrite(gitSvc, fn) {
+  if (gitSvc?.queue && typeof gitSvc.queue.then === 'function') {
+    const queued = gitSvc.queue.then(fn, fn);
+    gitSvc.queue = queued.then(() => undefined, () => undefined);
+    return queued;
+  }
+  return fn();
+}
 
 function validateRepoRelPath(raw) {
   requireThat(typeof raw === 'string' && raw.trim().length > 0 && raw.length <= 1024, 'invalid-input', 'path is required');
@@ -123,27 +132,29 @@ export async function applyWorkspaceHunk({ entry, gitSvc, path, hunk_index, acti
   const subprocess = entry?.subprocess;
   const cwd = entry?.root ?? gitSvc?.root;
   requireThat(Boolean(subprocess && cwd), 'environment-unavailable', 'workspace runtime unavailable');
-  if (typeof gitSvc?.guard === 'function') await gitSvc.guard(signal, { fresh: true });
+  return enqueueGitWrite(gitSvc, async () => {
+    signal?.throwIfAborted();
+    if (typeof gitSvc?.guard === 'function') await gitSvc.guard(signal, { fresh: true });
+    const diffArgs = act === 'unstage'
+      ? ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath]
+      : ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath];
+    const diffRes = await runPipedGit(subprocess, cwd, diffArgs, { maxBytes: 512 * 1024, signal });
+    requireThat(diffRes.exitCode === 0, 'git-diff-failed', redact(diffRes.stderr || 'git diff failed', []).trim().slice(0, 300));
 
-  const diffArgs = act === 'unstage'
-    ? ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath]
-    : ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath];
-  const diffRes = await runPipedGit(subprocess, cwd, diffArgs, { maxBytes: 512 * 1024, signal });
-  requireThat(diffRes.exitCode === 0, 'git-diff-failed', (diffRes.stderr || 'git diff failed').trim().slice(0, 300));
+    const patch = buildSingleHunkPatch(diffRes.stdout, hunk_index);
+    const applyArgs = act === 'stage'
+      ? ['apply', '--cached', '--whitespace=nowarn', '-']
+      : act === 'unstage'
+        ? ['apply', '--cached', '-R', '--whitespace=nowarn', '-']
+        : ['apply', '-R', '--whitespace=nowarn', '-'];
+    const applyRes = await runPipedGit(subprocess, cwd, applyArgs, { stdinText: patch, signal });
+    if (applyRes.exitCode !== 0) {
+      throw new StudioError('hunk-apply-failed', redact(applyRes.stderr || applyRes.stdout || `git apply (${act}) failed`, []).trim().slice(0, 320));
+    }
 
-  const patch = buildSingleHunkPatch(diffRes.stdout, hunk_index);
-  const applyArgs = act === 'stage'
-    ? ['apply', '--cached', '--whitespace=nowarn', '-']
-    : act === 'unstage'
-      ? ['apply', '--cached', '-R', '--whitespace=nowarn', '-']
-      : ['apply', '-R', '--whitespace=nowarn', '-'];
-  const applyRes = await runPipedGit(subprocess, cwd, applyArgs, { stdinText: patch, signal });
-  if (applyRes.exitCode !== 0) {
-    throw new StudioError('hunk-apply-failed', (applyRes.stderr || applyRes.stdout || `git apply (${act}) failed`).trim().slice(0, 320));
-  }
-
-  const status = gitSvc && typeof gitSvc.status === 'function' ? await gitSvc.status(signal) : null;
-  return { applied: true, action: act, path: relPath, hunk_index: Number(hunk_index), ...(status ? { status } : {}) };
+    const status = gitSvc && typeof gitSvc.status === 'function' ? await gitSvc.status(signal) : null;
+    return { applied: true, action: act, path: relPath, hunk_index: Number(hunk_index), ...(status ? { status } : {}) };
+  });
 }
 
 function parseShortStat(line) {
@@ -160,7 +171,7 @@ export async function listWorkspaceCommits(gitSvc, { limit = 25, signal } = {}) 
   if (typeof gitSvc.guard === 'function') await gitSvc.guard(signal, { fresh: true });
   const n = Math.max(1, Math.min(60, Math.floor(Number(limit) || 25)));
   const res = await gitSvc.run(
-    [gitSvc.git, ...BASE_CONFIG, 'log', `-n`, String(n), '--format=__COMMIT__%x1f%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%D', '--shortstat'],
+    [gitSvc.git, ...BASE_CONFIG, 'log', '--no-ext-diff', '--no-textconv', `-n`, String(n), '--format=__COMMIT__%x1f%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%D', '--shortstat'],
     { cwd: gitSvc.root, env: GIT_SAFE_ENV, maxBytes: 256 * 1024, signal },
   );
   if (res.exitCode !== 0) {
@@ -207,7 +218,7 @@ export async function showWorkspaceCommit(gitSvc, { hash, path = '', signal } = 
   const body = bodyRest.join('\x1f').trim();
 
   const numRes = await gitSvc.run(
-    [gitSvc.git, ...BASE_CONFIG, 'show', '--format=', '--numstat', cleanHash],
+    [gitSvc.git, ...BASE_CONFIG, 'show', '--no-ext-diff', '--no-textconv', '--format=', '--numstat', cleanHash],
     { cwd: gitSvc.root, env: GIT_SAFE_ENV, maxBytes: 64 * 1024, signal },
   );
   const files = [];

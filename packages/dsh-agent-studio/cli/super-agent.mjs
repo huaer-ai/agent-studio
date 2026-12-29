@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { RunState } from '../router/agent-run.mjs';
 import { StudioError } from '../store.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
+import { OWNER_ONLY_GOVERNANCE_METHODS } from './governance-guard.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
 import { createSuperAgentSlotTracker } from './sandbox-subagent-helpers.mjs';
 import {
@@ -55,19 +56,7 @@ const FORBIDDEN_SUPER_AGENT_TOOLS = new Set([
   'studio_profile_apply', 'studio_host_assign_profile', 'studio_host_bootstrap',
 ]);
 
-const FORBIDDEN_GOVERNANCE_METHODS = new Set([
-  'profile.apply', 'profile.create', 'profile.update', 'profile.remove', 'profile.import',
-  'profile.quick_setup', 'profile.test_provider', 'credential.set', 'credential.unset',
-  'host.register', 'host.remove', 'host.profile', 'host.bootstrap_token',
-  'session.policy.set', 'host.daemon.upgrade', 'workspace.sandbox.rebuild',
-  'workspace.scripts.run', 'workspace.scripts.save', 'workspace.scripts.remove', 'workspace.autocheck.set',
-  'workspace.worktree.settle', 'pr.create', 'pr.merge', 'usage.budget.set', 'project.archive',
-  'checkpoint.resume', 'memory.remove', 'playbook.register', 'playbook.remove', 'workflow.resume',
-  'triage.config.set', 'triage.promote', 'assistant.home.bind', 'assistant.digest_schedule.set', 'triage.digest.push',
-  'notify.channel.create', 'notify.channel.update', 'notify.channel.remove', 'notify.channel.pause', 'notify.channel.resume',
-  'notify.push.subscribe', 'notify.push.unsubscribe',
-  'autopilot.create', 'autopilot.update', 'autopilot.remove', 'autopilot.pause', 'autopilot.resume',
-]);
+const FORBIDDEN_GOVERNANCE_METHODS = new Set([...OWNER_ONLY_GOVERNANCE_METHODS, 'host.remove']);
 const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'agent.retry', 'verifier.run', 'autopilot.trigger', 'workflow.start']);
 
 // Stable KV-cache-friendly checkpoint progress guidance (aligned with DSH 0.4 progress-updates).

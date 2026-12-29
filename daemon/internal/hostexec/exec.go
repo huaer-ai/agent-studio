@@ -95,6 +95,9 @@ type procEntry struct {
 	ptyFinishedAt time.Time
 }
 
+// ContainerGuardFunc validates that containerID is a running, managed sandbox container before `docker exec` (DAEMON-SEC-03).
+type ContainerGuardFunc func(ctx context.Context, containerID string) error
+
 // Manager tracks active short-lived host data-plane processes (Git, rg, tools) and persistent PTYs.
 type Manager struct {
 	mu              sync.Mutex
@@ -102,6 +105,7 @@ type Manager struct {
 	ptyArchive      map[string]*procEntry
 	ptyArchiveOrder []string
 	dockerHost      func(context.Context) (string, error)
+	containerGuard  ContainerGuardFunc
 }
 
 func NewManager() *Manager {
@@ -114,6 +118,12 @@ func NewManager() *Manager {
 // WithDockerHost pins `docker exec` to the same Docker engine endpoint resolved by sandbox.Manager.
 func (m *Manager) WithDockerHost(fn func(context.Context) (string, error)) *Manager {
 	m.dockerHost = fn
+	return m
+}
+
+// WithContainerGuard verifies managed container invariants before every `docker exec` (DAEMON-SEC-03).
+func (m *Manager) WithContainerGuard(fn ContainerGuardFunc) *Manager {
+	m.containerGuard = fn
 	return m
 }
 
@@ -134,6 +144,11 @@ func (m *Manager) buildCommandInternal(ctx context.Context, p StartParams, pgidF
 		// The container id is placed before argv in `docker exec`; a value starting with "-" would be read as a flag.
 		if !proto.ValidContainerID(p.ContainerID) {
 			return nil, "", errors.New("invalid-container-id")
+		}
+		if m.containerGuard != nil {
+			if err := m.containerGuard(ctx, p.ContainerID); err != nil {
+				return nil, "", err
+			}
 		}
 		args := make([]string, 0, 12+len(p.Argv))
 		resolvedHost := ""
@@ -175,9 +190,8 @@ func (m *Manager) buildCommandInternal(ctx context.Context, p StartParams, pgidF
 	if p.Cwd != "" {
 		cmd.Dir = p.Cwd
 	}
-	if p.Env != nil {
-		cmd.Env = buildEnv(p.Env)
-	}
+	// DAEMON-SEC-10: Always construct scrubbed child env so daemon-only secrets like AGENT_STUDIO_HOST_TOKEN are never inherited.
+	cmd.Env = buildEnv(p.Env)
 	return cmd, "", nil
 }
 

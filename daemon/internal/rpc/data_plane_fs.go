@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"errors"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostfs"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
@@ -45,15 +46,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			info *hostfs.Info
-			err  error
-		)
-		if p.Root != "" {
-			info, err = hostfs.WriteBytesConfined(p.Root, p.Target, p.DataB64, p.Overwrite, p.ExpectedMtimeMs, p.ExpectedVersion)
-		} else {
-			info, err = hostfs.WriteBytesBase64(p.Target, p.DataB64, p.Overwrite, p.ExpectedMtimeMs, p.ExpectedVersion)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		info, err := hostfs.WriteBytesConfined(p.Root, p.Target, p.DataB64, p.Overwrite, p.ExpectedMtimeMs, p.ExpectedVersion)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -69,15 +65,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			res hostfs.EditResult
-			err error
-		)
-		if p.Root != "" {
-			res, err = hostfs.EditTextConfined(p.Root, p.Target, p.Edit, p.ExpectedVersion)
-		} else {
-			res, err = hostfs.EditText(p.Target, p.Edit, p.ExpectedVersion)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		res, err := hostfs.EditTextConfined(p.Root, p.Target, p.Edit, p.ExpectedVersion)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -92,15 +83,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			res hostfs.DeleteResult
-			err error
-		)
-		if p.Root != "" {
-			res, err = hostfs.DeleteFileConfined(p.Root, p.Target, p.ExpectedVersion)
-		} else {
-			res, err = hostfs.DeleteFile(p.Target, p.ExpectedVersion)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		res, err := hostfs.DeleteFileConfined(p.Root, p.Target, p.ExpectedVersion)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -140,12 +126,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var err error
-		if p.Root != "" {
-			err = hostfs.MkdirConfined(p.Root, p.Path, p.Exclusive)
-		} else {
-			err = hostfs.Mkdir(p.Path, p.Exclusive)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		err := hostfs.MkdirConfined(p.Root, p.Path, p.Exclusive)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -161,12 +145,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var err error
-		if p.Root != "" {
-			err = hostfs.RenameConfined(p.Root, p.From, p.To, p.NoClobber)
-		} else {
-			err = hostfs.RenamePath(p.From, p.To, p.NoClobber)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		err := hostfs.RenameConfined(p.Root, p.From, p.To, p.NoClobber)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -181,12 +163,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var err error
-		if p.Root != "" {
-			err = hostfs.RemoveConfined(p.Root, p.Path, p.Recursive)
-		} else {
-			err = hostfs.RemovePath(p.Path, p.Recursive)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		err := hostfs.RemoveConfined(p.Root, p.Path, p.Recursive)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -205,15 +185,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			res hostfs.SearchResult
-			err error
-		)
-		if p.StrictRoot {
-			res, err = hostfs.SearchNamesConfined(p.Root, p.Query, p.ExcludeNames, p.ExcludePaths, p.MaxMatches, p.MaxVisited)
-		} else {
-			res, err = hostfs.SearchNames(p.Root, p.Query, p.ExcludeNames, p.ExcludePaths, p.MaxMatches, p.MaxVisited)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		res, err := hostfs.SearchNamesConfined(p.Root, p.Query, p.ExcludeNames, p.ExcludePaths, p.MaxMatches, p.MaxVisited)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}

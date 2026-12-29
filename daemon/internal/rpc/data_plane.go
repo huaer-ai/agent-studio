@@ -135,15 +135,14 @@ func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			t   hostfs.Target
-			err error
-		)
-		if p.Root != "" {
-			t, err = hostfs.ResolveConfined(p.Root, p.Path, p.Cwd)
-		} else {
-			t, err = hostfs.Resolve(p.Path, p.Cwd)
+		effectiveRoot := p.Root
+		if effectiveRoot == "" {
+			effectiveRoot = p.Cwd
 		}
+		if effectiveRoot == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
+		}
+		t, err := hostfs.ResolveConfined(effectiveRoot, p.Path, p.Cwd)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -180,15 +179,10 @@ func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			info *hostfs.Info
-			err  error
-		)
-		if p.Root != "" {
-			info, err = hostfs.LstatConfined(p.Root, p.Path, p.Cwd)
-		} else {
-			info, err = hostfs.Lstat(p.Path, p.Cwd)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		info, err := hostfs.LstatConfined(p.Root, p.Path, p.Cwd)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -271,15 +265,10 @@ func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			entries []hostfs.DirEntry
-			err     error
-		)
-		if p.Root != "" {
-			entries, err = hostfs.ListDirConfined(p.Root, p.Target)
-		} else {
-			entries, err = hostfs.ListDir(p.Target)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		entries, err := hostfs.ListDirConfined(p.Root, p.Target)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}

@@ -416,13 +416,14 @@ describe('Wave 1.4: BudgetLedger remote LlmError, usage snapshot, allowed_host_t
       list: () => [{ workspace_id: 'ws-owned', host_id: 'h1', remote_root: '/srv/repo', state: EnvironmentState.ready }],
     };
     const hosts = { get: () => ({ host_id: 'h1', name: 'node1', state: HostState.ready, docker_ready: true, generation: 1 }) };
+    let capturedNonce = '';
     const fakeDaemon = {
       createSandbox: async () => ({ container_id: 'cid-1', workspace_read_only: true }),
       removeSandbox: async () => ({}),
-      startAgent: async () => ({}),
+      startAgent: async p => { capturedNonce = /<verifier_verdict\s+nonce="([a-f0-9]+)">/.exec(String(p.prompt ?? ''))?.[1] ?? ''; return {}; },
       attachAndReplay: async runId => ({
         events: [
-          { seq: 1, run_id: runId, kind: 'assistant_delta', data: { text: '<verifier_verdict>{"verdict":"pass","summary":"All good"}</verifier_verdict>' } },
+          { seq: 1, run_id: runId, kind: 'assistant_delta', data: { text: `<verifier_verdict nonce="${capturedNonce}">{"nonce":"${capturedNonce}","verdict":"pass","summary":"All good"}</verifier_verdict>` } },
           { seq: 2, run_id: runId, kind: 'usage', data: { input_tokens: 1000, output_tokens: 200, cost_usd: 0.123 } },
           { seq: 3, run_id: runId, kind: 'exited', data: { exit_code: 0 } },
         ],

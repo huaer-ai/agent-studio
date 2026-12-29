@@ -66,6 +66,13 @@ export class BudgetLedger {
     this.#coordinator = coordinator;
     this.#nowMsFn = nowMsFn;
     if (store?.db) this.#ensure();
+    this.#wireLineageProjectResolver();
+  }
+
+  #wireLineageProjectResolver() {
+    if (this.#runLineage?.setProjectResolver && this.#projects?.resolveForWorkspace) {
+      this.#runLineage.setProjectResolver((p, envId) => this.#projects.resolveForWorkspace(p, envId, { workspaces: this.#workspaces })?.project_id ?? null);
+    }
   }
 
   bindRuntime({ projects, workspaces, runLineage, coordinator } = {}) {
@@ -73,6 +80,7 @@ export class BudgetLedger {
     if (workspaces !== undefined) this.#workspaces = workspaces;
     if (runLineage !== undefined) this.#runLineage = runLineage;
     if (coordinator !== undefined) this.#coordinator = coordinator;
+    this.#wireLineageProjectResolver();
   }
 
   #ensure() {
@@ -263,6 +271,7 @@ export class BudgetLedger {
       const prev = byId.get(r.run_id);
       byId.set(r.run_id, {
         ...(prev ?? {}), ...r,
+        project_id: prev?.project_id || r.project_id || null,
         usage_summary: r.usage_summary ?? prev?.usage_summary ?? null,
         started_at: r.started_at ?? prev?.started_at ?? r.created_at ?? null,
       });
@@ -272,7 +281,10 @@ export class BudgetLedger {
     let monthUsd = 0;
     for (const r of byId.values()) {
       if (project_id) {
-        const runProjectId = this.resolveProjectId(principal, { environment_id: r.environment_id });
+        // CP-02: Prefer immutable persisted project_id snapshot over live workspace binding so deleting/unbinding worktrees never zeroes Project spend.
+        const runProjectId = (typeof r.project_id === 'string' && r.project_id)
+          ? r.project_id
+          : this.resolveProjectId(principal, { environment_id: r.environment_id });
         if (runProjectId !== project_id) continue;
       }
       const ts = Date.parse(r.started_at || r.updated_at || r.finished_at || '') || 0;

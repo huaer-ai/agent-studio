@@ -220,7 +220,7 @@ export class SubscriptionAuthHub {
     if (deleteManagedHostCopy && foundEntry?.managed && authDir) {
       // Remove host-side copy containing refresh_token once safely stored in Central CredentialStore.
       try {
-        if (typeof client.fsRemove === 'function') await client.fsRemove(authDir, true, { timeoutMs: 8000 });
+        if (typeof client.fsRemove === 'function') await client.fsRemove(authDir, true, { root: posix.dirname(authDir), timeoutMs: 8000 });
       } catch (err) { void err; }
     }
     return { adopted: true, backend, instance: inst, source_kind: foundEntry.managed ? 'managed' : 'ambient', meta };

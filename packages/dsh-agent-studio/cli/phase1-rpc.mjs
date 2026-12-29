@@ -1,6 +1,7 @@
 // Phase 1 RPC handlers for first-class `Project` management & unified `BudgetLedger` status (Q16).
 import { fields, requireThat, text } from '../store.mjs';
 import { readGlobalBudgetConfig } from './budget-ledger.mjs';
+import { assertOwnerGovernanceAllowed } from './governance-guard.mjs';
 
 export const PROJECT_RPC_METHODS = Object.freeze([
   'project.list',
@@ -16,7 +17,8 @@ export const PROJECT_RPC_METHODS = Object.freeze([
 const PROJECT_METHOD_SET = new Set(PROJECT_RPC_METHODS);
 export const isProjectRpc = method => PROJECT_METHOD_SET.has(method);
 
-export function dispatchProjectRpc(method, input, principal, { projects, budgetLedger, workspaces, hosts, store } = {}) {
+export function dispatchProjectRpc(method, input, principal, { projects, budgetLedger, workspaces, hosts, store, via = null } = {}) {
+  assertOwnerGovernanceAllowed(method, via, { store, principal });
   switch (method) {
     case 'project.list': {
       requireThat(Boolean(projects), 'project-registry-unavailable', 'project registry is not mounted');

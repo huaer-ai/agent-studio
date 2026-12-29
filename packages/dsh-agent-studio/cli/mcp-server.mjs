@@ -10,9 +10,9 @@
 //                 every destructive call must also carry `confirm: true`;
 //   orchestrator  with --allow-orchestrator (implies write): orchestrator read/dispatch tools
 //                 (agent_dispatch, agent_list, agent_get, egress_status, workspace_reconcile,
-//                 session_switch_model) plus gated high-impact tools (host_bootstrap,
-//                 profile_apply, host_assign_profile, agent_control interrupt) which carry
-//                 destructiveHint: true and require `confirm: true`;
+//                 session_switch_model, agent_control interrupt with confirm: true). Owner-only
+//                 governance mutations (profile_apply, host_assign_profile, host_bootstrap,
+//                 project writes, credentials) are NEVER exposed via MCP (I5/K6/Q16).
 //   approve       with --allow-approve (requires --allow-orchestrator): permits `agent_control`
 //                 with `command: "approve"` (also requires `confirm: true`) so an external agent
 //                 cannot rubber-stamp approvals for runs it dispatched without explicit opt-in.
@@ -64,12 +64,6 @@ const DISPATCH_BACKEND_SCHEMA={oneOf:[{type:'string',enum:['claude-code','codex'
 const SWITCH_BACKEND_SCHEMA={oneOf:[{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},{type:'string',pattern:HARNESS_BACKEND_PATTERN,minLength:10,maxLength:40}]};
 
 export const ORCHESTRATOR_TOOLS=Object.freeze([
-  {name:'host_bootstrap',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'host.bootstrap_token',description:'Generate an onboarding command for a Linux execution host. Requires confirm: true. Use a reachable HTTPS origin; only the owner can opt in to plaintext HTTP via the panel or CLI. Pass replace_host: true to replace an existing host name.',
-    schema:object({name:{type:'string',minLength:1,maxLength:63},alias:{type:'string',minLength:1,maxLength:128},tags:{type:'array',items:{type:'string'},maxItems:20},profile_id:id,origin:{type:'string',minLength:1,maxLength:512},replace_host:{type:'boolean'},confirm:{type:'boolean'}},['name','confirm']),map:stripConfirm},
-  {name:'profile_apply',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'profile.apply',description:'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, plugins, sandbox_spec) and immediately sync bound hosts. Requires confirm: true.',
-    schema:object({name:{type:'string',minLength:1,maxLength:100},content:{type:'object',additionalProperties:true},confirm:{type:'boolean'}},['name','content','confirm']),map:stripConfirm},
-  {name:'host_assign_profile',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'host.profile',description:'Bind or unbind a profile on a host, triggering immediate isolated config sync and Egress Gateway hot-reload. Requires confirm: true.',
-    schema:object({host_id:id,profile_id:{oneOf:[id,{type:'null'}]},confirm:{type:'boolean'}},['host_id','profile_id','confirm']),map:stripConfirm},
   {name:'workspace_reconcile',mode:'orchestrator',method:'workspace.reconcile',description:'Reconcile unknown/failed environments against live Docker container labels and reconnect ready workspaces.',
     schema:object({host_id:id})},
   {name:'egress_status',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'egress.status',description:'Inspect live container-external Egress Gateway UDS listener state and routing counters.',

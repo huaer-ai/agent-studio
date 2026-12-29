@@ -124,7 +124,8 @@ export function normalizeChannelInput(input, existing = null) {
       requireThat(Boolean(signingRef), 'missing-field', 'signing_secret_ref required for interactive_callback');
     }
   }
-  const highRiskRequirePwa = input.high_risk_require_pwa !== undefined ? input.high_risk_require_pwa !== false : (existing?.high_risk_require_pwa ?? true);
+  // I17: high-risk or truncated approvals ALWAYS require PWA review (cannot be disabled via channel config; EXT-SEC-05).
+  const highRiskRequirePwa = true;
   const pushDelaySec = input.push_delay_sec !== undefined ? Number(input.push_delay_sec) : (existing?.push_delay_sec ?? NOTIFY_LIMITS.defaultPushDelaySec);
   requireThat(Number.isInteger(pushDelaySec) && pushDelaySec >= 0 && pushDelaySec <= NOTIFY_LIMITS.maxPushDelaySec, 'invalid-input', 'push_delay_sec');
   return { kind, name, config, secret_ref: secretRef, signing_secret_ref: signingRef, allowed_user_ids: allowedUserIds, callback_mode: callbackMode, high_risk_require_pwa: highRiskRequirePwa, push_delay_sec: pushDelaySec };

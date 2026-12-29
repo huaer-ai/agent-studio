@@ -150,7 +150,8 @@ func (g *Gateway) writeDialError(w http.ResponseWriter, target string, err error
 	if errors.Is(err, ErrSSRFBlocked) {
 		g.recordDenied(target, "ssrf-blocked")
 		w.Header().Set("X-Agent-Studio-Egress", "ssrf-blocked")
-		http.Error(w, err.Error(), http.StatusForbidden)
+		// DAEMON-SEC-08: Never echo resolved private/host IPs or DNS lookup internals back to containers.
+		http.Error(w, "egress target blocked by ssrf policy", http.StatusForbidden)
 		return
 	}
 	if errors.Is(err, ErrPolicyDenied) {
@@ -159,7 +160,8 @@ func (g *Gateway) writeDialError(w http.ResponseWriter, target string, err error
 		http.Error(w, "egress target denied by policy", http.StatusForbidden)
 		return
 	}
-	http.Error(w, fmt.Sprintf("%s: %v", prefix, err), http.StatusBadGateway)
+	// DAEMON-SEC-08: Sanitize 502 responses so upstream proxy addresses, routing rules, and resolved IPs are never disclosed.
+	http.Error(w, fmt.Sprintf("%s: upstream connection failed", prefix), http.StatusBadGateway)
 }
 
 func (g *Gateway) allowProxyRule(w http.ResponseWriter, target string, rule *CompiledRule) bool {

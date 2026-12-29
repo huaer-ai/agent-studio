@@ -19,10 +19,12 @@ const UNAME_TO_ARCH = Object.freeze({
   arm64: HostArch.arm64,
 });
 
+const SSH_ALIAS_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127}$/;
 const SSH_HARDENED_ARGS = [
-  '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no',
+  '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
   '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3',
 ];
+const requireAlias = alias => { requireThat(typeof alias === 'string' && SSH_ALIAS_RE.test(alias), 'invalid-ssh-alias'); return alias; };
 const shQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
 
 function shExpandHome(path) {
@@ -40,8 +42,9 @@ export function binaryDigest(filePath) {
 }
 
 function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
+  requireAlias(alias);
   return new Promise((resolve, reject) => {
-    execFile(sshBin, [...SSH_HARDENED_ARGS, alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(sshBin, [...SSH_HARDENED_ARGS, '--', alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) reject(new StudioError('ssh-daemon-command-failed', `${alias}: ${stderr?.trim() || err.message}`));
       else resolve(stdout.trim());
     });
@@ -49,12 +52,13 @@ function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
 }
 
 export function sshUploadFile(alias, localPath, remoteTmp, options = {}) {
+  requireAlias(alias);
   const { sshBin = 'ssh', timeoutMs = 60_000 } = typeof options === 'number' ? { timeoutMs: options } : options;
   return new Promise((resolve, reject) => {
     const slash = remoteTmp.lastIndexOf('/');
     const dir = slash > 0 ? remoteTmp.slice(0, slash) : (slash === 0 ? '/' : '.');
     const cmd = `TMP=${shQuote(remoteTmp)}; trap 'rm -f "$TMP"; exit 1' HUP INT TERM; mkdir -p ${shQuote(dir)} && { cat > "$TMP" || { rm -f "$TMP"; exit 1; }; }`;
-    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, '--', alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
     const stream = createReadStream(localPath);
     let stderr = '';
     let settled = false;
@@ -246,7 +250,8 @@ export function createSshDaemonConnector({
   };
 
   const spawnUdsClient = (alias, remoteBin, remoteSock, { attachedExisting = false, verifiedSha = null } = {}) => {
-    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${shQuote(remoteBin)} connect-uds --socket ${shQuote(remoteSock)}`], {
+    requireAlias(alias);
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, '--', alias, `${shQuote(remoteBin)} connect-uds --socket ${shQuote(remoteSock)}`], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     child.stderr?.resume();
@@ -286,8 +291,8 @@ export function createSshDaemonConnector({
     const localPath = preselectedArtifact?.path ?? join(distDir, filename);
     const expectedSha = preselectedArtifact?.sha256 ?? binaryDigest(localPath);
 
-    const resolvedDir = await sshExec(alias, `dir=${shExpandHome(remoteDir)}; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
-    const resolvedState = await sshExec(alias, `dir=${shExpandHome(stateDir)}; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
+    const resolvedDir = await sshExec(alias, `dir=${shExpandHome(remoteDir)}; mkdir -p "$dir" && chmod 0700 "$dir" && cd "$dir" && pwd`, { sshBin });
+    const resolvedState = await sshExec(alias, `dir=${shExpandHome(stateDir)}; mkdir -p "$dir" && chmod 0700 "$dir" && cd "$dir" && pwd`, { sshBin });
     const remoteBin = `${resolvedDir}/agent-studio-daemon`;
     const remoteSock = `${resolvedState}/daemon.sock`;
     const currentSha = await sshExec(alias, `if [ -x ${shQuote(remoteBin)} ]; then sha256sum ${shQuote(remoteBin)} | awk '{print $1}'; fi`, { sshBin });

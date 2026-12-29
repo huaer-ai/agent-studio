@@ -5,17 +5,18 @@ import {
 } from './constants.mjs';
 import {
   ACTIVE_AUTOPILOT_RUN_STATES, cleanupAutopilotVerifier, formatRuleRow, formatRunRow,
-  normalizeRuleInput, recoverOrphanedAutopilotRuns,
+  insertAutopilotRunAtomic, normalizeRuleInput, recoverOrphanedAutopilotRuns,
 } from './autopilot-helpers.mjs';
 import { evaluateCronTick } from './cron-parser.mjs';
-import { evaluateWebhookFilter, extractAndSanitizeWebhookPayload, verifyWebhookRequest } from './webhook-guard.mjs';
+import { evaluateWebhookFilter, extractAndSanitizeWebhookPayload, verifyEventMatchesPayload, verifyWebhookRequest } from './webhook-guard.mjs';
 import { runReadOnlyVerifier } from './verifier-runner.mjs';
 import { executeAutopilotRun } from './autopilot-executor.mjs';
 
 export class AutopilotService {
-  #store; #hosts; #workspaces; #profiles; #daemons; #coordinator; #credentials; #getCentralOrigin; #logger; #budgetGuard;
+  #store; #hosts; #workspaces; #profiles; #daemons; #coordinator; #credentials; #getCentralOrigin; #logger; #budgetGuard; #dispatchRun; #assertHostAllowed;
   #listeners = new Set();
   #activeTasks = new Map();
+  #deniedAuditAt = new Map();
   #cronTimer = null;
   #pruneTimer = null;
   #maxGlobalConcurrent;
@@ -26,6 +27,7 @@ export class AutopilotService {
   constructor({
     store, hosts, workspaces, profiles, daemons, coordinator, credentials,
     getCentralOrigin = () => '', logger = console, budgetGuard = null,
+    dispatchRun = null, assertHostAllowed = null,
     maxGlobalConcurrent = AUTOPILOT_LIMITS.defaultGlobalConcurrent,
     tickMs = 15_000,
   }) {
@@ -39,6 +41,8 @@ export class AutopilotService {
     this.#getCentralOrigin = getCentralOrigin;
     this.#logger = logger;
     this.#budgetGuard = budgetGuard;
+    this.#dispatchRun = typeof dispatchRun === 'function' ? dispatchRun : null;
+    this.#assertHostAllowed = typeof assertHostAllowed === 'function' ? assertHostAllowed : null;
     this.#maxGlobalConcurrent = Math.min(Math.max(1, Number(maxGlobalConcurrent) || AUTOPILOT_LIMITS.defaultGlobalConcurrent), AUTOPILOT_LIMITS.maxGlobalConcurrent);
     this.#tickMs = Math.max(1000, Number(tickMs) || 15_000);
   }
@@ -228,48 +232,18 @@ export class AutopilotService {
     return rows.map(formatRunRow);
   }
 
-  #checkQuotas(rule, { nowMs = Date.now(), ignoreCooldown = false } = {}) {
-    const [q1, q2, q3] = ACTIVE_AUTOPILOT_RUN_STATES;
-    const ruleActive = this.#store.db.prepare('SELECT COUNT(*) AS n FROM autopilot_runs WHERE rule_id=? AND state IN (?,?,?)').get(rule.rule_id, q1, q2, q3).n;
-    if (ruleActive >= rule.max_concurrent_runs) return { ok: false, code: 'autopilot-quota-exceeded', reason: 'rule-concurrency-limit' };
-    const globalActive = this.#store.db.prepare('SELECT COUNT(*) AS n FROM autopilot_runs WHERE principal_id=? AND state IN (?,?,?)').get(rule.principal_id, q1, q2, q3).n;
-    if (globalActive >= this.#maxGlobalConcurrent) return { ok: false, code: 'autopilot-quota-exceeded', reason: 'global-concurrency-limit' };
-    const dayStart = `${new Date(nowMs).toISOString().slice(0, 10)}T00:00:00.000Z`;
-    const dailyCount = this.#store.db.prepare('SELECT COUNT(*) AS n FROM autopilot_runs WHERE rule_id=? AND created_at>=?').get(rule.rule_id, dayStart).n;
-    if (dailyCount >= rule.daily_run_cap) return { ok: false, code: 'autopilot-quota-exceeded', reason: 'daily-run-cap' };
-    if (!ignoreCooldown && rule.min_interval_sec > 0 && rule.last_run_at) {
-      const lastMs = Date.parse(rule.last_run_at);
-      if (Number.isFinite(lastMs) && (nowMs - lastMs) < rule.min_interval_sec * 1000) {
-        return { ok: false, code: 'autopilot-quota-exceeded', reason: 'cooldown-active' };
-      }
-    }
-    return { ok: true };
+  #auditDeniedThrottled(principal, target, detail, nowMs = Date.now()) {
+    const key = `${target}:${detail?.reason ?? 'denied'}`;
+    const last = this.#deniedAuditAt.get(key) ?? 0;
+    if (nowMs - last < 60_000) return;
+    if (this.#deniedAuditAt.size > 512) this.#deniedAuditAt.clear();
+    this.#deniedAuditAt.set(key, nowMs);
+    this.#store.audit(principal, 'autopilot.webhook', target, 'denied', detail);
   }
 
-  #insertRunAtomic(rule, { triggerKind, triggerKey, initialState, summary = null, errorCode = null, nowMs = Date.now(), ignoreCooldown = false }) {
-    return this.#store.transaction(() => {
-      const fresh = this.#store.db.prepare('SELECT * FROM autopilot_rules WHERE rule_id=?').get(rule.rule_id);
-      if (!fresh || fresh.state === AutopilotRuleState.removed) return { inserted: false, code: 'autopilot-rule-not-found' };
-      const existing = this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE rule_id=? AND trigger_key=?').get(rule.rule_id, triggerKey);
-      if (existing) return { inserted: false, deduplicated: true, run: formatRunRow(existing) };
-
-      if (initialState !== AutopilotRunState.awaitingHuman) {
-        const quota = this.#checkQuotas(fresh, { nowMs, ignoreCooldown });
-        if (!quota.ok) return { inserted: false, code: quota.code, reason: quota.reason };
-      }
-
-      const apRunId = id('aprun');
-      const ts = new Date(nowMs).toISOString();
-      const tpl = formatRuleRow(fresh).template;
-      this.#store.db.prepare(`
-        INSERT INTO autopilot_runs(
-          ap_run_id,rule_id,principal_id,trigger_kind,trigger_key,state,
-          verify_round,max_verify_rounds,summary,error_code,created_at
-        ) VALUES(?,?,?,?,?,?,0,?,?,?,?)
-      `).run(apRunId, fresh.rule_id, fresh.principal_id, triggerKind, triggerKey, initialState, tpl.max_verify_rounds ?? 1, summary, errorCode, ts);
-      this.#store.db.prepare('UPDATE autopilot_rules SET last_run_at=?, updated_at=? WHERE rule_id=?').run(ts, ts, fresh.rule_id);
-      const row = this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId);
-      return { inserted: true, run: formatRunRow(row) };
+  #insertRunAtomic(rule, opts) {
+    return insertAutopilotRunAtomic({
+      store: this.#store, rule, maxGlobalConcurrent: this.#maxGlobalConcurrent, idFn: id, ...opts,
     });
   }
 
@@ -278,7 +252,7 @@ export class AutopilotService {
     if (this.#disposed) return { status: 503, body: { ok: false, error: 'service-disposed' } };
     const rawRow = this.#store.db.prepare('SELECT * FROM autopilot_rules WHERE rule_id=? AND state=? AND trigger_kind=?').get(ruleId, AutopilotRuleState.enabled, AutopilotTriggerKind.webhook);
     if (!rawRow) {
-      this.#store.audit(this.#store.principal, 'autopilot.webhook', String(ruleId).slice(0, 80), 'denied', { actor: 'automation', reason: 'rule-unavailable' });
+      this.#auditDeniedThrottled(this.#store.principal, String(ruleId).slice(0, 80), { actor: 'automation', reason: 'rule-unavailable' }, nowMs);
       return { status: 401, body: { ok: false, error: 'unauthorized' } };
     }
     const rule = formatRuleRow(rawRow, this.#getCentralOrigin());
@@ -289,25 +263,39 @@ export class AutopilotService {
       secret = typeof r === 'string' ? r : (typeof r?.value === 'string' ? r.value : null);
     } catch { secret = null; }
     if (this.#disposed) return { status: 503, body: { ok: false, error: 'service-disposed' } };
-    const verified = verifyWebhookRequest({ provider: rule.webhook_provider, secret, headers, rawBody, nowMs });
+    const verified = verifyWebhookRequest({ provider: rule.webhook_provider, secret, headers, rawBody, ruleId: rule.rule_id, nowMs });
     if (!verified.ok) {
-      this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, 'denied', { actor: 'automation', reason: verified.reason });
+      this.#auditDeniedThrottled(rule.principal_id, rule.rule_id, { actor: 'automation', reason: verified.reason }, nowMs);
       return { status: 401, body: { ok: false, error: 'unauthorized' } };
     }
     let parsedPayload;
     try { parsedPayload = JSON.parse(Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody ?? '')); }
     catch { return { status: 400, body: { ok: false, error: 'invalid-json' } }; }
+    if (!verifyEventMatchesPayload(rule.webhook_provider, verified.event, parsedPayload)) {
+      this.#auditDeniedThrottled(rule.principal_id, rule.rule_id, { actor: 'automation', reason: 'event-payload-mismatch' }, nowMs);
+      return { status: 401, body: { ok: false, error: 'unauthorized' } };
+    }
     const extracted = extractAndSanitizeWebhookPayload({ provider: rule.webhook_provider, event: verified.event, payload: parsedPayload, secrets: secret ? [secret] : [] });
     const decision = evaluateWebhookFilter(rule.filter, { provider: rule.webhook_provider, ...extracted });
     if (decision.disposition === 'ignored') {
       this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, 'ignored', { actor: 'automation', delivery_id: verified.deliveryId, reason: decision.reason });
       return { status: 202, body: { ok: true, ignored: true, reason: decision.reason } };
     }
-    const triggerKey = `delivery:${verified.deliveryId}`, heldForHuman = decision.disposition === AutopilotRunState.awaitingHuman;
+    // Bind GitHub/GitLab dedup to body hash as well so replayed signed bodies with mutated unsigned delivery headers cannot bypass dedup (EXT-SEC-03).
+    const useBodyDedup = rule.webhook_provider !== 'generic_signed' && Boolean(verified.bodySha256);
+    const triggerKey = useBodyDedup ? `body:${verified.bodySha256.slice(0, 32)}` : `delivery:${verified.deliveryId}`;
+    const altTriggerKey = useBodyDedup ? `delivery:${verified.deliveryId}` : null;
+    const heldForHuman = decision.disposition === AutopilotRunState.awaitingHuman;
     const initialState = heldForHuman ? AutopilotRunState.awaitingHuman : AutopilotRunState.queued;
-    const inserted = this.#insertRunAtomic(rule, { triggerKind: AutopilotTriggerKind.webhook, triggerKey, initialState, summary: extracted.framedPromptBlock, errorCode: heldForHuman ? decision.reason : null, nowMs });
+    const inserted = this.#insertRunAtomic(rule, {
+      triggerKind: AutopilotTriggerKind.webhook, triggerKey, altTriggerKey, initialState,
+      summary: extracted.framedPromptBlock, errorCode: heldForHuman ? decision.reason : null, nowMs, requireEnabled: true,
+    });
     if (inserted.deduplicated) return { status: 202, body: { ok: true, deduplicated: true, ap_run_id: inserted.run.ap_run_id } };
     if (!inserted.inserted) {
+      if (inserted.code === 'autopilot-rule-paused' || inserted.code === 'autopilot-rule-not-found') {
+        return { status: 401, body: { ok: false, error: 'unauthorized' } };
+      }
       this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, 'rejected', { actor: 'automation', delivery_id: verified.deliveryId, code: inserted.code, reason: inserted.reason });
       return { status: 429, body: { ok: false, error: inserted.code, reason: inserted.reason } };
     }
@@ -436,7 +424,7 @@ export class AutopilotService {
       store: this.#store, hosts: this.#hosts, workspaces: this.#workspaces,
       profiles: this.#profiles, daemons: this.#daemons, coordinator: this.#coordinator,
       getCentralOrigin: this.#getCentralOrigin, logger: this.#logger, activeTasks: this.#activeTasks,
-      budgetGuard: this.#budgetGuard,
+      budgetGuard: this.#budgetGuard, dispatchRun: this.#dispatchRun, assertHostAllowed: this.#assertHostAllowed,
       isDisposed: () => this.#disposed,
       pauseRule: (p, idArg, code) => this.pauseRule(p, idArg, code),
       emit: ev => this.#emit(ev),

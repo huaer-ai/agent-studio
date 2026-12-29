@@ -13,6 +13,7 @@ import { dispatchV07Rpc, isV07Rpc } from './v07-rpc.mjs';
 import { dispatchThreeLayerRpc, isThreeLayerRpc } from './three-layer-runtime.mjs';
 import { triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 import { resolveSubagentSessionFolder } from './super-agent-cockpit.mjs';
+import { assertOwnerGovernanceAllowed } from './governance-guard.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
@@ -62,6 +63,7 @@ export function createRpcDispatcher({
   };
 
   return async function dispatch(method, input, signal, principal, via = null) {
+    assertOwnerGovernanceAllowed(method, via, { store, principal });
     if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, profiles, git, coordinator, runLineage, notify, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via });
     if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, autopilot, assistantTriage, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger });
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync });

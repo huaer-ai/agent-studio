@@ -65,9 +65,11 @@ function makeFixture(t, { withDaemon } = {}) {
     async approve(p) { this.approvedCalls.push(p); return { applied: true, decision: p.decision }; },
     async cancelAgent() { return { cancelled: true }; },
     async startAgent(p) {
+      const nonce = /<verifier_verdict\s+nonce="([a-f0-9]+)">/.exec(String(p.prompt ?? ''))?.[1] ?? '';
+      const tag = nonce ? `<verifier_verdict nonce="${nonce}">{"nonce":"${nonce}","verdict":"pass","summary":"All checks green","findings":[],"commands_run":["npm test"]}</verifier_verdict>` : '<verifier_verdict>{"verdict":"pass","summary":"All checks green","findings":[],"commands_run":["npm test"]}</verifier_verdict>';
       queueMicrotask(() => {
         for (const fn of this.listeners) {
-          fn({ run_id: p.run_id, kind: 'output', data: '<verifier_verdict>{"verdict":"pass","summary":"All checks green","findings":[],"commands_run":["npm test"]}</verifier_verdict>' });
+          fn({ run_id: p.run_id, kind: 'output', data: tag });
           fn({ run_id: p.run_id, kind: 'exited', exit_code: 0 });
         }
       });
@@ -145,9 +147,10 @@ describe('M6 Cron Parser, Webhook Guard & Verifier Helpers (I15, I16)', () => {
 
     const nowMs = 1_700_000_000_000;
     const ts = String(Math.floor(nowMs / 1000));
-    const genSig = `sha256=${createHmac('sha256', secret).update(Buffer.concat([Buffer.from(`${ts}.`), raw])).digest('hex')}`;
-    assert.equal(verifyWebhookRequest({ provider: WebhookProvider.genericSigned, secret, headers: { 'x-agent-studio-timestamp': ts, 'x-agent-studio-signature': genSig, 'x-agent-studio-delivery': 'g-1' }, rawBody: raw, nowMs }).ok, true);
-    assert.equal(verifyWebhookRequest({ provider: WebhookProvider.genericSigned, secret, headers: { 'x-agent-studio-timestamp': String(Number(ts) - 400), 'x-agent-studio-signature': genSig, 'x-agent-studio-delivery': 'g-1' }, rawBody: raw, nowMs }).ok, false);
+    const genSig = `sha256=${createHmac('sha256', secret).update(Buffer.concat([Buffer.from(`rule-1.${ts}.g-1.custom.`), raw])).digest('hex')}`;
+    assert.equal(verifyWebhookRequest({ provider: WebhookProvider.genericSigned, secret, ruleId: 'rule-1', headers: { 'x-agent-studio-timestamp': ts, 'x-agent-studio-signature': genSig, 'x-agent-studio-delivery': 'g-1' }, rawBody: raw, nowMs }).ok, true);
+    assert.equal(verifyWebhookRequest({ provider: WebhookProvider.genericSigned, secret, ruleId: 'rule-2', headers: { 'x-agent-studio-timestamp': ts, 'x-agent-studio-signature': genSig, 'x-agent-studio-delivery': 'g-1' }, rawBody: raw, nowMs }).ok, false);
+    assert.equal(verifyWebhookRequest({ provider: WebhookProvider.genericSigned, secret, ruleId: 'rule-1', headers: { 'x-agent-studio-timestamp': String(Number(ts) - 400), 'x-agent-studio-signature': genSig, 'x-agent-studio-delivery': 'g-1' }, rawBody: raw, nowMs }).ok, false);
 
     const sanitized = extractAndSanitizeWebhookPayload({ provider: WebhookProvider.github, event: 'issues', payload: JSON.parse(raw.toString()) });
     assert.equal(sanitized.sender, 'evil-user');
@@ -315,10 +318,11 @@ describe('M6 AutopilotService E2E: Webhook, Cron, Coder->:ro Verifier, Daily Cap
       async removeSandbox() { return { removed: true }; },
       async startAgent(p) {
         startCalls.push(p);
+        const nonce = /<verifier_verdict\s+nonce="([a-f0-9]+)">/.exec(String(p.prompt ?? ''))?.[1] ?? '';
         setTimeout(() => {
           const emit = ev => { for (const fn of listeners) fn({ run_id: p.run_id, ...ev }); };
           if (scenario === 'pass') {
-            emit({ seq: 1, kind: 'delta', data: { text: '<verifier_verdict>{"verdict":"pass","summary":"RO verified","findings":[]}</verifier_verdict>' } });
+            emit({ seq: 1, kind: 'delta', data: { text: `<verifier_verdict nonce="${nonce}">{"nonce":"${nonce}","verdict":"pass","summary":"RO verified","findings":[]}</verifier_verdict>` } });
             emit({ seq: 2, kind: 'exited', data: { exit_code: 0 } });
           } else {
             emit({ seq: 1, kind: 'stderr', data: { text: 'permission requested: external_directory (/tmp/*); auto-rejecting' } });

@@ -62,11 +62,14 @@ func buildEnv(overrides map[string]*string) []string {
 	merged := make(map[string]string)
 	for _, kv := range os.Environ() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
+			if k == "AGENT_STUDIO_HOST_TOKEN" {
+				continue
+			}
 			merged[k] = v
 		}
 	}
 	for k, v := range overrides {
-		if !validEnvKey(k) {
+		if !validEnvKey(k) || k == "AGENT_STUDIO_HOST_TOKEN" {
 			continue
 		}
 		if v == nil {

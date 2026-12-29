@@ -23,6 +23,7 @@ export function createThreeLayerRuntime({
   ensureFreshSubscription, deferWorkflowReconcile = false, logger,
 } = {}) {
   const projects = new ProjectRegistry({ store });
+  runLineage?.setProjectResolver?.((p, envId) => projects.resolveForWorkspace(p, envId, { workspaces })?.project_id ?? null);
   const budgetLedger = new BudgetLedger({ store, projects, workspaces, runLineage, coordinator });
   const centralBudgetPort = budgetLedger.createExtensionPort(store.principal);
   const assistantMemory = new AssistantMemoryService({ store });
@@ -135,6 +136,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       workspaces: deps.workspaces,
       hosts: deps.hosts,
       store: deps.store,
+      via: deps.via ?? null,
     });
   }
   if (isAssistantRpc(method)) {

@@ -257,6 +257,10 @@ test('a repository\'s hooks, external diff and textconv programs never run',{ski
     git(root,'config','core.pager',`touch ${marker}; cat`);
     const git_=service(root);
     writeFileSync(join(root,'a.txt'),'one changed\n');
+    // SEC-02: repo-local diff.*.textconv is refused fail-closed before any git command executes.
+    await assert.rejects(()=>git_.status(),err=>err?.code==='git-unsafe-config');
+    assert.equal(existsSync(marker),false,'textconv was blocked before execution');
+    git(root,'config','--unset','diff.evil.textconv');
     await git_.status();
     await git_.diff({path:'a.txt'});
     await git_.stage(['a.txt']);

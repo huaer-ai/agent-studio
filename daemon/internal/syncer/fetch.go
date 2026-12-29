@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -34,6 +35,8 @@ type GitFetcher struct {
 	DirMode os.FileMode
 	// AllowFileProtocol is strictly for unit tests using local git repositories; production leaves it false (#52).
 	AllowFileProtocol bool
+	// LookupIPAddr overrides DNS resolution for SSRF testing (defaults to net.DefaultResolver.LookupIPAddr).
+	LookupIPAddr func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 // SyncGit clones a shallow copy of cloneURL into a staging directory, strips .git metadata
@@ -56,6 +59,16 @@ func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHea
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	if !f.AllowFileProtocol {
+		u, uerr := url.Parse(trimmedURL)
+		if uerr != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
+			return fmt.Errorf("invalid https git clone URL %q", cloneURL)
+		}
+		if err := checkGitCloneHostDNS(runCtx, u.Host, isAllowPrivateRFC1918(ctx), f.LookupIPAddr); err != nil {
+			return err
+		}
+	}
 
 	dirMode := f.DirMode
 	if dirMode == 0 {
@@ -147,23 +160,44 @@ func resolveTestInsteadOfOrigin(rawURL string) (string, bool) {
 	return "", false
 }
 
+var gitSubprocessEnvAllowlist = map[string]struct{}{
+	"PATH":          {},
+	"HOME":          {},
+	"USER":          {},
+	"LOGNAME":       {},
+	"TMPDIR":        {},
+	"LANG":          {},
+	"LC_ALL":        {},
+	"LC_CTYPE":      {},
+	"TZ":            {},
+	"SSL_CERT_FILE": {},
+	"SSL_CERT_DIR":  {},
+	"HTTP_PROXY":    {},
+	"HTTPS_PROXY":   {},
+	"ALL_PROXY":     {},
+	"NO_PROXY":      {},
+	"http_proxy":    {},
+	"https_proxy":   {},
+	"all_proxy":     {},
+	"no_proxy":      {},
+}
+
+// scrubbedGitEnv builds a minimal allowlisted environment for host-side git fetches so host secrets
+// (e.g. AGENT_STUDIO_HOST_TOKEN, cloud/LLM credentials) and git trace/config overrides are never inherited (DAEMON-SEC-05).
 func scrubbedGitEnv(allowGlobalConfig bool) []string {
-	out := make([]string, 0, len(os.Environ())+4)
+	out := make([]string, 0, len(gitSubprocessEnvAllowlist)+5)
 	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		switch {
-		case allowGlobalConfig && k == "GIT_CONFIG_GLOBAL":
-			out = append(out, kv)
-			continue
-		case strings.HasPrefix(k, "GIT_CONFIG_"),
-			k == "GIT_CURL_VERBOSE",
-			k == "GIT_TRACE",
-			strings.HasPrefix(k, "GIT_TRACE_"),
-			k == "GIT_ASKPASS",
-			k == "GIT_TERMINAL_PROMPT":
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
 			continue
 		}
-		out = append(out, kv)
+		if allowGlobalConfig && k == "GIT_CONFIG_GLOBAL" {
+			out = append(out, kv)
+			continue
+		}
+		if _, allowed := gitSubprocessEnvAllowlist[k]; allowed {
+			out = append(out, kv)
+		}
 	}
 	out = append(out,
 		"GIT_TERMINAL_PROMPT=0",

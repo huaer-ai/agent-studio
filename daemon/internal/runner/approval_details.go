@@ -147,14 +147,18 @@ func approvalKey(params map[string]any, kind, item string) approvalItemKey {
 }
 
 func boundedDetails(fields map[string]any) map[string]any {
-	encoded, err := json.Marshal(fields)
+	sanitized, _ := redactApprovalValue(fields, 0).(map[string]any)
+	if sanitized == nil {
+		sanitized = map[string]any{}
+	}
+	encoded, err := json.Marshal(sanitized)
 	if err != nil {
 		return map[string]any{"details_truncated": true}
 	}
 	if len(encoded) <= 60*1024 {
-		return fields
+		return sanitized
 	}
-	return map[string]any{"details_truncated": true, "preview": strings.ToValidUTF8(string(encoded[:8192]), "")}
+	return map[string]any{"details_truncated": true, "preview": redactToolString(strings.ToValidUTF8(string(encoded[:8192]), ""))}
 }
 
 func reviewFields(item map[string]any) map[string]any {
@@ -244,4 +248,34 @@ func (run *ManagedProcess) approvalDetails(method string, params map[string]any)
 		fields["rawInput"] = argv
 	}
 	return boundedDetails(fields)
+}
+
+// redactApprovalValue recursively redacts secret keys and secret patterns in approval payloads
+// without shrinking normal reviewable diffs below the 60 KiB boundedDetails threshold (DAEMON-SEC-12).
+func redactApprovalValue(v any, depth int) any {
+	if v == nil || depth > 8 {
+		return v
+	}
+	switch x := v.(type) {
+	case string:
+		return redactToolString(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactApprovalValue(item, depth+1)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if isSensitiveToolKey(k) {
+				out[k] = "[redacted]"
+				continue
+			}
+			out[k] = redactApprovalValue(val, depth+1)
+		}
+		return out
+	default:
+		return v
+	}
 }

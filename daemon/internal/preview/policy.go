@@ -37,15 +37,31 @@ var (
 	ErrRequiresReverseWS = errors.New("preview-requires-reverse-ws")
 )
 
+var defaultInfraBlockedPorts = map[int]struct{}{
+	2375:  {}, // Docker unencrypted TCP API
+	2376:  {}, // Docker TLS TCP API
+	3306:  {}, // MySQL
+	5432:  {}, // PostgreSQL
+	6379:  {}, // Redis
+	9200:  {}, // Elasticsearch
+	11211: {}, // Memcached
+	18080: {}, // Sandbox Egress UDS bridge
+	18081: {}, // Auxiliary Egress / admin bridge
+	27017: {}, // MongoDB
+}
+
 // ValidatePreviewPort enforces the hard M5 security boundary against EgressGateway / loopback bounce attacks:
-// only non-privileged TCP ports (1024..65535) are permitted, and 18080 plus any explicitly supplied
-// daemon/gateway/dsh loopback ports are unconditionally rejected.
+// only non-privileged TCP ports (1024..65535) are permitted, and 18080, common host infrastructure ports,
+// plus any explicitly supplied daemon/gateway/dsh loopback ports are unconditionally rejected (DAEMON-SEC-11).
 func ValidatePreviewPort(port int, extraBlocked ...int) error {
 	if port < MinPreviewPort || port > MaxPreviewPort {
 		return fmt.Errorf("%w: port %d outside allowed range %d..%d", ErrPortForbidden, port, MinPreviewPort, MaxPreviewPort)
 	}
 	if port == DefaultEgressBridgePort {
 		return fmt.Errorf("%w: port %d is reserved for sandbox egress bridge", ErrPortForbidden, port)
+	}
+	if _, infra := defaultInfraBlockedPorts[port]; infra {
+		return fmt.Errorf("%w: port %d is reserved infrastructure port", ErrPortForbidden, port)
 	}
 	for _, blocked := range extraBlocked {
 		if blocked > 0 && port == blocked {
@@ -103,8 +119,14 @@ func ExtractLoopbackPort(raw string) int {
 		}
 		host = h
 	}
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+	host = strings.TrimRight(strings.ToLower(strings.Trim(host, "[]")), ".")
+	isLoopback := host == "localhost" || strings.HasSuffix(host, ".localhost")
+	if !isLoopback {
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			isLoopback = true
+		}
+	}
+	if !isLoopback {
 		return 0
 	}
 	return ExtractPort(s)
