@@ -101,7 +101,7 @@ jobs:
           set -f
           for pkg in ${npm_pkgs}; do
             if ! printf '%s' "${pkg}" | grep -Eq '^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$'; then
-              echo "Refusing unpinned or invalid npm package specifier (exact @x.y.z version required): '${pkg}'" >&2
+              echo "Refusing invalid npm package specifier (exact @x.y.z version required): '${pkg}'" >&2
               exit 2
             fi
             validated_pkgs="${validated_pkgs:+${validated_pkgs} }${pkg}"
