@@ -12,17 +12,28 @@ const checkout = fileURLToPath(new URL('../../../', import.meta.url));
 const links = ['@deepseek-ai', 'ws', 'yaml'];
 
 function parsePatchEntries(raw, sdkRoot) {
-  const tryYaml = base => {
+  const tryBase = base => {
     try {
       const req = createRequire(join(base, 'package.json'));
+      // Prefer DSH's own parseEntryYaml (handles !!js custom YAML tags used by dsh-config-editor).
+      try {
+        const inc = req('@deepseek-ai/cordis-plugin-include');
+        if (typeof inc?.parseEntryYaml === 'function') {
+          const rows = inc.parseEntryYaml(raw);
+          if (Array.isArray(rows)) return rows;
+        }
+      } catch { /* fall through to plain yaml */ }
       const mod = req('yaml');
-      if (typeof mod?.parse === 'function') return mod.parse(raw);
+      if (typeof mod?.parse === 'function') {
+        const rows = mod.parse(raw);
+        if (Array.isArray(rows)) return rows;
+      }
     } catch { /* fall through */ }
     return undefined;
   };
-  const fromSdk = sdkRoot ? tryYaml(sdkRoot) : undefined;
+  const fromSdk = sdkRoot ? tryBase(sdkRoot) : undefined;
   if (Array.isArray(fromSdk)) return fromSdk;
-  const fromCheckout = tryYaml(join(checkout, '.deps/lib/node_modules/@deepseek-ai/dsh'));
+  const fromCheckout = tryBase(join(checkout, '.deps/lib/node_modules/@deepseek-ai/dsh'));
   if (Array.isArray(fromCheckout)) return fromCheckout;
   try {
     const parsed = JSON.parse(raw);

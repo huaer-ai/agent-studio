@@ -201,8 +201,10 @@ export async function runReadOnlyVerifier({
       verifySourceEnvId = src.workspace_id;
     }
   } else if (resolvedHostId && resolvedRoot && typeof workspaces?.list === 'function') {
+    const normPath = p => String(p ?? '').replace(/\/+$/, '') || '/';
+    const wantRoot = normPath(resolvedRoot);
     const match = (workspaces.list(principal, { include_failed: true }) ?? []).find(
-      w => w && w.host_id === resolvedHostId && (w.remote_root === resolvedRoot || w.worktree?.parent_repo_root === resolvedRoot),
+      w => w && w.host_id === resolvedHostId && (normPath(w.remote_root) === wantRoot || normPath(w.worktree?.parent_repo_root) === wantRoot),
     );
     if (match?.workspace_id) effectiveBudgetEnvId = match.workspace_id;
   }

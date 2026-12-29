@@ -79,7 +79,7 @@ describe('Phase 2.3: DSH 0.4 auxiliary-model studio-triage bridge (Q14/Q16)', ()
       source_kind: 'ci_event', title: 'CI red', payload: 'unit test failed',
     }, undefined, principal, { ...runtime, store, workspaces });
     assert.equal(resolveCalledWithPrimary, undefined, 'must never pass primary fallback to studio-triage');
-    assert.deepEqual(capturedStreamOpts[0].tools, [], 'studio-triage stream MUST have zero tools');
+    assert.equal(capturedStreamOpts[0].tools, undefined, 'studio-triage stream MUST omit tools (zero tools, no empty tools:[] wire array)');
     assert.equal(ingested.item.triage_model, 'deepseek-official/deepseek-flash');
     assert.equal(runtime.budgetLedger.getLedgerSpend(principal).by_source.auxiliary_triage?.cost_usd, 0.015);
 

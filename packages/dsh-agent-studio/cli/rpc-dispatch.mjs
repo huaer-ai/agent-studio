@@ -62,7 +62,7 @@ export function createRpcDispatcher({
   };
 
   return async function dispatch(method, input, signal, principal, via = null) {
-    if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, git, coordinator, runLineage, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, getTriageStatus, getSessionPersistence, via });
+    if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, profiles, git, coordinator, runLineage, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via });
     if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, autopilot, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger });
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync });
     switch (method) {

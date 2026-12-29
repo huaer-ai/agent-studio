@@ -237,8 +237,14 @@ export class ProjectRegistry {
     const row = this.#rawRow(principal, projectId);
     if (row.state === ProjectState.archived) return this.get(principal, projectId);
     const ts = now();
-    this.#store.db.prepare('UPDATE studio_projects SET state=?, updated_at=? WHERE project_id=? AND principal_id=?')
-      .run(ProjectState.archived, ts, projectId, principal);
+    const write = () => {
+      this.#store.db.prepare('UPDATE studio_projects SET state=?, updated_at=? WHERE project_id=? AND principal_id=?')
+        .run(ProjectState.archived, ts, projectId, principal);
+      this.#store.db.prepare('DELETE FROM studio_project_workspaces WHERE principal_id=? AND project_id=?')
+        .run(principal, projectId);
+    };
+    if (typeof this.#store.transaction === 'function') this.#store.transaction(write);
+    else write();
     this.#store.audit?.(principal, 'project.archive', projectId, ProjectState.archived, {});
     return this.get(principal, projectId);
   }
@@ -300,7 +306,9 @@ export class ProjectRegistry {
       .prepare('SELECT project_id FROM studio_project_workspaces WHERE principal_id=? AND workspace_id=?')
       .get(principal, workspaceId);
     if (direct?.project_id) {
-      const row = this.#store.db.prepare('SELECT * FROM studio_projects WHERE project_id=? AND principal_id=?').get(direct.project_id, principal);
+      const row = this.#store.db
+        .prepare('SELECT * FROM studio_projects WHERE project_id=? AND principal_id=? AND state=?')
+        .get(direct.project_id, principal, ProjectState.active);
       return row ? formatProjectRow(row, this.#workspaceIdsFor(principal, row.project_id)) : null;
     }
     if (!workspaces) return null;

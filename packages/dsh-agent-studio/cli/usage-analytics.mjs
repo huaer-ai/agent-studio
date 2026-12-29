@@ -263,7 +263,9 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
     const ledgerRows = ledger.listEntriesSince(principal, sinceIso, { project_id: projectFilter || null });
     for (const row of ledgerRows) {
       const cost = posNum(Number(row.cost_usd));
-      const tokens = posNum(Number(row.input_tokens)) + posNum(Number(row.output_tokens));
+      const tokens = posNum(Number(row.input_tokens)) + posNum(Number(row.output_tokens))
+        + posNum(Number(row.cache_read_tokens)) + posNum(Number(row.cache_write_tokens))
+        + posNum(Number(row.reasoning_tokens));
       const ts = Date.parse(row.created_at || '') || 0;
       const dayKey = row.day_key || (ts > 0 ? utcDayKey(ts) : '');
       const monthKey = row.month_key || dayKey.slice(0, 7);
@@ -311,7 +313,17 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
   totalCost = roundUsd(totalCost);
   ledgerMonthUsd = roundUsd(ledgerMonthUsd);
 
-  const budgetCfg = readUsageBudget(store, principal);
+  let budgetCfg = readUsageBudget(store, principal);
+  if (projectFilter && projects?.get) {
+    try {
+      const proj = projects.get(principal, projectFilter);
+      if (proj?.budget) {
+        budgetCfg = { ...proj.budget, updated_at: proj.updated_at ?? null, scope: 'project', project_id: proj.project_id, project_name: proj.name };
+      }
+    } catch (err) {
+      console.warn('agent-studio: project budget analytics lookup skipped:', err?.message ?? err);
+    }
+  }
   const dailyPct = budgetCfg.daily_usd > 0 ? Math.round((todayCost / budgetCfg.daily_usd) * 100) : 0;
   const monthlyPct = budgetCfg.monthly_usd > 0 ? Math.round((monthCost / budgetCfg.monthly_usd) * 100) : 0;
   const maxPct = Math.max(dailyPct, monthlyPct);

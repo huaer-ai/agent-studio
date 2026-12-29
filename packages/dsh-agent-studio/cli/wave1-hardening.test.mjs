@@ -62,7 +62,7 @@ describe('Wave 1.1: Real DSH 0.4 LlmRuntime.prepareCall + Cordis async slot + tr
           assert.equal(opts.provider, 'deepseek-official');
           assert.equal(opts.model, 'deepseek-flash');
           assert.equal(opts.maxTokens, 1024);
-          assert.deepEqual(opts.tools, []);
+          assert.equal(opts.tools, undefined, 'must omit tools (zero tools, no tools:[] sent on wire)');
           yield { type: 'block-start', index: 0, blockType: 'text' };
           yield { type: 'text-delta', index: 0, text: '{"priority":"action","summary":"CI lint failed","suggested_action":"Inspect job","requires_human":false}' };
           yield { type: 'block-end', index: 0 };

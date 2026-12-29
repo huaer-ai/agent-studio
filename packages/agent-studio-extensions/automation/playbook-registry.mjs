@@ -310,10 +310,11 @@ export function intersectPlaybookWithPolicy(playbook, { project = null, profileB
   }
   const projectTags = project?.allowed_host_tags ?? [];
   const pbTags = playbook.constraints?.allowed_host_tags ?? [];
+  const normTag = t => String(t ?? '').trim().toLowerCase();
   if (projectTags.length > 0 && pbTags.length > 0) {
-    const projTagSet = new Set(projectTags);
+    const projTagSet = new Set(projectTags.map(normTag));
     for (const t of pbTags) {
-      if (!projTagSet.has(t)) {
+      if (!projTagSet.has(normTag(t))) {
         throw new StudioError(
           'playbook-privilege-escalation',
           `playbook requests host tag "${t}" outside project "${project.name}" allowed_host_tags`,
@@ -321,8 +322,9 @@ export function intersectPlaybookWithPolicy(playbook, { project = null, profileB
       }
     }
   }
+  const projTagLower = new Set(projectTags.map(normTag));
   const effectiveHostTags = projectTags.length > 0
-    ? (pbTags.length > 0 ? pbTags.filter(t => projectTags.includes(t)) : [...projectTags])
+    ? (pbTags.length > 0 ? pbTags.filter(t => projTagLower.has(normTag(t))) : [...projectTags])
     : [...pbTags];
   const caps = [playbook.constraints?.max_budget_usd, project?.budget?.hard_daily_usd]
     .filter(v => typeof v === 'number' && v > 0);

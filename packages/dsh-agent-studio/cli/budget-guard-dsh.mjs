@@ -124,7 +124,8 @@ function normalizeUsageChunk(raw) {
   const cache_read_tokens = posInt(raw.cacheReadTokens ?? raw.cache_read_tokens);
   const cache_write_tokens = posInt(raw.cacheWriteTokens ?? raw.cache_write_tokens);
   const reasoning_tokens = posInt(raw.reasoningTokens ?? raw.reasoning_tokens);
-  const total_tokens = posInt(raw.totalTokens ?? raw.total_tokens) || (input_tokens + output_tokens);
+  const total_tokens = posInt(raw.totalTokens ?? raw.total_tokens)
+    || (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens);
   if (total_tokens <= 0 && cache_read_tokens <= 0 && cache_write_tokens <= 0 && reasoning_tokens <= 0 && posNum(raw.cost_usd ?? raw.costUsd) <= 0) {
     return null;
   }

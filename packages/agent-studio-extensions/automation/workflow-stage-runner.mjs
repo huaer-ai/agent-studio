@@ -62,6 +62,7 @@ async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow
 
     const isRecovery = stageRow.stage_status === StageStatus.running && stageRow.attempt > 0;
     let runId = isRecovery ? stageRow.remote_run_id : null;
+    let evictedMissing = false;
     if (runId && typeof ctx.inspectRun === 'function') {
       const inspected = await ctx.inspectRun(principal, runId);
       if (ctx.isDisposed() || signal.aborted) return { status: StageStatus.cancelled, costUsd: 0 };
@@ -70,17 +71,19 @@ async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow
           ? { status: StageStatus.completed, summary: inspected.summary ?? '', verdict: 'pass', costUsd: Number(inspected.costUsd || 0) }
           : { status: StageStatus.failed, summary: inspected.summary ?? '', error: inspected.error ?? 'remote run failed', costUsd: Number(inspected.costUsd || 0) };
       }
-      if (inspected?.missing) runId = null;
+      if (inspected?.missing) { runId = null; evictedMissing = true; }
     }
 
     if (!runId) {
-      // Crash recovery with persisted deterministic_op_id replays the SAME attempt & op_id (zero duplicate runs).
-      const attempt = isRecovery ? Number(stageRow.attempt) : Number(stageRow.attempt || 0) + 1;
-      const opId = (isRecovery && stageRow.deterministic_op_id) ? stageRow.deterministic_op_id : deterministicStageOpId(row.workflow_run_id, spec.id, attempt);
-      if (!isRecovery) {
+      // Mid-dispatch crash (remote_run_id=NULL) replays the SAME attempt & op_id (zero duplicates).
+      // Confirmed evicted daemon run (inspected.missing) bumps attempt so AgentRunCoordinator spawns a fresh replacement run.
+      const reusePriorOp = isRecovery && !evictedMissing && Boolean(stageRow.deterministic_op_id);
+      const attempt = reusePriorOp ? Number(stageRow.attempt) : Number(stageRow.attempt || 0) + 1;
+      const opId = reusePriorOp ? stageRow.deterministic_op_id : deterministicStageOpId(row.workflow_run_id, spec.id, attempt);
+      if (!reusePriorOp) {
         const ts = now();
         ctx.store.db.prepare(
-          "UPDATE studio_workflow_stages SET stage_status='running', attempt=?, deterministic_op_id=?, remote_run_id=NULL, started_at=COALESCE(started_at,?), updated_at=? WHERE stage_exec_id=? AND stage_status='pending'",
+          "UPDATE studio_workflow_stages SET stage_status='running', attempt=?, deterministic_op_id=?, remote_run_id=NULL, started_at=COALESCE(started_at,?), updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')",
         ).run(attempt, opId, ts, ts, stageRow.stage_exec_id);
         stageRow.attempt = attempt;
         stageRow.deterministic_op_id = opId;
@@ -158,20 +161,25 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
         return { id: tk.id, ok: true, summary: taskState[tk.id].summary ?? '' };
       }
       const role = playbook.roles[tk.role];
-      const opId = taskState[tk.id]?.op_id || deterministicStageOpId(row.workflow_run_id, spec.id, attempt, tk.id);
+      let recoveries = Number(taskState[tk.id]?.recoveries || 0);
+      let opId = taskState[tk.id]?.op_id || deterministicStageOpId(row.workflow_run_id, spec.id, attempt, tk.id);
       let runId = taskState[tk.id]?.remote_run_id ?? null;
       if (runId && typeof ctx.inspectRun === 'function') {
         const insp = await ctx.inspectRun(principal, runId);
         if (insp?.done) {
-          taskState[tk.id] = { op_id: opId, remote_run_id: runId, status: insp.ok ? StageStatus.completed : StageStatus.failed, summary: insp.summary ?? '', error: insp.error ?? null };
+          taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: runId, status: insp.ok ? StageStatus.completed : StageStatus.failed, summary: insp.summary ?? '', error: insp.error ?? null };
           saveTaskState();
           totalCost += Number(insp.costUsd || 0);
           return { id: tk.id, ok: Boolean(insp.ok), summary: insp.summary ?? insp.error ?? '' };
         }
-        if (insp?.missing) runId = null;
+        if (insp?.missing) {
+          runId = null;
+          recoveries += 1;
+          opId = deterministicStageOpId(row.workflow_run_id, spec.id, attempt, `${tk.id}:r${recoveries}`);
+        }
       }
       if (!runId) {
-        taskState[tk.id] = { op_id: opId, remote_run_id: null, status: StageStatus.running, summary: '', error: null };
+        taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: null, status: StageStatus.running, summary: '', error: null };
         saveTaskState();
         const body = renderStageTemplate(tk.prompt_template, { goal: row.goal, projectName: resolvedCtx.project?.name ?? '', stagesById, artifacts });
         const prompt = role.prompt_prefix ? `${role.prompt_prefix}\n\n${body}` : body;

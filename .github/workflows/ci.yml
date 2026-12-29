@@ -112,24 +112,25 @@ jobs:
         id: pw-cache
         with:
           path: |
-            .deps/browser
+            .playwright-cli
             ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-1.63.0
       - name: Setup SDK dependencies and Chromium
         run: |
           scripts/ci/setup-deps.sh
-          if [ ! -x .deps/browser/node_modules/.bin/playwright ]; then
-            mkdir -p .deps/browser
-            npm install --prefix .deps/browser --no-audit --no-fund --loglevel=error playwright@1.63.0
+          if [ ! -x .playwright-cli/node_modules/.bin/playwright ]; then
+            mkdir -p .playwright-cli
+            npm install --prefix .playwright-cli --no-audit --no-fund --loglevel=error playwright@1.63.0
           fi
           if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
-            .deps/browser/node_modules/.bin/playwright install-deps chromium
+            .playwright-cli/node_modules/.bin/playwright install-deps chromium
           else
-            .deps/browser/node_modules/.bin/playwright install --with-deps chromium
+            .playwright-cli/node_modules/.bin/playwright install --with-deps chromium
           fi
       - name: Client UI & Chromium browser tests
         run: |
           export AGENT_STUDIO_SDK="$PWD/.deps/lib/node_modules/@deepseek-ai/dsh"
+          export AGENT_STUDIO_PLAYWRIGHT="$PWD/.playwright-cli/node_modules"
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
             NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
             node --test --test-concurrency=1 packages/dsh-agent-studio/client/*.test.mjs
@@ -155,7 +156,7 @@ jobs:
         id: pw-cache
         with:
           path: |
-            .deps/browser
+            .playwright-cli
             ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-1.63.0
       - name: SSH host fixture and Chromium
@@ -164,18 +165,19 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends openssh-server ripgrep
           scripts/ci/ssh-host-fixture.sh start 2
-          if [ ! -x .deps/browser/node_modules/.bin/playwright ]; then
-            mkdir -p .deps/browser
-            npm install --prefix .deps/browser --no-audit --no-fund --loglevel=error playwright@1.63.0
+          if [ ! -x .playwright-cli/node_modules/.bin/playwright ]; then
+            mkdir -p .playwright-cli
+            npm install --prefix .playwright-cli --no-audit --no-fund --loglevel=error playwright@1.63.0
           fi
           if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
-            .deps/browser/node_modules/.bin/playwright install-deps chromium
+            .playwright-cli/node_modules/.bin/playwright install-deps chromium
           else
-            .deps/browser/node_modules/.bin/playwright install --with-deps chromium
+            .playwright-cli/node_modules/.bin/playwright install --with-deps chromium
           fi
       - name: Integration & real-DSH E2E tests
         run: |
           export AGENT_STUDIO_SDK="$PWD/.deps/lib/node_modules/@deepseek-ai/dsh"
+          export AGENT_STUDIO_PLAYWRIGHT="$PWD/.playwright-cli/node_modules"
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
             NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
             node --test --test-concurrency=1 scripts/dev/*.test.mjs

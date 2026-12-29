@@ -203,16 +203,16 @@ export class BudgetLedger {
     const whereProject = project_id ? ' AND project_id=?' : '';
     const baseParams = project_id ? [principal, project_id] : [principal];
     const dayRow = this.#store.db.prepare(
-      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND day_key=?`,
+      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND day_key=?`,
     ).get(...baseParams, dayKey);
     const monthRow = this.#store.db.prepare(
-      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=?`,
+      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=?`,
     ).get(...baseParams, monthKey);
     const allRow = this.#store.db.prepare(
       `SELECT COALESCE(SUM(cost_usd),0) AS usd FROM budget_ledger_entries WHERE principal_id=?${whereProject}`,
     ).get(...baseParams);
     const sourceRows = this.#store.db.prepare(
-      `SELECT source, COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) AS count, COALESCE(SUM(input_tokens+output_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=? GROUP BY source`,
+      `SELECT source, COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) AS count, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=? GROUP BY source`,
     ).all(...baseParams, monthKey);
     const bySource = {};
     for (const r of sourceRows) {
@@ -396,7 +396,7 @@ export class BudgetLedger {
       recordUsage: (entry = {}) => this.recordUsage(principal, entry),
       summarizeAndRecordEvents: ({ source = 'verifier', ref_id, environment_id, project_id, model, events = [] } = {}) => {
         const summary = summarizeRunUsage({ model, events });
-        if (!summary) return null;
+        if (!summary || !summary.has_usage) return null;
         return this.recordUsage(principal, {
           source, ref_id, environment_id, project_id, model,
           input_tokens: summary.input_tokens, output_tokens: summary.output_tokens,

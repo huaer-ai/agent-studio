@@ -170,7 +170,20 @@ export async function resumeHumanCheckpoint(store, principal, checkpointId, {
       project_id: cp.project_id, head_sha: currentHeadSha ?? cp.expected_head_sha,
     });
     const updated = getHumanCheckpoint(store, principal, cp.checkpoint_id);
-    const outcome = typeof onResume === 'function' ? await onResume(updated, { hold, retainHold: () => { transferHold = true; } }) : null;
+    let outcome = null;
+    if (typeof onResume === 'function') {
+      try {
+        outcome = await onResume(updated, { hold, retainHold: () => { transferHold = true; } });
+      } catch (resumeErr) {
+        // Standalone checkpoints (no external beforeCommit transaction) roll back to sleeping so operators can retry.
+        if (typeof beforeCommit !== 'function') {
+          store.db.prepare(
+            'UPDATE studio_human_checkpoints SET state=?, resolved_at=NULL, updated_at=? WHERE checkpoint_id=? AND principal_id=? AND state=?',
+          ).run(HumanCheckpointState.sleepingAwaitingHuman, new Date(nowMsFn()).toISOString(), cp.checkpoint_id, principal, HumanCheckpointState.resumed);
+        }
+        throw resumeErr;
+      }
+    }
     return { checkpoint: updated, ...(outcome ? { outcome } : {}), ...(transferHold ? { hold } : {}) };
   } finally {
     if (!transferHold) hold?.release?.();

@@ -126,9 +126,10 @@ export function createStudioTriageBridge(ctx, {
         if (typeof llm.prepareCall === 'function') {
           const call = await llm.prepareCall({ provider, model, maxTokens: 1024 }, signal, selected.configure);
           const baseConfig = call?.config && typeof call.config === 'object' ? call.config : { provider, model, maxTokens: 1024 };
-          return call.stream({ ...baseConfig, system: systemPrompt, messages: [userMsg], tools: [], signal });
+          // Omit `tools` (matches DSH dsh-session-title-llm): zero tools available AND avoids serializing `"tools": []` in dsh-llm-deepseek.
+          return call.stream({ ...baseConfig, system: systemPrompt, messages: [userMsg], signal });
         }
-        return llm.stream({ provider, model, system: systemPrompt, messages: [userMsg], tools: [], signal });
+        return llm.stream({ provider, model, system: systemPrompt, messages: [userMsg], signal });
       },
     );
 
