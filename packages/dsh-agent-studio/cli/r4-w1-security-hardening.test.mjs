@@ -211,6 +211,6 @@ describe('R4 Wave 1 PR 2: control_plane security hardening', () => {
     assert.match(script, /curl -qs --max-time 120 -K -/);
     assert.doesNotMatch(script, /\/agent-studio\/bin\/\$BIN_NAME\?token=/);
     assert.match(script, /KillMode=process/);
-    assert.match(script, /sd_esc\(\).*tr -d/);
+    assert.match(script, /sd_esc\(\)\s*\{[\s\S]*?\\r[\s\S]*?\\n[\s\S]*?\}/);
   });
 });
