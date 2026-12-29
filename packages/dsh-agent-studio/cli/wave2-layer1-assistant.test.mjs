@@ -66,7 +66,7 @@ describe('Wave 2.1: Singleton Resident Assistant Home, dsh-schedule & controlled
     assert.equal(createdDirs[0].cwd, join(dir, 'assistant'));
 
     // Bind live singleton session -> subsequent open reuses it!
-    ctx.sessions.set('sess-res-1', { id: 'sess-res-1', header: { cwd: join(dir, 'assistant') } });
+    ctx.sessions.set('sess-res-1', { id: 'sess-res-1', header: { cwd: join(dir, 'assistant'), agentPreset: 'super-agent' } });
     await dispatchThreeLayerRpc('assistant.home.bind', { dsh_workspace_id: 'dsh-asst-home', session_id: 'sess-res-1' }, undefined, principal, { ...runtime, ctx, store });
     const h2 = await dispatchThreeLayerRpc('assistant.home.open', {}, undefined, principal, { ...runtime, ctx, store, workspaces: { list: () => [] } });
     assert.equal(h2.session_id, 'sess-res-1');
@@ -98,7 +98,7 @@ describe('Wave 2.1: Singleton Resident Assistant Home, dsh-schedule & controlled
     const followups = [];
     const ctx = {
       sessions: new Map([
-        ['sess-resident', { id: 'sess-resident', header: { cwd: '/state/assistant' } }],
+        ['sess-resident', { id: 'sess-resident', header: { cwd: '/state/assistant', agentPreset: 'super-agent' } }],
         ['sess-central-other', { id: 'sess-central-other', header: { cwd: '/home/ubuntu/central' } }],
         ['sess-ws-a', { id: 'sess-ws-a', header: { cwd: '/a/ws-a' } }],
         ['sess-ws-b', { id: 'sess-ws-b', header: { cwd: '/a/ws-b' } }],
@@ -215,7 +215,7 @@ describe('Wave 2.3 & 2.4: triage.config.set, real triage.promote, unified Inbox 
     const router = { locate: cwd => (cwd?.startsWith('/a/') ? { anchor: cwd } : null) };
     const followups = [];
     const ctx = {
-      sessions: new Map([['sess-asst', { id: 'sess-asst', header: { cwd: '/state/assistant' } }]]),
+      sessions: new Map([['sess-asst', { id: 'sess-asst', header: { cwd: '/state/assistant', agentPreset: 'super-agent' } }]]),
       workspaceRegistry: { list: () => [{ id: 'dsh-asst', cwd: '/state/assistant', sessionIds: ['sess-asst'] }], archivedSessionIds: [] },
       sessionController: { resolveAgent: async () => ({ agent: { followup: msg => followups.push(msg) } }) },
     };

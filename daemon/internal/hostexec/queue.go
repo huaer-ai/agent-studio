@@ -6,7 +6,90 @@ import (
 	"sync"
 )
 
-const maxStdinQueueBytes = 16 * 1024 * 1024
+const (
+	maxStdinQueueBytes  = 16 * 1024 * 1024
+	ptySubQueueMaxEvents = 256
+)
+
+// ptySubscriber decouples PTY master reads from slow RPC/WS event consumers via a bounded FIFO queue (D-REL-08).
+type ptySubscriber struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	events []Event
+	closed bool
+}
+
+func newPTYSubscriber(fn func(Event)) *ptySubscriber {
+	sub := &ptySubscriber{}
+	sub.cond = sync.NewCond(&sub.mu)
+	go sub.drain(fn)
+	return sub
+}
+
+func (s *ptySubscriber) enqueue(ev Event) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if len(s.events) >= ptySubQueueMaxEvents {
+		dropIdx := -1
+		for i, cur := range s.events {
+			if cur.Kind != "exit" {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx >= 0 {
+			copy(s.events[dropIdx:], s.events[dropIdx+1:])
+			s.events[len(s.events)-1] = Event{}
+			s.events = s.events[:len(s.events)-1]
+		} else if ev.Kind != "exit" {
+			s.mu.Unlock()
+			return
+		}
+	}
+	s.events = append(s.events, ev)
+	if ev.Kind == "exit" {
+		s.closed = true
+	}
+	s.cond.Signal()
+	s.mu.Unlock()
+}
+
+func (s *ptySubscriber) close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		s.events = nil
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+func (s *ptySubscriber) drain(fn func(Event)) {
+	for {
+		s.mu.Lock()
+		for len(s.events) == 0 && !s.closed {
+			s.cond.Wait()
+		}
+		if len(s.events) == 0 && s.closed {
+			s.mu.Unlock()
+			return
+		}
+		ev := s.events[0]
+		s.events[0] = Event{}
+		s.events = s.events[1:]
+		if len(s.events) == 0 {
+			s.events = nil
+		}
+		s.mu.Unlock()
+		fn(ev)
+		if ev.Kind == "exit" {
+			return
+		}
+	}
+}
 
 type stdinQueue struct {
 	mu            sync.Mutex
@@ -120,6 +203,7 @@ func (m *Manager) ReserveStart(p StartParams) (*StartReservation, error) {
 		stdinAllowed: p.StdinPipe || p.PTY || p.StdinData != "",
 		isPTY:        p.PTY,
 		stdinQ:       newStdinQueue(),
+		reapedCh:     make(chan struct{}),
 	}
 	if p.StdinData != "" {
 		_ = entry.stdinQ.enqueue([]byte(p.StdinData), !p.StdinPipe && !p.PTY)

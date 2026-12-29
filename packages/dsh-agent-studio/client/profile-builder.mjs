@@ -302,11 +302,11 @@ export function createVisualProfileBuilder({ React, call, Button }) {
               Number(item.count) > 1 ? h('span', { className: 'as-chip as-mono', 'data-tone': 'warn' }, `×${item.count}`) : null,
               h(Button, {
                 label: `+ ${t.egressAllowDirectBtn ?? 'Allow direct'}`, small: true, disabled, testId: `visual-egress-allow-direct-${item.host}`,
-                onClick: () => onChangeJson(JSON.stringify(edApplyEgressRule(doc, item.host, 'direct'), null, 2)),
+                onClick: () => { try { onChangeJson(JSON.stringify(edApplyEgressRule(doc, item.host, 'direct'), null, 2)); } catch (err) { console.warn('agent-studio: allow direct rule failed:', err?.message ?? err); } },
               }),
               h(Button, {
                 label: `+ ${t.egressAllowProxyBtn ?? 'Via proxy'}`, small: true, variant: 'ghost', disabled, testId: `visual-egress-allow-proxy-${item.host}`,
-                onClick: () => onChangeJson(JSON.stringify(edApplyEgressRule(doc, item.host, 'upstream_proxy', proxyInfo?.upstream || 'http://127.0.0.1:10080', proxyInfo?.credential_ref || ''), null, 2)),
+                onClick: () => { try { onChangeJson(JSON.stringify(edApplyEgressRule(doc, item.host, 'upstream_proxy', proxyInfo?.upstream || 'http://127.0.0.1:10080', proxyInfo?.credential_ref || ''), null, 2)); } catch (err) { console.warn('agent-studio: allow proxy rule failed:', err?.message ?? err); } },
               }))));
         })(),
         h('div', { className: 'as-actions' },

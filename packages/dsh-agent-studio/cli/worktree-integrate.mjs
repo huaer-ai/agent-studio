@@ -219,7 +219,7 @@ async function applyDirectFileOverride(srcEntry, targetEntry, relPath, signal) {
  * Preflight (`dry_run: true`, default) or atomically integrate patches from 1..16 parallel worktrees
  * onto a connected target workspace with an automatic undoable Git Checkpoint and rollback-on-error.
  */
-export async function integrateWorktrees(principal, input, { workspaces, router, git, store, signal }) {
+export async function integrateWorktrees(principal, input, { workspaces, router, git, projects = null, store, signal }) {
   fields(
     input,
     ['target_workspace_id', 'source_workspace_ids', 'dry_run', 'allow_overlap', 'label', 'include_diffs', 'file_selections', 'file_resolutions', 'merge_strategy'],
@@ -252,10 +252,30 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
   const perWorktree = [];
   const conflicts = [];
 
+  const targetProjId = projects?.resolveForWorkspace ? (projects.resolveForWorkspace(principal, targetId, { workspaces })?.project_id ?? null) : null;
+  const targetRepoRoot = targetWs.worktree?.parent_repo_root || targetWs.remote_root || '';
   for (const srcId of sourceIds) {
     const srcWs = workspaces.get(principal, srcId);
     requireThat(srcWs.state === EnvironmentState.ready && srcWs.connection?.state === ChannelState.connected,
       'environment-unavailable', `source workspace ${srcId} must be connected`);
+    // CP-CLI-06: enforce same-Project isolation and worktree lineage before reading or applying patches.
+    if (projects?.resolveForWorkspace) {
+      const srcProjId = projects.resolveForWorkspace(principal, srcId, { workspaces })?.project_id ?? null;
+      requireThat(srcProjId === targetProjId, 'cross-project-forbidden', `source worktree ${srcId} is outside target workspace ${targetId} project boundary (Q16)`);
+    }
+    requireThat(Boolean(srcWs.worktree), 'worktree-lineage-mismatch', `source workspace ${srcId} is not a managed worktree`);
+    if (srcWs.host_id && targetWs.host_id) {
+      requireThat(srcWs.host_id === targetWs.host_id, 'worktree-lineage-mismatch', `source worktree ${srcId} is on a different host than target ${targetId}`);
+    }
+    const srcParentId = srcWs.worktree?.parent_workspace_id ?? null;
+    if (srcParentId) {
+      const sameFamily = srcParentId === targetWs.workspace_id || (targetWs.worktree?.parent_workspace_id && srcParentId === targetWs.worktree.parent_workspace_id);
+      requireThat(sameFamily, 'worktree-lineage-mismatch', `source worktree ${srcId} is derived from ${srcParentId}, not ${targetId}`);
+    }
+    const srcParentRoot = srcWs.worktree?.parent_repo_root ?? null;
+    if (srcParentRoot && targetRepoRoot) {
+      requireThat(srcParentRoot === targetRepoRoot, 'worktree-lineage-mismatch', `source worktree ${srcId} belongs to a different repository root than ${targetId}`);
+    }
     const srcGit = git.for(srcWs.anchor_path);
     await srcGit.guard(signal, { fresh: true });
     const srcEntry = router?.serving?.(srcWs.anchor_path) ?? null;

@@ -297,7 +297,7 @@ export function intersectPlaybookWithPolicy(playbook, { project = null, profileB
   }
   let allowedBackends = new Set(playbook.constraints?.allowed_backends ?? BUILTIN_REMOTE_BACKENDS);
   if (Array.isArray(profileBackends)) {
-    const profSet = new Set(profileBackends);
+    const profSet = new Set(profileBackends.map(b => (b === 'claude' ? 'claude-code' : b)));
     allowedBackends = new Set([...allowedBackends].filter(b => profSet.has(b)));
   }
   for (const [roleId, role] of Object.entries(playbook.roles ?? {})) {

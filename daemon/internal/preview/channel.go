@@ -167,20 +167,24 @@ func (m *Manager) handleCentralOpen(ctx context.Context, st *Stream, meta []byte
 	if err := json.Unmarshal(meta, &req); err != nil {
 		return fmt.Errorf("%w: malformed preview open payload", ErrPortForbidden)
 	}
+	gen, closed := m.envGeneration(req.EnvID)
+	if closed {
+		return errors.New("preview manager closed")
+	}
 	target, err := m.OpenStream(ctx, req.EnvID, req.Kind, req.Port)
 	if err != nil {
 		return err
 	}
-	untrackSt, okSt := m.trackEnvStream(req.EnvID, st)
+	untrackSt, okSt := m.trackEnvStreamGen(req.EnvID, gen, st)
 	if !okSt {
 		_ = target.Close()
-		return errors.New("preview manager closed")
+		return errors.New("preview environment closed")
 	}
-	untrackTarget, okTarget := m.trackEnvStream(req.EnvID, target)
+	untrackTarget, okTarget := m.trackEnvStreamGen(req.EnvID, gen, target)
 	if !okTarget {
 		untrackSt()
 		_ = target.Close()
-		return errors.New("preview manager closed")
+		return errors.New("preview environment closed")
 	}
 	if err := st.AcceptOpen(); err != nil {
 		untrackTarget()
@@ -221,6 +225,7 @@ func pumpRW(a *Stream, b io.ReadWriteCloser) {
 			return
 		}
 		_ = a.CloseWrite()
+		_ = a.SetReadDeadline(time.Now().Add(bridgeHalfCloseGrace))
 	}()
 	wg.Wait()
 	_ = b.Close()

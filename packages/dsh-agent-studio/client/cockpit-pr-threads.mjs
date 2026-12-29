@@ -31,18 +31,20 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
     const [replyDrafts, setReplyDrafts] = useState({});
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
+    const loadSeqRef = useRef(0);
 
     const loadThreads = async (showResolved = includeResolved) => {
       if (!binding?.binding_id) return;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         const res = await call('pr.threads', { binding_id: binding.binding_id, include_resolved: showResolved });
-        if (aliveRef.current) setData(res ?? null);
+        if (aliveRef.current && loadSeqRef.current === seq) setData(res ?? null);
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (aliveRef.current && loadSeqRef.current === seq) setError(err);
       } finally {
-        if (aliveRef.current) setLoading(false);
+        if (aliveRef.current && loadSeqRef.current === seq) setLoading(false);
       }
     };
 
@@ -50,7 +52,7 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
       aliveRef.current = true;
       setReplyDrafts({});
       void loadThreads(includeResolved);
-      return () => { aliveRef.current = false; };
+      return () => { aliveRef.current = false; loadSeqRef.current += 1; };
     }, [binding?.binding_id, includeResolved]);
 
     const submitReply = async (ev, threadId) => {

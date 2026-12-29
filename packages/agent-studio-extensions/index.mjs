@@ -63,4 +63,5 @@ export {
   TriageState,
   HumanCheckpointState,
   ensureAssistantTriageTables,
+  wrapUntrustedTriageItems,
 } from './notify/assistant-triage.mjs';

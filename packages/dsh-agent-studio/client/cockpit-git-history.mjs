@@ -181,8 +181,10 @@ export function createCommitHistorySection({ React, call, Button }) {
           h('div', {
             className: 'as-list-row as-diff-row',
             style: { alignItems: 'center', gap: '6px' },
+            role: 'button', tabIndex: 0, 'aria-expanded': String(expanded),
             'data-testid': `git-commit-${c.short_hash}`,
             onClick: () => toggleCommit(c.hash),
+            onKeyDown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleCommit(c.hash); } },
           },
             h('span', { style: { opacity: 0.7, flex: 'none' } }, expanded ? '▾' : '▸'),
             h('code', { className: 'as-chip as-mono', style: { fontSize: '11px', flex: 'none' } }, c.short_hash),

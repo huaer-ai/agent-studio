@@ -6,6 +6,15 @@ import { storedSessionCwd } from './plugin-helpers.mjs';
 
 const BUDGET_KV_KEY = 'studio_usage_budget';
 const budgetScopeStorage = new AsyncLocalStorage();
+const remoteHoldStorage = new AsyncLocalStorage();
+
+/** Claim the concurrency reservation acquired synchronously in `llm/stream` for a `studio:*` remote turn (CP-08). */
+export function consumeRemoteBudgetHold() {
+  const box = remoteHoldStorage.getStore();
+  if (!box || box.claimed || !box.hold) return null;
+  box.claimed = true;
+  return box.hold;
+}
 let cachedDshLlmErrorCtor = null;
 const dshLlmErrorLoadPromise = import('@deepseek-ai/dsh-llm')
   .then(mod => { if (typeof mod?.LlmError === 'function') cachedDshLlmErrorCtor = mod.LlmError; return cachedDshLlmErrorCtor; })
@@ -229,22 +238,46 @@ export function installCentralBudgetGuard(scope, {
       const envScope = typeof resolveSessionScope === 'function'
         ? (resolveSessionScope(options?.sessionId) ?? {})
         : { environment_id: null, project_id: resolveProjectId(options?.sessionId) ?? null };
-      const preCheck = ledger.checkAndReserve(principal, {
+      // CP-08: acquire a REAL concurrency reservation synchronously in llm/stream (no dryRun race window)
+      // and hand it off to DshLlmBridgeAdapter via remoteHoldStorage (releasing automatically if unclaimed).
+      const hold = ledger.checkAndReserve(principal, {
         project_id: envScope.project_id ?? null,
         environment_id: envScope.environment_id ?? null,
         source: 'remote_run',
         ref_id: options?.sessionId ?? null,
-        dryRun: true,
       });
-      if (preCheck.blocked) {
-        const msg = formatBudgetExceededMessage(preCheck);
+      if (hold.blocked) {
+        const msg = formatBudgetExceededMessage(hold);
         store?.audit?.(principal, 'budget.remote_llm_blocked', envScope.environment_id || envScope.project_id || 'global', 'blocked', {
-          source: 'remote_run', provider, model: options?.model ?? '', scope: preCheck.scope, period: preCheck.period,
-          spent_usd: preCheck.spent_usd, reserved_usd: preCheck.reserved_usd, limit_usd: preCheck.limit_usd,
+          source: 'remote_run', provider, model: options?.model ?? '', scope: hold.scope, period: hold.period,
+          spent_usd: hold.spent_usd, reserved_usd: hold.reserved_usd, limit_usd: hold.limit_usd,
         });
         throw makeBudgetExceededError(resolvedLlmError, msg);
       }
-      return next(options);
+      const holder = { hold, claimed: false };
+      let inner;
+      try {
+        inner = remoteHoldStorage.run(holder, () => next(options));
+      } catch (err) {
+        if (!holder.claimed) hold.release?.();
+        throw err;
+      }
+      if (!inner || typeof inner[Symbol.asyncIterator] !== 'function') {
+        if (!holder.claimed) hold.release?.();
+        return inner;
+      }
+      return (async function* reservedRemoteStream() {
+        try {
+          const it = inner[Symbol.asyncIterator]();
+          while (true) {
+            const step = await remoteHoldStorage.run(holder, () => it.next());
+            if (step.done) break;
+            yield step.value;
+          }
+        } finally {
+          if (!holder.claimed) hold.release?.();
+        }
+      })();
     }
 
     const asyncScope = budgetScopeStorage.getStore();

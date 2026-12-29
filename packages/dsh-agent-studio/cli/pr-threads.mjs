@@ -69,9 +69,9 @@ mutation($threadId:ID!) {
   }
 }`;
 
-async function resolveSafeEndpoint(url, provider, fetchImpl, { skipDns = false } = {}) {
+async function resolveSafeEndpoint(url, hostSpec, fetchImpl, { skipDns = false } = {}) {
   await assertSafeCentralUrl(url, {
-    allowPrivate: provider === 'gitlab',
+    allowPrivate: Boolean(hostSpec),
     allowHttp: false,
     skipDns: skipDns || fetchImpl !== globalThis.fetch,
     code: 'ssrf-blocked',
@@ -88,7 +88,7 @@ async function githubGraphqlEndpoint(host, hostSpec, fetchImpl, opts = {}) {
     const h = String(host ?? '').trim().toLowerCase();
     url = h === 'github.com' ? 'https://api.github.com/graphql' : `https://${h}/api/graphql`;
   }
-  return resolveSafeEndpoint(url, 'github', fetchImpl, opts);
+  return resolveSafeEndpoint(url, hostSpec, fetchImpl, opts);
 }
 
 async function gitlabDiscussionsBase(host, hostSpec, repo, mrIid, fetchImpl, opts = {}) {
@@ -97,7 +97,7 @@ async function gitlabDiscussionsBase(host, hostSpec, repo, mrIid, fetchImpl, opt
     ? (custom.endsWith('/api/v4') ? custom : `${custom}/api/v4`)
     : `https://${String(host ?? '').trim().toLowerCase()}/api/v4`;
   const url = `${base}/projects/${encodeURIComponent(repo)}/merge_requests/${encodeURIComponent(String(mrIid))}/discussions`;
-  return resolveSafeEndpoint(url, 'gitlab', fetchImpl, opts);
+  return resolveSafeEndpoint(url, hostSpec, fetchImpl, opts);
 }
 
 async function resolveScopedThreadAuth(principal, binding, { workspaces, profiles, getCredentialProvider }) {
@@ -212,7 +212,7 @@ export async function listPrReviewThreads(principal, input, {
     if (binding.provider === 'gitlab') {
       for (let page = 1; page <= MAX_THREAD_PAGES; page += 1) {
         const url = `${endpoint}?per_page=50&page=${page}`;
-        const { data: list, headers } = await forgeJson(fetchImpl, url, { headers: { 'PRIVATE-TOKEN': token }, signal, returnHeaders: true, allowPrivate: true });
+        const { data: list, headers } = await forgeJson(fetchImpl, url, { headers: { 'PRIVATE-TOKEN': token }, signal, returnHeaders: true, allowPrivate: Boolean(hostSpec) });
         threads.push(...parseGitLabDiscussions(list));
         const nextPage = Number(headers?.get?.('x-next-page') || 0);
         if (!nextPage || nextPage <= page) break;
@@ -226,6 +226,7 @@ export async function listPrReviewThreads(principal, input, {
           headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
           body: { query: GITHUB_THREADS_QUERY, variables: { owner, name, number: Number(binding.pr_number), after } },
           signal,
+          allowPrivate: Boolean(hostSpec),
         });
         const conn = data?.data?.repository?.pullRequest?.reviewThreads;
         for (const th of (conn?.nodes ?? []).filter(Boolean)) {
@@ -273,11 +274,11 @@ export async function replyToPrReviewThread(principal, input, {
     if (binding.provider === 'gitlab') {
       const base = await gitlabDiscussionsBase(binding.host, hostSpec, binding.repo, binding.pr_number, fetchImpl);
       const url = `${base}/${encodeURIComponent(threadId)}/notes`;
-      const created = await forgeJson(fetchImpl, url, { method: 'POST', headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' }, body: { body }, signal, allowPrivate: true });
+      const created = await forgeJson(fetchImpl, url, { method: 'POST', headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' }, body: { body }, signal, allowPrivate: Boolean(hostSpec) });
       comment = { id: String(created?.id ?? ''), author: created?.author?.username || 'you', body: String(created?.body ?? body), created_at: created?.created_at || new Date().toISOString() };
     } else {
       const endpoint = await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl);
-      const data = await forgeJson(fetchImpl, endpoint, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: { query: GITHUB_REPLY_MUTATION, variables: { threadId, body } }, signal });
+      const data = await forgeJson(fetchImpl, endpoint, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: { query: GITHUB_REPLY_MUTATION, variables: { threadId, body } }, signal, allowPrivate: Boolean(hostSpec) });
       const c = data?.data?.addPullRequestReviewThreadReply?.comment ?? {};
       comment = { id: String(c.id ?? ''), author: c.author?.login || 'you', body: String(c.body ?? body), created_at: c.createdAt || new Date().toISOString(), url: c.url || '' };
     }
@@ -304,10 +305,10 @@ export async function setPrReviewThreadResolved(principal, input, {
     if (binding.provider === 'gitlab') {
       const base = await gitlabDiscussionsBase(binding.host, hostSpec, binding.repo, binding.pr_number, fetchImpl);
       const url = `${base}/${encodeURIComponent(threadId)}`;
-      await forgeJson(fetchImpl, url, { method: 'PUT', headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' }, body: { resolved }, signal, allowPrivate: true });
+      await forgeJson(fetchImpl, url, { method: 'PUT', headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' }, body: { resolved }, signal, allowPrivate: Boolean(hostSpec) });
     } else {
       const endpoint = await githubGraphqlEndpoint(binding.host, hostSpec, fetchImpl);
-      await forgeJson(fetchImpl, endpoint, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: { query: resolved ? GITHUB_RESOLVE_MUTATION : GITHUB_UNRESOLVE_MUTATION, variables: { threadId } }, signal });
+      await forgeJson(fetchImpl, endpoint, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: { query: resolved ? GITHUB_RESOLVE_MUTATION : GITHUB_UNRESOLVE_MUTATION, variables: { threadId } }, signal, allowPrivate: Boolean(hostSpec) });
     }
   } catch (err) {
     throw explainHostEgressWriteError(err, { hostSpec, host: binding.host, action: 'Resolving PR review thread' });

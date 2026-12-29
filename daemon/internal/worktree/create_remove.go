@@ -99,7 +99,12 @@ func (m *Manager) Create(ctx context.Context, p proto.WorktreeCreateParams) (pro
 	}
 	m.mu.Unlock()
 	if lerr != nil {
-		_ = gitguard.RemoveDirNoFollow(realWorktreesRoot, targetPath)
+		if mode == proto.WorktreeModeHostWorktree {
+			_, _, _ = gitguard.RunGit(ctx, realRepo, true, nil, "worktree", "remove", "--force", "--", targetPath)
+			_, _, _ = gitguard.RunGit(ctx, realRepo, false, nil, "branch", "-D", "--", branch)
+		} else {
+			_ = gitguard.RemoveDirNoFollow(realWorktreesRoot, targetPath)
+		}
 		return proto.WorktreeCreateResult{}, lerr
 	}
 

@@ -88,9 +88,16 @@ func prepareBareHostAgySubEnv(out map[string]string, managedDir string, explicit
 	}
 	linkPath := filepath.Join(cliDir, "antigravity-oauth-token")
 	if cur, err := os.Readlink(linkPath); err != nil || cur != tokPath {
-		_ = os.Remove(linkPath)
-		if err := os.Symlink(tokPath, linkPath); err != nil {
+		// D-REL-05: Atomic temp symlink + rename avoids concurrent bare-host EEXIST/ENOENT races.
+		tmpLink := fmt.Sprintf("%s.tmp-%d-%d", linkPath, os.Getpid(), time.Now().UnixNano())
+		if err := os.Symlink(tokPath, tmpLink); err != nil {
 			return err
+		}
+		if err := os.Rename(tmpLink, linkPath); err != nil {
+			_ = os.Remove(tmpLink)
+			if cur2, rerr := os.Readlink(linkPath); rerr != nil || cur2 != tokPath {
+				return err
+			}
 		}
 	}
 	out["HOME"] = agyHome

@@ -83,6 +83,7 @@ export function collectCredentialRefs(content) {
     }
   };
   pushCredMap('', content.backends);
+  pushCredMap('harness:', content.harnesses);
   if (isPlainObj(content.git) && isPlainObj(content.git.credentials)) pushRef('git', 'token', content.git.credentials.token);
   if (isPlainObj(content.model_config) && isPlainObj(content.model_config.providers)) {
     for (const [route, provider] of Object.entries(content.model_config.providers)) {

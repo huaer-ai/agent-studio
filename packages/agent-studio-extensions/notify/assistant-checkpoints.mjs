@@ -126,34 +126,54 @@ export function listHumanCheckpoints(store, principal, { project_id = null, stat
 }
 
 export async function resumeHumanCheckpoint(store, principal, checkpointId, {
-  currentHeadSha = null, allow_head_drift = false, budgetGuard = null, onResume = null, beforeCommit = null, nowMsFn = () => Date.now(),
+  currentHeadSha = null, currentGitRef = null, allow_head_drift = false,
+  budgetGuard = null, onResume = null, beforeCommit = null, onExpired = null, nowMsFn = () => Date.now(),
 } = {}) {
   const cp = getHumanCheckpoint(store, principal, checkpointId);
   requireThat(cp.state === HumanCheckpointState.sleepingAwaitingHuman, 'checkpoint-not-sleeping', `checkpoint ${cp.checkpoint_id} is ${cp.state}`);
   const nowMs = nowMsFn();
   const ts = new Date(nowMs).toISOString();
   if (cp.expires_at && Date.parse(cp.expires_at) < nowMs) {
-    store.db.prepare(
-      'UPDATE studio_human_checkpoints SET state=?, resolved_at=?, updated_at=? WHERE checkpoint_id=? AND state=?',
-    ).run(HumanCheckpointState.expired, ts, ts, cp.checkpoint_id, HumanCheckpointState.sleepingAwaitingHuman);
+    const expireTx = () => {
+      store.db.prepare(
+        'UPDATE studio_human_checkpoints SET state=?, resolved_at=?, updated_at=? WHERE checkpoint_id=? AND state=?',
+      ).run(HumanCheckpointState.expired, ts, ts, cp.checkpoint_id, HumanCheckpointState.sleepingAwaitingHuman);
+      if (typeof onExpired === 'function') onExpired(cp, ts);
+    };
+    if (typeof store.transaction === 'function') store.transaction(expireTx);
+    else expireTx();
     throw new StudioError('checkpoint-expired', `checkpoint ${cp.checkpoint_id} expired at ${cp.expires_at}`);
   }
-  if (cp.expected_head_sha && allow_head_drift !== true) {
-    if (!currentHeadSha) {
+  if (allow_head_drift !== true) {
+    if (cp.environment_id && !cp.expected_head_sha) {
       throw new StudioError(
         'checkpoint-head-unverified',
-        `cannot verify current branch HEAD against expected ${cp.expected_head_sha.slice(0, 12)}; reconnect workspace or pass allow_head_drift: true`,
+        `workspace checkpoint ${cp.checkpoint_id} has no expected_head_sha snapshot; inspect workspace or pass allow_head_drift: true (Q17)`,
       );
     }
-    if (currentHeadSha !== cp.expected_head_sha) {
+    if (cp.expected_head_sha) {
+      if (!currentHeadSha) {
+        throw new StudioError(
+          'checkpoint-head-unverified',
+          `cannot verify current branch HEAD against expected ${cp.expected_head_sha.slice(0, 12)}; reconnect workspace or pass allow_head_drift: true`,
+        );
+      }
+      if (currentHeadSha !== cp.expected_head_sha) {
+        throw new StudioError(
+          'checkpoint-head-drift',
+          `branch head moved from ${cp.expected_head_sha.slice(0, 12)} to ${String(currentHeadSha).slice(0, 12)}; review changes or pass allow_head_drift: true`,
+        );
+      }
+    }
+    if (cp.git_ref && currentGitRef && currentGitRef !== cp.git_ref) {
       throw new StudioError(
-        'checkpoint-head-drift',
-        `branch head moved from ${cp.expected_head_sha.slice(0, 12)} to ${String(currentHeadSha).slice(0, 12)}; review changes or pass allow_head_drift: true`,
+        'checkpoint-branch-drift',
+        `branch switched from "${cp.git_ref}" to "${currentGitRef}"; review changes or pass allow_head_drift: true (Q17)`,
       );
     }
   }
   const hold = budgetGuard?.checkAndReserve?.({
-    project_id: cp.project_id, environment_id: cp.environment_id, source: 'checkpoint_resume', ref_id: cp.checkpoint_id,
+    principal, project_id: cp.project_id, environment_id: cp.environment_id, source: 'checkpoint_resume', ref_id: cp.checkpoint_id,
   });
   let transferHold = false;
   try {

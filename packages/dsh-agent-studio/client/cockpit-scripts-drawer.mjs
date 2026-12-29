@@ -29,10 +29,13 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
     const [feedback, setFeedback] = useState(null);
     const aliveRef = useRef(true);
     const loadSeqRef = useRef(0);
+    const inFlightRef = useRef(false);
 
     const loadAll = async (silent = false) => {
       if (!workspace?.workspace_id) return;
+      if (silent && inFlightRef.current) return;
       const seq = ++loadSeqRef.current;
+      inFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
         const res = await call('workspace.scripts.list', { workspace_id: workspace.workspace_id });
@@ -45,6 +48,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
       } catch (err) {
         if (aliveRef.current && loadSeqRef.current === seq && !silent) setError(err);
       } finally {
+        if (loadSeqRef.current === seq) inFlightRef.current = false;
         if (aliveRef.current && loadSeqRef.current === seq) setLoading(false);
       }
     };

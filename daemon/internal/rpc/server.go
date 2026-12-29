@@ -60,7 +60,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	var writeMu sync.Mutex
 	var connClosed bool
 	send := func(v any) {
-		raw, err := json.Marshal(v)
+		raw, err := marshalRPCEnvelope(v)
 		if err != nil {
 			return
 		}
@@ -110,6 +110,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
 	}
 	handleReq := func(req proto.Request) {
+		defer recoverAsyncRPC(req.ID, req.Method, sendResp)
 		result, rpcErr := s.dispatch(connCtx, connID, req, emitAgent, emitExec, subs)
 		sendResp(req.ID, result, rpcErr)
 	}

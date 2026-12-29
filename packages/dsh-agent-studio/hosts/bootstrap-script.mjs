@@ -248,7 +248,14 @@ if [ -f "$PIDFILE" ]; then
   stop_old_daemon
   rm -f "$SOCK_PATH"
 fi
-sd_esc() { printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g; s/%/%%/g' | tr -d '\\r\\n'; }
+sd_esc() {
+  local v="\${1//\\\\/\\\\\\\\}"
+  v="\${v//\\"/\\\\\\"}"
+  v="\${v//%/%%}"
+  v="\${v//\$'\\r'/}"
+  v="\${v//\$'\\n'/}"
+  printf '%s' "$v"
+}
 SD_PATH="$(sd_esc "$PATH")"
 SD_HOME="$(sd_esc "$HOME")"
 SD_DOCKER_HOST="$(sd_esc "\${DOCKER_HOST:-}")"

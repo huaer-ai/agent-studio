@@ -5,6 +5,7 @@
 import { tgCodePointWidth, tgPutChar, tgViewportOrigin } from './terminal-grid.mjs';
 
 const TA_MAX_LINES = 800;
+const TA_MAX_PENDING_ESC = 4096;
 const TA_FG_COLORS = Object.freeze({
   30: '#484f58', 31: '#ff7b72', 32: '#3fb950', 33: '#d29922',
   34: '#58a6ff', 35: '#bc8cff', 36: '#39c5cf', 37: '#c9d1d9',
@@ -158,11 +159,20 @@ function taApplySgr(style, rawParams) {
 }
 
 function taEnsureLine(buf, r) {
-  while (buf.lines.length <= r) buf.lines.push([]);
+  const safeR = Math.max(0, Math.trunc(Number(r) || 0));
+  if (safeR >= buf.lines.length + TA_MAX_LINES) {
+    buf.lines = Array.from({ length: TA_MAX_LINES }, () => []);
+    buf.row = TA_MAX_LINES - 1;
+    buf.scrollTop = 0;
+    if (buf.scrollBottom !== null) buf.scrollBottom = Math.min(buf.scrollBottom, TA_MAX_LINES - 1);
+    if (buf.savedCursor) buf.savedCursor = { ...buf.savedCursor, row: Math.min(buf.savedCursor.row, TA_MAX_LINES - 1) };
+    return;
+  }
+  while (buf.lines.length <= safeR) buf.lines.push([]);
   if (buf.lines.length > TA_MAX_LINES) {
     const drop = buf.lines.length - TA_MAX_LINES;
     buf.lines.splice(0, drop);
-    buf.row = Math.max(0, buf.row - drop);
+    buf.row = Math.max(0, Math.min(TA_MAX_LINES - 1, buf.row - drop));
     buf.scrollTop = Math.max(0, buf.scrollTop - drop);
     if (buf.scrollBottom !== null) buf.scrollBottom = Math.max(0, buf.scrollBottom - drop);
     if (buf.savedCursor) buf.savedCursor = { ...buf.savedCursor, row: Math.max(0, buf.savedCursor.row - drop) };
@@ -199,7 +209,7 @@ function taPutChar(buf, ch, width = 1) {
 function taHandleCsi(buf, params, cmd) {
   const clean = params.replace(/^[?>=]/, '');
   const isPrivate = params.startsWith('?');
-  const firstNum = Math.max(1, Number(clean.split(';')[0] || 1) || 1);
+  const firstNum = Math.min(TA_MAX_LINES, Math.max(1, Math.trunc(Number(clean.split(';')[0] || 1) || 1)));
   if (isPrivate && (cmd === 'h' || cmd === 'l')) {
     const on = cmd === 'h';
     for (const m of clean.split(';')) {
@@ -285,8 +295,8 @@ function taHandleCsi(buf, params, cmd) {
   else if (cmd === 'D') buf.col = Math.max(0, buf.col - firstNum);
   else if (cmd === 'G') buf.col = taClampCol(buf, firstNum - 1);
   else if (cmd === 'A') { const origin = tgViewportOrigin(buf); buf.row = Math.max(buf.row >= origin ? origin : 0, buf.row - firstNum); }
-  else if (cmd === 'B') { buf.row += firstNum; taEnsureLine(buf, buf.row); }
-  else if (cmd === 'E') { buf.row += firstNum; buf.col = 0; taEnsureLine(buf, buf.row); }
+  else if (cmd === 'B') { const step = Math.min(firstNum, buf.rows || TA_MAX_LINES); buf.row = Math.min(buf.row + step, Math.max(buf.lines.length - 1, 0) + TA_MAX_LINES); taEnsureLine(buf, buf.row); }
+  else if (cmd === 'E') { const step = Math.min(firstNum, buf.rows || TA_MAX_LINES); buf.row = Math.min(buf.row + step, Math.max(buf.lines.length - 1, 0) + TA_MAX_LINES); buf.col = 0; taEnsureLine(buf, buf.row); }
   else if (cmd === 'F') { const origin = tgViewportOrigin(buf); buf.row = Math.max(buf.row >= origin ? origin : 0, buf.row - firstNum); buf.col = 0; }
   else if (cmd === 'd') {
     const origin = tgViewportOrigin(buf);
@@ -325,8 +335,10 @@ export function taFeed(buf, rawText) {
       const next = input[i + 1];
       if (next === '[') {
         let j = i + 2;
-        while (j < input.length && (input.charCodeAt(j) < 0x40 || input.charCodeAt(j) > 0x7e)) j += 1;
-        if (j >= input.length) { buf.pendingEsc = input.slice(i); break; }
+        const limit = Math.min(input.length, i + TA_MAX_PENDING_ESC);
+        while (j < limit && (input.charCodeAt(j) < 0x40 || input.charCodeAt(j) > 0x7e)) j += 1;
+        if (j >= input.length) { if (input.length - i <= TA_MAX_PENDING_ESC) buf.pendingEsc = input.slice(i); break; }
+        if (j >= limit) { i = j; continue; }
         taHandleCsi(buf, input.slice(i + 2, j), input[j]);
         i = j + 1;
         continue;

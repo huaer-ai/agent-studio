@@ -84,6 +84,7 @@ type Manager struct {
 	envOpMu     map[string]*envOpLock
 	envs        map[string]*envEndpoint
 	envStreams  map[string]map[io.Closer]struct{}
+	envGen      map[string]uint64
 	channel     *MuxSession
 	channelIdle time.Duration
 	closed      bool
@@ -102,6 +103,7 @@ func NewManager(parent context.Context, cfg ManagerConfig) *Manager {
 		envOpMu:    make(map[string]*envOpLock),
 		envs:       make(map[string]*envEndpoint),
 		envStreams: make(map[string]map[io.Closer]struct{}),
+		envGen:     make(map[string]uint64),
 	}
 }
 
@@ -265,6 +267,8 @@ func (m *Manager) closeEnv(envID string, removeTempDir bool) {
 	unlock := m.lockEnv(envID)
 	defer unlock()
 	m.mu.Lock()
+	// D-REL-03: Advance per-env generation fence under m.mu so concurrent opens fail closed.
+	m.envGen[envID]++
 	ep := m.envs[envID]
 	delete(m.envs, envID)
 	closers := make([]io.Closer, 0, len(m.envStreams[envID]))
@@ -274,9 +278,7 @@ func (m *Manager) closeEnv(envID string, removeTempDir bool) {
 	delete(m.envStreams, envID)
 	m.mu.Unlock()
 
-	for _, c := range closers {
-		_ = c.Close()
-	}
+	// D-REL-02: Close listener & underlying mux session FIRST so stream closes never block on a wedged bridge.
 	if ep != nil {
 		ep.mu.Lock()
 		ep.closed = true
@@ -293,6 +295,9 @@ func (m *Manager) closeEnv(envID string, removeTempDir bool) {
 		if removeTempDir && ep.usesTempDir {
 			_ = os.RemoveAll(ep.dirPath)
 		}
+	}
+	for _, c := range closers {
+		_ = c.Close()
 	}
 }
 
@@ -340,9 +345,15 @@ func (m *Manager) blockedPorts() []int {
 	return m.cfg.BlockedPorts()
 }
 
-func (m *Manager) trackEnvStream(envID string, c io.Closer) (func(), bool) {
+func (m *Manager) envGeneration(envID string) (uint64, bool) {
 	m.mu.Lock()
-	if m.closed {
+	defer m.mu.Unlock()
+	return m.envGen[envID], m.closed
+}
+
+func (m *Manager) trackEnvStreamGen(envID string, expectedGen uint64, c io.Closer) (func(), bool) {
+	m.mu.Lock()
+	if m.closed || m.envGen[envID] != expectedGen {
 		m.mu.Unlock()
 		return func() {}, false
 	}

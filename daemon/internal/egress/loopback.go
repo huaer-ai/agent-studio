@@ -43,7 +43,9 @@ func (g *Gateway) closeLoopback(ctx context.Context) {
 	g.loopbackToken = ""
 	g.mu.Unlock()
 	if srv != nil {
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 }
 

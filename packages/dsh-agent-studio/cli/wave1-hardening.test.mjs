@@ -274,7 +274,7 @@ describe('Wave 1.3: #162 global preset guard, via=mcp isolation, Checkpoint<->Wo
       dispatchAgentRun: async (_p, req) => { dispatched.push(req); return { run_id: 'run-cp-1', state: RunState.running }; },
     };
     const standalone = runtime.assistantTriage.parkCheckpoint(principal, {
-      environment_id: 'ws-1', title: 'Morning task', summary: 'Continue build', resume_prompt: 'Run tests now',
+      environment_id: 'ws-1', expected_head_sha: 'a'.repeat(40), title: 'Morning task', summary: 'Continue build', resume_prompt: 'Run tests now',
     });
     const stRes = await dispatchThreeLayerRpc('checkpoint.resume', { checkpoint_id: standalone.checkpoint_id }, undefined, principal, {
       ...runtime, store, workspaces, git, coordinator: fakeCoord,

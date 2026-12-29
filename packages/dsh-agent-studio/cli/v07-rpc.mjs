@@ -3,8 +3,9 @@ import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text 
 import { RunState } from '../router/agent-run.mjs';
 import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 import {
-  HARNESS_PRESETS, listAvailableHarnesses, resolveHarnessForDispatch,
+  HARNESS_PRESETS, listAvailableHarnesses, resolveDispatchHarness, resolveHarnessForDispatch,
 } from '../profiles/harness-presets.mjs';
+export { resolveDispatchHarness };
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
 import { worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
@@ -49,38 +50,6 @@ export const V07_RPC_METHODS = new Set([
 ]);
 
 export const isV07Rpc = method => V07_RPC_METHODS.has(method);
-
-/**
- * Resolve optional M8 declarative HarnessSpec for `agent.dispatch` when backend matches `harness:<id>`.
- * Fails closed if the harness is undefined or if a connected host daemon explicitly lacks `harness_support`.
- */
-export function resolveDispatchHarness(principal, input, { workspaces, profiles, daemons } = {}) {
-  const backend = typeof input?.backend === 'string' ? input.backend : '';
-  if (!backend.startsWith('harness:')) return null;
-  let profileContent = null;
-  let hostId = null;
-  if (workspaces && input?.environment_id) {
-    try {
-      const ws = workspaces.get(principal, input.environment_id);
-      hostId = ws?.host_id ?? null;
-      if (hostId && profiles?.assignedForExecution) {
-        profileContent = profiles.assignedForExecution(principal, hostId)?.content ?? null;
-      }
-    } catch (err) {
-      // Let coordinator.dispatchAgentRun report canonical environment errors unless profile lookup threw a domain error
-      if (err?.code && err.code !== 'workspace-not-found') throw err;
-    }
-  }
-  const harness = resolveHarnessForDispatch(backend, profileContent);
-  if (hostId && daemons?.getClient) {
-    const client = daemons.getClient(hostId);
-    const info = client?.sandboxInfo ?? client?.lastInfo ?? null;
-    if (info && info.harness_support !== true) {
-      throw new StudioError('daemon-harness-unsupported', 'host daemon does not advertise M8 harness_support; upgrade host daemon');
-    }
-  }
-  return harness;
-}
 
 async function handleBatchRemoveWorktrees(principal, input, signal, { workspaces, daemons, git, transfers, coordinator, runLineage, store }) {
   fields(input, ['workspace_ids', 'host_id', 'dry_run', 'force'], []);

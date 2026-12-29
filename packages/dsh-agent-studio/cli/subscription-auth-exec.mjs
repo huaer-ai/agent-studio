@@ -29,7 +29,6 @@ export async function runDaemonExecWithStdin(client, { execId, argv, env = {}, s
       } catch (err) { void err; }
     };
     const timer = setTimeout(() => { killExec(); done(new Error(`${execId} timed out`)); }, timeoutMs);
-    timer.unref?.();
     const unsub = client.onNotification('exec.event', ev => {
       if (!ev || (ev.id ?? ev.exec_id) !== execId) return;
       if (ev.kind === 'stdout') {

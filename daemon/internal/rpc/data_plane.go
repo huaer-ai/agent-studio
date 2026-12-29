@@ -19,7 +19,7 @@ func isAsyncRPCMethod(method string) bool {
 		"sandbox.create", "sandbox.inspect", "sandbox.start", "sandbox.list", "sandbox.remove",
 		"worktree.create", "worktree.status", "worktree.remove", "worktree.list",
 		"forge.request",
-		"preview.channel_open",
+		"preview.channel_open", "preview.close_env",
 		"daemon.info":
 		return true
 	default:

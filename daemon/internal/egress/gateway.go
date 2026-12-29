@@ -64,14 +64,25 @@ func NewGateway(socketPath string) *Gateway {
 
 // UpdatePolicy hot-swaps routing rules, per-policy transport pools, and in-memory secret injectors immediately (Q1=C).
 func (g *Gateway) UpdatePolicy(policy *Policy) {
+	g.updatePolicyInternal(policy, nil, false)
+}
+
+// UpdatePolicyAndTokens atomically swaps egress policy and short-lived subscription tokens under one lock (K7, D-REL-07).
+func (g *Gateway) UpdatePolicyAndTokens(policy *Policy, tokens map[string]proto.SubscriptionTokenProjection) {
+	g.updatePolicyInternal(policy, normalizeSubscriptionTokens(tokens), true)
+}
+
+func (g *Gateway) updatePolicyInternal(policy *Policy, subTokens map[string]proto.SubscriptionTokenProjection, replaceTokens bool) {
 	g.mu.Lock()
 	oldTr := g.transport
 	g.policy = policy
 	g.transport = newPolicyTransport(policy)
+	if replaceTokens {
+		g.subTokens = subTokens
+	}
 	evictedSSE := g.reconcileSSESessionsLocked(policy)
 	revokedTunnels := g.revokeDisallowedTunnelsLocked(policy)
 	g.mu.Unlock()
-	// Drop pooled connections from the retired policy transport and tear down revoked SSE/CONNECT sessions immediately.
 	if oldTr != nil {
 		oldTr.CloseIdleConnections()
 	}
@@ -192,12 +203,22 @@ func (g *Gateway) Close(ctx context.Context) error {
 		cancel()
 	}
 	closeTunnels(allTunnels)
-	g.closeReadOnlySocket(ctx)
-	g.closeLoopback(ctx)
+	// D-REL-07: Shut down main, read-only, and loopback HTTP servers concurrently and force-close on timeout.
+	var wg sync.WaitGroup
 	var err error
-	if srv != nil {
-		err = srv.Shutdown(ctx)
-	}
+	wg.Add(3)
+	go func() { defer wg.Done(); g.closeReadOnlySocket(ctx) }()
+	go func() { defer wg.Done(); g.closeLoopback(ctx) }()
+	go func() {
+		defer wg.Done()
+		if srv != nil {
+			err = srv.Shutdown(ctx)
+			if err != nil {
+				_ = srv.Close()
+			}
+		}
+	}()
+	wg.Wait()
 	if curTr != nil {
 		curTr.CloseIdleConnections()
 	}

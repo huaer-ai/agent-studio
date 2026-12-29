@@ -81,15 +81,29 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
         return undefined;
       }
       let cancelled = false;
+      let pollInFlight = false;
+      let consecutiveErrs = 0;
       pollTimer.current = setInterval(() => {
+        if (cancelled || pollInFlight) return;
+        pollInFlight = true;
         void call('agent_auth.login_poll', { host_id: hostId, flow_id: flow.flow_id })
           .then(next => {
             if (cancelled) return;
+            consecutiveErrs = 0;
             activeFlowRef.current = next;
             setFlow(next);
             if (isTerminal(next.status)) stopPoll();
           })
-          .catch(e => { void e; });
+          .catch(e => {
+            if (cancelled) return;
+            consecutiveErrs += 1;
+            const code = String(e?.code ?? '');
+            if (consecutiveErrs >= 3 || ['http-401', 'http-403', 'unauthorized', 'forbidden', 'not-found', 'login-flow-not-found'].includes(code)) {
+              setErr(e);
+              stopPoll();
+            }
+          })
+          .finally(() => { pollInFlight = false; });
       }, 2000);
       return () => { cancelled = true; stopPoll(); };
     }, [flow?.flow_id, flow?.status, hostId]);

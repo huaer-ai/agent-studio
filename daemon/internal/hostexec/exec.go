@@ -83,11 +83,13 @@ type procEntry struct {
 	killPending bool // protected by Manager.mu (B2: kill arrived while exec.start was spawning)
 	killGraceMs int  // protected by Manager.mu
 
-	exited atomic.Bool
-	reaped atomic.Bool
+	exited     atomic.Bool
+	reaped     atomic.Bool
+	reapedOnce sync.Once
+	reapedCh   chan struct{}
 
 	ptySubMu      sync.Mutex
-	ptySubs       map[uint64]func(Event)
+	ptySubs       map[uint64]*ptySubscriber
 	ptyNextSub    uint64
 	ptyRing       []Event
 	ptyRingBytes  int
@@ -256,7 +258,7 @@ func (m *Manager) RunReservedContext(ctx context.Context, res *StartReservation,
 	if killedEarly {
 		releaseEntry()
 		entry.exited.Store(true)
-		entry.reaped.Store(true)
+		entry.markReaped()
 		sig := "SIGTERM"
 		if emit != nil {
 			emit(Event{ID: p.ID, Kind: "exit", Signal: &sig})
@@ -278,23 +280,34 @@ func (m *Manager) RunReservedContext(ctx context.Context, res *StartReservation,
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		releaseEntry()
 		return 0, nil, err
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
-		_ = stdout.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		releaseEntry()
 		return 0, nil, err
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 	var stdin io.WriteCloser
+	closeAll := func() {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+	}
 	if p.StdinPipe || p.StdinData != "" {
 		stdin, err = cmd.StdinPipe()
 		if err != nil {
-			_ = stdout.Close()
-			_ = stderr.Close()
+			closeAll()
 			releaseEntry()
 			return 0, nil, err
 		}
@@ -305,14 +318,10 @@ func (m *Manager) RunReservedContext(ctx context.Context, res *StartReservation,
 	killedEarly = entry.killPending
 	m.mu.Unlock()
 	if killedEarly {
-		_ = stdout.Close()
-		_ = stderr.Close()
-		if stdin != nil {
-			_ = stdin.Close()
-		}
+		closeAll()
 		releaseEntry()
 		entry.exited.Store(true)
-		entry.reaped.Store(true)
+		entry.markReaped()
 		sig := "SIGTERM"
 		if emit != nil {
 			emit(Event{ID: p.ID, Kind: "exit", Signal: &sig})
@@ -321,23 +330,17 @@ func (m *Manager) RunReservedContext(ctx context.Context, res *StartReservation,
 	}
 
 	if ctx != nil && ctx.Err() != nil {
-		_ = stdout.Close()
-		_ = stderr.Close()
-		if stdin != nil {
-			_ = stdin.Close()
-		}
+		closeAll()
 		releaseEntry()
 		return 0, nil, ctx.Err()
 	}
 	if err := cmd.Start(); err != nil {
-		_ = stdout.Close()
-		_ = stderr.Close()
-		if stdin != nil {
-			_ = stdin.Close()
-		}
+		closeAll()
 		releaseEntry()
 		return 0, nil, err
 	}
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 
 	m.mu.Lock()
 	entry.cmd = cmd
@@ -371,11 +374,22 @@ func (m *Manager) RunReservedContext(ctx context.Context, res *StartReservation,
 				}
 			}
 		}
-		go pump("stdout", stdout)
-		go pump("stderr", stderr)
-		wg.Wait()
+		go pump("stdout", stdoutR)
+		go pump("stderr", stderrR)
+		readersDone := make(chan struct{})
+		go func() { wg.Wait(); close(readersDone) }()
+		// D-REL-09: Reap child via cmd.Wait() concurrently with os.Pipe drains so inherited grandchild FDs never hang exit.
 		werr := cmd.Wait()
-		entry.reaped.Store(true)
+		entry.markReaped()
+		select {
+		case <-readersDone:
+		case <-time.After(1500 * time.Millisecond):
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			<-readersDone
+		}
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
 		entry.exited.Store(true)
 		entry.closeStdinQueue()
 		code, sigStr := waitResult(werr)

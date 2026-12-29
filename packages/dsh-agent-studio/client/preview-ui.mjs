@@ -43,6 +43,26 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     const iframeRef = useRef(null);
     const autoOpenedPortRef = useRef(null);
     const authedPreviewsRef = useRef(new Set());
+    const handoffUrlsRef = useRef(new Map());
+
+    const mergeHandoffUrls = list => {
+      const liveIds = new Set(list.map(x => x?.preview_id).filter(Boolean));
+      for (const pid of [...handoffUrlsRef.current.keys()]) {
+        if (!liveIds.has(pid)) handoffUrlsRef.current.delete(pid);
+      }
+      return list.map(it => {
+        if (!it?.preview_id || authedPreviewsRef.current.has(it.preview_id)) return it;
+        const saved = handoffUrlsRef.current.get(it.preview_id);
+        return (saved && it.url === it.base_url) ? { ...it, url: saved } : it;
+      });
+    };
+
+    const markHandoffConsumed = previewId => {
+      if (!previewId) return;
+      authedPreviewsRef.current.add(previewId);
+      handoffUrlsRef.current.delete(previewId);
+      setItems(prev => prev.map(x => (x.preview_id === previewId && x.base_url && x.url !== x.base_url ? { ...x, url: x.base_url } : x)));
+    };
 
     const loadList = async () => {
       const seq = ++loadSeqRef.current;
@@ -58,7 +78,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
         ]);
         const list = Array.isArray(res) ? res : [];
         if (alive.current && loadSeqRef.current === seq && wsIdRef.current === targetWsId) {
-          setItems(list);
+          setItems(mergeHandoffUrls(list));
           if (Array.isArray(portRes?.ports)) setDetectedPorts(portRes.ports);
         }
         return list;
@@ -72,6 +92,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       alive.current = true;
+      handoffUrlsRef.current.clear();
       setItems([]); setDetectedPorts([]); setEmbedId(null); setBusy(null); setError(null); setNotice(null);
       const p = Number(initialPort);
       const wantAuto = Number.isInteger(p) && p >= 1024 && p <= 65535;
@@ -143,6 +164,11 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
       try {
         const created = await call('preview.open', { workspace_id: targetWsId, port: targetPort });
         if (!alive.current || wsIdRef.current !== targetWsId) return;
+        loadSeqRef.current += 1;
+        if (created?.preview_id && created.url && created.base_url && created.url !== created.base_url) {
+          handoffUrlsRef.current.set(created.preview_id, created.url);
+          authedPreviewsRef.current.delete(created.preview_id);
+        }
         setItems(prev => [created, ...prev.filter(x => x.preview_id !== created.preview_id)]);
         if (autoEmbed && created?.preview_id) selectEmbed(created.preview_id);
       } catch (err) {
@@ -244,6 +270,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
               href: pvSafeHref(it.url), target: '_blank', rel: 'noopener noreferrer', className: 'as-mono as-grow',
               style: { color: 'var(--as-accent)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
               title: it.base_url ?? it.url, 'data-testid': 'preview-link',
+              onClick: () => { if (it.mode === 'isolated_domain' && handoffUrlsRef.current.has(it.preview_id)) setTimeout(() => { if (alive.current) markHandoffConsumed(it.preview_id); }, 0); },
             }, it.base_url ?? it.url) : h('span', { className: 'as-mono as-grow' }, it.base_url ?? it.url),
             h(Button, {
               label: isEmbedded ? (t.previewEmbedHide ?? 'Hide') : `👁 ${t.previewEmbedBtn ?? 'Embed'}`,
@@ -253,7 +280,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
             }),
             h(Button, { label: copiedId === it.preview_id ? (t.copied ?? 'Copied') : (t.previewCopyBtn ?? 'Copy URL'), small: true, onClick: () => copyUrl(it), testId: 'preview-copy' }),
             h(Button, { label: t.previewExtendBtn ?? '+30m', small: true, disabled: Boolean(busy), onClick: () => runAction(`ext:${it.preview_id}`, 'preview.extend', { preview_id: it.preview_id, ttl_minutes: 30 }, t.previewExtendedMsg ?? 'Extended preview by 30m.'), testId: 'preview-extend' }),
-            h(Button, { label: t.close ?? 'Close', small: true, danger: true, disabled: Boolean(busy), onClick: () => { if (isEmbedded) setEmbedId(null); void runAction(`cls:${it.preview_id}`, 'preview.close', { preview_id: it.preview_id }); }, testId: 'preview-close' })),
+            h(Button, { label: t.close ?? 'Close', small: true, danger: true, disabled: Boolean(busy), onClick: () => { if (isEmbedded) setEmbedId(null); handoffUrlsRef.current.delete(it.preview_id); authedPreviewsRef.current.delete(it.preview_id); void runAction(`cls:${it.preview_id}`, 'preview.close', { preview_id: it.preview_id }); }, testId: 'preview-close' })),
           isEmbedded ? h('div', { className: 'as-preview-embed', 'data-testid': 'preview-embed-box' },
             h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '6px', gap: '6px' } },
               h('div', { className: 'as-seg' },
@@ -274,7 +301,10 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
                 (() => {
                   const navBase = it.mode === 'isolated_domain' && authedPreviewsRef.current.has(it.preview_id) ? (it.base_url ?? it.url) : it.url;
                   const extHref = pvSafeHref(pvfBuildFrameUrl(navBase, activeRoute));
-                  return extHref ? h('a', { href: extHref, target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗') : null;
+                  return extHref ? h('a', {
+                    href: extHref, target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost',
+                    onClick: () => { if (it.mode === 'isolated_domain' && handoffUrlsRef.current.has(it.preview_id)) setTimeout(() => { if (alive.current) markHandoffConsumed(it.preview_id); }, 0); },
+                  }, '↗') : null;
                 })())),
             h('div', { className: 'as-preview-stage' },
               (() => {
@@ -292,7 +322,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
                     ? 'allow-scripts allow-forms allow-same-origin allow-popups'
                     : 'allow-scripts allow-forms allow-downloads',
                   onLoad: () => {
-                    if (it.mode === 'isolated_domain') authedPreviewsRef.current.add(it.preview_id);
+                    if (it.mode === 'isolated_domain') markHandoffConsumed(it.preview_id);
                     attachSameOriginErrorHooks();
                   },
                   'data-testid': 'preview-embed-frame',

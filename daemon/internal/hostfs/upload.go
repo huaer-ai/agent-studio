@@ -13,7 +13,10 @@ import (
 	"time"
 )
 
-const uploadIdleTTL = 5 * time.Minute
+const (
+	uploadIdleTTL    = 5 * time.Minute
+	maxActiveUploads = 128
+)
 
 // UploadManager manages zero-Node streaming atomic uploads to the host filesystem (Q4=B).
 // Each upload pins its workspace os.Root and target parent directory FD at Begin so Commit
@@ -125,6 +128,12 @@ func (u *UploadManager) BeginStrictContext(ctx context.Context, owner, root, dir
 		return "", ctx.Err()
 	}
 	u.pruneIdle()
+	u.mu.Lock()
+	activeCount := len(u.uploads)
+	u.mu.Unlock()
+	if activeCount >= maxActiveUploads {
+		return "", fsErr("too-many-uploads", "concurrent upload limit reached")
+	}
 	if size < 0 || (maxBytes > 0 && size > maxBytes) {
 		return "", fsErr("file-too-large", "upload exceeds size limit")
 	}

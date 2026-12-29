@@ -1,14 +1,17 @@
 // Durable monotonic native-session continuation cursor, active-backend epoch, retry binding & interrupt helpers.
-import { AgentBackend, StudioError, requireThat } from '../store.mjs';
+import { StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { hasDurableStore, loadDispatchOp, loadVerifiedRunBinding } from '../router/agent-run-bindings.mjs';
-import {
-  buildAbortedFinish, buildAbortUnconfirmedFinish, buildProviderErrorFinish, withControlReceiptWarning,
-} from './dsh-llm-bridge-format.mjs';
+import { buildAbortedFinish, buildAbortUnconfirmedFinish, buildProviderErrorFinish, withControlReceiptWarning } from './dsh-llm-bridge-format.mjs';
 
 const NATIVE_CURSOR_PREFIX = 'agent_bridge_native_cursor:';
 const ACTIVE_BACKEND_PREFIX = 'agent_bridge_active_backend:';
-const ALL_BACKENDS = Object.values(AgentBackend);
+function extractBackendFromRest(rest) {
+  if (!rest) return '';
+  if (rest.startsWith('harness:')) { const i = rest.indexOf(':', 8); return i >= 0 ? rest.slice(0, i) : rest; }
+  const i = rest.indexOf(':');
+  return i >= 0 ? rest.slice(0, i) : rest;
+}
 
 const SUB_ROUTE_PREFIX_RE = /^(?:subscription|__sub_(?:claude-code|codex|agy)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//;
 export function resolveEffectiveTurnModel(sessionDefaults, sessionId, backend, options) {
@@ -110,24 +113,21 @@ export function loadPersistedActiveBackend(store, principal, sessionId) {
 }
 
 function findLatestCursorBackendDb(db, principal, sessionId) {
-  let bestBackend = null;
-  let bestSeq = -1;
-  for (const b of ALL_BACKENDS) {
-    const [base, lo, hi] = prefixBounds(cursorKey(principal, `${sessionId}:${b}`));
-    const rows = db.prepare('SELECT value FROM deployment WHERE key=? OR (key>=? AND key<?)').all(base, lo, hi);
-    for (const row of rows) {
-      const rec = parseCursor(row?.value);
-      if (rec && rec.order_seq > bestSeq) { bestSeq = rec.order_seq; bestBackend = b; }
-    }
+  let bestBackend = null, bestSeq = -1;
+  const [, lo, hi] = prefixBounds(cursorKey(principal, sessionId));
+  for (const row of db.prepare('SELECT key, value FROM deployment WHERE key>=? AND key<?').all(lo, hi)) {
+    const rec = parseCursor(row?.value), b = extractBackendFromRest(String(row?.key ?? '').slice(lo.length));
+    if (rec && b && rec.order_seq > bestSeq) { bestSeq = rec.order_seq; bestBackend = b; }
   }
   return bestBackend ? { backend: bestBackend, order_seq: bestSeq } : null;
 }
 
 function deleteOtherBackendCursorsDb(db, principal, sessionId, activeBackend) {
-  for (const other of ALL_BACKENDS) {
-    if (other === activeBackend) continue;
-    const [base, lo, hi] = prefixBounds(cursorKey(principal, `${sessionId}:${other}`));
-    db.prepare('DELETE FROM deployment WHERE key=? OR (key>=? AND key<?)').run(base, lo, hi);
+  const [, lo, hi] = prefixBounds(cursorKey(principal, sessionId));
+  const del = db.prepare('DELETE FROM deployment WHERE key=?');
+  for (const row of db.prepare('SELECT key FROM deployment WHERE key>=? AND key<?').all(lo, hi)) {
+    const b = extractBackendFromRest(String(row?.key ?? '').slice(lo.length));
+    if (b && b !== activeBackend) del.run(row.key);
   }
 }
 
@@ -335,7 +335,9 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
     for (const k of [...pendingCursorWrites.keys()]) { if (k === prevKey || k.startsWith(`${prevKey}:`)) pendingCursorWrites.delete(k); }
   };
   const clearOtherBackendsMem = (sessionId, keepBackend) => {
-    for (const other of ALL_BACKENDS) { if (other !== keepBackend) clearBackendMem(sessionId, other); }
+    const pfx = `${sessionId}:`;
+    const dropFrom = map => { for (const k of [...map.keys()]) { if (k.startsWith(pfx) && extractBackendFromRest(k.slice(pfx.length)) !== keepBackend) map.delete(k); } };
+    dropFrom(nativeSessions); dropFrom(envs); dropFrom(cursors); dropFrom(pendingCursorWrites);
   };
   const flushPending = () => {
     if (!hasDurableStore(coordinator?.store)) return;
@@ -391,11 +393,11 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
     if (!memCur) {
       let bestBackend = null;
       let bestSeq = -1;
-      for (const b of ALL_BACKENDS) {
-        const prefix = `${sessionId}:${b}:`;
-        for (const [k, rec] of cursors) {
-          if ((k === `${sessionId}:${b}` || k.startsWith(prefix)) && rec.order_seq > bestSeq) { bestSeq = rec.order_seq; bestBackend = b; }
-        }
+      const pfx = `${sessionId}:`;
+      for (const [k, rec] of cursors) {
+        if (!k.startsWith(pfx) || rec.order_seq <= bestSeq) continue;
+        const b = extractBackendFromRest(k.slice(pfx.length));
+        if (b) { bestSeq = rec.order_seq; bestBackend = b; }
       }
       if (bestBackend && bestSeq > orderSeq) {
         if (bestBackend !== backend) return { switched: false, active: null };

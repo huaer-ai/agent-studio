@@ -27,19 +27,12 @@ const wbSectionBySession = new Map();
 const wbSectionListeners = new Set();
 const wbCockpitListeners = new Set();
 
-function wbNormalizeSection(raw, fallback = 'diff') {
-  return WB_SECTIONS.includes(raw) ? raw : fallback;
-}
-
-export function hasSidebarWorkbench() {
-  return Boolean(wbActiveSidebar);
-}
+const wbNormalizeSection = (raw, fallback = 'diff') => (WB_SECTIONS.includes(raw) ? raw : fallback);
+export const hasSidebarWorkbench = () => Boolean(wbActiveSidebar);
 
 export function notifyCockpitChanged(sessionId, opts = {}) {
   const payload = { sessionId: sessionId ?? null, refreshDiff: Boolean(opts.refreshDiff), source: opts.source ?? null, ts: Date.now() };
-  for (const fn of wbCockpitListeners) {
-    try { fn(payload); } catch (err) { console.warn(err); }
-  }
+  for (const fn of wbCockpitListeners) { try { fn(payload); } catch (err) { console.warn(err); } }
 }
 
 export function subscribeCockpitChanged(fn) {
@@ -51,9 +44,7 @@ export function subscribeCockpitChanged(fn) {
 function wbSetSection(sessionId, section, opts = {}) {
   const next = wbNormalizeSection(section, 'diff');
   if (sessionId) wbSectionBySession.set(sessionId, next);
-  for (const fn of wbSectionListeners) {
-    try { fn({ sessionId, section: next, runId: opts?.runId ?? null }); } catch (err) { console.warn(err); }
-  }
+  for (const fn of wbSectionListeners) { try { fn({ sessionId, section: next, runId: opts?.runId ?? null }); } catch (err) { console.warn(err); } }
   return next;
 }
 
@@ -65,18 +56,9 @@ export function openSidebarWorkbench(sessionId, section = 'diff', opts = {}) {
   const navParams = { section: next, ...(opts?.runId ? { runId: opts.runId } : {}) };
   try {
     const mounted = typeof sr.mounted?.getSnapshot === 'function' ? sr.mounted.getSnapshot() : undefined;
-    if (sessionId && mounted !== undefined && mounted !== sessionId && typeof sr.openTabIn === 'function') {
-      sr.openTabIn(sessionId, WB_TAB_KIND, { params: navParams });
-      return true;
-    }
-    if (typeof sr.openTab === 'function') {
-      sr.openTab(WB_TAB_KIND, { params: navParams });
-      return true;
-    }
-    if (sessionId && typeof sr.openTabIn === 'function') {
-      sr.openTabIn(sessionId, WB_TAB_KIND, { params: navParams });
-      return true;
-    }
+    if (sessionId && mounted !== undefined && mounted !== sessionId && typeof sr.openTabIn === 'function') { sr.openTabIn(sessionId, WB_TAB_KIND, { params: navParams }); return true; }
+    if (typeof sr.openTab === 'function') { sr.openTab(WB_TAB_KIND, { params: navParams }); return true; }
+    if (sessionId && typeof sr.openTabIn === 'function') { sr.openTabIn(sessionId, WB_TAB_KIND, { params: navParams }); return true; }
   } catch (err) {
     console.warn('agent-studio: failed to open right sidebar workbench', err);
     return false;
@@ -393,12 +375,22 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     };
 
     return h('div', { ref: rootRef, className: 'as-wb-root', 'data-testid': 'studio-sidebar-workbench', 'data-section': effectiveSection },
-      h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
+      globalThis.document?.head?.querySelector?.('link[data-agent-studio-css]') ? null : h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
       h('div', { className: 'as-wb-head' },
         h('div', { className: 'as-wb-tabs' },
-          h('div', { role: 'tablist', 'aria-label': t.wbTitle ?? 'Agent Studio Workbench', style: { display: 'contents' } },
+          h('div', {
+            role: 'tablist', 'aria-label': t.wbTitle ?? 'Agent Studio Workbench', style: { display: 'contents' },
+            onKeyDown: ev => {
+              const idx = primaryTabs.findIndex(x => x.id === effectiveSection);
+              const next = ev.key === 'ArrowRight' ? (idx + 1) % primaryTabs.length : ev.key === 'ArrowLeft' ? (idx - 1 + primaryTabs.length) % primaryTabs.length : ev.key === 'Home' ? 0 : ev.key === 'End' ? primaryTabs.length - 1 : -1;
+              if (next < 0 || !primaryTabs[next]) return;
+              ev.preventDefault(); pickSection(primaryTabs[next].id);
+              rootRef.current?.querySelector?.(`[data-testid="wb-tab-${primaryTabs[next].id}"]`)?.focus?.();
+            },
+          },
             ...primaryTabs.map(item => h('button', {
               key: item.id, type: 'button', role: 'tab', 'aria-selected': String(effectiveSection === item.id),
+              tabIndex: effectiveSection === item.id || (!primaryTabs.some(x => x.id === effectiveSection) && item === primaryTabs[0]) ? 0 : -1,
               className: 'as-wb-tab', 'data-active': String(effectiveSection === item.id),
               'data-warn': item.warn ? 'true' : undefined, 'data-testid': `wb-tab-${item.id}`,
               ...(item.title ? { title: item.title } : {}),
@@ -412,6 +404,15 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
             }, activeSecondary ? `${activeSecondary.label} ▾` : `⋯ ${t.wbTabMore ?? 'More'} ▾`),
             moreOpen ? h('div', {
               role: 'menu', className: 'as-wb-more-menu', 'data-align': moreAlign, 'data-testid': 'wb-more-menu',
+              onKeyDown: ev => {
+                if (ev.key === 'Escape') { ev.preventDefault(); setMoreOpen(false); moreBtnRef.current?.focus?.(); return; }
+                if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+                const items = [...(ev.currentTarget?.querySelectorAll?.('[role="menuitem"]') ?? [])];
+                if (!items.length) return;
+                ev.preventDefault();
+                const i = items.indexOf(globalThis.document?.activeElement);
+                items[(i + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus?.();
+              },
             }, ...secondaryTabs.map(item => {
               const active = effectiveSection === item.id;
               return h('button', {
@@ -448,27 +449,15 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
   const disposers = [];
   if (typeof sidebarRightTabs.register === 'function') {
     disposers.push(sidebarRightTabs.register({
-      id: WB_TAB_ID,
-      kind: WB_TAB_KIND,
-      multiple: false,
-      priority: 'extension',
+      id: WB_TAB_ID, kind: WB_TAB_KIND, multiple: false, priority: 'extension',
       title: () => (isZh() ? 'Agent Studio 工作台' : 'Agent Studio'),
-      guide: [{
-        id: 'workbench',
-        order: 45,
-        title: () => (isZh() ? 'Agent Studio 工作台' : 'Agent Studio'),
-        description: () => (isZh() ? 'Git 差异与分支、PR/CI、内嵌端口预览、子任务与工作树' : 'Git diff & branches, PR/CI, embedded preview, runs & worktrees'),
-        icon: GuideIcon,
-      }],
+      guide: [{ id: 'workbench', order: 45, title: () => (isZh() ? 'Agent Studio 工作台' : 'Agent Studio'), description: () => (isZh() ? 'Git 差异与分支、PR/CI、内嵌端口预览、子任务与工作树' : 'Git diff & branches, PR/CI, embedded preview, runs & worktrees'), icon: GuideIcon }],
     }));
   }
   if (typeof slots.inject === 'function') {
-    disposers.push(slots.inject('sidebar.right.pane.tab', () =>
-      slots.register({ name: 'sidebar.right.pane.tab', key: WB_TAB_ID }, WorkbenchBody)));
-    disposers.push(slots.inject('sidebar.right.pane.tab.title', () =>
-      slots.register({ name: 'sidebar.right.pane.tab.title', key: WB_TAB_ID }, WorkbenchTitle)));
+    disposers.push(slots.inject('sidebar.right.pane.tab', () => slots.register({ name: 'sidebar.right.pane.tab', key: WB_TAB_ID }, WorkbenchBody)));
+    disposers.push(slots.inject('sidebar.right.pane.tab.title', () => slots.register({ name: 'sidebar.right.pane.tab.title', key: WB_TAB_ID }, WorkbenchTitle)));
   }
-
   return () => {
     if (wbActiveSidebar === sidebarRight) wbActiveSidebar = null;
     for (const d of disposers) { try { d?.(); } catch (err) { void err; } }

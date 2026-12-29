@@ -20,10 +20,46 @@ import (
 
 const (
 	// Prompts larger than 64 KiB are fed via stdin to avoid Linux MAX_ARG_STRLEN (128 KiB) E2BIG failures (#39).
-	maxArgvPromptBytes = 64 * 1024
-	stdoutMaxLineBytes = 4 * 1024 * 1024
-	stderrMaxLineBytes = 1024 * 1024
+	maxArgvPromptBytes   = 64 * 1024
+	stdoutMaxLineBytes   = 4 * 1024 * 1024
+	stderrMaxLineBytes   = 1024 * 1024
+	runnerExitDrainGrace = 1500 * time.Millisecond
 )
+
+// attachRunnerPipes connects stdin via StdinPipe and stdout/stderr via explicit os.Pipe pairs so
+// cmd.Wait can run concurrently with stream readers and leaked grandchild pipe FDs never block exit (D-REL-09).
+func attachRunnerPipes(cmd *exec.Cmd) (io.WriteCloser, *os.File, *os.File, func(), func(), error) {
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, nil, nil, nil, nil, err
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stdin.Close()
+		return nil, nil, nil, nil, nil, err
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	closeChild := func() {
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+	}
+	closeAll := func() {
+		_ = stdin.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+	}
+	return stdin, stdoutR, stderrR, closeChild, closeAll, nil
+}
 
 // readStreamLines reads newline-delimited lines from r without stalling or exiting early on lines
 // exceeding maxLineBytes (#66). Oversized lines are drained to the next newline, reported via onOversize,
@@ -373,12 +409,31 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 			})
 	}()
 
-	wg.Wait()
+	readersDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(readersDone)
+	}()
+
 	err := run.cmd.Wait()
 	run.processWaitDone.Store(true)
 	if run.waitDoneCh != nil {
 		run.waitDoneOnce.Do(func() { close(run.waitDoneCh) })
 	}
+
+	// Drain remaining buffered output briefly after exit; close read ends on grace timeout so leaked
+	// grandchild pipe FDs cannot prevent terminal exit emission (D-REL-09).
+	timer := time.NewTimer(runnerExitDrainGrace)
+	select {
+	case <-readersDone:
+		timer.Stop()
+	case <-timer.C:
+		_ = stdout.Close()
+		_ = stderr.Close()
+		<-readersDone
+	}
+	_ = stdout.Close()
+	_ = stderr.Close()
 
 	run.mu.Lock()
 	if run.exitedEmitted {

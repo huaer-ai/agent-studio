@@ -314,7 +314,9 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                 return h('div', { key: f.path, className: 'as-diff-file', 'data-expanded': String(expanded) },
                   h('div', {
                     className: 'as-list-row as-mono as-diff-row', 'data-testid': `cockpit-diff-file-${f.path}`,
+                    role: 'button', tabIndex: 0, 'aria-expanded': String(expanded),
                     onClick: () => toggleFile(f),
+                    onKeyDown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleFile(f); } },
                   },
                     h('span', { style: { flex: 'none', opacity: 0.7 } }, expanded ? '▾' : '▸'),
                     h('span', { className: 'as-chip', 'data-tone': f.staged && !f.unstaged ? 'ok' : 'warn', style: { fontSize: '10.5px', padding: '0 6px' } }, badge),
