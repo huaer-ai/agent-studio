@@ -4,14 +4,16 @@
 import { StudioError, id } from '../store.mjs';
 import { estimateBudgetCostUsd, summarizeRunUsage } from './run-usage.mjs';
 import {
-  createSessionProjectResolver, effectiveRunCostUsd, formatBudgetExceededMessage, installCentralBudgetGuard,
-  posInt, posNum, readGlobalBudgetConfig, resolveSessionWorkspaceAndProject, roundUsd, utcDayKey, utcMonthKey,
-  withCentralBudgetScope,
+  createSessionEnvScopeResolver, createSessionProjectResolver, effectiveRunCostUsd, formatBudgetExceededMessage,
+  getLoadedLlmErrorCtor, installCentralBudgetGuard, isStudioRemoteProvider, makeBudgetExceededError,
+  posInt, posNum, readGlobalBudgetConfig, readyLlmErrorCtor, resolveSessionWorkspaceAndProject, roundUsd,
+  utcDayKey, utcMonthKey, withCentralBudgetScope,
 } from './budget-guard-dsh.mjs';
 
 export {
-  createSessionProjectResolver, effectiveRunCostUsd, formatBudgetExceededMessage, installCentralBudgetGuard,
-  readGlobalBudgetConfig, resolveSessionWorkspaceAndProject, withCentralBudgetScope,
+  createSessionEnvScopeResolver, createSessionProjectResolver, effectiveRunCostUsd, formatBudgetExceededMessage,
+  getLoadedLlmErrorCtor, installCentralBudgetGuard, isStudioRemoteProvider, makeBudgetExceededError,
+  readGlobalBudgetConfig, readyLlmErrorCtor, resolveSessionWorkspaceAndProject, withCentralBudgetScope,
 };
 export const DEFAULT_RESERVE_USD = 0.05;
 const RESERVATION_STALE_MS = 30 * 60_000;
@@ -201,16 +203,16 @@ export class BudgetLedger {
     const whereProject = project_id ? ' AND project_id=?' : '';
     const baseParams = project_id ? [principal, project_id] : [principal];
     const dayRow = this.#store.db.prepare(
-      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND day_key=?`,
+      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND day_key=?`,
     ).get(...baseParams, dayKey);
     const monthRow = this.#store.db.prepare(
-      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=?`,
+      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=?`,
     ).get(...baseParams, monthKey);
     const allRow = this.#store.db.prepare(
       `SELECT COALESCE(SUM(cost_usd),0) AS usd FROM budget_ledger_entries WHERE principal_id=?${whereProject}`,
     ).get(...baseParams);
     const sourceRows = this.#store.db.prepare(
-      `SELECT source, COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) AS count, COALESCE(SUM(input_tokens+output_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=? GROUP BY source`,
+      `SELECT source, COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) AS count, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=? GROUP BY source`,
     ).all(...baseParams, monthKey);
     const bySource = {};
     for (const r of sourceRows) {
@@ -224,6 +226,16 @@ export class BudgetLedger {
       tokens_month: Number(monthRow?.tok) || 0,
       by_source: bySource,
     };
+  }
+
+  /** List raw settled ledger rows since `sinceIso` (for accurate sliding-window analytics & breakdowns). */
+  listEntriesSince(principal, sinceIso, { project_id = null } = {}) {
+    if (!this.#ensure()) return [];
+    const whereProject = project_id ? ' AND project_id=?' : '';
+    const params = project_id ? [principal, project_id, sinceIso] : [principal, sinceIso];
+    return this.#store.db.prepare(
+      `SELECT entry_id, project_id, source, ref_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, estimated, day_key, month_key, created_at FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND created_at>=? ORDER BY created_at ASC`,
+    ).all(...params);
   }
 
   /** Sum ALL remote runs in current UTC month (no LIMIT 1000 cap!) + live coordinator runs, with estimated_cost_usd included. */
@@ -309,7 +321,7 @@ export class BudgetLedger {
    * Synchronously check global & project hard USD caps (settled ledger + remote runs + active reservations)
    * and atomically acquire a concurrency reservation hold when allowed.
    */
-  checkAndReserve(principal, { project_id = null, environment_id = null, reserve_usd = undefined, source = 'remote_run', ref_id = null } = {}) {
+  checkAndReserve(principal, { project_id = null, environment_id = null, reserve_usd = undefined, source = 'remote_run', ref_id = null, dryRun = false } = {}) {
     const nowMs = this.#nowMsFn();
     const resolvedProjectId = this.resolveProjectId(principal, { project_id, environment_id, strict: Boolean(project_id) });
     const globalCfg = readGlobalBudgetConfig(this.#store, principal);
@@ -321,7 +333,7 @@ export class BudgetLedger {
     const held = this.#reservedTotals(principal, resolvedProjectId, nowMs);
 
     const makePass = (holdUsd, extra = {}) => {
-      if (holdUsd <= 0) return { blocked: false, scope: null, period: null, spent_usd: 0, reserved_usd: held.globalUsd, limit_usd: 0, release: () => {}, attachRun: () => {}, ...extra };
+      if (dryRun || holdUsd <= 0) return { blocked: false, scope: null, period: null, spent_usd: 0, reserved_usd: held.globalUsd, limit_usd: 0, release: () => {}, attachRun: () => {}, ...extra };
       const holdId = id('rsv');
       const holdRecord = { principal, projectId: resolvedProjectId, usd: holdUsd, source, refId: ref_id, runId: null, createdAtMs: nowMs };
       this.#reservations.set(holdId, holdRecord);
@@ -384,7 +396,7 @@ export class BudgetLedger {
       recordUsage: (entry = {}) => this.recordUsage(principal, entry),
       summarizeAndRecordEvents: ({ source = 'verifier', ref_id, environment_id, project_id, model, events = [] } = {}) => {
         const summary = summarizeRunUsage({ model, events });
-        if (!summary) return null;
+        if (!summary || !summary.has_usage) return null;
         return this.recordUsage(principal, {
           source, ref_id, environment_id, project_id, model,
           input_tokens: summary.input_tokens, output_tokens: summary.output_tokens,

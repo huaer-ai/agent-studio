@@ -117,8 +117,16 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
       );
       await tools.get('studio_agent_control').execute({ op_id: 'op-3', run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'deny' }, superExec);
       await tools.get('studio_agent_control').execute({ op_id: 'op-4', run_id: 'r1', command: 'interrupt' }, superExec);
-      // Standard mode is not blocked by super-agent guard
-      await tools.get('studio_agent_control').execute({ op_id: 'op-5', run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'allow' }, stdExec);
+      // Standard mode MUST also respect #162 self-approval & governance guardrails (only Super Agent concurrency/USD caps are scoped to super-agent).
+      await assert.rejects(
+        () => tools.get('studio_agent_control').execute({ op_id: 'op-5', run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'allow' }, stdExec),
+        err => err?.code === 'super-agent-approval-forbidden',
+      );
+      await assert.rejects(
+        () => tools.get('studio_profile_apply').execute({ name: 'p', content: {} }, stdExec),
+        err => err?.code === 'super-agent-governance-forbidden',
+      );
+      await tools.get('studio_agent_control').execute({ op_id: 'op-5b', run_id: 'r1', command: 'interrupt' }, stdExec);
 
       // 2) Concurrency cap reached (2/2 running) -> blocks dispatch AND verifier.run
       await assert.rejects(

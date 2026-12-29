@@ -143,7 +143,7 @@ export async function runSandboxDelegationTask({
         name: derivedName,
         kind: targetWs.kind,
         ...(targetWs.image ? { image: targetWs.image } : {}),
-        worktree: wtSpec,
+        worktree: { ...wtSpec, parent_workspace_id: targetWs.workspace_id },
       }, signal);
       derivedWs = created;
       targetWs = created;

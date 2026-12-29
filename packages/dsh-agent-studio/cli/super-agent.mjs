@@ -53,7 +53,9 @@ const FORBIDDEN_SUPER_AGENT_TOOLS = new Set([
 ]);
 
 const FORBIDDEN_GOVERNANCE_METHODS = new Set([
-  'profile.apply', 'profile.quick_setup', 'profile.test_provider', 'host.profile', 'host.bootstrap_token',
+  'profile.apply', 'profile.create', 'profile.update', 'profile.remove', 'profile.import',
+  'profile.quick_setup', 'profile.test_provider', 'credential.set', 'credential.unset',
+  'host.register', 'host.remove', 'host.profile', 'host.bootstrap_token',
   'session.policy.set', 'host.daemon.upgrade', 'workspace.sandbox.rebuild',
   'workspace.scripts.run', 'workspace.scripts.save', 'workspace.scripts.remove', 'workspace.autocheck.set',
   'workspace.worktree.settle', 'pr.create', 'pr.merge', 'usage.budget.set', 'project.archive',
@@ -256,21 +258,21 @@ export function createSuperAgentGuard({
     throw new StudioError(code, message);
   };
   return (exec, meta) => {
-    if (!isSuperAgentExec(ctx, exec)) return undefined;
+    // Enforce #162 self-approval & owner-only governance guardrails across ALL LLM presets (standard/ptc/cordis/super-agent).
     const method = meta?.method;
     const args = meta?.args && typeof meta.args === 'object' ? meta.args : {};
 
     if (FORBIDDEN_GOVERNANCE_METHODS.has(method)) {
       fail(meta, 'super-agent-governance-forbidden',
-        `Super Agent cannot invoke owner-only governance mutation "${method}"; ask the operator to update host profiles or bootstrap tokens.`);
+        `Orchestrator tool cannot invoke owner-only governance mutation "${method}"; ask the human operator.`);
     }
     if (method === 'agent.dispatch' && args.bypass_budget === true) {
       fail(meta, 'super-agent-governance-forbidden',
-        'Super Agent cannot set bypass_budget=true on agent.dispatch (Q16); ask the operator to raise Budget caps.');
+        'Orchestrator tool cannot set bypass_budget=true on agent.dispatch (Q16); ask the operator to raise Budget caps.');
     }
     if (method === 'agent.control' && args.command === 'approve' && args.decision === 'allow') {
       fail(meta, 'super-agent-approval-forbidden',
-        'Super Agent cannot self-approve child permission prompts (#162); escalate to the human via Desktop, Mobile PWA, or signed IM card.');
+        'LLM agents cannot self-approve child permission prompts (#162); escalate to the human via Desktop, Mobile PWA, or signed IM card.');
     }
     if (method === 'agent.control' && args.command === 'input' && typeof args.run_id === 'string') {
       let target = null;
@@ -282,11 +284,11 @@ export function createSuperAgentGuard({
     }
     if (method === 'autopilot.trigger' && typeof args.ap_run_id === 'string' && args.ap_run_id.trim()) {
       fail(meta, 'super-agent-approval-forbidden',
-        'Super Agent cannot release held awaiting_human Autopilot runs (#162); ask the human operator to approve it.');
+        'LLM agents cannot release held awaiting_human Autopilot runs (#162); ask the human operator to approve it.');
     }
     if (method === 'pr.control' && ['trigger_fix', 'reset_budget', 'resume', 'unbind'].includes(args.command)) {
       fail(meta, 'super-agent-approval-forbidden',
-        `Super Agent cannot invoke pr.control "${args.command}" (#162/M4 human gate); escalate to the human operator.`);
+        `LLM agents cannot invoke pr.control "${args.command}" (#162/M4 human gate); escalate to the human operator.`);
     }
     if (method === 'pr.bind' && args.policy && typeof args.policy === 'object') {
       const p = args.policy;
@@ -294,9 +296,10 @@ export function createSuperAgentGuard({
         || p.trusted_reviewers !== undefined || p.max_auto_rounds !== undefined || p.protected_paths !== undefined
         || p.api_route === 'central_direct') {
         fail(meta, 'super-agent-governance-forbidden',
-          'Super Agent cannot escalate PR automation policy on pr.bind (push_policy/trusted_reviewers/max_auto_rounds/protected_paths/central_direct require human operator).');
+          'LLM agents cannot escalate PR automation policy on pr.bind (push_policy/trusted_reviewers/max_auto_rounds/protected_paths/central_direct require human operator).');
       }
     }
+    if (!isSuperAgentExec(ctx, exec)) return undefined;
     if (RUN_SPAWN_METHODS.has(method)) {
       const m = collectFleetMetrics({ coordinator, runLineage, budgetLedger, principal: effectivePrincipal });
       const occupied = m.activeRuns + slotTracker.unregisteredCount(coordinator);

@@ -248,11 +248,12 @@ test('#31 SC-07: real Go Host Daemon 4-tier single-RPC scaling (list, 71B read, 
 
     try {
       table[rtt] = await runHttpScenario({ baseUrl, sessionId, anchor, takeRpcMethods });
-      // Drive real headless Chromium at 0ms when installed in .deps/browser (zero page.route callback overhead).
-      const pwEntry = join(REPO, '.deps/browser/node_modules/playwright/index.mjs');
+      // Drive real headless Chromium at 0ms when installed in AGENT_STUDIO_PLAYWRIGHT or .deps/browser (zero page.route callback overhead).
+      const pwBase = process.env.AGENT_STUDIO_PLAYWRIGHT ?? join(REPO, '.deps/browser/node_modules');
+      const pwEntry = join(pwBase, 'playwright/index.mjs');
       if (rtt === 0 && existsSync(pwEntry)) {
         const req = createRequire(import.meta.url);
-        const pw = req(join(REPO, '.deps/browser/node_modules/playwright'));
+        const pw = req(join(pwBase, 'playwright'));
         const execPath = pw.chromium.executablePath();
         if (execPath && existsSync(execPath)) {
           const browser = await pw.chromium.launch({ headless: true, args: ['--no-sandbox', '--no-proxy-server'] });

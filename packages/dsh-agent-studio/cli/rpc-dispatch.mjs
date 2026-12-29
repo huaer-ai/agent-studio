@@ -18,7 +18,7 @@ const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source'
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
-  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, previews, autopilot, notify, syncBoundHosts, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, loadPreStepModules, diagnosticSessions, diagnosticWatches, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, previews, autopilot, notify, syncBoundHosts, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, loadPreStepModules, diagnosticSessions, diagnosticWatches, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, getTriageStatus,
 }) {
   const runLineage = providedLineage ?? new RunLineageStore({
     coordinator, workspaces, store,
@@ -62,7 +62,7 @@ export function createRpcDispatcher({
   };
 
   return async function dispatch(method, input, signal, principal, via = null) {
-    if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, workspaces, git, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, getSessionPersistence, via });
+    if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, profiles, git, coordinator, runLineage, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via });
     if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, autopilot, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger });
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync });
     switch (method) {
@@ -275,13 +275,17 @@ export function createRpcDispatcher({
         fields(input, ['session_id'], ['session_id']);
         return editorStatus(principal, text(input.session_id, 'session_id'));
       case 'workspace.create': {
-        fields(input, ['host_id', 'root', 'name', 'kind', 'image', 'worktree'], ['host_id', 'root', 'name']);
+        fields(input, ['host_id', 'root', 'name', 'kind', 'image', 'worktree', 'project_id'], ['host_id', 'root', 'name']);
+        const hostId = text(input.host_id, 'host_id');
+        const projectId = input.project_id ? text(input.project_id, 'project_id', 128) : null;
+        if (projectId && projects?.get) projects.assertHostAllowed(projects.get(principal, projectId), hosts?.get?.(principal, hostId)?.tags ?? []);
         const created = await workspaces.create(principal, {
-          host_id: text(input.host_id, 'host_id'), root: text(input.root, 'root', 4096), name: text(input.name, 'name', 100),
+          host_id: hostId, root: text(input.root, 'root', 4096), name: text(input.name, 'name', 100),
           ...(input.kind !== undefined ? { kind: input.kind } : {}),
           ...(input.image !== undefined ? { image: text(input.image, 'image', 500) } : {}),
           ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
         });
+        if (projectId && projects?.bindWorkspace) projects.bindWorkspace(principal, projectId, created.workspace_id);
         const setupRuns = created?.worktree ? triggerWorktreeSetupHooks(principal, created, { store, workspaces, router }) : [];
         return setupRuns.length > 0 ? { ...created, setup_runs: setupRuns } : created;
       }
@@ -358,7 +362,7 @@ export function createRpcDispatcher({
       case 'agent.list':
       case 'agent.get':
       case 'agent.wait':
-        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, ensureFreshSubscription, store, dshModelSync, budgetLedger, projects });
+        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, hosts, workspaces, profiles, daemons, ensureFreshSubscription, store, dshModelSync, budgetLedger, projects });
       case 'session.switch_model':
         fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
         return switchSessionModel(principal, input, { coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults });

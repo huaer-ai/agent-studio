@@ -1,6 +1,7 @@
 // Deployment only. The launcher, bundles, plugins and profile must resolve one SDK tree (#104, #141).
 import { accessSync, constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync,
   realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,6 +10,71 @@ const manifest = dir => json(join(dir, 'package.json'));
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
 const checkout = fileURLToPath(new URL('../../../', import.meta.url));
 const links = ['@deepseek-ai', 'ws', 'yaml'];
+
+function parsePatchEntries(raw, sdkRoot) {
+  const tryBase = base => {
+    try {
+      const req = createRequire(join(base, 'package.json'));
+      // Prefer DSH's own parseEntryYaml (handles !!js custom YAML tags used by dsh-config-editor).
+      try {
+        const inc = req('@deepseek-ai/cordis-plugin-include');
+        if (typeof inc?.parseEntryYaml === 'function') {
+          const rows = inc.parseEntryYaml(raw);
+          if (Array.isArray(rows)) return rows;
+        }
+      } catch { /* fall through to plain yaml */ }
+      const mod = req('yaml');
+      if (typeof mod?.parse === 'function') {
+        const rows = mod.parse(raw);
+        if (Array.isArray(rows)) return rows;
+      }
+    } catch { /* fall through */ }
+    return undefined;
+  };
+  const fromSdk = sdkRoot ? tryBase(sdkRoot) : undefined;
+  if (Array.isArray(fromSdk)) return fromSdk;
+  const fromCheckout = tryBase(join(checkout, '.deps/lib/node_modules/@deepseek-ai/dsh'));
+  if (Array.isArray(fromCheckout)) return fromCheckout;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function mergePatchOverlay(existing, managedTop, managedInsert, { documentsDirectory } = {}) {
+  if (!Array.isArray(existing) || existing.length === 0) return [...managedTop, { insert: managedInsert }];
+  const managedTopIds = new Set(['connection', 'ui-cua', 'cua-runtime']);
+  if (documentsDirectory !== undefined) managedTopIds.add('workspace-controller');
+  const managedInsertIds = new Set(['agent-studio', 'better-sidebar', 'auxiliary-model-studio-triage']);
+
+  const existingInsertsById = new Map();
+  const extraInserts = [];
+  const preservedOverrides = [];
+  for (const row of existing) {
+    if (!row || typeof row !== 'object') continue;
+    if (Array.isArray(row.insert)) {
+      for (const item of row.insert) {
+        if (!item || typeof item !== 'object') continue;
+        if (managedInsertIds.has(item.id)) existingInsertsById.set(item.id, item);
+        else extraInserts.push(item);
+      }
+      continue;
+    }
+    if (managedTopIds.has(row.id)) continue;
+    preservedOverrides.push(row);
+  }
+  const mergedInsert = managedInsert.map(item => {
+    if (item.id === 'agent-studio') return item;
+    const prev = existingInsertsById.get(item.id);
+    if (prev?.config && typeof prev.config === 'object' && Object.keys(prev.config).length > 0) {
+      return { ...item, config: prev.config };
+    }
+    return item;
+  });
+  return [...managedTop, { insert: [...mergedInsert, ...extraInserts] }, ...preservedOverrides];
+}
 
 function checkPackage(dir, expected, pin) {
   const pkg = manifest(dir);
@@ -63,11 +129,11 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
   if (existsSync(join(root, 'node_modules/@deepseek-ai/dsh-auxiliary-model/lib/slot.js'))) {
     insert.push({ id: 'auxiliary-model-studio-triage', name: '@deepseek-ai/dsh-auxiliary-model/slot', config: {} });
   }
-  const overlay = [{ id: 'connection', inject: ['webStartup', 'webServer'] }];
+  const managedTop = [{ id: 'connection', inject: ['webStartup', 'webServer'] }];
   // #105: opt in explicitly. Never infer a central project from a remote path.
-  if (documentsDirectory !== undefined) overlay.push({ id: 'workspace-controller', config: { documentsDirectory } });
+  if (documentsDirectory !== undefined) managedTop.push({ id: 'workspace-controller', config: { documentsDirectory } });
   // #191 (I3): disable central desktop Computer Use in Agent Studio host profile.
-  overlay.push({ id: 'ui-cua', disabled: true }, { id: 'cua-runtime', disabled: true }, { insert });
+  managedTop.push({ id: 'ui-cua', disabled: true }, { id: 'cua-runtime', disabled: true });
 
   const profiles = resolve(dshHome, 'profiles'), dir = join(profiles, name);
   const deps = join(dir, 'node_modules'), studio = join(dir, 'studio'), bin = join(dir, 'bin');
@@ -149,8 +215,20 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
   }
   if (!stat(cli)) symlinkSync(entry, cli);
   // JSON is valid YAML, including paths containing quotes and spaces.
+  // Merge into any existing cordis.patch.yml so DSH Web Settings edits (llm-pi-ai, auxiliary-model, locale) survive upgrades.
+  let existingEntries = null;
+  if (existsSync(patch)) {
+    const rawPatch = readFileSync(patch, 'utf8');
+    existingEntries = parsePatchEntries(rawPatch, root);
+    if (!existingEntries && rawPatch.trim()) {
+      const backup = `${patch}.bak-${Date.now()}`;
+      writeFileSync(backup, rawPatch);
+      console.warn(`agent-studio: existing cordis.patch.yml could not be parsed; saved backup to ${backup}`);
+    }
+  }
+  const mergedOverlay = mergePatchOverlay(existingEntries, managedTop, insert, { documentsDirectory });
   writeFileSync(pkg, JSON.stringify(profile, null, 2) + '\n');
-  writeFileSync(patch, JSON.stringify(overlay, null, 2) + '\n');
+  writeFileSync(patch, JSON.stringify(mergedOverlay, null, 2) + '\n');
   return { dir, root, version };
 }
 

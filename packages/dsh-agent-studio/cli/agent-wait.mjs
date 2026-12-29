@@ -323,7 +323,7 @@ const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'mo
 const CONTROL_FIELDS = ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'];
 
 /** Unified agent.* RPC dispatcher supporting D6-A/B parent-child lineage, M8 declarative harnesses, and M3 studio_agent_wait. */
-export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, store, dshModelSync, ensureFreshSubscription, budgetLedger, projects }) {
+export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, hosts, workspaces, profiles, daemons, store, dshModelSync, ensureFreshSubscription, budgetLedger, projects }) {
   switch (method) {
     case 'agent.dispatch': {
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
@@ -331,6 +331,7 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       if (input.backend === 'dsh' && !Array.isArray(input.argv)) {
         throw new StudioError('invalid-backend', 'backend "dsh" runs only in the central DSH session and cannot be dispatched as a remote/sandbox CLI; use "codex", "claude-code", "opencode", "agy", or a harness:<id>');
       }
+      projects?.assertWorkspaceHostAllowed?.(principal, input.environment_id, { workspaces, hosts });
       const budgetStore = store ?? runLineage?.store;
       let budgetHold = null;
       if (budgetStore?.db || budgetLedger) {

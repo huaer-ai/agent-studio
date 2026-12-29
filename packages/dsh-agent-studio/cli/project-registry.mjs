@@ -237,8 +237,14 @@ export class ProjectRegistry {
     const row = this.#rawRow(principal, projectId);
     if (row.state === ProjectState.archived) return this.get(principal, projectId);
     const ts = now();
-    this.#store.db.prepare('UPDATE studio_projects SET state=?, updated_at=? WHERE project_id=? AND principal_id=?')
-      .run(ProjectState.archived, ts, projectId, principal);
+    const write = () => {
+      this.#store.db.prepare('UPDATE studio_projects SET state=?, updated_at=? WHERE project_id=? AND principal_id=?')
+        .run(ProjectState.archived, ts, projectId, principal);
+      this.#store.db.prepare('DELETE FROM studio_project_workspaces WHERE principal_id=? AND project_id=?')
+        .run(principal, projectId);
+    };
+    if (typeof this.#store.transaction === 'function') this.#store.transaction(write);
+    else write();
     this.#store.audit?.(principal, 'project.archive', projectId, ProjectState.archived, {});
     return this.get(principal, projectId);
   }
@@ -292,14 +298,17 @@ export class ProjectRegistry {
    * Resolve the owning Project for a workspace_id, transparently inheriting from its parent repo
    * workspace when `workspaceId` is an ephemeral derived git worktree.
    */
-  resolveForWorkspace(principal, workspaceId, { workspaces } = {}) {
-    if (!this.#store?.db || !workspaceId) return null;
+  resolveForWorkspace(principal, workspaceId, { workspaces, visited = new Set() } = {}) {
+    if (!this.#store?.db || !workspaceId || visited.has(workspaceId)) return null;
+    visited.add(workspaceId);
     this.#ensure();
     const direct = this.#store.db
       .prepare('SELECT project_id FROM studio_project_workspaces WHERE principal_id=? AND workspace_id=?')
       .get(principal, workspaceId);
     if (direct?.project_id) {
-      const row = this.#store.db.prepare('SELECT * FROM studio_projects WHERE project_id=? AND principal_id=?').get(direct.project_id, principal);
+      const row = this.#store.db
+        .prepare('SELECT * FROM studio_projects WHERE project_id=? AND principal_id=? AND state=?')
+        .get(direct.project_id, principal, ProjectState.active);
       return row ? formatProjectRow(row, this.#workspaceIdsFor(principal, row.project_id)) : null;
     }
     if (!workspaces) return null;
@@ -308,15 +317,54 @@ export class ProjectRegistry {
     catch (err) { console.warn('agent-studio: workspace lookup skipped during project resolve:', err?.message ?? err); ws = null; }
     const parentWsId = ws?.worktree?.parent_workspace_id;
     if (parentWsId && parentWsId !== workspaceId) {
-      const inherited = this.resolveForWorkspace(principal, parentWsId);
+      const inherited = this.resolveForWorkspace(principal, parentWsId, { workspaces, visited });
       if (inherited) return inherited;
     }
     const parentRoot = ws?.worktree?.parent_repo_root;
     if (!parentRoot || !ws?.host_id) return null;
-    const allWs = workspaces.list?.(principal, { include_failed: true }) ?? [];
-    const parentWs = allWs.find(w => w && w.workspace_id !== workspaceId && w.host_id === ws.host_id && !w.worktree && w.remote_root === parentRoot);
-    if (!parentWs) return null;
-    return this.resolveForWorkspace(principal, parentWs.workspace_id);
+    return this.resolveForHostAndRoot(principal, ws.host_id, parentRoot, { workspaces, excludeWorkspaceId: workspaceId, visited });
+  }
+
+  /** Resolve owning Project for `(host_id, repo_root)` (handles standalone verifiers & derived worktrees whose base moved). */
+  resolveForHostAndRoot(principal, hostId, repoRoot, { workspaces, excludeWorkspaceId = null, visited = new Set() } = {}) {
+    if (!this.#store?.db || !hostId || !repoRoot || !workspaces?.list) return null;
+    const allWs = workspaces.list(principal, { include_failed: true }) ?? [];
+    const baseWs = allWs.find(w => w && w.workspace_id !== excludeWorkspaceId && w.host_id === hostId && !w.worktree && w.remote_root === repoRoot);
+    if (baseWs) {
+      const found = this.resolveForWorkspace(principal, baseWs.workspace_id, { workspaces, visited });
+      if (found) return found;
+    }
+    const siblingWt = allWs.find(w => w && w.workspace_id !== excludeWorkspaceId && w.host_id === hostId && w.worktree?.parent_repo_root === repoRoot);
+    if (siblingWt) return this.resolveForWorkspace(principal, siblingWt.workspace_id, { workspaces, visited });
+    return null;
+  }
+
+  /** Enforce `Project.allowed_host_tags` against a target host's tags (no-op when project has no tag restriction). */
+  assertHostAllowed(project, hostTags = []) {
+    const allowed = Array.isArray(project?.allowed_host_tags) ? project.allowed_host_tags : [];
+    if (allowed.length === 0) return true;
+    const have = new Set((Array.isArray(hostTags) ? hostTags : []).map(t => String(t ?? '').trim().toLowerCase()).filter(Boolean));
+    const ok = allowed.some(t => have.has(String(t ?? '').trim().toLowerCase()));
+    requireThat(
+      ok,
+      'host-tag-forbidden',
+      `host does not satisfy project "${project.name || project.project_id}" allowed_host_tags [${allowed.join(', ')}]`,
+    );
+    return true;
+  }
+
+  /** Resolve a workspace's owning Project and enforce its `allowed_host_tags` against the workspace's host. */
+  assertWorkspaceHostAllowed(principal, workspaceOrId, { workspaces, hosts } = {}) {
+    if (!hosts?.get) return null;
+    const ws = typeof workspaceOrId === 'string'
+      ? (workspaces?.get ? workspaces.get(principal, workspaceOrId) : null)
+      : workspaceOrId;
+    if (!ws?.workspace_id || !ws?.host_id) return null;
+    const proj = this.resolveForWorkspace(principal, ws.workspace_id, { workspaces });
+    if (!proj || !proj.allowed_host_tags?.length) return proj;
+    const host = hosts.get(principal, ws.host_id);
+    this.assertHostAllowed(proj, host?.tags ?? []);
+    return proj;
   }
 
   /** Enforce strict project-scoped isolation (Q14/Q16) before cross-session or pipeline operations. */

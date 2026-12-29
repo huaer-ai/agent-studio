@@ -16,7 +16,7 @@ export const PROJECT_RPC_METHODS = Object.freeze([
 const PROJECT_METHOD_SET = new Set(PROJECT_RPC_METHODS);
 export const isProjectRpc = method => PROJECT_METHOD_SET.has(method);
 
-export function dispatchProjectRpc(method, input, principal, { projects, budgetLedger, workspaces, store } = {}) {
+export function dispatchProjectRpc(method, input, principal, { projects, budgetLedger, workspaces, hosts, store } = {}) {
   switch (method) {
     case 'project.list': {
       requireThat(Boolean(projects), 'project-registry-unavailable', 'project registry is not mounted');
@@ -31,7 +31,13 @@ export function dispatchProjectRpc(method, input, principal, { projects, budgetL
     case 'project.create': {
       requireThat(Boolean(projects), 'project-registry-unavailable', 'project registry is not mounted');
       if (Array.isArray(input?.workspace_ids) && workspaces?.get) {
-        for (const wsId of input.workspace_ids) workspaces.get(principal, text(wsId, 'workspace_ids', 128));
+        const draftTags = Array.isArray(input?.allowed_host_tags) ? input.allowed_host_tags : [];
+        for (const wsId of input.workspace_ids) {
+          const ws = workspaces.get(principal, text(wsId, 'workspace_ids', 128));
+          if (draftTags.length > 0 && hosts?.get && ws?.host_id) {
+            projects.assertHostAllowed({ name: input.name || 'new-project', allowed_host_tags: draftTags }, hosts.get(principal, ws.host_id)?.tags ?? []);
+          }
+        }
       }
       return { project: projects.create(principal, input) };
     }
@@ -48,9 +54,14 @@ export function dispatchProjectRpc(method, input, principal, { projects, budgetL
     case 'project.bind_workspace': {
       requireThat(Boolean(projects), 'project-registry-unavailable', 'project registry is not mounted');
       fields(input, ['project_id', 'workspace_id'], ['project_id', 'workspace_id']);
+      const projectId = text(input.project_id, 'project_id', 128);
       const wsId = text(input.workspace_id, 'workspace_id', 128);
-      if (workspaces?.get) workspaces.get(principal, wsId);
-      return { project: projects.bindWorkspace(principal, text(input.project_id, 'project_id', 128), wsId) };
+      const ws = workspaces?.get ? workspaces.get(principal, wsId) : null;
+      if (ws?.host_id && hosts?.get) {
+        const proj = projects.get(principal, projectId);
+        projects.assertHostAllowed(proj, hosts.get(principal, ws.host_id)?.tags ?? []);
+      }
+      return { project: projects.bindWorkspace(principal, projectId, wsId) };
     }
     case 'project.unbind_workspace': {
       requireThat(Boolean(projects), 'project-registry-unavailable', 'project registry is not mounted');

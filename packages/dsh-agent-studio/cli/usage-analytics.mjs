@@ -166,6 +166,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
   const days = [7, 14, 30].includes(rawDays) ? rawDays : Math.max(1, Math.min(90, Math.floor(rawDays) || 14));
   const envFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
   const hostFilter = input?.host_id ? text(input.host_id, 'host_id') : '';
+  const projectFilter = input?.project_id ? text(input.project_id, 'project_id', 128) : '';
 
   const nowMs = nowMsFn();
   const todayKey = utcDayKey(nowMs);
@@ -184,6 +185,10 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
   for (const w of workspaces?.list?.(principal, { include_failed: true }) ?? []) {
     if (w?.workspace_id) wsNameById.set(w.workspace_id, w.name || w.workspace_id);
   }
+  const projectNameById = new Map();
+  for (const p of projects?.list?.(principal, { include_archived: true }) ?? []) {
+    if (p?.project_id) projectNameById.set(p.project_id, p.name || p.project_id);
+  }
 
   const allRuns = collectRuns(principal, { runLineage, coordinator, daemons, envFilter, hostFilter, sinceIso });
   const wsAgg = new Map();
@@ -193,6 +198,10 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
   let todayCost = 0, monthCost = 0;
 
   for (const r of allRuns) {
+    const wsId = r.environment_id || 'unknown';
+    const resolvedProj = projects?.resolveForWorkspace ? projects.resolveForWorkspace(principal, wsId, { workspaces }) : null;
+    if (projectFilter && resolvedProj?.project_id !== projectFilter) continue;
+
     const ts = Date.parse(r.started_at || r.updated_at || r.finished_at || '') || 0;
     const dayKey = ts > 0 ? utcDayKey(ts) : '';
     const { tokens, cost, reportedCost, durationMs } = extractUsage(r);
@@ -216,7 +225,6 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
       dBucket.cost_usd = roundUsd(dBucket.cost_usd + cost);
     }
 
-    const wsId = r.environment_id || 'unknown';
     const wsCur = wsAgg.get(wsId) ?? { workspace_id: wsId, name: wsNameById.get(wsId) ?? wsId, runs: 0, failed: 0, tokens: 0, cost_usd: 0, unpriced_tokens: 0 };
     wsCur.runs += 1;
     if (r.state === 'failed') wsCur.failed += 1;
@@ -225,15 +233,12 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
     if (tokens > 0 && reportedCost === 0) wsCur.unpriced_tokens += tokens;
     wsAgg.set(wsId, wsCur);
 
-    if (projects?.resolveForWorkspace) {
-      const proj = projects.resolveForWorkspace(principal, wsId, { workspaces });
-      if (proj) {
-        const pCur = projectAgg.get(proj.project_id) ?? { project_id: proj.project_id, name: proj.name, runs: 0, tokens: 0, cost_usd: 0 };
-        pCur.runs += 1;
-        pCur.tokens += tokens;
-        pCur.cost_usd = roundUsd(pCur.cost_usd + cost);
-        projectAgg.set(proj.project_id, pCur);
-      }
+    if (resolvedProj) {
+      const pCur = projectAgg.get(resolvedProj.project_id) ?? { project_id: resolvedProj.project_id, name: resolvedProj.name, runs: 0, tokens: 0, cost_usd: 0 };
+      pCur.runs += 1;
+      pCur.tokens += tokens;
+      pCur.cost_usd = roundUsd(pCur.cost_usd + cost);
+      projectAgg.set(resolvedProj.project_id, pCur);
     }
 
     const backend = r.backend || 'unknown';
@@ -252,15 +257,73 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
   }
 
   const ledger = budgetLedger ?? (store?.db ? new BudgetLedger({ store, projects, workspaces, runLineage, coordinator, nowMsFn }) : null);
-  const ledgerSpend = (!envFilter && !hostFilter && ledger)
-    ? ledger.getLedgerSpend(principal, { nowMs })
-    : { today_usd: 0, month_usd: 0, tokens_today: 0, tokens_month: 0, by_source: {} };
-  todayCost = roundUsd(todayCost + ledgerSpend.today_usd);
-  monthCost = roundUsd(monthCost + ledgerSpend.month_usd);
-  totalCost = roundUsd(totalCost + ledgerSpend.month_usd);
-  totalTokens += ledgerSpend.tokens_month;
+  let ledgerMonthUsd = 0;
+  const ledgerBySource = {};
+  if (!envFilter && !hostFilter && ledger && typeof ledger.listEntriesSince === 'function') {
+    const ledgerRows = ledger.listEntriesSince(principal, sinceIso, { project_id: projectFilter || null });
+    for (const row of ledgerRows) {
+      const cost = posNum(Number(row.cost_usd));
+      const tokens = posNum(Number(row.input_tokens)) + posNum(Number(row.output_tokens))
+        + posNum(Number(row.cache_read_tokens)) + posNum(Number(row.cache_write_tokens))
+        + posNum(Number(row.reasoning_tokens));
+      const ts = Date.parse(row.created_at || '') || 0;
+      const dayKey = row.day_key || (ts > 0 ? utcDayKey(ts) : '');
+      const monthKey = row.month_key || dayKey.slice(0, 7);
+      if (dayKey === todayKey) todayCost += cost;
+      if (monthKey === monthPrefix) {
+        monthCost += cost;
+        ledgerMonthUsd += cost;
+        const src = row.source || 'central_llm';
+        const cur = ledgerBySource[src] ?? { cost_usd: 0, count: 0, tokens: 0 };
+        cur.cost_usd = roundUsd(cur.cost_usd + cost);
+        cur.count += 1;
+        cur.tokens += tokens;
+        ledgerBySource[src] = cur;
+      }
+      if (ts > 0 && ts < startMs) continue;
 
-  const budgetCfg = readUsageBudget(store, principal);
+      totalCost += cost;
+      totalTokens += tokens;
+      const dBucket = dailyMap.get(dayKey);
+      if (dBucket) {
+        dBucket.tokens += tokens;
+        dBucket.cost_usd = roundUsd(dBucket.cost_usd + cost);
+      }
+      if (row.project_id) {
+        const pName = projectNameById.get(row.project_id) ?? row.project_id;
+        const pCur = projectAgg.get(row.project_id) ?? { project_id: row.project_id, name: pName, runs: 0, tokens: 0, cost_usd: 0 };
+        pCur.tokens += tokens;
+        pCur.cost_usd = roundUsd(pCur.cost_usd + cost);
+        projectAgg.set(row.project_id, pCur);
+      }
+      const backend = row.source || 'central_llm';
+      const rawModel = row.model || row.provider || 'default';
+      const model = canonicalModelName(rawModel);
+      const mKey = `${backend}::${model}`;
+      const mCur = modelAgg.get(mKey) ?? { backend, model, raw_models: new Set(), runs: 0, failed: 0, tokens: 0, cost_usd: 0, unpriced_tokens: 0, total_duration_ms: 0 };
+      mCur.raw_models.add(rawModel);
+      mCur.runs += 1;
+      mCur.tokens += tokens;
+      mCur.cost_usd = roundUsd(mCur.cost_usd + cost);
+      modelAgg.set(mKey, mCur);
+    }
+  }
+  todayCost = roundUsd(todayCost);
+  monthCost = roundUsd(monthCost);
+  totalCost = roundUsd(totalCost);
+  ledgerMonthUsd = roundUsd(ledgerMonthUsd);
+
+  let budgetCfg = readUsageBudget(store, principal);
+  if (projectFilter && projects?.get) {
+    try {
+      const proj = projects.get(principal, projectFilter);
+      if (proj?.budget) {
+        budgetCfg = { ...proj.budget, updated_at: proj.updated_at ?? null, scope: 'project', project_id: proj.project_id, project_name: proj.name };
+      }
+    } catch (err) {
+      console.warn('agent-studio: project budget analytics lookup skipped:', err?.message ?? err);
+    }
+  }
   const dailyPct = budgetCfg.daily_usd > 0 ? Math.round((todayCost / budgetCfg.daily_usd) * 100) : 0;
   const monthlyPct = budgetCfg.monthly_usd > 0 ? Math.round((monthCost / budgetCfg.monthly_usd) * 100) : 0;
   const maxPct = Math.max(dailyPct, monthlyPct);
@@ -288,7 +351,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
       unpriced_tokens: unpricedTokens,
       today_cost_usd: roundUsd(todayCost),
       month_cost_usd: roundUsd(monthCost),
-      central_and_verifier_month_usd: ledgerSpend.month_usd,
+      central_and_verifier_month_usd: ledgerMonthUsd,
     },
     budget: {
       ...budgetCfg,
@@ -298,7 +361,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
       circuit_tripped: circuitTripped,
       circuit_period: circuitPeriod,
     },
-    ledger_by_source: ledgerSpend.by_source,
+    ledger_by_source: ledgerBySource,
     daily: [...dailyMap.values()],
     by_workspace: [...wsAgg.values()].sort(sortDesc).slice(0, 12),
     by_project: [...projectAgg.values()].sort(sortDesc).slice(0, 12),

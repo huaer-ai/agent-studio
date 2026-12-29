@@ -112,8 +112,8 @@ export function sanitizeOutputText(raw, maxLen = 2400) {
 /** Fail-closed enforcement of effective `allowed_host_tags` against target execution host tags (Q15/Q16). */
 export function assertHostTagsAllowed(policyHostTags, hostTags) {
   if (!Array.isArray(policyHostTags) || policyHostTags.length === 0) return;
-  const actual = Array.isArray(hostTags) ? new Set(hostTags) : new Set();
-  const ok = policyHostTags.some(t => actual.has(t));
+  const actual = new Set((Array.isArray(hostTags) ? hostTags : []).map(t => String(t ?? '').trim().toLowerCase()).filter(Boolean));
+  const ok = policyHostTags.some(t => actual.has(String(t ?? '').trim().toLowerCase()));
   if (!ok) {
     throw new StudioError(
       'playbook-host-tag-forbidden',

@@ -6,6 +6,24 @@ import { storedSessionCwd } from './plugin-helpers.mjs';
 
 const BUDGET_KV_KEY = 'studio_usage_budget';
 const budgetScopeStorage = new AsyncLocalStorage();
+let cachedDshLlmErrorCtor = null;
+const dshLlmErrorLoadPromise = import('@deepseek-ai/dsh-llm')
+  .then(mod => { if (typeof mod?.LlmError === 'function') cachedDshLlmErrorCtor = mod.LlmError; return cachedDshLlmErrorCtor; })
+  .catch(err => { if (process.env.AGENT_STUDIO_DEBUG) console.debug('agent-studio: optional @deepseek-ai/dsh-llm unavailable:', err?.message ?? err); return null; });
+
+/** True for all Agent Studio remote sandbox/host code-agent providers (including M8 declarative harnesses). */
+export function isStudioRemoteProvider(provider) {
+  const p = String(provider ?? '').trim();
+  return p.startsWith('studio:') || p === 'studio-harness' || p.startsWith('studio-harness:');
+}
+
+export function getLoadedLlmErrorCtor() {
+  return cachedDshLlmErrorCtor;
+}
+
+export function readyLlmErrorCtor() {
+  return dshLlmErrorLoadPromise;
+}
 
 /** Propagate project_id / environment_id / source into `llm/stream` budget metering without mutating DSH wire options. */
 export function withCentralBudgetScope(scopeMeta, fn) {
@@ -106,7 +124,8 @@ function normalizeUsageChunk(raw) {
   const cache_read_tokens = posInt(raw.cacheReadTokens ?? raw.cache_read_tokens);
   const cache_write_tokens = posInt(raw.cacheWriteTokens ?? raw.cache_write_tokens);
   const reasoning_tokens = posInt(raw.reasoningTokens ?? raw.reasoning_tokens);
-  const total_tokens = posInt(raw.totalTokens ?? raw.total_tokens) || (input_tokens + output_tokens);
+  const total_tokens = posInt(raw.totalTokens ?? raw.total_tokens)
+    || (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens);
   if (total_tokens <= 0 && cache_read_tokens <= 0 && cache_write_tokens <= 0 && reasoning_tokens <= 0 && posNum(raw.cost_usd ?? raw.costUsd) <= 0) {
     return null;
   }
@@ -128,6 +147,26 @@ export function createSessionProjectResolver({ ctx, router, workspaces, projects
     } catch (err) {
       ctx?.logger?.debug?.('agent-studio: session project resolve skipped: %s', err?.message ?? err);
       return null;
+    }
+  };
+}
+
+export function createSessionEnvScopeResolver({ ctx, router, workspaces, projects, principal } = {}) {
+  return sessionId => {
+    if (!sessionId || !ctx?.sessions || !router || !workspaces) return { environment_id: null, project_id: null };
+    try {
+      const live = ctx.sessions.get(sessionId);
+      const cwd = live ? (ctx.workingDirectory?.get?.(live) ?? live.header?.cwd) : null;
+      const hit = cwd ? router.locate(cwd) : null;
+      const ws = hit ? workspaces.byAnchor(principal, hit.anchor) : null;
+      if (!ws) return { environment_id: null, project_id: null };
+      const projectId = projects?.resolveForWorkspace
+        ? (projects.resolveForWorkspace(principal, ws.workspace_id, { workspaces })?.project_id ?? null)
+        : null;
+      return { environment_id: ws.workspace_id, project_id: projectId };
+    } catch (err) {
+      ctx?.logger?.debug?.('agent-studio: session env scope resolve skipped: %s', err?.message ?? err);
+      return { environment_id: null, project_id: null };
     }
   };
 }
@@ -159,9 +198,10 @@ export async function resolveSessionWorkspaceAndProject({ ctx, router, workspace
   return { knownSession, cwd, workspace, projectId };
 }
 
-function makeBudgetExceededError(LlmErrorCtor, msg) {
-  if (typeof LlmErrorCtor === 'function') return new LlmErrorCtor(msg, 'BUDGET_EXCEEDED');
-  // Preserve DSH LlmError failure snapshot shape even if dynamic import has not resolved yet.
+export function makeBudgetExceededError(LlmErrorCtor, msg) {
+  const Ctor = typeof LlmErrorCtor === 'function' ? LlmErrorCtor : cachedDshLlmErrorCtor;
+  if (typeof Ctor === 'function') return new Ctor(msg, 'BUDGET_EXCEEDED');
+  // Preserve DSH LlmError failure snapshot shape even in pure unit tests without @deepseek-ai/dsh-llm.
   const err = new StudioError('BUDGET_EXCEEDED', msg);
   err.failure = { code: 'BUDGET_EXCEEDED', message: msg };
   return err;
@@ -169,30 +209,48 @@ function makeBudgetExceededError(LlmErrorCtor, msg) {
 
 /**
  * Install zero-fork DSH 0.4 `llm/stream` middleware (Q16):
- * - Skips `studio:*` remote providers (avoid double-counting; remote runs are metered by coordinator/RunJournal).
- * - Synchronously checks BudgetLedger + holds a concurrency reservation BEFORE returning an iterable.
- * - On cap breach, synchronously throws `LlmError(..., 'BUDGET_EXCEEDED')` so `dsh-agent-loop` cleanly
- *   terminates the turn, returns inbox claims, and bypasses `dsh-llm-retry`.
- * - Releases holds even when aborted before iteration, and settles central/auxiliary spend in BudgetLedger.
+ * - For `studio:*` / `studio-harness` remote providers: synchronously dry-checks BudgetLedger BEFORE `started = true`
+ *   so cap breaches throw `LlmError(..., 'BUDGET_EXCEEDED')` without persisting an empty attempt or double-reserving/double-counting.
+ * - For central/auxiliary providers: synchronously checks BudgetLedger + holds a concurrency reservation BEFORE returning an iterable,
+ *   and settles usage in BudgetLedger with DSH `BlockAssembler` cumulative snapshot semantics.
  */
 export function installCentralBudgetGuard(scope, {
-  ledger, principal, store, resolveProjectId = () => null, LlmErrorCtor = null, logger = console,
+  ledger, principal, store, resolveProjectId = () => null, resolveSessionScope = null, LlmErrorCtor = null, logger = console,
 } = {}) {
   if (!scope || typeof scope.on !== 'function' || !ledger) return { dispose() {} };
-  let resolvedLlmError = typeof LlmErrorCtor === 'function' ? LlmErrorCtor : null;
+  let resolvedLlmError = typeof LlmErrorCtor === 'function' ? LlmErrorCtor : cachedDshLlmErrorCtor;
   if (!resolvedLlmError) {
-    void import('@deepseek-ai/dsh-llm')
-      .then(mod => { if (typeof mod?.LlmError === 'function') resolvedLlmError = mod.LlmError; })
-      .catch(err => { logger?.debug?.('agent-studio: optional @deepseek-ai/dsh-llm import skipped: %s', err?.message ?? err); });
+    void dshLlmErrorLoadPromise.then(Ctor => { if (typeof Ctor === 'function') resolvedLlmError = Ctor; });
   }
 
   const off = scope.on('llm/stream', (options, next) => {
     const provider = String(options?.provider ?? '');
-    if (provider.startsWith('studio:')) return next(options);
+    if (isStudioRemoteProvider(provider)) {
+      const envScope = typeof resolveSessionScope === 'function'
+        ? (resolveSessionScope(options?.sessionId) ?? {})
+        : { environment_id: null, project_id: resolveProjectId(options?.sessionId) ?? null };
+      const preCheck = ledger.checkAndReserve(principal, {
+        project_id: envScope.project_id ?? null,
+        environment_id: envScope.environment_id ?? null,
+        source: 'remote_run',
+        ref_id: options?.sessionId ?? null,
+        dryRun: true,
+      });
+      if (preCheck.blocked) {
+        const msg = formatBudgetExceededMessage(preCheck);
+        store?.audit?.(principal, 'budget.remote_llm_blocked', envScope.environment_id || envScope.project_id || 'global', 'blocked', {
+          source: 'remote_run', provider, model: options?.model ?? '', scope: preCheck.scope, period: preCheck.period,
+          spent_usd: preCheck.spent_usd, reserved_usd: preCheck.reserved_usd, limit_usd: preCheck.limit_usd,
+        });
+        throw makeBudgetExceededError(resolvedLlmError, msg);
+      }
+      return next(options);
+    }
 
     const asyncScope = budgetScopeStorage.getStore();
-    const environmentId = asyncScope?.environment_id ?? null;
-    const projectId = asyncScope?.project_id ?? resolveProjectId(options?.sessionId) ?? null;
+    const sessionScope = typeof resolveSessionScope === 'function' ? resolveSessionScope(options?.sessionId) : null;
+    const environmentId = asyncScope?.environment_id ?? sessionScope?.environment_id ?? null;
+    const projectId = asyncScope?.project_id ?? resolveProjectId(options?.sessionId) ?? sessionScope?.project_id ?? null;
     const source = asyncScope?.source ?? (options?.sessionId ? 'central_llm' : 'auxiliary_triage');
     const check = ledger.checkAndReserve(principal, {
       project_id: projectId,
@@ -226,7 +284,8 @@ export function installCentralBudgetGuard(scope, {
     }
 
     return (async function* meteredStream() {
-      const totals = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cost_usd: 0 };
+      // Match DSH 0.4 BlockAssembler semantics: each `usage` chunk is a cumulative snapshot (overwrite, not sum).
+      let totals = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cost_usd: 0 };
       let sawUsage = false;
       try {
         for await (const chunk of inner) {
@@ -234,13 +293,7 @@ export function installCentralBudgetGuard(scope, {
             const norm = normalizeUsageChunk(chunk.usage);
             if (norm) {
               sawUsage = true;
-              totals.input_tokens += norm.input_tokens;
-              totals.output_tokens += norm.output_tokens;
-              totals.cache_read_tokens += norm.cache_read_tokens;
-              totals.cache_write_tokens += norm.cache_write_tokens;
-              totals.reasoning_tokens += norm.reasoning_tokens;
-              totals.total_tokens += norm.total_tokens;
-              totals.cost_usd += norm.cost_usd;
+              totals = norm;
             }
           }
           yield chunk;

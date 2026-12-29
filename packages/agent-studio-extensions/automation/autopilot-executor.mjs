@@ -10,7 +10,6 @@ import { createApprovalWatchdog, runReadOnlyVerifier } from './verifier-runner.m
 
 async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envId, prompt, signal, budgetGuard = null, isDisposed = () => false, emit }) {
   const hold = budgetGuard?.checkAndReserve?.({ environment_id: envId, source: 'autopilot', ref_id: apRunId });
-  const usageEvents = [];
   let unsub = null;
   let onAbort = null;
   let watchdog = null;
@@ -62,10 +61,6 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
       signal?.addEventListener('abort', onAbort, { once: true });
       unsub = coordinator.subscribe?.(runId, ev => {
         watchdog.observeEvent(ev);
-        if (ev && (ev.kind === 'usage' || ev.kind === 'result' || ev.kind === 'exited'
-          || (ev.kind === 'stdout' && /usage|cost_usd|total_tokens|turn\.completed|step_finish/i.test(String(ev.data?.text ?? ev.data?.delta ?? ev.text ?? ev.data ?? ''))))) {
-          usageEvents.push(ev);
-        }
         if (ev?.kind === 'exited') {
           exitState = ev.data?.state ?? ev.state ?? null;
           exitCode = ev.data?.exit_code ?? ev.exit_code ?? null;
@@ -86,14 +81,8 @@ async function runCoderTurn({ store, coordinator, principal, apRunId, rule, envI
     });
     return { runId, approvalTimedOut: timedOut, exitState, exitCode, exitError };
   } finally {
+    // Coder runs dispatched via coordinator.dispatchAgentRun are already metered once in RunJournal/BudgetLedger.getRemoteRunSpend.
     hold?.release?.();
-    if (usageEvents.length > 0 && budgetGuard?.summarizeAndRecordEvents) {
-      try {
-        budgetGuard.summarizeAndRecordEvents({
-          source: 'autopilot', ref_id: apRunId, environment_id: envId, model: rule.template.coder_model ?? '', events: usageEvents,
-        });
-      } catch (err) { console.warn('autopilot coder usage record skipped:', err?.message ?? err); }
-    }
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     try { unsub?.(); } catch (err) { console.warn('autopilot coder unsub failed:', err?.message ?? err); }
     watchdog?.dispose();

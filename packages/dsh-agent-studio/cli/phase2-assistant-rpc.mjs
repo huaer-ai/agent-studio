@@ -1,6 +1,10 @@
 // Phase 2 Layer 1 Personal Assistant RPC handlers & Orchestrator Tools (Q14, Q16, Q17).
-import { fields, requireThat, text } from '../store.mjs';
+import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { deliverSessionFollowup } from './assistant-dsh-bridge.mjs';
+import { resolveSessionWorkspaceAndProject } from './budget-ledger.mjs';
+import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
+import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
+import { saveRunPromptDigest } from './collab-rpc.mjs';
 
 export const ASSISTANT_RPC_METHODS = Object.freeze([
   'memory.list',
@@ -9,6 +13,7 @@ export const ASSISTANT_RPC_METHODS = Object.freeze([
   'memory.archive',
   'memory.remove',
   'triage.list',
+  'triage.status',
   'triage.ingest',
   'triage.resolve',
   'triage.digest',
@@ -63,10 +68,51 @@ function resolveConsistentProjectId(principal, { project_id = null, environment_
   return explicitId ?? envProject?.project_id ?? null;
 }
 
+const CHECKPOINT_BACKENDS = Object.freeze(['codex', 'claude-code', 'opencode', 'agy']);
+
+async function resolveCheckpointDispatchTarget(principal, envId, { workspaces, profiles, dshModelSync } = {}) {
+  let backend = 'codex';
+  let model = undefined;
+  let hostId = null;
+  if (!workspaces?.get) return { backend, model, hostId };
+  const ws = workspaces.get(principal, envId);
+  hostId = ws?.host_id ?? null;
+  if (!hostId || (!profiles?.assignedForExecution && !dshModelSync)) return { backend, model, hostId };
+  try {
+    const baseProf = profiles?.assignedForExecution?.(principal, hostId)?.content ?? null;
+    if (dshModelSync && dshModelSync.lastRefreshedAt === 0 && typeof dshModelSync.refresh === 'function') {
+      await dshModelSync.refresh().catch(err => console.warn('agent-studio: checkpoint dshModelSync refresh skipped:', err?.message ?? err));
+    }
+    const prof = mergeDshModelsIntoProfile(baseProf, dshModelSync) ?? baseProf;
+    const bindings = prof?.model_config?.backend_bindings;
+    if (bindings && typeof bindings === 'object') {
+      const bound = CHECKPOINT_BACKENDS.find(b => Object.hasOwn(bindings, b) && bindings[b]?.provider);
+      if (bound) backend = bound;
+    }
+    model = resolveDefaultBackendModel(prof, backend);
+    if (!model) {
+      for (const cand of CHECKPOINT_BACKENDS) {
+        const m = resolveDefaultBackendModel(prof, cand);
+        if (m) { backend = cand; model = m; break; }
+      }
+    }
+  } catch (err) {
+    console.warn('agent-studio: checkpoint backend resolution fallback:', err?.message ?? err);
+  }
+  return { backend, model, hostId };
+}
+
 export async function dispatchAssistantRpc(method, input, signal, principal, {
-  ctx, router, store, workspaces, git, projects, budgetLedger, assistantMemory, assistantTriage, getSessionPersistence, via = null,
+  ctx, router, store, hosts, workspaces, profiles, git, projects, budgetLedger, assistantMemory, assistantTriage, workflowEngine, coordinator, runLineage, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via = null,
 } = {}) {
-  const serverActor = via === 'orchestrator' ? 'assistant_action' : 'owner';
+  const serverActor = (via === 'orchestrator' || via === 'mcp') ? 'assistant_action' : 'owner';
+  const requireOwnerActor = opName => {
+    requireThat(
+      serverActor === 'owner',
+      'owner-only-governance',
+      `${opName} requires direct human owner confirmation (cannot be triggered via ${via || 'agent'})`,
+    );
+  };
   switch (method) {
     case 'memory.list': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
@@ -97,9 +143,30 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       return { entry: assistantMemory.archive(principal, text(input.memory_id, 'memory_id', 128), { actor: serverActor, triageMode: false }) };
     }
     case 'memory.remove': {
+      requireOwnerActor('memory.remove');
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
       fields(input, ['memory_id'], ['memory_id']);
       return assistantMemory.remove(principal, text(input.memory_id, 'memory_id', 128), { actor: 'owner', triageMode: false });
+    }
+    case 'triage.status': {
+      fields(input, []);
+      const bridgeStatus = typeof getTriageStatus === 'function'
+        ? await getTriageStatus(signal)
+        : {
+          slot_id: 'studio-triage',
+          bound: false,
+          configured: false,
+          degraded_to_regex: true,
+          provider: null,
+          model: null,
+          route: null,
+          error_code: 'triage-unavailable',
+          error_message: 'dsh-auxiliary-model studio-triage bridge is not mounted',
+        };
+      return {
+        ...bridgeStatus,
+        last_runner_error: assistantTriage?.getLastRunnerError?.() ?? null,
+      };
     }
     case 'triage.list': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
@@ -136,7 +203,33 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     }
     case 'checkpoint.park': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
-      const resolvedProject = resolveConsistentProjectId(principal, input ?? {}, { projects, workspaces });
+      requireThat(
+        input?.workflow_run_id === undefined || input?.workflow_run_id === null || input?.workflow_run_id === '',
+        'workflow-checkpoint-internal',
+        'workflow_run_id is reserved for internal WorkflowEngine checkpoints and cannot be set via checkpoint.park',
+      );
+      let resolvedProject = resolveConsistentProjectId(principal, input ?? {}, { projects, workspaces });
+      const nativeSid = input?.native_session_id ? text(input.native_session_id, 'native_session_id', 160) : null;
+      if (nativeSid) {
+        if (serverActor !== 'owner') {
+          requireThat(Boolean(router && workspaces), 'central-session-relay-forbidden', 'cannot verify checkpoint native_session_id boundary without router and workspaces');
+        }
+        if (router && workspaces) {
+          const sessInfo = await resolveSessionWorkspaceAndProject(
+            { ctx, router, workspaces, projects, principal, sessionPersistence: getSessionPersistence },
+            nativeSid,
+          );
+          requireThat(
+            Boolean(sessInfo.workspace),
+            'central-session-relay-forbidden',
+            `checkpoint native_session_id "${nativeSid}" must belong to a managed workspace session (cannot target central host, I3)`,
+          );
+          if (resolvedProject && sessInfo.projectId !== resolvedProject) {
+            throw new StudioError('cross-project-forbidden', `checkpoint native_session_id "${nativeSid}" is outside project "${resolvedProject}" boundary (Q16)`);
+          }
+          if (!resolvedProject && sessInfo.projectId) resolvedProject = sessInfo.projectId;
+        }
+      }
       return { checkpoint: assistantTriage.parkCheckpoint(principal, { ...input, ...(resolvedProject ? { project_id: resolvedProject } : {}) }) };
     }
     case 'checkpoint.list': {
@@ -156,6 +249,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       return { checkpoint: assistantTriage.getCheckpoint(principal, text(input.checkpoint_id, 'checkpoint_id', 128)) };
     }
     case 'checkpoint.resume': {
+      requireOwnerActor('checkpoint.resume');
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
       fields(input, ['checkpoint_id', 'current_head_sha', 'allow_head_drift'], ['checkpoint_id']);
       const cpId = text(input.checkpoint_id, 'checkpoint_id', 128);
@@ -165,16 +259,111 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       const currentHeadSha = canLiveProbe
         ? await probeWorkspaceHeadSha(principal, existing.environment_id, { workspaces, git, signal })
         : (input.current_head_sha ? text(input.current_head_sha, 'current_head_sha', 64) : null);
+      // Workflow-owned checkpoints MUST resume through WorkflowEngine so checkpoint + workflow stay atomically in sync.
+      if (existing.workflow_run_id) {
+        requireThat(Boolean(workflowEngine), 'workflow-engine-unavailable', 'workflow engine is not mounted for workflow-owned checkpoint');
+        const wf = workflowEngine.getRun(principal, existing.workflow_run_id);
+        requireThat(
+          wf.checkpoint_id === cpId && wf.status === 'sleeping_awaiting_human',
+          'checkpoint-workflow-mismatch',
+          `checkpoint ${cpId} is not the active sleeping checkpoint for workflow ${existing.workflow_run_id}`,
+        );
+        const wfRes = await workflowEngine.resumeWorkflow(principal, existing.workflow_run_id, {
+          currentHeadSha,
+          allow_head_drift: input.allow_head_drift === true,
+        });
+        return {
+          checkpoint: assistantTriage.getCheckpoint(principal, cpId),
+          workflow: wfRes.workflow,
+          delegated_to_workflow: true,
+        };
+      }
       return assistantTriage.resumeCheckpoint(principal, cpId, {
         currentHeadSha,
         allow_head_drift: input.allow_head_drift === true,
         budgetGuard: budgetLedger?.createExtensionPort?.(principal) ?? null,
+        onResume: async (cp, { hold, retainHold } = {}) => {
+          const prompt = cp.resume_prompt || `Resuming checkpoint: ${cp.title}`;
+          const controller = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
+          if (cp.native_session_id && controller && typeof controller.resolveAgent === 'function') {
+            if (router && workspaces) {
+              const sessInfo = await resolveSessionWorkspaceAndProject(
+                { ctx, router, workspaces, projects, principal, sessionPersistence: getSessionPersistence },
+                cp.native_session_id,
+              );
+              requireThat(
+                Boolean(sessInfo.workspace),
+                'central-session-relay-forbidden',
+                `checkpoint native_session_id "${cp.native_session_id}" must belong to a managed workspace session (cannot target central host, I3)`,
+              );
+              if (cp.project_id && sessInfo.projectId !== cp.project_id) {
+                throw new StudioError('cross-project-forbidden', `checkpoint native_session_id "${cp.native_session_id}" is outside project "${cp.project_id}" boundary (Q16)`);
+              }
+            }
+            const relayed = await deliverSessionFollowup({
+              ctx, router, workspaces, projects, store, principal,
+              sessionPersistence: getSessionPersistence,
+              targetSessionId: cp.native_session_id,
+              message: prompt,
+              actor: 'owner',
+              signal,
+            });
+            return { mode: 'session_followup', ...relayed };
+          }
+          if (cp.environment_id && cp.resume_prompt && coordinator && typeof coordinator.dispatchAgentRun === 'function') {
+            projects?.assertWorkspaceHostAllowed?.(principal, cp.environment_id, { workspaces, hosts });
+            const { backend, model, hostId } = await resolveCheckpointDispatchTarget(principal, cp.environment_id, { workspaces, profiles, dshModelSync });
+            let subBinding = null;
+            const modelStr = String(model ?? '');
+            const usesSub = modelStr.startsWith('subscription/') || modelStr.startsWith('subscription:')
+              || (['agy', 'claude-code', 'codex'].includes(backend) && (!modelStr || !modelStr.includes('/')));
+            if (typeof ensureFreshSubscription === 'function' && hostId && usesSub) {
+              subBinding = (await ensureFreshSubscription(hostId, backend)) ?? null;
+            }
+            const opId = `hcp-resume:${cp.checkpoint_id}`;
+            const sessionId = `hcp-${cp.checkpoint_id}`;
+            const run = await coordinator.dispatchAgentRun(principal, {
+              op_id: opId,
+              environment_id: cp.environment_id,
+              session_id: sessionId,
+              backend,
+              ...(model ? { model } : {}),
+              prompt,
+              label: `checkpoint:${cp.checkpoint_id}`,
+            });
+            if (run?.run_id) subBinding?.recordRun?.(run.run_id);
+            runLineage?.recordDispatched?.(principal, run, { label: `checkpoint:${cp.checkpoint_id}` });
+            if (run?.run_id) saveRunPromptDigest(store ?? runLineage?.store, principal, run.run_id, prompt);
+            if (run?.run_id && hold?.attachRun) {
+              retainHold?.();
+              hold.attachRun(run.run_id);
+            }
+            return { mode: 'agent_dispatch', run_id: run?.run_id ?? null, environment_id: cp.environment_id, backend };
+          }
+          return { mode: 'acknowledged' };
+        },
       });
     }
     case 'checkpoint.cancel': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
       fields(input, ['checkpoint_id'], ['checkpoint_id']);
-      return { checkpoint: assistantTriage.cancelCheckpoint(principal, text(input.checkpoint_id, 'checkpoint_id', 128)) };
+      const cpId = text(input.checkpoint_id, 'checkpoint_id', 128);
+      const existing = assistantTriage.getCheckpoint(principal, cpId);
+      if (existing.workflow_run_id && workflowEngine) {
+        const wf = workflowEngine.getRun(principal, existing.workflow_run_id);
+        requireThat(
+          wf.checkpoint_id === cpId,
+          'checkpoint-workflow-mismatch',
+          `checkpoint ${cpId} is not owned by workflow ${existing.workflow_run_id}`,
+        );
+        const wfRes = await workflowEngine.cancelWorkflow(principal, existing.workflow_run_id);
+        return {
+          checkpoint: assistantTriage.getCheckpoint(principal, cpId),
+          workflow: wfRes.workflow,
+          delegated_to_workflow: true,
+        };
+      }
+      return { checkpoint: assistantTriage.cancelCheckpoint(principal, cpId) };
     }
     case 'session.followup': {
       fields(input, ['target_session_id', 'message', 'caller_session_id'], ['target_session_id', 'message']);

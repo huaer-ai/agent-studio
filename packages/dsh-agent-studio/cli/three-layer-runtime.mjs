@@ -8,7 +8,10 @@ import {
   AssistantMemoryService, AssistantTriageService, PlaybookRegistry, WorkflowEngine,
 } from '../../agent-studio-extensions/index.mjs';
 import { ProjectRegistry } from './project-registry.mjs';
-import { BudgetLedger, createSessionProjectResolver, installCentralBudgetGuard } from './budget-ledger.mjs';
+import {
+  BudgetLedger, createSessionEnvScopeResolver, createSessionProjectResolver,
+  getLoadedLlmErrorCtor, installCentralBudgetGuard, makeBudgetExceededError,
+} from './budget-ledger.mjs';
 import { dispatchProjectRpc, isProjectRpc } from './phase1-rpc.mjs';
 import { createStudioTriageBridge } from './assistant-dsh-bridge.mjs';
 import { dispatchAssistantRpc, isAssistantRpc } from './phase2-assistant-rpc.mjs';
@@ -16,7 +19,7 @@ import { createWorkflowEnginePorts, dispatchWorkflowRpc, isWorkflowRpc } from '.
 
 export function createThreeLayerRuntime({
   ctx, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, git, getGit,
-  ensureFreshSubscription, logger,
+  ensureFreshSubscription, deferWorkflowReconcile = false, logger,
 } = {}) {
   const projects = new ProjectRegistry({ store });
   const budgetLedger = new BudgetLedger({ store, projects, workspaces, runLineage, coordinator });
@@ -33,15 +36,41 @@ export function createThreeLayerRuntime({
     }),
   });
   let triageBridge = null;
+  let workflowReconcileReady = !deferWorkflowReconcile;
 
-  // Reconcile pending workflows for an environment ONLY AFTER it connects & coordinator.reconcileEnvironment finishes (Q15).
+  // Gate workflow reconciliation until git & ownerEvents are mounted (prevents missing expected_head_sha & dropped startup SSE/triage events).
   const unsubWorkspaceConn = typeof workspaces?.onEvent === 'function'
     ? workspaces.onEvent(ev => {
-      if (ev?.type === 'connection' && ev.state === ChannelState.connected && ev.workspace_id) {
+      if (workflowReconcileReady && ev?.type === 'connection' && ev.state === ChannelState.connected && ev.workspace_id) {
         workflowEngine.reconcilePendingRuns(store.principal, { environment_id: ev.workspace_id });
       }
     })
     : null;
+
+  function enableWorkflowReconciliation() {
+    workflowReconcileReady = true;
+    workflowEngine.reconcilePendingRuns(store.principal, { envlessOnly: true });
+    if (typeof workspaces?.list === 'function') {
+      for (const ws of workspaces.list(store.principal) ?? []) {
+        if (ws?.workspace_id && ws.connection?.state === ChannelState.connected) {
+          workflowEngine.reconcilePendingRuns(store.principal, { environment_id: ws.workspace_id });
+        }
+      }
+    }
+  }
+
+  function createRemoteBudgetChecker(workspaceId) {
+    return opts => {
+      try {
+        return centralBudgetPort.checkAndReserve({ environment_id: workspaceId, ...opts });
+      } catch (err) {
+        if (err?.code === 'budget-limit-exceeded') {
+          throw makeBudgetExceededError(getLoadedLlmErrorCtor(), err.message);
+        }
+        throw err;
+      }
+    };
+  }
 
   function mountLlmScope(scope, { router } = {}) {
     const budgetGuard = installCentralBudgetGuard(scope, {
@@ -50,6 +79,7 @@ export function createThreeLayerRuntime({
       store,
       logger,
       resolveProjectId: createSessionProjectResolver({ ctx, router, workspaces, projects, principal: store.principal }),
+      resolveSessionScope: createSessionEnvScopeResolver({ ctx, router, workspaces, projects, principal: store.principal }),
     });
     triageBridge?.dispose?.();
     triageBridge = createStudioTriageBridge(scope, { logger });
@@ -73,8 +103,12 @@ export function createThreeLayerRuntime({
     playbooks,
     workflowEngine,
     mountLlmScope,
+    enableWorkflowReconciliation,
+    createRemoteBudgetChecker,
+    getTriageStatus: signal => triageBridge?.getStatus?.(signal) ?? null,
     reconcilePendingWorkflows: opts => workflowEngine.reconcilePendingRuns(store.principal, opts),
     dispose() {
+      workflowReconcileReady = false;
       try { unsubWorkspaceConn?.(); } catch (err) { logger?.debug?.('agent-studio: three-layer ws unsub skipped: %s', err?.message ?? err); }
       workflowEngine.dispose();
       assistantTriage.setTriageRunner(null);
@@ -94,6 +128,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       projects: deps.projects,
       budgetLedger: deps.budgetLedger,
       workspaces: deps.workspaces,
+      hosts: deps.hosts,
       store: deps.store,
     });
   }
@@ -102,12 +137,20 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       ctx: deps.ctx,
       router: deps.router,
       store: deps.store,
+      hosts: deps.hosts,
       workspaces: deps.workspaces,
+      profiles: deps.profiles,
       git: deps.git,
       projects: deps.projects,
       budgetLedger: deps.budgetLedger,
       assistantMemory: deps.assistantMemory,
       assistantTriage: deps.assistantTriage,
+      workflowEngine: deps.workflowEngine,
+      coordinator: deps.coordinator,
+      runLineage: deps.runLineage,
+      dshModelSync: deps.dshModelSync,
+      ensureFreshSubscription: deps.ensureFreshSubscription,
+      getTriageStatus: deps.getTriageStatus,
       getSessionPersistence: deps.getSessionPersistence,
       via: deps.via ?? null,
     });
@@ -118,6 +161,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       workflowEngine: deps.workflowEngine,
       workspaces: deps.workspaces,
       git: deps.git,
+      via: deps.via ?? null,
     });
   }
   return undefined;

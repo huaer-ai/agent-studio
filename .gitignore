@@ -13,6 +13,7 @@ node_modules/
 .pytest_cache/
 .task-output/
 .deps/
+.playwright-cli/
 .fixtures/
 # Written by scripts/real-host-check.mjs in the current directory unless --json says otherwise.
 real-host-report.json

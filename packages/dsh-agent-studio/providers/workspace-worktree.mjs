@@ -24,7 +24,7 @@ export function parseWorktreeInput(raw, kind, name) {
   }
   requireThat(typeof raw === 'object' && !Array.isArray(raw), 'invalid-input', 'worktree must be a boolean or object');
   for (const key of Object.keys(raw)) {
-    requireThat(['branch', 'base_ref', 'mode'].includes(key), 'unknown-field', `worktree.${key}`);
+    requireThat(['branch', 'base_ref', 'mode', 'parent_workspace_id'].includes(key), 'unknown-field', `worktree.${key}`);
   }
   const mode = raw.mode === undefined ? expectedMode : String(raw.mode).trim();
   requireThat(mode === expectedMode, 'invalid-input', `worktree mode for kind=${kind} must be ${expectedMode}`);
@@ -52,7 +52,12 @@ export function parseWorktreeInput(raw, kind, name) {
       `invalid worktree base_ref: ${base_ref.slice(0, 80)}`,
     );
   }
-  return { mode, branch, ...(base_ref ? { base_ref } : {}) };
+  let parent_workspace_id;
+  if (raw.parent_workspace_id !== undefined && raw.parent_workspace_id !== null && raw.parent_workspace_id !== '') {
+    requireThat(typeof raw.parent_workspace_id === 'string' && raw.parent_workspace_id.trim().length <= 128 && !CONTROL_RE.test(raw.parent_workspace_id), 'invalid-input', 'worktree.parent_workspace_id');
+    parent_workspace_id = raw.parent_workspace_id.trim();
+  }
+  return { mode, branch, ...(base_ref ? { base_ref } : {}), ...(parent_workspace_id ? { parent_workspace_id } : {}) };
 }
 
 /** Parse persisted workspaces.worktree_meta JSON safely. */
@@ -88,6 +93,7 @@ export async function provisionWorktreeOnDaemon({ daemons, profiles, host_id, wo
   const worktreeMeta = {
     mode: created.mode ?? worktreeSpec.mode,
     parent_repo_root: created.parent_repo_root ?? repoRoot,
+    ...(worktreeSpec.parent_workspace_id ? { parent_workspace_id: worktreeSpec.parent_workspace_id } : {}),
     base_ref: created.base_ref ?? worktreeSpec.base_ref ?? 'HEAD',
     ...(created.base_commit ? { base_commit: created.base_commit } : {}),
     branch: created.branch ?? worktreeSpec.branch,
