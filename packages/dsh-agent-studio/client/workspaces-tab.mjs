@@ -362,7 +362,6 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   }
 
   return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent, openSession, hasSessions, workspaceDraft, setWorkspaceDraft }) {
-    const [subView, setSubView] = useState(() => (intent?.view === 'projects' ? 'projects' : 'workspaces'));
     const [newForm, setAdding] = useState(Boolean(intent?.openDirectory) && !workspaceDraft);
     const adding = newForm || Boolean(workspaceDraft);
     const [preset, setPreset] = useState(intent?.host_id);
@@ -377,6 +376,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     };
     const [hostFilter, setHostFilter] = useState('');
     const [query, setQuery] = useState('');
+    const [subView, setSubView] = useState(intent?.view === 'projects' ? 'projects' : 'workspaces');
     useEffect(() => {
       if (!intent) return;
       if (intent.view === 'projects' || intent.view === 'workspaces') setSubView(intent.view);
