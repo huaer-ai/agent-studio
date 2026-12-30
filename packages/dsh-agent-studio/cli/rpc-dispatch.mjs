@@ -14,6 +14,7 @@ import { dispatchThreeLayerRpc, isThreeLayerRpc } from './three-layer-runtime.mj
 import { triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 import { resolveSubagentSessionFolder } from './super-agent-cockpit.mjs';
 import { assertOwnerGovernanceAllowed } from './governance-guard.mjs';
+import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
@@ -53,13 +54,13 @@ export function createRpcDispatcher({
       if (hit) ws = workspaces.list(principal, { include_failed: true }).find(w => w.anchor_path === hit.anchor);
     }
     if (!ws) return undefined;
-    return profiles.assignedForExecution(principal, ws.host_id)?.content;
+    const base = profiles.assignedForExecution(principal, ws.host_id)?.content;
+    return mergeDshModelsIntoProfile(base, dshModelSync) ?? base;
   }
   const checkCredentialConfigured = async ref => {
     const provider = getCredentialProvider?.();
     if (!provider) return false;
-    try { return (await provider.describe(ref))?.configured === true; }
-    catch { return false; }
+    try { return (await provider.describe(ref))?.configured === true; } catch { return false; }
   };
 
   return async function dispatch(method, input, signal, principal, via = null) {
@@ -450,15 +451,10 @@ export function createRpcDispatcher({
         return result;
       }
       case 'file.upload.abort': fields(input, ['upload_id'], ['upload_id']); return transfers.abort(principal, text(input.upload_id, 'upload_id'));
-
-      // ---- Test-only diagnostics (never enabled in deployment)
       case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool':
-      case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames':
-      case 'diag.watch.close': case 'diag.search':
+      case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames': case 'diag.watch.close': case 'diag.search':
         return dispatchDiagnostic({ ctx, hosts, workspaces, router, method, input, signal, principal, loadPreStepModules, diagnosticSessions, diagnosticWatches });
-
-      default:
-        throw new StudioError('unknown-method');
+      default: throw new StudioError('unknown-method');
     }
   };
 }

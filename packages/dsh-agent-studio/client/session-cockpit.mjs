@@ -261,7 +261,9 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       const fleet = rich.fleet ?? null;
       if (!rich.is_super_agent && cRuns.length === 0) return null;
       const costTone = fleet?.hard_budget_reached ? 'bad' : (fleet?.soft_budget_reached ? 'warn' : undefined);
-      const costText = fleet ? `$${Number(fleet.fleet_cost_usd ?? 0).toFixed(2)}/$${Number(fleet.hard_cost_usd ?? 25)}` : '';
+      const effCost = Number(fleet?.effective_cost_usd ?? fleet?.fleet_cost_usd ?? 0);
+      const hardCap = fleet?.hard_cost_usd === undefined ? 25 : Number(fleet.hard_cost_usd);
+      const costText = fleet ? (hardCap > 0 ? `$${effCost.toFixed(2)}/$${hardCap}` : `${tr('本月', 'Month')} $${effCost.toFixed(2)}`) : '';
       const hostTone = fleet && fleet.hosts_ready > 0 ? 'ok' : (fleet ? 'warn' : undefined);
       const fleetTitle = fleet ? [
         t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total} hosts`,

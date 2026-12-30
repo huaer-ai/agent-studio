@@ -11,6 +11,7 @@ import { evaluateCronTick } from './cron-parser.mjs';
 import { evaluateWebhookFilter, extractAndSanitizeWebhookPayload, verifyEventMatchesPayload, verifyWebhookRequest } from './webhook-guard.mjs';
 import { runReadOnlyVerifier } from './verifier-runner.mjs';
 import { executeAutopilotRun } from './autopilot-executor.mjs';
+import { resolveAutopilotWorkflowId } from './autopilot-workflow-bridge.mjs';
 
 export class AutopilotService {
   #store; #hosts; #workspaces; #profiles; #daemons; #coordinator; #credentials; #getCentralOrigin; #logger; #budgetGuard; #dispatchRun; #assertHostAllowed; #workflowEngine;
@@ -61,7 +62,7 @@ export class AutopilotService {
     if (this.#disposed) return 0;
     return recoverOrphanedAutopilotRuns({
       store: this.#store, activeTasks: this.#activeTasks, daemons: this.#daemons,
-      coordinator: this.#coordinator, logger: this.#logger, nowFn: now, emit: ev => this.#emit(ev),
+      coordinator: this.#coordinator, workflowEngine: this.#workflowEngine, logger: this.#logger, nowFn: now, emit: ev => this.#emit(ev),
     });
   }
 
@@ -206,7 +207,13 @@ export class AutopilotService {
     this.#store.db.prepare('UPDATE autopilot_rules SET state=?, updated_at=? WHERE rule_id=? AND principal_id=?').run(
       AutopilotRuleState.removed, now(), ruleId, principal,
     );
-    this.#store.audit(principal, 'autopilot.remove', ruleId, AutopilotRuleState.removed, {});
+    const liveRuns = this.#store.db.prepare(
+      'SELECT ap_run_id FROM autopilot_runs WHERE rule_id=? AND principal_id=? AND state IN (?,?,?,?)',
+    ).all(ruleId, principal, AutopilotRunState.queued, AutopilotRunState.coding, AutopilotRunState.verifying, AutopilotRunState.awaitingHuman);
+    for (const r of liveRuns) {
+      void this.cancelRun(principal, r.ap_run_id).catch(err => this.#logger?.warn?.('autopilot removeRule cancelRun %s skipped: %s', r.ap_run_id, err?.message ?? err));
+    }
+    this.#store.audit(principal, 'autopilot.remove', ruleId, AutopilotRuleState.removed, { cancelled_runs: liveRuns.length });
     this.#emit({ type: 'rule_removed', rule_id: ruleId });
     return { rule_id: ruleId, removed: true };
   }
@@ -381,6 +388,11 @@ export class AutopilotService {
     const row = this.#store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=? AND principal_id=?').get(apRunId, principal);
     requireThat(Boolean(row), 'autopilot-run-not-found', `autopilot run ${apRunId} not found`);
     this.#activeTasks.get(apRunId)?.abort();
+    const linkedWfId = resolveAutopilotWorkflowId(this.#workflowEngine, principal, apRunId, row.summary);
+    if (linkedWfId && typeof this.#workflowEngine?.cancelWorkflow === 'function') {
+      await this.#workflowEngine.cancelWorkflow(principal, linkedWfId)
+        .catch(err => this.#logger?.warn?.('autopilot cancel workflow %s skipped: %s', linkedWfId, err?.message ?? err));
+    }
     if (row.coder_run_id && this.#coordinator?.controlAgentRun) {
       await this.#coordinator.controlAgentRun(principal, { op_id: `ap-cancel:${apRunId}:${row.coder_run_id}`, run_id: row.coder_run_id, command: 'interrupt' })
         .catch(err => this.#logger?.warn?.('autopilot cancel interrupt failed for %s: %s', apRunId, err?.message ?? err));

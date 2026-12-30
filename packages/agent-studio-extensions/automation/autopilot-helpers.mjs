@@ -7,7 +7,7 @@ import {
 } from './constants.mjs';
 import { parseCron } from './cron-parser.mjs';
 import { normalizeApprovalPolicy } from './verifier-runner.mjs';
-import { validateWorkflowInputs } from './workflow-helpers.mjs';
+import { WorkflowStatus, validateWorkflowInputs } from './workflow-helpers.mjs';
 
 const VALID_TRIGGERS = new Set(Object.values(AutopilotTriggerKind));
 const VALID_TEMPLATES = new Set(Object.values(AutopilotTemplateKind));
@@ -186,8 +186,13 @@ export function formatRuleRow(row, centralOrigin = '') {
   };
 }
 
+const WF_TAG_RE = /\[workflow:(wfr-[A-Za-z0-9-]+)\b/;
+const CP_TAG_RE = /\bcheckpoint:(hcp-[A-Za-z0-9-]+)\b/;
+
 export function formatRunRow(row) {
   if (!row) return null;
+  const wfMatch = WF_TAG_RE.exec(String(row.summary ?? ''));
+  const cpMatch = CP_TAG_RE.exec(String(row.summary ?? ''));
   return {
     ap_run_id: row.ap_run_id,
     rule_id: row.rule_id,
@@ -199,6 +204,8 @@ export function formatRunRow(row) {
     coder_run_id: row.coder_run_id ?? null,
     verifier_env_id: row.verifier_env_id ?? null,
     verifier_run_id: row.verifier_run_id ?? null,
+    workflow_run_id: wfMatch ? wfMatch[1] : null,
+    checkpoint_id: cpMatch ? cpMatch[1] : null,
     verify_round: row.verify_round ?? 0,
     max_verify_rounds: row.max_verify_rounds ?? 1,
     verdict: row.verdict ?? null,
@@ -253,7 +260,7 @@ export async function cleanupAutopilotVerifier({ daemons, hostId, verifierRunId,
 }
 
 /** Recover orphaned queued/coding/verifying runs left behind after central restart so quotas never deadlock (P0-8, DistSys-P1-4). */
-export function recoverOrphanedAutopilotRuns({ store, activeTasks, daemons, coordinator, logger, nowFn = () => new Date().toISOString(), emit }) {
+export function recoverOrphanedAutopilotRuns({ store, activeTasks, daemons, coordinator, workflowEngine = null, logger, nowFn = () => new Date().toISOString(), emit }) {
   if (!store?.db) return 0;
   const [q1, q2, q3] = ACTIVE_AUTOPILOT_RUN_STATES;
   const rows = store.db.prepare(
@@ -267,6 +274,33 @@ export function recoverOrphanedAutopilotRuns({ store, activeTasks, daemons, coor
   );
   for (const r of rows) {
     if (activeTasks?.has?.(r.ap_run_id)) continue;
+    // Do not declare workflow-backed Autopilot runs dead if Layer 2 WorkflowEngine owns durable crash recovery.
+    let linkedWf = null;
+    if (workflowEngine && typeof workflowEngine.findRunByOpId === 'function') {
+      try { linkedWf = workflowEngine.findRunByOpId(r.principal_id, `ap:${r.ap_run_id}`); }
+      catch { linkedWf = null; }
+    }
+    if (linkedWf) {
+      const wfStatus = linkedWf.status ?? linkedWf.workflow_status;
+      if (wfStatus === WorkflowStatus.queued || wfStatus === WorkflowStatus.running) continue;
+      const mapped = wfStatus === WorkflowStatus.completed
+        ? { state: AutopilotRunState.completed, err: null, ev: 'run_completed' }
+        : wfStatus === WorkflowStatus.sleepingAwaitingHuman
+          ? { state: AutopilotRunState.awaitingHuman, err: 'workflow-awaiting-human', ev: 'run_awaiting_human' }
+          : wfStatus === WorkflowStatus.cancelled
+            ? { state: AutopilotRunState.cancelled, err: WorkflowStatus.cancelled, ev: 'run_cancelled' }
+            : { state: AutopilotRunState.failed, err: linkedWf.error_code || 'workflow-failed', ev: 'run_failed' };
+      const wfSummary = `[workflow:${linkedWf.workflow_run_id} playbook:${linkedWf.playbook_id} status:${wfStatus}]${linkedWf.checkpoint_id ? ` checkpoint:${linkedWf.checkpoint_id}` : ''}`;
+      const synced = store.db.prepare(
+        'UPDATE autopilot_runs SET state=?, error_code=?, summary=?, finished_at=COALESCE(finished_at,?) WHERE ap_run_id=? AND state IN (?,?,?)',
+      ).run(mapped.state, mapped.err, wfSummary, ts, r.ap_run_id, q1, q2, q3).changes;
+      if (synced === 1) {
+        recovered += 1;
+        const fresh = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(r.ap_run_id);
+        if (fresh) emit?.({ type: mapped.ev, rule_id: r.rule_id, run: formatRunRow(fresh) });
+      }
+      continue;
+    }
     const ch = upd.run(AutopilotRunState.failed, 'central-restarted', 'Autopilot run interrupted by central restart.', ts, r.ap_run_id, q1, q2, q3).changes;
     if (ch === 1) {
       recovered += 1;

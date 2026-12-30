@@ -156,7 +156,7 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
           h('div', { className: 'as-muted as-mono', style: { fontSize: '11px' } },
             sum.total_cost_usd === 0 && sum.total_tokens > 0
               ? (t.analyticsNoBillingShort ?? 'unpriced')
-              : `${t.analyticsToday ?? 'Today'} ${ranFmtUsd(sum.today_cost_usd)}`))),
+              : `${t.pjSpendMonth ?? 'Month'} ${ranFmtUsd(sum.month_cost_usd ?? sum.total_cost_usd)} · ${t.analyticsToday ?? 'Today'} ${ranFmtUsd(sum.today_cost_usd)}`))),
 
       h('div', { className: 'as-card' },
         h('div', { className: 'as-head' },
@@ -181,12 +181,12 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
           h('div', { className: 'as-row', style: { gap: '8px', flexWrap: 'wrap' } },
             h('strong', { style: { fontSize: '12.5px' } }, t.analyticsBudgetTitle ?? 'Soft Budget Alert (USD)'),
             h('input', {
-              className: 'as-input as-mono', type: 'number', step: '0.5', min: '0', style: { width: '150px' },
+              className: 'as-input as-mono', type: 'number', step: '0.5', min: '0', style: { width: '165px' },
               value: dailyInput, placeholder: t.analyticsDailyLimitPh ?? 'Daily $ (0=off)',
               onChange: e => setDailyInput(e.target.value), 'data-testid': 'usage-budget-daily',
             }),
             h('input', {
-              className: 'as-input as-mono', type: 'number', step: '1', min: '0', style: { width: '160px' },
+              className: 'as-input as-mono', type: 'number', step: '1', min: '0', style: { width: '170px' },
               value: monthlyInput, placeholder: t.analyticsMonthlyLimitPh ?? 'Monthly $ (0=off)',
               onChange: e => setMonthlyInput(e.target.value), 'data-testid': 'usage-budget-monthly',
             }),
@@ -199,12 +199,12 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
               }),
               h('span', null, t.analyticsEnforceHard ?? 'Hard circuit-breaker (auto-block dispatches)')),
             h('input', {
-              className: 'as-input as-mono', type: 'number', step: '1', min: '0', style: { width: '155px' },
+              className: 'as-input as-mono', type: 'number', step: '1', min: '0', style: { width: '165px' },
               value: hardDailyInput, placeholder: t.analyticsHardDailyPh ?? 'Hard daily $ (0=off)',
               onChange: e => setHardDailyInput(e.target.value), 'data-testid': 'usage-budget-hard-daily',
             }),
             h('input', {
-              className: 'as-input as-mono', type: 'number', step: '5', min: '0', style: { width: '165px' },
+              className: 'as-input as-mono', type: 'number', step: '5', min: '0', style: { width: '170px' },
               value: hardMonthlyInput, placeholder: t.analyticsHardMonthlyPh ?? 'Hard monthly $ (0=off)',
               onChange: e => setHardMonthlyInput(e.target.value), 'data-testid': 'usage-budget-hard-monthly',
             })))),

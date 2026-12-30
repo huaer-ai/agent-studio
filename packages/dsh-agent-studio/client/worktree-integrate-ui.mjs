@@ -394,7 +394,8 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
     const fleetRunCount = Array.isArray(resume?.recent_runs) ? resume.recent_runs.length : null;
     const estCost = Number(fleet.fleet_estimated_cost_usd ?? 0) || 0;
     const repCost = Number(fleet.fleet_cost_usd ?? 0) || 0;
-    const budgetText = `$${repCost.toFixed(2)}${estCost >= 0.005 ? (typeof t.saBudgetEstSuffix === 'function' ? t.saBudgetEstSuffix(estCost) : ` +~$${estCost.toFixed(2)} est`) : ''} / $${Number(fleet.hard_cost_usd ?? 25)}`;
+    const hardCap = fleet.hard_cost_usd === undefined ? 25 : Number(fleet.hard_cost_usd);
+    const budgetText = `$${repCost.toFixed(2)}${estCost >= 0.005 ? (typeof t.saBudgetEstSuffix === 'function' ? t.saBudgetEstSuffix(estCost) : ` +~$${estCost.toFixed(2)} est`) : ''}${hardCap > 0 ? ` / $${hardCap}` : ''}`;
     const budgetTip = estCost > 0
       ? (typeof t.saCostEstimatedTotalTip === 'function' ? t.saCostEstimatedTotalTip(repCost, estCost) : `Reported $${repCost.toFixed(3)} + est ~$${estCost.toFixed(3)}`)
       : undefined;

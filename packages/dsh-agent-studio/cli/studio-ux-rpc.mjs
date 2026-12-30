@@ -30,7 +30,7 @@ import {
   listLibraryItems, removeLibraryItem, saveLibraryItem, syncLibraryToWorkspace,
 } from './skills-templates.mjs';
 import { listSessionPromptQueue, mutateSessionPromptQueue } from './prompt-queue.mjs';
-import { buildUsageAnalytics, saveUsageBudget } from './usage-analytics.mjs';
+import { buildUsageAnalytics, readUsageBudget, saveUsageBudget } from './usage-analytics.mjs';
 import { TERMINAL_RPC_METHODS, dispatchTerminalRpc } from './workspace-terminal.mjs';
 import { GIT_PR_EXT_RPC_METHODS, dispatchGitPrExtRpc } from './pr-threads.mjs';
 import { FLEET_OPS_RPC_METHODS, dispatchFleetOpsRpc } from './fleet-ops.mjs';
@@ -64,6 +64,7 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   'queue.list',
   'queue.mutate',
   'usage.analytics',
+  'usage.budget.get',
   'usage.budget.set',
   ...CODE_AGENT_RPC_METHODS,
   ...TERMINAL_RPC_METHODS,
@@ -450,6 +451,9 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
     case 'usage.analytics':
       fields(input, ['days', 'workspace_id', 'host_id', 'project_id'], []);
       return buildUsageAnalytics(principal, input, deps);
+    case 'usage.budget.get':
+      fields(input, [], []);
+      return { budget: readUsageBudget(deps.store, principal) };
     case 'usage.budget.set':
       fields(input, ['daily_usd', 'monthly_usd', 'hard_daily_usd', 'hard_monthly_usd', 'enforce_hard_limit'], []);
       return saveUsageBudget(principal, input, deps);

@@ -185,6 +185,17 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
   for (const w of workspaces?.list?.(principal, { include_failed: true }) ?? []) {
     if (w?.workspace_id) wsNameById.set(w.workspace_id, w.name || w.workspace_id);
   }
+  if (store?.db) {
+    try {
+      for (const row of store.db.prepare('SELECT workspace_id, name, state FROM workspaces WHERE principal_id=?').all(principal)) {
+        if (row?.workspace_id && !wsNameById.has(row.workspace_id)) {
+          wsNameById.set(row.workspace_id, row.name ? (row.state === 'removed' ? `${row.name} (removed)` : row.name) : row.workspace_id);
+        }
+      }
+    } catch (err) {
+      console.warn('agent-studio: usage analytics workspace lookup skipped:', err?.message ?? err);
+    }
+  }
   const projectNameById = new Map();
   for (const p of projects?.list?.(principal, { include_archived: true }) ?? []) {
     if (p?.project_id) projectNameById.set(p.project_id, p.name || p.project_id);
@@ -225,7 +236,10 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
       dBucket.cost_usd = roundUsd(dBucket.cost_usd + cost);
     }
 
-    const wsCur = wsAgg.get(wsId) ?? { workspace_id: wsId, name: wsNameById.get(wsId) ?? wsId, runs: 0, failed: 0, tokens: 0, cost_usd: 0, unpriced_tokens: 0 };
+    const fallbackWsLabel = r.diff_summary?.branch
+      ? `${r.diff_summary.branch} (${wsId.slice(0, 11)})`
+      : (wsId.length > 16 ? `${wsId.slice(0, 11)}…` : wsId);
+    const wsCur = wsAgg.get(wsId) ?? { workspace_id: wsId, name: wsNameById.get(wsId) ?? fallbackWsLabel, runs: 0, failed: 0, tokens: 0, cost_usd: 0, unpriced_tokens: 0 };
     wsCur.runs += 1;
     if (r.state === 'failed') wsCur.failed += 1;
     wsCur.tokens += tokens;

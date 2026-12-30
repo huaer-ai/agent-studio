@@ -20,7 +20,7 @@ import { createWorkflowEnginePorts, dispatchWorkflowRpc, isWorkflowRpc } from '.
 
 export function createThreeLayerRuntime({
   ctx, router, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, git, getGit,
-  ensureFreshSubscription, deferWorkflowReconcile = false, logger,
+  dshModelSync = null, codeAgents = null, ensureFreshSubscription, deferWorkflowReconcile = false, logger,
 } = {}) {
   const projects = new ProjectRegistry({ store });
   runLineage?.setProjectResolver?.((p, envId) => projects.resolveForWorkspace(p, envId, { workspaces })?.project_id ?? null);
@@ -41,7 +41,7 @@ export function createThreeLayerRuntime({
     playbooks,
     ...createWorkflowEnginePorts({
       store, workspaces, hosts, profiles, daemons, coordinator, runLineage, git, getGit,
-      projects, budgetLedger, assistantTriage, ensureFreshSubscription,
+      projects, budgetLedger, assistantTriage, dshModelSync, codeAgents, ensureFreshSubscription,
     }),
   });
   let triageBridge = null;
@@ -91,7 +91,7 @@ export function createThreeLayerRuntime({
       resolveSessionScope: createSessionEnvScopeResolver({ ctx, router, workspaces, projects, principal: store.principal }),
     });
     triageBridge?.dispose?.();
-    triageBridge = createStudioTriageBridge(scope, { store, principal: store.principal, logger });
+    triageBridge = createStudioTriageBridge(scope, { store, principal: store.principal, dshModelSync, logger });
     assistantTriage.setTriageRunner(triageBridge.runTriage);
     return {
       dispose() {

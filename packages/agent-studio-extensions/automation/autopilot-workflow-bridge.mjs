@@ -4,8 +4,25 @@ import { StudioError, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { AutopilotRunState } from '../schema.mjs';
 import { WorkflowStatus } from './workflow-helpers.mjs';
 
+const WF_SUMMARY_ID_RE = /\[workflow:(wfr-[A-Za-z0-9-]+)\b/;
+
+export function extractWorkflowIdFromSummary(summary) {
+  const m = WF_SUMMARY_ID_RE.exec(String(summary ?? ''));
+  return m ? m[1] : null;
+}
+
+export function resolveAutopilotWorkflowId(workflowEngine, principal, apRunId, summary = '') {
+  if (workflowEngine && typeof workflowEngine.findRunByOpId === 'function' && apRunId) {
+    try {
+      const existing = workflowEngine.findRunByOpId(principal, `ap:${apRunId}`);
+      if (existing?.workflow_run_id) return existing.workflow_run_id;
+    } catch { /* fallback to summary */ }
+  }
+  return extractWorkflowIdFromSummary(summary);
+}
+
 /**
- * Execute an Autopilot trigger through the detached persistent Layer 2 WorkflowEngine.
+ * Execute (or resume if already sleeping at a human gate) an Autopilot trigger through the detached persistent Layer 2 WorkflowEngine.
  * Uses deterministic `op_id = ap:<apRunId>`, propagates cancellation, and returns a normalized outcome
  * for `autopilot-executor.mjs` to commit along legal `AutopilotRunState` edges.
  */
@@ -15,17 +32,34 @@ export async function runAutopilotViaWorkflow({
   requireThat(Boolean(workflowEngine && typeof workflowEngine.startWorkflow === 'function'), 'workflow-engine-unavailable', 'Layer 2 WorkflowEngine is not mounted for playbook-backed Autopilot rule');
   const playbookId = rule?.template?.playbook_id;
   requireThat(Boolean(playbookId), 'invalid-input', 'template.playbook_id is required');
-  const goal = [rule.template.prompt, contextBlock].filter(Boolean).join('\n\n').slice(0, 4000);
-  const started = await workflowEngine.startWorkflow(principal, {
-    op_id: `ap:${apRunId}`,
-    playbook_id: playbookId,
-    ...(rule.template.project_id ? { project_id: rule.template.project_id } : {}),
-    environment_id: envId,
-    goal,
-    ...(rule.template.workflow_inputs ? { inputs: rule.template.workflow_inputs } : {}),
-  });
-  const wfId = started?.workflow?.workflow_run_id;
-  requireThat(Boolean(wfId), 'workflow-start-failed', 'WorkflowEngine did not return workflow_run_id');
+  const opId = `ap:${apRunId}`;
+
+  let wfId = resolveAutopilotWorkflowId(workflowEngine, principal, apRunId, contextBlock);
+  let existing = null;
+  if (wfId && typeof workflowEngine.getRun === 'function') {
+    try { existing = workflowEngine.getRun(principal, wfId); }
+    catch { existing = null; wfId = null; }
+  }
+
+  if (existing) {
+    const curStatus = existing.status ?? existing.workflow_status;
+    if (curStatus === WorkflowStatus.sleepingAwaitingHuman && typeof workflowEngine.resumeWorkflow === 'function') {
+      await workflowEngine.resumeWorkflow(principal, existing.workflow_run_id);
+    }
+    wfId = existing.workflow_run_id;
+  } else {
+    const goal = [rule.template.prompt, contextBlock].filter(Boolean).join('\n\n').slice(0, 4000);
+    const started = await workflowEngine.startWorkflow(principal, {
+      op_id: opId,
+      playbook_id: playbookId,
+      ...(rule.template.project_id ? { project_id: rule.template.project_id } : {}),
+      environment_id: envId,
+      goal,
+      ...(rule.template.workflow_inputs ? { inputs: rule.template.workflow_inputs } : {}),
+    });
+    wfId = started?.workflow?.workflow_run_id;
+    requireThat(Boolean(wfId), 'workflow-start-failed', 'WorkflowEngine did not return workflow_run_id');
+  }
 
   const onAbort = () => {
     void workflowEngine.cancelWorkflow?.(principal, wfId)?.catch(err => console.warn('autopilot workflow cancel skipped:', err?.message ?? err));

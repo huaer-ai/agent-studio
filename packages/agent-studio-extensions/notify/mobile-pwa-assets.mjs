@@ -81,6 +81,8 @@ export const MOBILE_HTML = `<!doctype html>
       --err-bg: #fef2f2; --err-border: #fecaca; --row-sep: #e2e8f0;
     }
   }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { max-width: 100%; overflow-x: clip; }
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); max-width: 640px; margin-inline: auto; }
   header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
   h1 { font-size: 18px; margin: 0; }
@@ -88,11 +90,11 @@ export const MOBILE_HTML = `<!doctype html>
   .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
   .tab-btn { flex: 1 1 0; min-height: 38px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer; }
   .tab-btn[data-active="1"] { color: var(--ink); border-color: #38bdf8; box-shadow: inset 0 0 0 1px #38bdf866; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 12px; min-width: 0; max-width: 100%; overflow: hidden; overflow-wrap: anywhere; word-break: break-word; }
   .card[data-focused="1"] { border-color: #38bdf8; box-shadow: 0 0 0 2px #38bdf855; }
-  .meta { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .meta { font-size: 12px; color: var(--muted); margin-bottom: 6px; overflow-wrap: anywhere; }
   .ap-head { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
-  .ap-reason { font-size: 13.5px; line-height: 1.45; margin-bottom: 6px; }
+  .ap-reason { font-size: 13.5px; line-height: 1.45; margin-bottom: 6px; overflow-wrap: anywhere; word-break: break-word; }
   .ap-raw { margin-top: 6px; font-size: 12px; color: var(--muted); }
   .ap-raw summary { cursor: pointer; user-select: none; }
   pre { background: var(--pre-bg); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border); margin: 6px 0; }
@@ -107,17 +109,18 @@ export const MOBILE_HTML = `<!doctype html>
   button.deny { background: #dc2626; border-color: #ef4444; color: #ffffff; }
   button.warn-confirm { background: #b45309; border-color: #f59e0b; color: #ffffff; }
   button:disabled { opacity: 0.5; }
-  .muted { color: var(--muted); font-size: 14px; }
+  .muted { color: var(--muted); font-size: 14px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
   .stat-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
   .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: var(--chip-bg); border: 1px solid var(--border); color: var(--chip-ink); white-space: nowrap; flex: none; }
   .chip.ok { border-color: #22c55e66; color: var(--ok-ink); }
   .chip.bad { border-color: #ef444466; color: var(--bad-ink); }
   .chip.warn { border-color: #eab30866; color: var(--warn-ink); }
-  .run-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 6px; border-top: 1px solid var(--row-sep); font-size: 13px; border-radius: 6px; }
+  .run-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 6px; border-top: 1px solid var(--row-sep); font-size: 13px; border-radius: 6px; min-width: 0; }
   .run-item:first-child { border-top: 0; padding-top: 2px; }
   .run-clickable { cursor: pointer; }
   .run-clickable[data-selected="1"] { background: #38bdf81a; }
-  .run-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .run-top { display: flex; align-items: center; justify-content: space-between; gap: 6px 8px; flex-wrap: wrap; min-width: 0; }
+  .run-top > strong { min-width: 0; flex: 1 1 160px; overflow-wrap: anywhere; word-break: break-word; }
   .run-main { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .run-err { font-size: 11.5px; color: var(--bad-ink); background: var(--err-bg); border: 1px solid var(--err-border); border-radius: 6px; padding: 4px 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

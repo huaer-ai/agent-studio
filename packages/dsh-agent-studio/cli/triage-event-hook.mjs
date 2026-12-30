@@ -73,12 +73,35 @@ export function attachTriageEventHook({
       });
   };
 
+  const autoResolve = (prefix, { state = 'dismissed', promoted_ref = null } = {}) => {
+    if (closed || isDisposed() || !prefix || typeof assistantTriage.autoResolveByDedupePrefix !== 'function') return;
+    try {
+      const res = assistantTriage.autoResolveByDedupePrefix(principal, prefix, { state, promoted_ref });
+      const count = typeof res === 'number' ? res : Number(res?.resolved_count ?? 0);
+      if (count > 0) {
+        hub?.publish?.({
+          topic: 'assistant',
+          action: 'triage_resolved',
+          resource_id: promoted_ref ?? prefix,
+          detail: { resolved_count: count, state },
+        });
+      }
+    } catch (err) {
+      logger?.debug?.('agent-studio: triage auto-resolve skipped: %s', err?.message ?? err);
+    }
+  };
+
+  const compactPayload = obj => Object.fromEntries(
+    Object.entries(obj).filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== ''),
+  );
+
   if (typeof coordinator?.subscribeAll === 'function') {
     unsubs.push(coordinator.subscribeAll((change, view) => {
       if (closed || isDisposed() || !change || change.kind !== 'exited') return;
       const run = view ?? change.run ?? {};
       const runId = run.run_id ?? change.run_id ?? null;
       if (!runId) return;
+      if (String(run.session_id ?? '').startsWith('wf-')) return;
       if (run.state === 'interrupted' || change.data?.state === 'interrupted') return;
       const exitCode = change.data?.exit_code ?? run.exit_code;
       const failed = run.state === 'failed' || change.data?.state === 'failed'
@@ -91,13 +114,13 @@ export function attachTriageEventHook({
         ...(envId ? { environment_id: envId } : {}),
         dedupe_key: `run_fail:${runId}`,
         title: `Run failed: ${String(label).slice(0, 120)}`,
-        payload: {
+        payload: compactPayload({
           run_id: runId,
-          backend: run.backend ?? '',
-          model: run.model ?? '',
-          exit_code: exitCode ?? null,
-          error: run.error ?? change.data?.error ?? '',
-        },
+          backend: run.backend,
+          model: run.model,
+          exit_code: exitCode,
+          error: run.error ?? change.data?.error,
+        }),
       });
     }));
   }
@@ -117,15 +140,15 @@ export function attachTriageEventHook({
         ...(b.environment_id ? { environment_id: b.environment_id } : {}),
         dedupe_key: `pr:${b.binding_id}:${reason}:${b.last_head_sha ?? ''}`.slice(0, 200),
         title: needsHuman ? `PR needs human review: ${repoLabel}` : `PR CI failing: ${repoLabel}`,
-        payload: {
+        payload: compactPayload({
           binding_id: b.binding_id,
-          repo: b.repo ?? '',
-          pr_number: b.pr_number ?? null,
+          repo: b.repo,
+          pr_number: b.pr_number,
           state: b.state,
-          ci_state: b.ci_state ?? '',
-          error_code: b.error_code ?? '',
-          head_sha: b.last_head_sha ?? '',
-        },
+          ci_state: b.ci_state,
+          error_code: b.error_code,
+          head_sha: b.last_head_sha,
+        }),
       });
     }));
   }
@@ -133,10 +156,12 @@ export function attachTriageEventHook({
   if (typeof autopilot?.onEvent === 'function') {
     unsubs.push(autopilot.onEvent(ev => {
       if (closed || isDisposed() || !ev?.type) return;
+      const run = ev.run ?? {};
+      const apRunId = run.ap_run_id ?? ev.ap_run_id ?? null;
       if (ev.type === 'run_awaiting_human' || ev.type === 'run_failed') {
-        const run = ev.run ?? {};
-        const apRunId = run.ap_run_id ?? ev.ap_run_id ?? null;
         if (!apRunId) return;
+        // Playbook-backed Autopilot runs are already triaged by WorkflowEngine (prevent duplicate cards, P0-5).
+        if (run.workflow_run_id || /\[workflow:wfr-[^\]]+\]/.test(String(run.summary ?? ''))) return;
         const envId = run.coder_env_id ?? run.verifier_env_id ?? run.target_env_id ?? run.environment_id ?? null;
         const isHeld = ev.type === 'run_awaiting_human';
         enqueue({
@@ -144,15 +169,21 @@ export function attachTriageEventHook({
           ...(envId ? { environment_id: envId } : {}),
           dedupe_key: `ap:${ev.type}:${apRunId}`,
           title: isHeld ? `Autopilot awaiting human: ${apRunId}` : `Autopilot run failed: ${apRunId}`,
-          payload: {
+          payload: compactPayload({
             ap_run_id: apRunId,
-            rule_id: ev.rule_id ?? run.rule_id ?? '',
-            trigger_kind: run.trigger_kind ?? '',
+            rule_id: ev.rule_id ?? run.rule_id,
+            trigger_kind: run.trigger_kind,
             state: run.state ?? ev.type,
-            error_code: run.error_code ?? '',
-            summary: run.summary ?? '',
-          },
+            error_code: run.error_code,
+            summary: run.summary,
+          }),
         });
+      } else if (apRunId && (ev.type === 'run_cancelled' || ev.type === 'run_completed' || ev.type === 'run_queued')) {
+        autoResolve(`ap:run_awaiting_human:${apRunId}`, {
+          state: ev.type === 'run_cancelled' ? 'dismissed' : 'promoted',
+          promoted_ref: apRunId,
+        });
+        if (ev.type === 'run_completed') autoResolve(`ap:run_failed:${apRunId}`, { state: 'dismissed' });
       } else if (ev.type === 'approval_timeout') {
         const keyId = ev.ap_run_id ?? ev.run_id ?? ev.approval_id ?? '';
         if (!keyId) return;
@@ -160,12 +191,12 @@ export function attachTriageEventHook({
           source_kind: 'autopilot',
           dedupe_key: `ap:approval_timeout:${keyId}`,
           title: `Autopilot approval timed out (${ev.action ?? 'deny'})`,
-          payload: {
-            ap_run_id: ev.ap_run_id ?? '',
-            run_id: ev.run_id ?? '',
-            rule_id: ev.rule_id ?? '',
+          payload: compactPayload({
+            ap_run_id: ev.ap_run_id,
+            run_id: ev.run_id,
+            rule_id: ev.rule_id,
             action: ev.action ?? 'deny',
-          },
+          }),
         });
       }
     }));
@@ -174,9 +205,9 @@ export function attachTriageEventHook({
   if (typeof workflowEngine?.onEvent === 'function') {
     unsubs.push(workflowEngine.onEvent(ev => {
       if (closed || isDisposed() || !ev?.type) return;
+      const wfId = ev.workflow_run_id ?? '';
+      if (!wfId) return;
       if (ev.type === 'workflow_failed' || ev.type === 'workflow_sleeping') {
-        const wfId = ev.workflow_run_id ?? '';
-        if (!wfId) return;
         const isSleep = ev.type === 'workflow_sleeping';
         enqueue({
           source_kind: 'workflow',
@@ -188,14 +219,22 @@ export function attachTriageEventHook({
           title: isSleep
             ? `Workflow awaiting human review: ${ev.title || wfId}`
             : `Workflow failed (${ev.stage_id || wfId})`,
-          payload: {
+          payload: compactPayload({
             workflow_run_id: wfId,
-            stage_id: ev.stage_id ?? '',
-            checkpoint_id: ev.checkpoint_id ?? '',
-            error_code: ev.error_code ?? '',
-            error: ev.error ?? '',
-          },
+            stage_id: ev.stage_id,
+            checkpoint_id: ev.checkpoint_id,
+            error_code: ev.error_code,
+            error: ev.error,
+          }),
         });
+      } else if (ev.type === 'workflow_resumed' || ev.type === 'workflow_cancelled' || ev.type === 'workflow_completed') {
+        autoResolve(`wf:workflow_sleeping:${wfId}:`, {
+          state: ev.type === 'workflow_cancelled' ? 'dismissed' : 'promoted',
+          promoted_ref: wfId,
+        });
+        if (ev.type === 'workflow_cancelled' || ev.type === 'workflow_completed') {
+          autoResolve(`wf:workflow_failed:${wfId}:`, { state: 'dismissed' });
+        }
       }
     }));
   }

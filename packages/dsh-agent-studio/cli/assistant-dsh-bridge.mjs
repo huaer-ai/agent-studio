@@ -9,6 +9,36 @@ import { assertResidentTargetSafe, readTriageModelOverride } from './assistant-h
 
 export const STUDIO_TRIAGE_SLOT_ID = 'studio-triage';
 const ALLOWED_FOLLOWUP_ACTORS = new Set(['owner', 'assistant_action']);
+const LIGHTWEIGHT_TRIAGE_MODEL_RE = /(?:^|[-_/.])(?:flash|mini|haiku|nano|lite|fast)(?:$|[-_/.])/i;
+const HEAVY_TRIAGE_MODEL_RE = /(?:^|[-_/.])(?:opus|sonnet|pro|max|ultra|o1|o3|reasoner|r1)(?:$|[-_/.])/i;
+
+function pickLightweightAutoRoute(llm, dshModelSync) {
+  const providers = dshModelSync?.getCachedProviders?.();
+  if (!Array.isArray(providers) || providers.length === 0) return null;
+  let liveIds = null;
+  if (typeof llm?.listProviders === 'function') {
+    liveIds = new Set((llm.listProviders() ?? []).map(p => p?.id).filter(Boolean));
+  } else if (llm?.adapters instanceof Map) {
+    liveIds = new Set(llm.adapters.keys());
+  }
+  for (const p of providers) {
+    const route = String(p?.route ?? '').trim();
+    if (!route || route.toLowerCase() === 'primary' || isStudioRemoteProvider(route) || p.configured === false) continue;
+    if (liveIds && !liveIds.has(route)) continue;
+    for (const m of p.models ?? []) {
+      const mid = String(typeof m === 'string' ? m : (m?.id ?? '')).trim();
+      if (mid && LIGHTWEIGHT_TRIAGE_MODEL_RE.test(mid) && !HEAVY_TRIAGE_MODEL_RE.test(mid)) {
+        return { provider: route, model: mid };
+      }
+    }
+  }
+  return null;
+}
+
+const lowestEffortConfigure = (controls, info) => {
+  const lowest = info?.reasoning?.efforts?.[0];
+  return lowest ? { ...controls, reasoningEffort: lowest.id } : controls;
+};
 const FOLLOWUP_RATE_WINDOW_MS = 60_000;
 const FOLLOWUP_RATE_MAX = 10;
 const followupRateLog = new Map();
@@ -72,6 +102,7 @@ async function untilAborted(operation, signal) {
 export function createStudioTriageBridge(ctx, {
   store = null,
   principal = null,
+  dshModelSync = null,
   loadAuxiliaryModel = () => import('@deepseek-ai/dsh-auxiliary-model'),
   logger = console,
 } = {}) {
@@ -134,20 +165,28 @@ export function createStudioTriageBridge(ctx, {
       } else if (llm.adapters instanceof Map && !llm.adapters.has(override.provider)) {
         throw new StudioError('triage-provider-unavailable', `studio-triage override provider "${override.provider}" is not registered on dsh llm`);
       }
-      const configure = (controls, info) => {
-        const lowest = info?.reasoning?.efforts?.[0];
-        return lowest ? { ...controls, reasoningEffort: lowest.id } : controls;
-      };
-      return { llm, selected: { route: override, configure }, provider: override.provider, model: override.model, source: 'studio_override' };
+      return { llm, selected: { route: override, configure: lowestEffortConfigure }, provider: override.provider, model: override.model, source: 'studio_override' };
     }
+    const tryLightweightFallback = origErr => {
+      const auto = pickLightweightAutoRoute(llm, dshModelSync);
+      if (auto) {
+        return { llm, selected: { route: auto, configure: lowestEffortConfigure }, provider: auto.provider, model: auto.model, source: 'dsh_lightweight_auto' };
+      }
+      throw origErr;
+    };
     if (!slot) {
-      throw new StudioError('triage-unavailable', 'dsh-auxiliary-model studio-triage slot is unavailable');
+      return tryLightweightFallback(new StudioError('triage-unavailable', 'dsh-auxiliary-model studio-triage slot is unavailable'));
     }
-    const selected = await slot.resolve(undefined, signal);
+    let selected;
+    try {
+      selected = await slot.resolve(undefined, signal);
+    } catch (err) {
+      return tryLightweightFallback(err);
+    }
     const provider = String(selected?.route?.provider ?? '');
     const model = String(selected?.route?.model ?? '');
     if (!provider || !model) {
-      throw new StudioError('triage-unavailable', 'studio-triage auxiliary model route is empty');
+      return tryLightweightFallback(new StudioError('triage-unavailable', 'studio-triage auxiliary model route is empty'));
     }
     if (isStudioRemoteProvider(provider)) {
       throw new StudioError(

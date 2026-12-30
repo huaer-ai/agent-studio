@@ -4,9 +4,7 @@
 // - Atomic CAS + AbortController on cancelWorkflow / resumeWorkflow / #driveRun (zero resurrection or orphan runs).
 // - Enforces `depends_on`, `allowed_host_tags`, `effective_max_budget_usd`, and zero-process `sleeping_awaiting_human`.
 import { fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import {
-  DEFAULT_PLAYBOOK_ID, StageFailurePolicy, StageKind, intersectPlaybookWithPolicy,
-} from './playbook-registry.mjs';
+import { DEFAULT_PLAYBOOK_ID, StageFailurePolicy, StageKind, intersectPlaybookWithPolicy } from './playbook-registry.mjs';
 import {
   StageStatus, TERMINAL_WORKFLOW_STATUSES, WorkflowStatus, applyWorkflowResumeCas,
   assertHostTagsAllowed, assertOpIdReplayConsistent, collectCancellableRunIds,
@@ -18,18 +16,14 @@ import { applyRevisionLoopback, extractStageArtifacts, mergeBlackboardArtifacts 
 
 export { StageStatus, WorkflowStatus };
 const NON_RETRYABLE_STAGE_ERRORS = new Set([
-  'budget-limit-exceeded', 'agent-dispatch-unavailable', 'verifier-unavailable',
-  'host-tag-forbidden', 'playbook-host-tag-forbidden', 'playbook-privilege-escalation',
-  'parallel-isolation-unavailable', 'parallel-merge-conflict', 'cancelled',
+  'budget-limit-exceeded', 'agent-dispatch-unavailable', 'verifier-unavailable', 'host-tag-forbidden',
+  'playbook-host-tag-forbidden', 'playbook-privilege-escalation', 'parallel-isolation-unavailable', 'parallel-merge-conflict', 'cancelled',
 ]);
 
 export class WorkflowEngine {
   #store; #playbooks; #dispatchAgent; #waitForRun; #inspectRun; #cancelRun;
   #runVerifier; #checkpoints; #budgetGuard; #resolveContext; #worktreePorts;
-  #activeDrivers = new Map();
-  #listeners = new Set();
-  #ready = false;
-  #disposed = false;
+  #activeDrivers = new Map(); #listeners = new Set(); #ready = false; #disposed = false;
 
   onEvent(fn) {
     if (typeof fn !== 'function') return () => {};
@@ -188,10 +182,13 @@ export class WorkflowEngine {
     // L2-01: re-verify live Playbook x Project x Profile policy intersection BEFORE waking from overnight sleep.
     const playbook = safeJsonParse(row.playbook_snapshot_json, null);
     requireThat(Boolean(playbook && Array.isArray(playbook.stages)), 'corrupt-workflow-snapshot', `workflow ${row.workflow_run_id} has corrupt playbook snapshot`);
+    let liveCtx = null;
     if (this.#resolveContext) {
-      const liveCtx = (await this.#resolveContext(principal, { project_id: row.project_id, environment_id: row.environment_id })) ?? {};
+      liveCtx = (await this.#resolveContext(principal, { project_id: row.project_id, environment_id: row.environment_id })) ?? {};
       computeEffectiveLivePolicy(playbook, safeJsonParse(row.policy_json, {}), liveCtx, intersectPlaybookWithPolicy);
     }
+    const effectiveHeadSha = currentHeadSha ?? liveCtx?.headSha ?? null;
+    const effectiveGitRef = currentGitRef ?? liveCtx?.gitRef ?? null;
     const expireWorkflow = (_cp, ts) => expireWorkflowOnCheckpoint(this.#store, principal, row.workflow_run_id, ts);
     const applyWorkflowCas = ts => applyWorkflowResumeCas(
       this.#store, principal, row.workflow_run_id, this.#stagesFor(row.workflow_run_id), ts, { humanGateKind: StageKind.humanGate },
@@ -200,7 +197,7 @@ export class WorkflowEngine {
     if (row.checkpoint_id && this.#checkpoints?.resume) {
       let casAppliedInTx = false;
       const res = await this.#checkpoints.resume(principal, row.checkpoint_id, {
-        currentHeadSha, currentGitRef, allow_head_drift, budgetGuard: this.#budgetGuard,
+        currentHeadSha: effectiveHeadSha, currentGitRef: effectiveGitRef, allow_head_drift, budgetGuard: this.#budgetGuard,
         beforeCommit: ts => { applyWorkflowCas(ts); casAppliedInTx = true; },
         onExpired: expireWorkflow, onResume: (_cp, ctx) => { ctx?.retainHold?.(); return null; },
       });
@@ -215,6 +212,7 @@ export class WorkflowEngine {
       catch (err) { resumeHold?.release?.(); throw err; }
     }
     this.#store.audit?.(principal, 'workflow.resume', row.workflow_run_id, WorkflowStatus.running, { checkpoint_id: row.checkpoint_id });
+    this.#emit({ type: 'workflow_resumed', workflow_run_id: row.workflow_run_id, project_id: row.project_id ?? null, environment_id: row.environment_id ?? null, checkpoint_id: row.checkpoint_id ?? null });
     this.#launchDriver(principal, row.workflow_run_id, resumeHold);
     return { workflow: this.getRun(principal, row.workflow_run_id) };
   }
@@ -231,7 +229,10 @@ export class WorkflowEngine {
       "UPDATE studio_workflow_stages SET stage_status='cancelled', finished_at=?, updated_at=? WHERE workflow_run_id=? AND stage_status IN ('pending','running','sleeping_awaiting_human')",
     ).run(ts, ts, row.workflow_run_id);
     this.#activeDrivers.get(row.workflow_run_id)?.controller?.abort();
-
+    if (row.checkpoint_id && this.#checkpoints?.cancel) {
+      try { this.#checkpoints.cancel(principal, row.checkpoint_id); }
+      catch (err) { console.warn('agent-studio: workflow cancel checkpoint skipped:', err?.message ?? err); }
+    }
     const toCancel = collectCancellableRunIds(stages);
     if (this.#cancelRun) {
       for (const rid of toCancel) {
@@ -239,23 +240,22 @@ export class WorkflowEngine {
         catch (err) { console.warn('agent-studio: workflow cancel remote run skipped:', err?.message ?? err); }
       }
     }
-    if (row.checkpoint_id && this.#checkpoints?.cancel) {
-      try { this.#checkpoints.cancel(principal, row.checkpoint_id); }
-      catch (err) { console.warn('agent-studio: workflow cancel checkpoint skipped:', err?.message ?? err); }
-    }
     this.#store.audit?.(principal, 'workflow.cancel', row.workflow_run_id, WorkflowStatus.cancelled, {});
+    this.#emit({ type: 'workflow_cancelled', workflow_run_id: row.workflow_run_id, project_id: row.project_id ?? null, environment_id: row.environment_id ?? null, checkpoint_id: row.checkpoint_id ?? null });
     return { workflow: this.getRun(principal, row.workflow_run_id) };
   }
 
-  async waitForSettled(workflowRunId) {
-    const entry = this.#activeDrivers.get(workflowRunId);
-    if (entry?.promise) await entry.promise;
+  findRunByOpId(principal, opId) {
+    if (!opId || !this.#store?.db || typeof this.#store.db.prepare !== 'function') return null;
+    this.#ensure();
+    const row = this.#store.db
+      .prepare('SELECT * FROM studio_workflow_runs WHERE principal_id=? AND op_id=?')
+      .get(principal, String(opId));
+    return row ? formatRunRow(row, this.#stagesFor(row.workflow_run_id)) : null;
   }
 
-  dispose() {
-    this.#disposed = true;
-    for (const entry of this.#activeDrivers.values()) entry.controller.abort();
-  }
+  async waitForSettled(workflowRunId) { const entry = this.#activeDrivers.get(workflowRunId); if (entry?.promise) await entry.promise; }
+  dispose() { this.#disposed = true; for (const entry of this.#activeDrivers.values()) entry.controller.abort(); }
 
   #launchDriver(principal, workflowRunId, initialHold = null) {
     if (this.#disposed || this.#activeDrivers.has(workflowRunId)) {
@@ -456,8 +456,10 @@ export class WorkflowEngine {
       if (cpId && this.#checkpoints?.cancel) this.#checkpoints.cancel(principal, cpId);
       return;
     }
-    this.#store.db.prepare("UPDATE studio_workflow_stages SET stage_status='sleeping_awaiting_human', updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')")
-      .run(ts, stageRow.stage_exec_id);
+    const gateSummary = sanitizeOutputText(summary || resumePrompt || 'Awaiting human review before advancing workflow', 2000);
+    this.#store.db.prepare(
+      "UPDATE studio_workflow_stages SET stage_status='sleeping_awaiting_human', output_summary=CASE WHEN output_summary IS NULL OR output_summary='' THEN ? ELSE output_summary END, started_at=COALESCE(started_at, ?), updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')",
+    ).run(gateSummary, ts, ts, stageRow.stage_exec_id);
     // Release activeDrivers slot BEFORE emitting workflow_sleeping so an immediate resumeWorkflow() from a listener never stalls.
     if (driverEntry && this.#activeDrivers.get(row.workflow_run_id) === driverEntry) {
       this.#activeDrivers.delete(row.workflow_run_id);

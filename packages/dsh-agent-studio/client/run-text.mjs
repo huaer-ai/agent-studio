@@ -303,7 +303,7 @@ export const RUN_TEXT = {
     harnessPresetsHint: '点击预设一键写入当前 Profile 的 harnesses（复用同等 --network none + 外置 Egress Gateway 零密钥边界）。',
     runsViewList: '列表', runsViewBoard: '任务看板', runsViewTree: '执行树', runsFilterBackend: '全部后端',
     treeSubtitle: '父子 Sub-Agent 层级执行树，自动汇总子树 Token 与费用并支持递归中止。', treeCancelBtn: '中止整棵树', treeCancelDone: n => `已递归中止子树中 ${n} 个运行中的任务。`,
-    analyticsEnforceHard: '硬预算熔断（超额自动拦截新任务派发）', analyticsHardDailyPh: '硬熔断日限额 $（0关闭）', analyticsHardMonthlyPh: '硬熔断月限额 $（0关闭）',
+    analyticsEnforceHard: '硬预算熔断（超额自动拦截新任务派发）', analyticsHardDailyPh: '硬日限 $ (0关)', analyticsHardMonthlyPh: '硬月限 $ (0关)',
     analyticsCircuitTripped: (p, d, m) => `硬预算熔断已触发（${p === 'daily' ? '日限额' : '月限额'}）：已暂停新任务派发（今日 ${d} / 本月 ${m}）。`,
     usageFleetLabel: '当前视图', usageTokensShort: 'tok', usageToolsShort: '次工具', usageAttentionShort: '待处理',
     boardEmptyCol: '暂无任务', runApprovalTag: '待审批', paletteBtn: '⌘K', superAgentBtn: '总控 Super Agent',

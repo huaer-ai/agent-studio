@@ -212,7 +212,8 @@ export async function apply(ctx, config = {}) {
   }, OPS_PRUNE_INTERVAL_MS);
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
-  const threeLayer = createThreeLayerRuntime({ ctx, router, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, getGit: () => git, ensureFreshSubscription, deferWorkflowReconcile: true, logger: ctx.logger });
+  const effectiveProfiles = withDshModelSyncProfiles(profiles, dshModelSync);
+  const threeLayer = createThreeLayerRuntime({ ctx, router, store, workspaces, hosts, profiles: effectiveProfiles, daemons, runLineage, coordinator, getGit: () => git, dshModelSync, codeAgents, ensureFreshSubscription, deferWorkflowReconcile: true, logger: ctx.logger });
   const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, playbooks, workflowEngine } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
@@ -304,7 +305,7 @@ export async function apply(ctx, config = {}) {
             ? (b => assertSandboxBackendInstalled({ daemonClient: dc, containerId: ws.container_id, image: ws.image || ws.name, backend: b }))
             : undefined,
           backendEnv: ws.kind === 'sandbox' ? undefined : (b => {
-            try { return resolveBareHostBackendEnv(profiles.assignedForExecution(store.principal, ws.host_id)?.content, b); }
+            try { return resolveBareHostBackendEnv(effectiveProfiles.assignedForExecution(store.principal, ws.host_id)?.content, b); }
             catch (err) { void err; return null; }
           }),
         };
@@ -379,10 +380,10 @@ export async function apply(ctx, config = {}) {
     original: () => ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/, ''))?.handler,
   }), 'agent-studio: Sidebar bridge for host workspaces');
 
-  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, projects, budgetLedger, ensureFreshSubscription, credentials: () => credentialProvider });
+  const prReactions = createPrReactions({ store, workspaces, profiles: effectiveProfiles, daemons, git, coordinator, runLineage, projects, budgetLedger, dshModelSync, ensureFreshSubscription, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
-  const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: withDshModelSyncProfiles(profiles, dshModelSync), daemons, coordinator, runLineage, projects, budgetLedger, workflowEngine, dshModelSync, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
-  const notifyRuntime = createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage, projects, budgetLedger, assistantTriage, workflowEngine, ensureFreshSubscription, getSessionPersistence: () => sessionPersistence, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger, isDisposed: () => disposed });
+  const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: effectiveProfiles, daemons, coordinator, runLineage, projects, budgetLedger, workflowEngine, dshModelSync, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
+  const notifyRuntime = createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles: effectiveProfiles, daemons, coordinator, runLineage, projects, budgetLedger, assistantTriage, workflowEngine, dshModelSync, ensureFreshSubscription, getSessionPersistence: () => sessionPersistence, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger, isDisposed: () => disposed });
   let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,

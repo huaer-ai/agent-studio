@@ -250,6 +250,19 @@ export async function ensureResidentAssistantHome(principal, {
       }
     }
   }
+  // Auto-adopt the newest non-archived verified super-agent session inside the resident workspace when unbound (P0-4).
+  if (!forceNewSession && !validSessionId && Array.isArray(targetWs?.sessionIds) && targetWs.sessionIds.length > 0) {
+    const candidates = [...targetWs.sessionIds].reverse().filter(sid => sid && !archivedSet.has(sid)).slice(0, 10);
+    for (const sid of candidates) {
+      try {
+        await assertResidentTargetSafeAsync(ctx, sid, { sessionPersistence: getSessionPersistence });
+        validSessionId = sid;
+        break;
+      } catch (err) {
+        void err;
+      }
+    }
+  }
 
   if (store?.db && (saved.dsh_workspace_id !== dshWorkspaceId || (!forceNewSession && saved.session_id !== validSessionId))) {
     writeKvJson(store, kvKey(HOME_KV_PREFIX, principal), {

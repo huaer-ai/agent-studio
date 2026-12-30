@@ -42,9 +42,20 @@ function renderAssistantPane() {
   if (sseMode === 'unauthorized') { clearAssistantStateDom(); return; }
   const c = tr();
   const d = assistantState.digest;
-  const cnt = (d && d.counts) || { urgent: 0, action: 0, info: 0, sleeping_checkpoints: 0 };
-  const totalOpen = (cnt.urgent || 0) + (cnt.action || 0) + (cnt.info || 0) + (cnt.sleeping_checkpoints || 0);
-  const headline = totalOpen === 0 ? c.asDigestClear : ((d && d.headline) || c.asDigestClear);
+  const cnt = (d && d.counts) || { urgent: 0, action: 0, info: 0, sleeping_checkpoints: 0, stalled: 0 };
+  const totalOpen = (cnt.urgent || 0) + (cnt.action || 0) + (cnt.info || 0) + (cnt.sleeping_checkpoints || 0) + (cnt.stalled || 0);
+  const isZh = lang === 'zh';
+  let headline = c.asDigestClear;
+  if (totalOpen > 0 || (d && typeof d.today_usd === 'number')) {
+    const parts = [];
+    if (cnt.stalled > 0) parts.push(isZh ? (cnt.stalled + ' 项停滞') : (cnt.stalled + ' stalled'));
+    if (cnt.sleeping_checkpoints > 0) parts.push(c.asCpCnt(cnt.sleeping_checkpoints));
+    if (cnt.urgent > 0) parts.push(c.asUrgentCnt(cnt.urgent));
+    if (cnt.action > 0) parts.push(c.asActionCnt(cnt.action));
+    if (cnt.info > 0) parts.push(isZh ? (cnt.info + ' 提示') : (cnt.info + ' info'));
+    if (d && typeof d.today_usd === 'number') parts.push((isZh ? '今日 $' : 'today $') + d.today_usd.toFixed(2));
+    headline = parts.length > 0 ? ((isZh ? '晨间摘要：' : 'Studio Digest: ') + parts.join(' · ')) : ((d && d.headline) || c.asDigestClear);
+  }
   digEl.innerHTML = '<h2>' + esc(c.asDigestTitle) + '</h2>'
     + '<div class="card" data-testid="mobile-assistant-digest">'
     + (assistantState.error ? '<div class="run-err" style="margin-bottom:8px;">' + esc(assistantState.error) + '</div>' : '')
