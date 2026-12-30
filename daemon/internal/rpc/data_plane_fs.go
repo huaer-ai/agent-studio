@@ -20,15 +20,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			res hostfs.WriteResult
-			err error
-		)
-		if p.Root != "" {
-			res, err = hostfs.WriteTextConfined(p.Root, p.Target, p.Content, p.Expected)
-		} else {
-			res, err = hostfs.WriteText(p.Target, p.Content, p.Expected)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		res, err := hostfs.WriteTextConfined(p.Root, p.Target, p.Content, p.Expected)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -103,15 +98,10 @@ func (s *Server) dispatchFSWritePlane(ctx context.Context, connID string, req pr
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			res hostfs.MoveResult
-			err error
-		)
-		if p.Root != "" {
-			res, err = hostfs.MoveFileConfined(p.Root, p.Source, p.Destination, p.ExpectedSourceVersion, p.ExpectedDestination)
-		} else {
-			res, err = hostfs.MoveFile(p.Source, p.Destination, p.ExpectedSourceVersion, p.ExpectedDestination)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		res, err := hostfs.MoveFileConfined(p.Root, p.Source, p.Destination, p.ExpectedSourceVersion, p.ExpectedDestination)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}

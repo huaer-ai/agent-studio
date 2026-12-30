@@ -45,6 +45,12 @@ export const EXTENSION_TABLES = Object.freeze({
   push_subscriptions: 'push_subscriptions',
   notification_channels: 'notification_channels',
   approval_nonces: 'approval_nonces',
+  studio_memory_entries: 'studio_memory_entries',
+  studio_triage_items: 'studio_triage_items',
+  studio_human_checkpoints: 'studio_human_checkpoints',
+  studio_playbooks: 'studio_playbooks',
+  studio_workflow_runs: 'studio_workflow_runs',
+  studio_workflow_stages: 'studio_workflow_stages',
 });
 
 export const autopilot_rules = EXTENSION_TABLES.autopilot_rules;

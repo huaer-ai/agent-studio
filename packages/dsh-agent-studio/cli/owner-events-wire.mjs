@@ -1,10 +1,10 @@
 // Control-plane snapshot aggregator and event-source wiring for K9 `owner_events` SSE hub.
-import { ChannelState, EnvironmentState, HostState, PrBindingState } from '../store.mjs';
+import { ChannelState, EnvironmentState, HostState } from '../store.mjs';
 import {
-  PrReactionService, PreviewWsHub, PreviewService, createPreviewProxy,
+  PrBindingState, PrReactionService, PreviewWsHub, PreviewService, createPreviewProxy,
   AutopilotService, createWebhookHttpHandler, AutopilotRuleState, AutopilotRunState,
   NotifyService, createMobileApprovalHttp,
-} from '../../agent-studio-extensions/index.mjs';
+} from './extensions-port.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS, createPendingApprovalTracker, createStepEventGate } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
@@ -391,7 +391,7 @@ export function wireOwnerEvents({ principal, store, router, hosts, workspaces, c
     unsubs.push(workspaces.onEvent(ev => {
       if (ev?.workspace_id && (ev.type === 'removed' || (ev.type === 'connection' && ev.state === ChannelState.suspended))) {
         sharedTerminalManager.closeWorkspace(ev.workspace_id); sharedScriptRunner.stopWorkspace(ev.workspace_id);
-        if (ev.type === 'removed') { coordinator?.pruneWorkspace?.(ev.workspace_id); runLineage?.pruneWorkspace?.(ev.workspace_id); }
+        if (ev.type === 'removed') { coordinator?.pruneWorkspace?.(ev.workspace_id); runLineage?.pruneWorkspace?.(ev.workspace_id); prReactions?.closeForEnvironment?.(ev.workspace_id, 'workspace-removed'); }
       }
       if (!isDisposed()) hub.publish({ topic: 'workspace', action: ev?.type ?? 'changed', resource_id: ev?.workspace_id ?? null, detail: ev });
     }));

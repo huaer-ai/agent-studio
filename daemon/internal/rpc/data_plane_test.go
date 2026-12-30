@@ -83,11 +83,11 @@ func TestDataPlaneFSUploadAndExecStreaming(t *testing.T) {
 	// 1. fs.resolve + fs.write + fs.readText + CAS conflict
 	r1 := sendReq(1, "fs.resolve", map[string]any{"path": "hello.txt", "cwd": root})
 	target := r1["result"].(map[string]any)
-	r2 := sendReq(2, "fs.write", map[string]any{"target": target, "content": "hello zero-ssh\n", "expected": map[string]any{"kind": "createIfAbsent"}})
+	r2 := sendReq(2, "fs.write", map[string]any{"root": root, "target": target, "content": "hello zero-ssh\n", "expected": map[string]any{"kind": "createIfAbsent"}})
 	if r2["error"] != nil {
 		t.Fatalf("fs.write failed: %+v", r2["error"])
 	}
-	r3 := sendReq(3, "fs.write", map[string]any{"target": target, "content": "dup", "expected": map[string]any{"kind": "createIfAbsent"}})
+	r3 := sendReq(3, "fs.write", map[string]any{"root": root, "target": target, "content": "dup", "expected": map[string]any{"kind": "createIfAbsent"}})
 	errObj, ok := r3["error"].(map[string]any)
 	if !ok || errObj["data"].(map[string]any)["fs_code"] != "FS_ALREADY_EXISTS" {
 		t.Fatalf("expected FS_ALREADY_EXISTS, got: %+v", r3)
@@ -98,6 +98,7 @@ func TestDataPlaneFSUploadAndExecStreaming(t *testing.T) {
 	currentVer := r2["result"].(map[string]any)["version"].(string)
 	moveDst := sendReq(11, "fs.resolve", map[string]any{"path": "new-move-tree/sub/moved.txt", "cwd": root})["result"].(map[string]any)
 	mvConflict := sendReq(12, "fs.move", map[string]any{
+		"root":                  root,
 		"source":                target,
 		"destination":           moveDst,
 		"expectedSourceVersion": "0:0:0:0",
@@ -113,6 +114,7 @@ func TestDataPlaneFSUploadAndExecStreaming(t *testing.T) {
 		t.Fatalf("source file must stay intact on stale fs.move: %q err=%v", string(srcBytes), rerr)
 	}
 	mvOk := sendReq(13, "fs.move", map[string]any{
+		"root":                  root,
 		"source":                target,
 		"destination":           moveDst,
 		"expectedSourceVersion": currentVer,

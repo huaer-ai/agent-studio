@@ -19,6 +19,7 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/preview"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/rpc"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
@@ -333,4 +334,51 @@ func TestR7DaemonSec09_10_11_12_15_ReadOnlyTokenScrubPreviewAndSanitize(t *testi
 			}
 		}
 	}
+}
+
+func TestR7Sec03_RemainingFsRPCsRejectEmptyRoot(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "sample.txt")
+	if err := os.WriteFile(f, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tgt := map[string]any{"targetKey": f, "displayPath": f}
+	reqs := []map[string]any{
+		{"jsonrpc": "2.0", "id": 1, "method": "fs.stat", "params": map[string]any{"target": tgt}},
+		{"jsonrpc": "2.0", "id": 2, "method": "fs.readText", "params": map[string]any{"target": tgt}},
+		{"jsonrpc": "2.0", "id": 3, "method": "fs.readBytes", "params": map[string]any{"target": tgt, "maxBytes": 64}},
+		{"jsonrpc": "2.0", "id": 4, "method": "fs.readRange", "params": map[string]any{"target": tgt, "offset": 0, "length": 16}},
+		{"jsonrpc": "2.0", "id": 5, "method": "fs.write", "params": map[string]any{"target": tgt, "content": "x"}},
+		{"jsonrpc": "2.0", "id": 6, "method": "fs.move", "params": map[string]any{"source": tgt, "destination": map[string]any{"targetKey": filepath.Join(dir, "b.txt"), "displayPath": "b.txt"}}},
+	}
+	var inBuf strings.Builder
+	for _, r := range reqs {
+		b, _ := json.Marshal(r)
+		inBuf.Write(b)
+		inBuf.WriteByte('\n')
+	}
+	var outBuf strings.Builder
+	srv := &rpc.Server{}
+	_ = srv.ServeConn(context.Background(), strings.NewReader(inBuf.String()), &outBuf)
+	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
+	if len(lines) != len(reqs) {
+		t.Fatalf("SEC-03: expected %d RPC responses, got %d: %s", len(reqs), len(lines), outBuf.String())
+	}
+	for i, line := range lines {
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("unmarshal resp %d: %v", i+1, err)
+		}
+		errObj, _ := resp["error"].(map[string]any)
+		if errObj == nil || !strings.Contains(strings.ToLower(toString(errObj["message"])), "root is required") {
+			t.Fatalf("SEC-03: method #%d without root must fail closed with 'root is required', got: %s", i+1, line)
+		}
+	}
+}
+
+func toString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
 }

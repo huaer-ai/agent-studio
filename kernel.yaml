@@ -42,9 +42,9 @@ systems:
 decision:
   Q1:
     question: 强隔离沙箱的网络与出网凭据边界？
-    options: { A: 容器内直配代理与密钥, B: --network none + 容器外 Egress Gateway UDS + 零密钥入容器 }
+    options: { A: 容器内直配代理与密钥, B: --network none + 容器外 Egress Gateway UDS + 零模型/Git/MCP/代理密钥入容器（显式限定例外：仅目标可写 agy 容器允许只读单挂宿主私有目录的短效 Antigravity OAuth 令牌，严禁挂入非 agy 与 :ro Verifier） }
     chosen: B
-    why: 物理阻断绕过分流代理与容器内偷读真密钥
+    why: 物理阻断绕过分流代理与容器内偷读真密钥，同时为 agy CLI 订阅鉴权定义最小可审计的短效单容器只读边界
     deviates: 区别于传统在容器内注入 HTTP_PROXY 账密与 API Key 的做法
     source: human
   Q2:
@@ -135,6 +135,14 @@ decision:
     why: "适配非 ACP 后端启动即关 stdin 及 OAuth/看门狗/Egress 驱逐的机械事实，既守住短期防重放与零密文推送底线，又防止晨醒 TOCTOU 错跑"
     deviates: "用零进程阶段边界检查点替代不可行的长挂起进程审批"
     source: human
+  Q18:
+    question: "Round 7 架构治理收口（依赖环、Schema v20、不变量锚点与验收、编排核收敛与 v0.4 遗留清理）如何落地？"
+    options:
+      A: "① store 零反向导入 extensions 且所有 control_plane->extensions 经单一 cli/extensions-port.mjs 端口收口；② 升至 Schema v20 将 9 张 L1/L2/L3 表纳入正式迁移与 verifyBackup 并扩展 hosts.transport 为 ('ssh','daemon')；③ 19 条 I# 补 ::Symbol 锚点并实测化三套验收套件；④ sandbox_pipeline/sandbox_review_loop 接入 Layer 2 WorkflowEngine 持久化执行；⑤ 清理/归档 v0.4 遗留目录与死测试并从生产 Profile 排除测试夹具"
+      B: "保留旧表自建、松散跨包导入与 v0.4 遗留目录"
+    chosen: A
+    why: "彻底消除隐性循环、备份盲区与验收假绿，使定义态内核与运行态代码 100% 咬合"
+    source: human
 
 log:
   - date: "2026-12-04"
@@ -157,6 +165,10 @@ log:
     change: 确立三层业务架构并经双路独立红队实测修订 Q13–Q17（解耦单库单插件部署与内核拆分、精确化 DSH 0.4 复用边界与无工具分诊、锁定零 eval 声明式 Playbook 与分离异步引擎、llm/stream 同步硬熔断、零进程过夜检查点，并清理子系统内核越权与陈旧失实项）
     why: 消除原 Super Agent 职责混同、修正 orchestrator 越权与 4 处陈旧失实，并提前规避 DSH 0.4 源码实测陷阱
     affected: [control_plane, extensions]
+  - date: "2026-12-29"
+    change: Round 7 全量治理清零（Q1 显式限定 agy 短效只读单容器例外、Q18 锁定 Schema v20/单端口解耦/19 条 I# ::Symbol 锚点与实测验收/编排核收敛/v0.4 归档清理，并加固 ringbuf OOM 上限与 gitguard lfs/alternates）
+    why: 清零 Round 7 全仓安全、可靠性与内核一致性审计全部遗留项
+    affected: [daemon, control_plane, extensions]
 
 check:
   view: compact

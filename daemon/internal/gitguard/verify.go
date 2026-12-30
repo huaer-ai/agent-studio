@@ -146,6 +146,43 @@ func VerifyHostWorktreeGitFile(worktreesRoot, copyDir, parentRepoRoot string) (s
 	if !strings.HasPrefix(realTarget, allowedPrefix) {
 		return "", nil, fmt.Errorf("%w: worktree gitdir escapes parent repo %s", ErrTamperedGitDir, realParent)
 	}
+	// DAEMON-SEC-13: refuse alternates/http-alternates and symlinked metadata in both worktree gitdir and parent .git.
+	parentGit := filepath.Join(realParent, ".git")
+	for _, forbidden := range []string{
+		filepath.Join(realTarget, "objects", "info", "alternates"),
+		filepath.Join(realTarget, "objects", "info", "http-alternates"),
+		filepath.Join(parentGit, "objects", "info", "alternates"),
+		filepath.Join(parentGit, "objects", "info", "http-alternates"),
+	} {
+		if _, ferr := os.Lstat(forbidden); ferr == nil {
+			return "", nil, fmt.Errorf("%w: forbidden git metadata file %s", ErrTamperedGitDir, filepath.Base(forbidden))
+		} else if !errors.Is(ferr, os.ErrNotExist) {
+			return "", nil, fmt.Errorf("%w: stat %s: %v", ErrTamperedGitDir, filepath.Base(forbidden), ferr)
+		}
+	}
+	for _, noSym := range []string{
+		filepath.Join(realTarget, "config"),
+		filepath.Join(realTarget, "config.worktree"),
+		filepath.Join(realTarget, "commondir"),
+		filepath.Join(realTarget, "HEAD"),
+		filepath.Join(realTarget, "index"),
+	} {
+		if sfi, serr := os.Lstat(noSym); serr == nil && sfi.Mode()&os.ModeSymlink != 0 {
+			return "", nil, fmt.Errorf("%w: worktree %s cannot be a symlink", ErrTamperedGitDir, filepath.Base(noSym))
+		}
+	}
+	if rawCommon, cerr := os.ReadFile(filepath.Join(realTarget, "commondir")); cerr == nil {
+		rel := strings.TrimSpace(string(rawCommon))
+		resolvedCommon := rel
+		if !filepath.IsAbs(resolvedCommon) {
+			resolvedCommon = filepath.Join(realTarget, resolvedCommon)
+		}
+		realCommon, rerr := filepath.EvalSymlinks(filepath.Clean(resolvedCommon))
+		realParentGit, perr := filepath.EvalSymlinks(parentGit)
+		if rerr != nil || perr != nil || realCommon != realParentGit {
+			return "", nil, fmt.Errorf("%w: worktree commondir escapes parent .git", ErrTamperedGitDir)
+		}
+	}
 	return realTarget, []string{
 		"GIT_DIR=" + realTarget,
 		"GIT_WORK_TREE=" + copyPath,

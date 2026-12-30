@@ -1,6 +1,6 @@
 // Phase 2 Layer 1 Personal Assistant RPC handlers & Orchestrator Tools (Q14, Q16, Q17).
 import { fields, requireThat, text } from '../store.mjs';
-import { readDigestSchedule, saveDigestSchedule, wrapUntrustedTriageItems } from '../../agent-studio-extensions/index.mjs';
+import { readDigestSchedule, saveDigestSchedule, wrapUntrustedTriageItems } from './extensions-port.mjs';
 import { deliverSessionFollowup } from './assistant-dsh-bridge.mjs';
 import {
   ensureResidentAssistantHome, isVerifiedResidentAssistantCaller, promoteTriageItem,

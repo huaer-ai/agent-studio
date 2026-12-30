@@ -18,9 +18,9 @@
 
 ## 1. 系统做什么
 
-纯 Node 零 DSH 依赖领域引擎（N1）：L1 薄助手核心（记忆/分诊/压缩）+ L2 异步通用编排壳（声明式 Playbook/默认编排）+ M4–M7。
+纯 Node 零 DSH 依赖引擎（N1）：L1 助手 + L2 声明式 Playbook 编排壳 + M4–M7。
 
-**刻意不做（边界）：** 禁自动合并 PR、未验签 Webhook、匿名审批、docker -p 与降级 :ro/auto_allow；零原生 App/DSH 依赖/三方 WebPush；内核不写死行业流程、不加载三方 JS（仅声明式 Playbook）；不重造 DSH 0.4 调度；分诊态禁写记忆与跨项目发指令
+**刻意不做（边界）：** 禁自动合 PR/未验签 Webhook/匿名审批/降级 :ro 与 auto_allow；零原生 App/DSH 依赖/三方 WebPush/三方 JS；分诊禁写记忆
 
 ### 核心场景（用户旅程）
 
@@ -111,7 +111,7 @@ _（无）_
 | enabled → removed | `manageAutopilotRule` | owner | — |
 | paused → removed | `manageAutopilotRule` | owner | — |
 
-**`AutopilotRunState`**（`AutopilotRun.state`）：queued（排队）；coding（编码）；verifying（验证）；awaiting_human（待放行）；completed（完成）；failed（失败）；cancelled（取消）。初始 queued；终止 completed, failed, cancelled。状态只能在 `automation/autopilot-service.mjs`, `automation/autopilot-executor.mjs` 里写入；其余迁移一律非法。锚点 `schema.mjs::AutopilotRunState`
+**`AutopilotRunState`**（`AutopilotRun.state`）：queued（排队）；coding（编码）；verifying（验证）；awaiting_human（待放行）；completed（完成）；failed（失败）；cancelled（取消）。初始 queued；终止 completed, failed, cancelled。状态只能在 `automation/autopilot-service.mjs`, `automation/autopilot-executor.mjs`, `automation/autopilot-helpers.mjs` 里写入；其余迁移一律非法。锚点 `schema.mjs::AutopilotRunState`
 
 | 迁移 | 由动作 | 谁能触发 | 前置规则 |
 | --- | --- | --- | --- |
@@ -165,30 +165,30 @@ _（无）_
 
 | 编号 | 类型 | 规则 | 约束 | 为什么 | 由什么强制 |
 | --- | --- | --- | --- | --- | --- |
-| I12 | 不变量 | PR 去 ANSI/BiDi/密文，禁推受保护路径 | PrBinding.provider | 防注入 | `forge/forge-sanitize.mjs` |
-| I13 | 不变量 | 跨 head_sha 累计预算，未信评审挂起，禁合并 | PrBinding.auto_rounds_used | 防失控 | `forge/pr-reactions.mjs` |
-| I14 | 不变量 | 禁 18080，5A 剥 Cookie/5B 强 CSP，挂起 410 | PreviewSession.target_port, PreviewSession.mode | 防反弹 | `preview/preview-proxy.mjs` |
-| I15 | 不变量 | 缺 :ro 立拒，禁 auto_allow，缺结论 needs_human | AutopilotRule.approval_on_timeout, AutopilotRun.verdict | 保只读 | `automation/verifier-runner.mjs` |
-| I16 | 不变量 | 先验签后解析，trigger_key 去重，Cron>=5m，3 错熔断 | AutopilotRule.daily_run_cap, AutopilotRun.trigger_key | 防滥用 | `automation/webhook-guard.mjs` |
-| I17 | 不变量 | 防 SSRF、零密文推送，7B 验签/单次 Nonce，高危回 PWA | PushSubscription.endpoint, NotificationChannel.callback_mode | 防泄密重放 | `notify/notify-service.mjs` |
+| I12 | 不变量 | PR 清洗并禁推受保护路径 | PrBinding.provider | 防注入 | `forge/forge-sanitize.mjs::stripUnsafeText`, `forge/pr-reactions.mjs::bind` |
+| I13 | 不变量 | 累计预算，未信评审挂起，禁合 | PrBinding.auto_rounds_used | 防失控 | `forge/pr-reactions.mjs::bind`, `forge/pr-reactions.mjs::pollAndReact`, `forge/pr-reactions.mjs::control` |
+| I14 | 不变量 | 禁 18080，5A 剥 Cookie/5B CSP，挂起 410 | PreviewSession.target_port, PreviewSession.mode | 防反弹 | `preview/preview-service.mjs::open`, `preview/preview-proxy.mjs::createPreviewProxy` |
+| I15 | 不变量 | 缺 :ro 立拒，禁 auto_allow，缺结论 needs_human | AutopilotRule.approval_on_timeout, AutopilotRun.verdict | 保只读 | `automation/autopilot-service.mjs::createRule`, `automation/autopilot-service.mjs::handleWebhook`, `automation/verifier-runner.mjs::runReadOnlyVerifier` |
+| I16 | 不变量 | 先验签，trigger_key 去重，Cron>=5m，3 错熔断 | AutopilotRule.daily_run_cap, AutopilotRun.trigger_key | 防滥用 | `automation/autopilot-service.mjs::createRule`, `automation/autopilot-service.mjs::handleWebhook` |
+| I17 | 不变量 | 防 SSRF/零密文，7B 验签/单次 Nonce，高危回 PWA | PushSubscription.endpoint, NotificationChannel.callback_mode | 防泄密重放 | `notify/notify-service.mjs::createChannel`, `notify/notify-service.mjs::handleImCallback` |
 
 不变量由谁守住：改了它约束的数据的动作，都可能让它不成立。
 
 | 不变量 | 可能破坏它的动作 | 怎么守住 |
 | --- | --- | --- |
-| I12 | bindPullRequest（创建 PrBinding；例子 E22） | 例子验证 |
-| I13 | bindPullRequest（创建 PrBinding；例子 E22）；reactToPullRequest（写 PrBinding.auto_rounds_used；例子 E21）；controlPullRequestBinding（写 PrBinding.auto_rounds_used；例子 E23） | 例子验证 |
-| I14 | openPreview（创建 PreviewSession；例子 E24） | 例子验证 |
-| I15 | manageAutopilotRule（创建 AutopilotRule、写 AutopilotRule.approval_on_timeout；例子 E28）；triggerAutopilot（创建 AutopilotRun、写 AutopilotRun.verdict；例子 E27） | 例子验证 |
-| I16 | manageAutopilotRule（创建 AutopilotRule、写 AutopilotRule.daily_run_cap；例子 E28）；triggerAutopilot（创建 AutopilotRun；例子 E26, E27） | 例子验证 |
-| I17 | manageNotificationChannel（创建 PushSubscription、创建 NotificationChannel；例子 E30） | 例子验证 |
+| I12 | bindPullRequest（创建 PrBinding；例子 E22） | 这些动作都要调用 `stripUnsafeText`, `bind`（检查器核对） |
+| I13 | bindPullRequest（创建 PrBinding；例子 E22）；reactToPullRequest（写 PrBinding.auto_rounds_used；例子 E21）；controlPullRequestBinding（写 PrBinding.auto_rounds_used；例子 E23） | 这些动作都要调用 `bind`, `pollAndReact`, `control`（检查器核对） |
+| I14 | openPreview（创建 PreviewSession；例子 E24） | 这些动作都要调用 `open`, `createPreviewProxy`（检查器核对） |
+| I15 | manageAutopilotRule（创建 AutopilotRule、写 AutopilotRule.approval_on_timeout；例子 E28）；triggerAutopilot（创建 AutopilotRun、写 AutopilotRun.verdict；例子 E27） | 这些动作都要调用 `createRule`, `handleWebhook`, `runReadOnlyVerifier`（检查器核对） |
+| I16 | manageAutopilotRule（创建 AutopilotRule、写 AutopilotRule.daily_run_cap；例子 E28）；triggerAutopilot（创建 AutopilotRun；例子 E26, E27） | 这些动作都要调用 `createRule`, `handleWebhook`（检查器核对） |
+| I17 | manageNotificationChannel（创建 PushSubscription、创建 NotificationChannel；例子 E30） | 这些动作都要调用 `createChannel`, `handleImCallback`（检查器核对） |
 
 ### K6 权限与归属
 
 | 角色 | 类型 | 是谁 | 能触发的动作 |
 | --- | --- | --- | --- |
 | `owner` | human | 人类所有者 | bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback |
-| `orchestrator` | system | 受控行动代理（禁自批 | bindPullRequest, reactToPullRequest, openPreview, closePreview, triggerAutopilot, runReadOnlyVerifier |
+| `orchestrator` | system | 受控行动代理（禁自批与治理提权） | bindPullRequest, reactToPullRequest, openPreview, closePreview, triggerAutopilot, runReadOnlyVerifier |
 | `automation` | system | 后台 Webhook/Cron 熔断触发与 7B 回调 | controlPullRequestBinding, triggerAutopilot, runReadOnlyVerifier, handleMobileApprovalCallback |
 
 | 对象 | 归属属性 | 租户属性 | 谁看得见 |
@@ -267,18 +267,18 @@ _（无）_
 
 **主场景用例**
 
-- **E20** [S1] 给定CI 失败与敏感路径，当 `reactToPullRequest`，则清洗并禁推敏感路径（I12）。（验证 I12）
-- **E21** [S1] 给定未信评审或超预算，当 `reactToPullRequest`，则挂起且禁合并（I13）。（结束于 PrBindingState.awaiting_human · 验证 I12, I13）
-- **E22** [S1] 给定Worktree 绑定 PR，当 `bindPullRequest`，则校验并进入 watching。（结束于 PrBindingState.watching · 验证 I12, I13）
-- **E23** [S1] 给定控制或级联移除，当 `controlPullRequestBinding`，则审计并关闭。（结束于 PrBindingState.closed · 验证 I13）
-- **E24** [S2] 给定开启 18080/3000 预览，当 `openPreview`，则拒 18080 放 3000（I14）。（结束于 PreviewState.active · 验证 I14）
-- **E25** [S2] 给定5A/5B 挂起关闭，当 `closePreview`，则剥 Cookie/强 CSP，挂起 410（I14）。（结束于 PreviewState.closed · 验证 I14）
-- **E26** [S3] 给定Cron 积压/Webhook，当 `triggerAutopilot`，则skip-misfire/401/429（I16）。（验证 I16）
-- **E27** [S3] 给定Coder->:ro Verifier，当 `triggerAutopilot`，则超时 deny，:ro 清理（I15）。（验证 I15, I16）
-- **E28** [S3] 给定<5m Cron/auto_allow，当 `manageAutopilotRule`，则立拒非法配置（I15/I16）。（结束于 AutopilotRuleState.enabled · 验证 I15, I16）
-- **E29** [S3] 给定独立 :ro Verifier，当 `runReadOnlyVerifier`，则强 :ro，缺结论 needs_human（I15）。（验证 I15）
-- **E30** [S4] 给定WebPush/PWA，当 `manageNotificationChannel`，则防 SSRF/零密文/401（I17）。（结束于 PushSubscriptionState.active · 验证 I17）
-- **E31** [S4] 给定7B 飞书回调，当 `handleMobileApprovalCallback`，则高危回 PWA/单次 Nonce 410（I17）。（验证 I17）
+- **E20** [S1] 给定CI 失败，当 `reactToPullRequest`，则清洗禁敏（I12）。（验证 I12）
+- **E21** [S1] 给定未信评审/超预算，当 `reactToPullRequest`，则挂起禁合（I13）。（结束于 PrBindingState.awaiting_human · 验证 I12, I13）
+- **E22** [S1] 给定绑定 PR，当 `bindPullRequest`，则进 watching。（结束于 PrBindingState.watching · 验证 I12, I13）
+- **E23** [S1] 给定控/删环境，当 `controlPullRequestBinding`，则审计关闭。（结束于 PrBindingState.closed · 验证 I13）
+- **E24** [S2] 给定18080/3000，当 `openPreview`，则拒 18080 放 3000（I14）。（结束于 PreviewState.active · 验证 I14）
+- **E25** [S2] 给定挂起关闭，当 `closePreview`，则剥 Cookie/410（I14）。（结束于 PreviewState.closed · 验证 I14）
+- **E26** [S3] 给定Cron/Webhook，当 `triggerAutopilot`，则401/429 去重（I16）。（验证 I16）
+- **E27** [S3] 给定Coder->:ro，当 `triggerAutopilot`，则超时 deny 清理（I15）。（验证 I15, I16）
+- **E28** [S3] 给定非法规则，当 `manageAutopilotRule`，则拒 <5m/auto_allow。（结束于 AutopilotRuleState.enabled · 验证 I15, I16）
+- **E29** [S3] 给定:ro Verifier，当 `runReadOnlyVerifier`，则强 :ro 缺结论挂起。（验证 I15）
+- **E30** [S4] 给定WebPush，当 `manageNotificationChannel`，则防 SSRF 零密文。（结束于 PushSubscriptionState.active · 验证 I17）
+- **E31** [S4] 给定7B 回调，当 `handleMobileApprovalCallback`，则高危回 PWA/Nonce 410。（验证 I17）
 
 ## 6. 肉体（可以整块重新生成）
 

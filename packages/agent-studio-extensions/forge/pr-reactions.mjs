@@ -38,6 +38,7 @@ export class PrReactionService {
     this.listeners = new Set(); this.inFlight = new Map(); this.firstFailureSeen = new Map();
     this.lastDispatchAt = new Map(); this.runUnsubs = new Map(); this.settlingBindings = new Set();
     this.timer = null; this.lastPruneAt = 0; this.tickInFlight = false; this.disposed = false;
+    this.wsUnsub = typeof workspaces?.onEvent === 'function' ? workspaces.onEvent(ev => { if (ev?.type === 'removed' && ev.workspace_id) this.closeForEnvironment(ev.workspace_id, 'workspace-removed'); }) : null;
   }
 
   onEvent(listener) { if (typeof listener !== 'function') return () => {}; this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
@@ -51,8 +52,17 @@ export class PrReactionService {
   stop() {
     this.disposed = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (typeof this.wsUnsub === 'function') { try { this.wsUnsub(); } catch { /* ignore */ } this.wsUnsub = null; }
     for (const unsub of this.runUnsubs.values()) { try { unsub(); } catch (err) { console.warn('prReactions unsub error:', err?.message ?? err); } }
     this.runUnsubs.clear();
+  }
+
+  /** Close live PR bindings when their bound environment is removed (K11, lifecycle_events). */
+  closeForEnvironment(environmentId, reason = 'workspace-removed') {
+    if (this.disposed || !environmentId) return 0;
+    const rows = this.store.db.prepare('SELECT binding_id FROM pr_bindings WHERE environment_id=? AND state!=?').all(environmentId, PrBindingState.closed);
+    for (const r of rows) this.#setBindingState(r.binding_id, PrBindingState.closed, { errorCode: reason, activeRunId: null });
+    return rows.length;
   }
 
   #reconcileReacting() {

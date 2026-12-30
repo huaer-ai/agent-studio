@@ -156,15 +156,10 @@ func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			info *hostfs.Info
-			err  error
-		)
-		if p.Root != "" {
-			info, err = hostfs.StatConfined(p.Root, p.Target)
-		} else {
-			info, err = hostfs.Stat(p.Target)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		info, err := hostfs.StatConfined(p.Root, p.Target)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -196,15 +191,10 @@ func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			text string
-			err  error
-		)
-		if p.Root != "" {
-			text, err = hostfs.ReadTextConfined(p.Root, p.Target)
-		} else {
-			text, err = hostfs.ReadText(p.Target)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		text, err := hostfs.ReadTextConfined(p.Root, p.Target)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -219,15 +209,10 @@ func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			b64 string
-			err error
-		)
-		if p.Root != "" {
-			b64, err = hostfs.ReadBytesConfined(p.Root, p.Target, p.MaxBytes)
-		} else {
-			b64, err = hostfs.ReadBytes(p.Target, p.MaxBytes)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		b64, err := hostfs.ReadBytesConfined(p.Root, p.Target, p.MaxBytes)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -243,15 +228,10 @@ func (s *Server) dispatchDataPlane(ctx context.Context, connID string, req proto
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		var (
-			b64 string
-			err error
-		)
-		if p.Root != "" {
-			b64, err = hostfs.ReadRangeConfined(p.Root, p.Target, p.Offset, p.Length)
-		} else {
-			b64, err = hostfs.ReadRange(p.Target, p.Offset, p.Length)
+		if p.Root == "" {
+			return true, nil, invalidParams(errors.New("root is required"))
 		}
+		b64, err := hostfs.ReadRangeConfined(p.Root, p.Target, p.Offset, p.Length)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}

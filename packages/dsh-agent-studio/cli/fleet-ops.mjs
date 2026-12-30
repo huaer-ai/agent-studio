@@ -384,9 +384,7 @@ export async function rebuildWorkspaceSandbox(principal, input, { workspaces, ho
       if (!/not found|no such container/i.test(String(err?.message ?? ''))) throw err;
     }
     // CP-CLI-09: clear deleted container_id immediately so DB never dangles on createSandbox failure and retry stays recoverable.
-    store.db.prepare(
-      'UPDATE workspaces SET container_id=NULL,error_code=?,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0',
-    ).run('sandbox-rebuild-in-progress', now(), workspaceId, principal, EnvironmentState.ready);
+    workspaces.updateRebuiltSandbox(principal, workspaceId, { containerId: null, errorCode: 'sandbox-rebuild-in-progress' });
     clearSandboxToolsProbeCache(oldContainerId);
   }
   const nextGen = (row.generation ?? 1) + 1;
@@ -397,17 +395,13 @@ export async function rebuildWorkspaceSandbox(principal, input, { workspaces, ho
       name: row.name, root: row.remote_root, resolvedImage, sandboxSpec, registryAuth, ...protection,
     }));
   } catch (createErr) {
-    store.db.prepare(
-      'UPDATE workspaces SET container_id=NULL,error_code=?,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0',
-    ).run('sandbox-rebuild-failed', now(), workspaceId, principal, EnvironmentState.ready);
+    workspaces.updateRebuiltSandbox(principal, workspaceId, { containerId: null, errorCode: 'sandbox-rebuild-failed' });
     throw createErr;
   }
   const newContainerId = created.container_id;
   requireThat(typeof newContainerId === 'string' && newContainerId.length > 0, 'sandbox-rebuild-failed', 'daemon did not return new container_id');
 
-  store.db.prepare(
-    'UPDATE workspaces SET container_id=?,generation=?,error_code=NULL,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0',
-  ).run(newContainerId, nextGen, now(), workspaceId, principal, EnvironmentState.ready);
+  workspaces.updateRebuiltSandbox(principal, workspaceId, { containerId: newContainerId, generation: nextGen, errorCode: null });
   clearSandboxToolsProbeCache(newContainerId);
   await workspaces.connect(workspaceId, { startStopped: true, allowReplacedIdentity: true });
   store.audit(principal, 'workspace.sandbox.rebuild', workspaceId, 'rebuilt', {

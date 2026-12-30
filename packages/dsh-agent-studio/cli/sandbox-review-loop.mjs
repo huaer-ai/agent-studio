@@ -9,6 +9,7 @@ import {
 import { aggregateBatchTotals, runSandboxDelegationTask } from './sandbox-delegation.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
 import { studioPresenters } from './tool-presentation.mjs';
+import { compileReviewLoopToPlaybook, launchDetachedWorkflow } from './workflow-convergence.mjs';
 
 export const STUDIO_SANDBOX_REVIEW_LOOP_TOOL = 'studio_sandbox_review_loop';
 
@@ -129,7 +130,7 @@ function checkFleetBudget({ limits, collectMetrics, store, principal }) {
  */
 export function createSandboxReviewLoopTool({
   ctx, limits, router, acts, anchorsRoot, store, principal, workspaces, hosts, invoke,
-  collectMetrics, slotTracker, coordinator, providerName = 'studio-sandbox', missionTracker = sharedMissionTracker,
+  collectMetrics, slotTracker, coordinator, playbooks = null, workflowEngine = null, providerName = 'studio-sandbox', missionTracker = sharedMissionTracker,
 }) {
   return {
     name: STUDIO_SANDBOX_REVIEW_LOOP_TOOL,
@@ -175,6 +176,9 @@ export function createSandboxReviewLoopTool({
         verify_prompt: { type: 'string' },
         integrate_into: { type: 'string', description: 'Optional target workspace id to preflight & checkpoint-merge cleanly ONLY after approval (and passing :ro verify if enabled).' },
         cleanup_if_clean: { type: 'boolean' },
+        detached: { type: 'boolean', description: 'When true, compile Coder -> :ro Verifier review workflow and run durably via Layer 2 WorkflowEngine (returns workflow_run_id immediately).' },
+        op_id: { type: 'string' },
+        project_id: { type: 'string' },
       },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
@@ -190,6 +194,10 @@ export function createSandboxReviewLoopTool({
         'invalid-input', 'coder.prompt is required');
       const reviewerSpec = args?.reviewer && typeof args.reviewer === 'object' ? args.reviewer : {};
       const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(1, Number.isInteger(args?.max_rounds) ? args.max_rounds : 2));
+      if (args.detached === true) {
+        const spec = compileReviewLoopToPlaybook({ coder: coderSpec, reviewer: reviewerSpec, maxRounds, verifyPrompt: args.verify_prompt, maxBudgetUsd: limits?.hardCostUsd });
+        return launchDetachedWorkflow({ workflowEngine, playbooks, principal, workspaces, environmentCandidate: args.workspace, projectId: args.project_id, opId: args.op_id, goal: coderSpec.prompt, playbookSpec: spec });
+      }
       const subagents = ctx?.get?.('subagents') ?? ctx?.subagents;
       requireThat(Boolean(subagents && typeof subagents.startActivation === 'function'),
         'subagents-unavailable', 'dsh subagents service is unavailable');

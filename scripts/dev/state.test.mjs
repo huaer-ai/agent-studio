@@ -48,7 +48,7 @@ test('a backup is a consistent snapshot taken while the store is open, with a ma
     const out=join(s.base,'backup');
     const manifest=backupState({state:s.state,out,clock:()=>new Date('2026-11-29T12:00:00Z')});
     assert.equal(manifest.format,1);assert.equal(manifest.schema_version,CURRENT_SCHEMA_VERSION);assert.equal(manifest.created_at,'2026-11-29T12:00:00.000Z');
-    assert.deepEqual(manifest.rows,{hosts:2,workspaces:1,environment_profiles:1,host_profiles:0,audit_events:0});
+    assert.deepEqual(manifest.rows,{hosts:2,workspaces:1,environment_profiles:1,host_profiles:0,audit_events:0,studio_projects:0,budget_ledger_entries:0,studio_memory_entries:0,studio_workflow_runs:0});
     assert.match(manifest.sha256,/^[0-9a-f]{64}$/);assert.ok(manifest.not_included.some(item=>/credential/.test(item)));
     assert.deepEqual(hostNames(join(out,'bindings.sqlite')),['alpha','beta']);
     assert.deepEqual(readdirSync(out).sort(),['bindings.sqlite','manifest.json'],'nothing else: no login or readiness file, no anchors');
@@ -205,7 +205,7 @@ test('upgrade and rollback, data side: a backup of the previous release survives
     s.store.close();
     const before=join(s.base,'before-upgrade');
     const manifest=backupState({state:s.state,out:before});
-    assert.equal(manifest.schema_version,13);assert.deepEqual(manifest.rows,{hosts:1,workspaces:1,environment_profiles:1,host_profiles:1,audit_events:0});
+    assert.equal(manifest.schema_version,13);assert.deepEqual(manifest.rows,{hosts:1,workspaces:1,environment_profiles:1,host_profiles:1,audit_events:0,studio_projects:0,budget_ledger_entries:0,studio_memory_entries:0,studio_workflow_runs:0});
     // Upgrade: v13 -> v14 collapses profile versions to latest in-place and drops environment_profile_versions.
     const upgraded=new Store(s.state);
     assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,CURRENT_SCHEMA_VERSION);

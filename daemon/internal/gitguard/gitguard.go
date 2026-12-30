@@ -24,11 +24,12 @@ var (
 )
 
 var (
-	filterCmdRe      = regexp.MustCompile(`^filter\..+\.(?:clean|smudge|process)$`)
-	diffTextconvRe   = regexp.MustCompile(`^diff\..+\.(?:textconv|command|driver)$`)
-	extensionsKeyRe  = regexp.MustCompile(`^extensions\..+$`)
-	alwaysUnsafeRe   = regexp.MustCompile(`^(?:include\.path|includeif\..+\.path|core\.(?:worktree|alternaterefscommand|hookspath|fsmonitor|pager|editor|sshcommand|gitproxy|askpass)|merge\..+\.driver|remote\..+\.(?:promisor|partialclonefilter|uploadpack|receivepack|vcs|proxy)|ssh\.variant|gpg(?:\.(?:openpgp|x509|ssh))?\.program|gpg\.ssh\.defaultkeycommand|submodule\.recurse|submodule\..+\.update|diff\.external|alias\..+)$`)
-	strictNetworkRe  = regexp.MustCompile(`^(?:credential\.(?:.+\.)?helper|protocol\..+\.allow|http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects)|url\..+\.(?:push)?insteadof)$`)
+	filterCmdRe      = regexp.MustCompile(`(?s)^filter\..+\.(?:clean|smudge|process)$`)
+	diffTextconvRe   = regexp.MustCompile(`(?s)^diff\..+\.(?:textconv|command|driver)$`)
+	extensionsKeyRe  = regexp.MustCompile(`(?s)^extensions\..+$`)
+	lfsUnsafeRe      = regexp.MustCompile(`(?s)^lfs\..+$`)
+	alwaysUnsafeRe   = regexp.MustCompile(`(?s)^(?:include\.path|includeif\..+\.path|core\.(?:worktree|alternaterefscommand|hookspath|fsmonitor|pager|editor|sshcommand|gitproxy|askpass)|merge\..+\.driver|remote\..+\.(?:promisor|partialclonefilter|uploadpack|receivepack|vcs|proxy)|ssh\.variant|gpg(?:\.(?:openpgp|x509|ssh))?\.program|gpg\.ssh\.defaultkeycommand|submodule\.recurse|submodule\..+\.update|diff\.external|alias\..+)$`)
+	strictNetworkRe  = regexp.MustCompile(`(?s)^(?:credential\.(?:.+\.)?helper|protocol\.allow|protocol\..+\.allow|http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects|sslkey|sslcert)|url\..+\.(?:push)?insteadof)$`)
 	allowedLFSFilter = map[string]struct{}{
 		"git-lfs clean -- %f":           {},
 		"git-lfs smudge -- %f":          {},
@@ -174,8 +175,11 @@ func checkUnsafeConfigFile(ctx context.Context, cfgPath string, strictNetwork bo
 		if keyLower == "" {
 			continue
 		}
-		unsafe := false
+		unsafe := hasControlOrLineSep(key)
 		switch {
+		case unsafe:
+		case lfsUnsafeRe.MatchString(keyLower):
+			unsafe = true
 		case keyLower == "core.repositoryformatversion":
 			if valTrim != "0" && valTrim != "1" {
 				unsafe = true
@@ -207,4 +211,13 @@ func checkUnsafeConfigFile(ctx context.Context, cfgPath string, strictNetwork bo
 		return fmt.Errorf("%w: refused unsafe repository git config keys: %s", ErrUnsafeGitConfig, strings.Join(bad, ", "))
 	}
 	return nil
+}
+
+func hasControlOrLineSep(s string) bool {
+	for _, r := range s {
+		if r <= 0x1f || r == 0x7f || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
 }

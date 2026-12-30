@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { applyPhaseBMigrations, applyControlPlaneMigrations } from './store-migrations.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 19;
+export const CURRENT_SCHEMA_VERSION = 20;
 
 export const HostState = Object.freeze({
   registering: 'registering',
@@ -50,17 +50,6 @@ export const AgentBackend = Object.freeze({
   codex: 'codex',
   agy: 'agy',
   opencode: 'opencode',
-});
-
-export const ForgeProvider = Object.freeze({ github: 'github', gitlab: 'gitlab' });
-
-export const PrBindingState = Object.freeze({
-  watching: 'watching',
-  reacting: 'reacting',
-  awaitingHuman: 'awaiting_human',
-  readyToMerge: 'ready_to_merge',
-  paused: 'paused',
-  closed: 'closed',
 });
 
 export class StudioError extends Error {

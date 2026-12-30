@@ -6,7 +6,7 @@
 import { ChannelState } from '../store.mjs';
 import {
   AssistantMemoryService, AssistantTriageService, PlaybookRegistry, WorkflowEngine,
-} from '../../agent-studio-extensions/index.mjs';
+} from './extensions-port.mjs';
 import { ProjectRegistry } from './project-registry.mjs';
 import {
   BudgetLedger, createSessionEnvScopeResolver, createSessionProjectResolver,

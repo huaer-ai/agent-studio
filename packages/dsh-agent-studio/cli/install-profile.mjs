@@ -191,8 +191,15 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
     if (stat(stage)) rmSync(stage, { recursive: true, force: true });
     if (stat(prev)) rmSync(prev, { recursive: true, force: true });
     try {
-      // A developer's local dependencies would shadow the profile's pinned imports.
-      cpSync(srcDir, stage, { recursive: true, filter: path => basename(path) !== 'node_modules' });
+      // Exclude local node_modules and test/acceptance fixtures from production profiles (KC-10).
+      cpSync(srcDir, stage, {
+        recursive: true,
+        filter: path => {
+          const name = basename(path);
+          return name !== 'node_modules' && name !== 'acceptance' && name !== 'test-fixtures'
+            && name !== 'panel-browser.mjs' && name !== 'ext-test-sdk.mjs' && !name.endsWith('.test.mjs');
+        },
+      });
       const hadExisting = Boolean(stat(dstDir));
       if (hadExisting) renameSync(dstDir, prev);
       try {

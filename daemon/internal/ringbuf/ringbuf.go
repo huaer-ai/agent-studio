@@ -11,11 +11,12 @@ import (
 
 // DefaultAttachMaxBytes caps a single agent.attach JSON payload well below the 16 MiB transport frame limit (#67).
 const (
-	DefaultAttachMaxBytes = 4 * 1024 * 1024
-	defaultMaxRingBytes   = 32 * 1024 * 1024
-	maxSubscriberQueue    = 512
-	maxEstimateDepth      = 16
-	eventOverheadBytes    = 128
+	DefaultAttachMaxBytes      = 4 * 1024 * 1024
+	defaultMaxRingBytes        = 32 * 1024 * 1024
+	maxSubscriberQueue         = 512
+	maxCriticalSubscriberQueue = 1024
+	maxEstimateDepth           = 16
+	eventOverheadBytes         = 128
 )
 
 type ringItem struct {
@@ -80,44 +81,93 @@ func estimateAnyBytes(v any, depth int) int {
 }
 
 type subscriber struct {
-	mu     sync.Mutex // serializes callback invocation per subscriber
-	qmu    sync.Mutex // leaf lock protecting queue and closed
-	queue  []proto.AgentEvent
-	closed bool
-	fn     func(proto.AgentEvent)
+	mu         sync.Mutex // serializes callback invocation per subscriber
+	qmu        sync.Mutex // leaf lock protecting queue, head, overflowed, and closed
+	queue      []proto.AgentEvent
+	head       int
+	overflowed bool
+	closed     bool
+	fn         func(proto.AgentEvent)
 }
 
 func isCriticalLiveEvent(kind string) bool {
 	switch kind {
-	case "exited", "approval_request", "approval_resolved", "error", "model_switched":
+	case "exited", "approval_request", "approval_resolved", "error", "model_switched", "resync_required":
 		return true
 	default:
 		return false
 	}
 }
 
+func (s *subscriber) compactLocked() {
+	active := len(s.queue) - s.head
+	if active <= 0 {
+		clear(s.queue)
+		s.queue = nil
+		s.head = 0
+		return
+	}
+	if s.head >= 64 && s.head*2 >= len(s.queue) {
+		copy(s.queue, s.queue[s.head:])
+		clear(s.queue[active:])
+		s.queue = s.queue[:active]
+		s.head = 0
+	}
+}
+
 func (s *subscriber) enqueue(ev proto.AgentEvent) {
 	s.qmu.Lock()
-	if !s.closed {
-		if len(s.queue) >= maxSubscriberQueue {
-			dropped := false
-			for i := range s.queue {
-				if !isCriticalLiveEvent(s.queue[i].Kind) {
-					copy(s.queue[i:], s.queue[i+1:])
-					s.queue[len(s.queue)-1] = proto.AgentEvent{}
-					s.queue = s.queue[:len(s.queue)-1]
-					dropped = true
-					break
-				}
+	defer s.qmu.Unlock()
+	if s.closed {
+		return
+	}
+	if s.overflowed {
+		// Once overflowed, stop queueing non-terminal noise; still deliver terminal exited state.
+		if ev.Kind == "exited" {
+			s.queue = append(s.queue, ev)
+		}
+		return
+	}
+	active := len(s.queue) - s.head
+	if active >= maxSubscriberQueue {
+		dropped := false
+		for i := s.head; i < len(s.queue); i++ {
+			if !isCriticalLiveEvent(s.queue[i].Kind) {
+				copy(s.queue[i:], s.queue[i+1:])
+				s.queue[len(s.queue)-1] = proto.AgentEvent{}
+				s.queue = s.queue[:len(s.queue)-1]
+				dropped = true
+				break
 			}
-			if !dropped && !isCriticalLiveEvent(ev.Kind) {
-				s.qmu.Unlock()
+		}
+		if !dropped {
+			if !isCriticalLiveEvent(ev.Kind) {
+				return
+			}
+			// Hard cap on critical event backlog (D-REL-04): prevent OOM on slow subscriber + error storm.
+			if len(s.queue)-s.head >= maxCriticalSubscriberQueue {
+				clear(s.queue)
+				s.queue = s.queue[:0]
+				s.head = 0
+				s.overflowed = true
+				s.queue = append(s.queue, proto.AgentEvent{
+					RunID:     ev.RunID,
+					Seq:       ev.Seq,
+					Timestamp: ev.Timestamp,
+					Kind:      "resync_required",
+					Data: map[string]any{
+						"reason":              "subscriber_queue_overflow",
+						"dropped_through_seq": ev.Seq,
+					},
+				})
+				if ev.Kind == "exited" {
+					s.queue = append(s.queue, ev)
+				}
 				return
 			}
 		}
-		s.queue = append(s.queue, ev)
 	}
-	s.qmu.Unlock()
+	s.queue = append(s.queue, ev)
 }
 
 func (s *subscriber) drain() {
@@ -125,16 +175,15 @@ func (s *subscriber) drain() {
 	defer s.mu.Unlock()
 	for {
 		s.qmu.Lock()
-		if s.closed || len(s.queue) == 0 {
+		if s.closed || s.head >= len(s.queue) {
+			s.compactLocked()
 			s.qmu.Unlock()
 			return
 		}
-		ev := s.queue[0]
-		s.queue[0] = proto.AgentEvent{}
-		s.queue = s.queue[1:]
-		if len(s.queue) == 0 {
-			s.queue = nil
-		}
+		ev := s.queue[s.head]
+		s.queue[s.head] = proto.AgentEvent{}
+		s.head++
+		s.compactLocked()
 		s.qmu.Unlock()
 		s.fn(ev)
 	}
@@ -337,7 +386,9 @@ func (b *Buffer) Subscribe(fn func(proto.AgentEvent)) func() {
 		b.mu.Unlock()
 		sub.qmu.Lock()
 		sub.closed = true
+		clear(sub.queue)
 		sub.queue = nil
+		sub.head = 0
 		sub.qmu.Unlock()
 	}
 }

@@ -4,7 +4,7 @@ import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { localHostIdentity } from '../hosts/ssh-host.mjs';
-import { ChannelState, EnvironmentKind, EnvironmentState, HostState, PrBindingState, StudioError, now, requireThat } from '../store.mjs';
+import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, now, requireThat } from '../store.mjs';
 import { HOST_IDENTITY_CHANGED, clearPendingIdentityWorkspace, workspaceAwaitingIdentityConfirmation } from './host-view.mjs';
 import {
   cleanupUnpromotedReconcile, disposeProviderWork, isCreatingRow, isPendingSandboxRow, listWorkspaceRows, notifyListeners, openAndVerifyEnvironment,
@@ -402,7 +402,6 @@ export class WorkspaceProvider {
   async #finalizeRemoved(principal, row) {
     const at = now();
     this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,error_code=NULL,updated_at=? WHERE workspace_id=?').run(EnvironmentState.removed, at, row.workspace_id);
-    try { this.store.db.prepare('UPDATE pr_bindings SET state=?,error_code=?,active_run_id=NULL,updated_at=? WHERE environment_id=? AND state!=?').run(PrBindingState.closed, 'workspace-removed', at, row.workspace_id, PrBindingState.closed); } catch (err) { console.warn('pr_bindings cascade close skipped:', err?.message ?? err); }
     clearPendingIdentityWorkspace(this.store.db, row.host_id, row.workspace_id);
     this.#clearPending(row.workspace_id);
     this.router.suspendWorkspace(row.anchor_path, 'workspace-removed'); this.#notifySuspend(row.anchor_path, 'workspace-removed');
@@ -449,6 +448,15 @@ export class WorkspaceProvider {
       }
       await this.#finalizeRemoved(principal, row);
     } finally { this.removingIds.delete(workspace_id); }
+  }
+
+  updateRebuiltSandbox(principal, workspace_id, { containerId = null, generation, errorCode = null } = {}) {
+    if (generation !== undefined) {
+      return this.store.db.prepare('UPDATE workspaces SET container_id=?,generation=?,error_code=?,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0')
+        .run(containerId, generation, errorCode, now(), workspace_id, principal, EnvironmentState.ready);
+    }
+    return this.store.db.prepare('UPDATE workspaces SET container_id=?,error_code=?,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0')
+      .run(containerId, errorCode, now(), workspace_id, principal, EnvironmentState.ready);
   }
 
   async dispose() { this.disposed = true; await disposeProviderWork({ unsubscribe: this.unsubscribe, pending: this.pending, timers: this.timers, reconcileChain: this.reconcileChain, reconcilePending: this.reconcilePending, connecting: this.connecting }); }

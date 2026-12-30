@@ -1,7 +1,7 @@
 // Phase 3 Layer 2 Generic Orchestration & Declarative Playbook RPCs + Control-Plane Runtime Ports (Q15, Q16, Q17).
 import { RunState } from '../router/agent-run.mjs';
 import { StudioError, fields, requireThat, text } from '../store.mjs';
-import { runReadOnlyVerifier } from '../../agent-studio-extensions/index.mjs';
+import { runReadOnlyVerifier } from './extensions-port.mjs';
 import { resolveDispatchHarness } from '../profiles/harness-presets.mjs';
 import { effectiveRunCostUsd } from './budget-ledger.mjs';
 import { resolveReconciledHostIds } from './run-journal-buffer.mjs';

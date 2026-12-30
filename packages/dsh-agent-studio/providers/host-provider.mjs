@@ -301,7 +301,7 @@ export class HostProvider {
         nextGen = existing.generation + (changed ? 1 : 0);
         const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, existing.tools_json, existing.identity, identity);
         const nextTools = pendingWs ? { ...storedTools, pending_identity_workspaces: pendingWs } : storedTools;
-        this.store.db.prepare(`UPDATE hosts SET alias=?,tags_json=?,state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,
+        this.store.db.prepare(`UPDATE hosts SET transport='daemon',alias=?,tags_json=?,state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,
           daemon_sha256=?,docker_ready=?,managed_config_dir=?,node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
           .run(alias, JSON.stringify(normalized), HostState.ready, nextGen, identity, hostname ?? null, platform ?? null, arch ?? null,
             daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(nextTools), at, host_id);
@@ -311,7 +311,7 @@ export class HostProvider {
         this.store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,identity,hostname,platform,arch,
           daemon_sha256,docker_ready,managed_config_dir,node_path,node_version,tools_json,created_at,updated_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-          .run(host_id, principal, name, 'ssh', alias, JSON.stringify(normalized), HostState.ready, 1, identity, hostname ?? null, platform ?? null, arch ?? null,
+          .run(host_id, principal, name, 'daemon', alias, JSON.stringify(normalized), HostState.ready, 1, identity, hostname ?? null, platform ?? null, arch ?? null,
             daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(storedTools), at, at);
         this.store.audit(principal, 'host.bootstrap', host_id, HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       }

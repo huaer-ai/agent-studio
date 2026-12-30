@@ -54,7 +54,7 @@ describe('v0.7 Track 2 · D6-B Persistent Run Journal (Schema 19), Cross-Restart
     const dbPath = join(tmp.dir, 'studio.db');
     try {
       const store1 = new Store(dbPath);
-      assert.equal(CURRENT_SCHEMA_VERSION, 19);
+      assert.ok(CURRENT_SCHEMA_VERSION >= 20);
       const principal = store1.principal;
       const listeners = new Map();
       const fakeCoord = {
