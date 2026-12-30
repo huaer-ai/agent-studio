@@ -1,0 +1,166 @@
+// Layer 1 Proactive Multi-Goal Patrol backed by DSH 0.4 native `dsh-schedule` (Q14, Q16, I3).
+// Reuses DSH's durable scheduler targeting strictly the verified Resident Personal Assistant session
+// (`target: { kind: 'session', sessionId }`) — zero reinvented scheduler, zero raw untrusted injection.
+import { fields, now, requireThat } from '../store.mjs';
+import { assertResidentTargetSafeAsync, ensureResidentAssistantHome } from './assistant-home.mjs';
+
+const PATROL_KV_PREFIX = 'studio_assistant_patrol';
+const DEFAULT_INTERVAL_MIN = 15;
+const MIN_INTERVAL_MIN = 5;
+const MAX_INTERVAL_MIN = 1440;
+
+export const PROACTIVE_PATROL_TITLE = 'Agent Studio 主动巡检 (Multi-Goal Patrol)';
+export const PROACTIVE_PATROL_PROMPT = [
+  '[Agent Studio Proactive Multi-Goal Patrol]',
+  'Inspect all active workspaces, workflows, stalled tasks, and pending checkpoints in one pass:',
+  '1. Call `studio_triage_digest`, `studio_workflow_list`, `studio_checkpoint_list`, and `studio_agent_list` (do NOT restrict yourself to a single `goal`).',
+  '2. If nothing needs attention (0 urgent/action triage, 0 stalled/failed runs, 0 newly completed stages, 0 sleeping checkpoints), reply with one concise line ("巡检正常，无新增待办") and stop.',
+  '3. Otherwise, summarize concrete progress/blockers across all active goals, propose next steps, and safely advance already-approved work via `studio_session_followup` or `studio_workflow_start` — never self-approve #162 prompts or auto-merge PRs.',
+].join('\n');
+
+function patrolKey(principal) {
+  const scope = typeof principal === 'string' && principal.trim() ? principal.trim() : 'owner';
+  return `${PATROL_KV_PREFIX}:${scope}`;
+}
+
+function readSavedPatrol(store, principal) {
+  if (!store?.db) return { schedule_id: null, enabled: false, interval_minutes: DEFAULT_INTERVAL_MIN, updated_at: null };
+  try {
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(patrolKey(principal));
+    const parsed = row?.value ? JSON.parse(row.value) : null;
+    if (!parsed || typeof parsed !== 'object') {
+      return { schedule_id: null, enabled: false, interval_minutes: DEFAULT_INTERVAL_MIN, updated_at: null };
+    }
+    const mins = Number(parsed.interval_minutes);
+    return {
+      schedule_id: typeof parsed.schedule_id === 'string' && parsed.schedule_id ? parsed.schedule_id : null,
+      enabled: parsed.enabled === true,
+      interval_minutes: Number.isFinite(mins) && mins >= MIN_INTERVAL_MIN && mins <= MAX_INTERVAL_MIN ? Math.round(mins) : DEFAULT_INTERVAL_MIN,
+      updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
+    };
+  } catch {
+    return { schedule_id: null, enabled: false, interval_minutes: DEFAULT_INTERVAL_MIN, updated_at: null };
+  }
+}
+
+function writeSavedPatrol(store, principal, rec) {
+  requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
+  store.db.prepare(
+    'INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+  ).run(patrolKey(principal), JSON.stringify(rec));
+}
+
+function getScheduleService(ctx) {
+  try {
+    return typeof ctx?.get === 'function' ? (ctx.get('schedule') ?? ctx.schedule ?? null) : (ctx?.schedule ?? null);
+  } catch {
+    return null;
+  }
+}
+
+export async function readAssistantPatrolStatus(principal, { ctx, store } = {}) {
+  const saved = readSavedPatrol(store, principal);
+  const sched = getScheduleService(ctx);
+  if (!sched || typeof sched.list !== 'function') {
+    return { ...saved, available: false, next_run_at: null };
+  }
+  let entry = null;
+  try {
+    const listed = await sched.list({ limit: 100 });
+    const items = Array.isArray(listed?.items) ? listed.items : (Array.isArray(listed) ? listed : []);
+    if (saved.schedule_id) {
+      entry = items.find(it => it?.id === saved.schedule_id) ?? null;
+    }
+    if (!entry) {
+      entry = items.find(it => it?.title === PROACTIVE_PATROL_TITLE) ?? null;
+    }
+  } catch {
+    return { ...saved, available: true, next_run_at: null };
+  }
+  if (!entry) {
+    return {
+      schedule_id: null,
+      enabled: false,
+      interval_minutes: saved.interval_minutes,
+      updated_at: saved.updated_at,
+      available: true,
+      next_run_at: null,
+    };
+  }
+  const active = entry.status === 'active';
+  const secs = Number(entry.timing?.every_seconds ?? entry.record?.everySeconds ?? 0);
+  const mins = secs >= MIN_INTERVAL_MIN * 60 ? Math.round(secs / 60) : saved.interval_minutes;
+  return {
+    schedule_id: entry.id,
+    enabled: active,
+    interval_minutes: mins,
+    updated_at: entry.updatedAt ?? saved.updated_at,
+    available: true,
+    next_run_at: entry.nextRunAt ?? entry.nextOccurrenceAt ?? null,
+    target_session_id: entry.target?.sessionId ?? null,
+  };
+}
+
+export async function configureAssistantPatrol(principal, input, { ctx, store, workspaces, getSessionPersistence } = {}) {
+  fields(input ?? {}, ['enabled', 'interval_minutes', 'session_id']);
+  const saved = readSavedPatrol(store, principal);
+  const enabled = input?.enabled !== undefined ? Boolean(input.enabled) : !saved.enabled;
+  const rawMin = input?.interval_minutes !== undefined ? Number(input.interval_minutes) : saved.interval_minutes;
+  requireThat(
+    Number.isFinite(rawMin) && rawMin >= MIN_INTERVAL_MIN && rawMin <= MAX_INTERVAL_MIN,
+    'invalid-patrol-interval',
+    `interval_minutes must be between ${MIN_INTERVAL_MIN} and ${MAX_INTERVAL_MIN}`,
+  );
+  const intervalMinutes = Math.round(rawMin);
+  const sched = getScheduleService(ctx);
+  requireThat(Boolean(sched && typeof sched.create === 'function' && typeof sched.edit === 'function'), 'schedule-unavailable', 'dsh-schedule service is not mounted');
+
+  let targetSessionId = typeof input?.session_id === 'string' && input.session_id.trim() ? input.session_id.trim() : null;
+  if (!targetSessionId && enabled) {
+    const home = await ensureResidentAssistantHome(principal, { ctx, workspaces, store, getSessionPersistence });
+    targetSessionId = home.session_id ?? null;
+  }
+  if (targetSessionId) {
+    await assertResidentTargetSafeAsync(ctx, targetSessionId, { sessionPersistence: getSessionPersistence });
+  }
+  if (enabled) {
+    requireThat(Boolean(targetSessionId), 'assistant-session-not-bound', 'Open Super Agent once before enabling proactive patrol so a verified resident session exists.');
+  }
+
+  const current = await readAssistantPatrolStatus(principal, { ctx, store });
+  let scheduleId = current.schedule_id;
+  let nextRunAt = null;
+
+  if (scheduleId) {
+    const patch = {
+      active: enabled,
+      timing: { kind: 'every', every_seconds: intervalMinutes * 60 },
+      ...(targetSessionId ? { target: { kind: 'session', sessionId: targetSessionId } } : {}),
+    };
+    const edited = await sched.edit({ id: scheduleId, action: 'update', patch });
+    if (edited?.code === 'schedule_not_found') {
+      scheduleId = null;
+    } else {
+      nextRunAt = edited?.nextRunAt ?? edited?.nextOccurrenceAt ?? null;
+    }
+  }
+
+  if (!scheduleId && enabled) {
+    const created = await sched.create({
+      title: PROACTIVE_PATROL_TITLE,
+      prompt: PROACTIVE_PATROL_PROMPT,
+      timing: { kind: 'every', every_seconds: intervalMinutes * 60 },
+      target: { kind: 'session', sessionId: targetSessionId },
+    });
+    scheduleId = created?.id ?? null;
+    nextRunAt = created?.nextRunAt ?? created?.nextOccurrenceAt ?? null;
+  }
+
+  const rec = { schedule_id: scheduleId, enabled: Boolean(enabled && scheduleId), interval_minutes: intervalMinutes, updated_at: now() };
+  writeSavedPatrol(store, principal, rec);
+  store.audit?.(principal, 'assistant.patrol.set', scheduleId ?? 'patrol', rec.enabled ? 'enabled' : 'disabled', {
+    interval_minutes: intervalMinutes,
+    ...(targetSessionId ? { target_session_id: targetSessionId } : {}),
+  });
+  return { ...rec, available: true, next_run_at: nextRunAt, target_session_id: targetSessionId };
+}

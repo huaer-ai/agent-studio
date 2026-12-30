@@ -10,6 +10,7 @@
 // install, and a route that cannot be wrapped is left alone and logged.
 import {posix} from 'node:path';
 import {LIMITS} from '../transfer/file-transfer.mjs';
+import {createHtmlPreviewTokens,encodeHtmlLocation} from './html-preview-token.mjs';
 import {WireError,clientPath,clientRelative,describe,fail,isTrustedSidebarOrigin,pathUnderAnchors,readBody,send} from './wire.mjs';
 import {acceptWebSocket} from './ws.mjs';
 
@@ -146,18 +147,23 @@ const queryOf=req=>new URL(req.url ?? '/','http://dsh.internal').searchParams;
 function parseHtmlRoute(pathname) {
   if(!pathname.startsWith('/sidebar/html/')) return undefined;
   const rawSegments=pathname.slice('/sidebar/html/'.length).split('/');
-  if(rawSegments.length<2) return undefined;
-  const rawTail=rawSegments.slice(1);
-  if(rawSegments[0]==='') return {sessionId:undefined,path:undefined,candidatePath:`/${rawTail.join('/')}`};
+  let previewToken,sessionIdx=0;
+  if(rawSegments[0]?.startsWith('~')) {
+    previewToken=rawSegments[0].slice(1);
+    if(!previewToken || rawSegments.length<3) return {previewToken:previewToken || undefined,sessionId:undefined,path:undefined,candidatePath:''};
+    sessionIdx=1;
+  } else if(rawSegments.length<2) return undefined;
+  const rawTail=rawSegments.slice(sessionIdx+1);
+  if(rawSegments[sessionIdx]==='') return {previewToken,sessionId:undefined,path:undefined,candidatePath:`/${rawTail.join('/')}`};
   let sessionId;
-  try {sessionId=decodeURIComponent(rawSegments[0]);} catch {return undefined;}
-  if(sessionId==='') return {sessionId:undefined,path:undefined,candidatePath:`/${rawTail.join('/')}`};
+  try {sessionId=decodeURIComponent(rawSegments[sessionIdx]);} catch {return undefined;}
+  if(sessionId==='') return {previewToken,sessionId:undefined,path:undefined,candidatePath:`/${rawTail.join('/')}`};
   let tail;
   try {tail=rawTail.map(segment=>decodeURIComponent(segment));}
-  catch {return {sessionId,path:undefined,candidatePath:`/${rawTail.join('/')}`};}
+  catch {return {previewToken,sessionId,path:undefined,candidatePath:`/${rawTail.join('/')}`};}
   const rawPath=`/${tail.join('/')}`;
   const hasEmpty=tail.some(segment=>segment==='');
-  return {sessionId,path:hasEmpty?undefined:rawPath,candidatePath:rawPath};
+  return {previewToken,sessionId,path:hasEmpty?undefined:rawPath,candidatePath:rawPath};
 }
 
 export function decodeHtmlPath(pathname) {
@@ -345,29 +351,36 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
 
   // The page the HTML viewer shows, and what that page loads next to it (`/sidebar/html/<session>/<absolute path>`): the same bytes
   // under the Sidebar's own headers, which keep a page from a host away from the application's origin.
-  const html=async(req,res,signal,{session:current,path})=>{
+  const previewTokens=createHtmlPreviewTokens();
+  const html=async(req,res,signal,{session:current,path,previewToken})=>{
     const transfer=requireTransfer(current);
     if(path===undefined) throw new WireError('bad-request','invalid html path');
     const rel=clientRelative(current,path);
     const info=await transfer.operate({op:'stat',path:rel},{signal});
     if(!info.isFile) throw new WireError('fs-error','not a file');
-    await streamFile(res,signal,transfer,rel,info,{'content-type':mediaTypeOf(rel),'cache-control':'no-cache','x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
-  };
-  const htmlTarget=async req=>{
-    const target=parseHtmlRoute(new URL(req.url ?? '/','http://dsh.internal').pathname);
-    const current=target?.sessionId===undefined?undefined:await session(target.sessionId);
-    return current===undefined?{target,session:undefined}:{session:current,path:target.path};
+    const type=mediaTypeOf(rel);
+    if(!previewToken && type==='text/html; charset=utf-8' && String(req.headers?.accept ?? '').toLowerCase().includes('text/html')) {
+      const tok=previewTokens.mint(current.sessionId,path);
+      if(tok) {
+        res.writeHead(302,{location:encodeHtmlLocation(tok,current.sessionId,path),'cache-control':'no-store','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
+        res.end();return;
+      }
+    }
+    await streamFile(res,signal,transfer,rel,info,{'content-type':type,'cache-control':previewToken?'no-store':'no-cache',...(previewToken?{'access-control-allow-origin':'*'}:{}),'x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
   };
   const wrapHtml=original=>async(req,res)=>{
-    if(!admit(req)) return fail(res,403,'forbidden','forbidden');
-    const resolved=await htmlTarget(req);
-    if(resolved.session===undefined) {
-      if(resolved.target && pathUnderAnchors(anchorsRoot,resolved.target.candidatePath)) {
+    const target=parseHtmlRoute(new URL(req.url ?? '/','http://dsh.internal').pathname);
+    const tokenOk=Boolean(req.method==='GET' && target?.previewToken && target.sessionId && target.path && previewTokens.verify(target.previewToken,target.sessionId,target.path));
+    if(target?.previewToken?!tokenOk:!admit(req)) return fail(res,403,'forbidden','forbidden');
+    const current=target?.sessionId===undefined?undefined:await session(target.sessionId);
+    if(current===undefined) {
+      if(target?.previewToken) return fail(res,403,'forbidden','forbidden');
+      if(target && pathUnderAnchors(anchorsRoot,target.candidatePath)) {
         return fail(res,503,'unavailable','The host workspace is not connected (workspace-not-found). Reconnect it in Hosts.');
       }
       return original(req,res);
     }
-    return guarded('GET',(request,response,signal)=>html(request,response,signal,resolved))(req,res);
+    return guarded('GET',(request,response,signal)=>html(request,response,signal,{session:current,path:target.path,previewToken:target.previewToken}))(req,res);
   };
 
   // The tree's live refresh: a WebSocket the client opens per session and tells which folders it has expanded.
@@ -440,7 +453,7 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
   const releaseUpgrades=interceptUpgrades(webServer,new Map([['/sidebar/ws/fs-watch',watch]]),log);
   return ()=>{
     for(const {connection,watcher} of [...activeWatches]) {watcher.close();connection.close(1001,'shutdown');}
-    activeWatches.clear();
+    activeWatches.clear();previewTokens.clear();
     releaseUpgrades();releaseRoutes();
   };
 }

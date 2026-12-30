@@ -2,6 +2,7 @@
 // I17-redacted Morning Digest, Zero-Process Overnight Checkpoints (with fail-closed HEAD-drift confirmation),
 // Read-Only External Event Triage Queue, and Zero-Secret Long-Term Memory manager.
 // Inlined into /agent-studio-assets/profiles-tab.mjs via notify-tab.mjs; top-level names use `as1` / `AS1_` prefix.
+import { createAssistantPatrolCard } from './patrol-controls.mjs';
 
 const AS1_CATEGORIES = ['preference', 'decision', 'fact', 'contact', 'workflow_note'];
 const AS1_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified']);
@@ -18,6 +19,7 @@ function as1IsCentralProvider(route) {
 export function createAssistantPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
+  const AssistantPatrolCard = createAssistantPatrolCard({ React, call, isZh: () => /^zh\b/i.test(String(globalThis.document?.documentElement?.lang || globalThis.navigator?.language || '')), readTimeoutMs: 10000 });
 
   return function AssistantPanel({ t, run, busy, eventTick = 0, onOpenAssistant, onOpenWorkflows }) {
     const [digest, setDigest] = useState(null);
@@ -283,6 +285,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
               if (alive.current) setNotice(t.as1DigestPushed ? t.as1DigestPushed(r?.delivered ?? 0) : `Morning digest pushed (${r?.delivered ?? 0} delivered).`);
             }),
           })) : null),
+      h(AssistantPatrolCard, { eventTick, onNotice: msg => setNotice(msg), onError: err => setLocalError(err) }),
 
       // 2) Zero-Process Overnight Human Checkpoints (Q17)
       h(SectionHead, { title: t.as1CheckpointsTitle ?? 'Overnight Human Checkpoints', count: checkpoints.length }),

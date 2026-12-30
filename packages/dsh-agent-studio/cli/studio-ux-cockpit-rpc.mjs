@@ -12,6 +12,7 @@ import { recordExplicitSessionDefault } from './session-defaults.mjs';
 import { computeSessionContextMeter, isSessionPinned } from './session-search.mjs';
 import { adaptDefaultPolicyForSandbox, assertSandboxBackendInstalled, probeSandboxTools, projectAgentsForSandbox } from './sandbox-tools-probe.mjs';
 import { buildSuperAgentFleetOverview, isResidentWorkspaceDir, isSuperAgentSession } from './super-agent-cockpit.mjs';
+import { deriveProviderFromPolicy, readWorkspaceModelMemory, saveWorkspaceModelMemory } from './workspace-model-memory.mjs';
 
 export const SESSION_PERMISSION_MODES = Object.freeze(['read_only', 'auto_edit', 'full_access']);
 const PERMISSION_SET = new Set(SESSION_PERMISSION_MODES);
@@ -161,17 +162,19 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   if (!diffSummary && latestRun?.diff_summary) { diffSummary = latestRun.diff_summary; diffSource = 'run'; }
 
   const savedDefault = sessionDefaults?.get?.(sessionId) ?? null;
+  const wsMem = !savedDefault ? readWorkspaceModelMemory(store, principal, ws.workspace_id) : null;
+  const remembered = savedDefault ?? wsMem;
   const firstBindingEntry = Object.entries(profileSummary?.bindings ?? {})[0] ?? null;
   let dshDef = null;
   try { dshDef = ctx?.get?.('agentDefaultModel')?.currentSelection?.() ?? null; } catch (err) { void err; }
   const dshDefBackend = typeof dshDef?.provider === 'string' && dshDef.provider.startsWith('studio:') ? dshDef.provider.slice(7) : '';
-  const effectiveBackend = activeRun?.backend ?? savedDefault?.backend ?? latestRun?.backend ?? firstBindingEntry?.[0] ?? (dshDefBackend || 'dsh');
+  const effectiveBackend = activeRun?.backend ?? remembered?.backend ?? latestRun?.backend ?? firstBindingEntry?.[0] ?? (dshDefBackend || 'dsh');
   const boundForBackend = profileSummary?.bindings?.[effectiveBackend] ?? firstBindingEntry?.[1] ?? null;
   let sessionPolicy = {
     backend: effectiveBackend,
-    ...(savedDefault?.dsh_provider ? { dsh_provider: savedDefault.dsh_provider } : (dshDef?.provider ? { dsh_provider: dshDef.provider } : {})),
-    model: activeRun?.model ?? savedDefault?.model ?? latestRun?.model ?? boundForBackend?.model ?? dshDef?.model ?? '',
-    reasoning_effort: activeRun?.reasoning_effort ?? savedDefault?.reasoning_effort ?? boundForBackend?.reasoningEffort ?? dshDef?.reasoningEffort ?? '',
+    ...(remembered?.dsh_provider ? { dsh_provider: remembered.dsh_provider } : (dshDef?.provider ? { dsh_provider: dshDef.provider } : {})),
+    model: activeRun?.model ?? remembered?.model ?? latestRun?.model ?? boundForBackend?.model ?? dshDef?.model ?? '',
+    reasoning_effort: activeRun?.reasoning_effort ?? remembered?.reasoning_effort ?? boundForBackend?.reasoningEffort ?? dshDef?.reasoningEffort ?? '',
     permission_mode: readDshPermissionPreset(ctx, sessionId) ?? getSessionPermission(store ?? coordinator, sessionId),
   };
 
@@ -191,7 +194,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
       sandboxTools = sbProbe.tools;
       projectedAgents = projectAgentsForSandbox(projectedAgents, { sandboxTools: sbProbe, image: ws.image || ws.name || null });
       sessionPolicy = adaptDefaultPolicyForSandbox(sessionPolicy, projectedAgents, {
-        bindings: profileSummary?.bindings ?? {}, hasExplicitDefault: Boolean(savedDefault), hasRuns: Boolean(activeRun || latestRun || sessionRuns.length > 0),
+        bindings: profileSummary?.bindings ?? {}, hasExplicitDefault: Boolean(remembered), hasRuns: Boolean(activeRun || latestRun || sessionRuns.length > 0),
       });
     }
   }
@@ -379,6 +382,14 @@ export async function handleSessionPolicySet(principal, input, {
     permission_mode: permissionMode,
     dsh_permission_synced: dshPermissionSynced,
   };
+  if (switchApplied && (input.backend !== undefined || input.model !== undefined || input.reasoning_effort !== undefined || input.dsh_provider !== undefined)) {
+    const cwdNow = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? '';
+    const loc = cwdNow && router?.locate ? router.locate(cwdNow) : null;
+    const prov = deriveProviderFromPolicy(policy);
+    if (loc?.workspace_id && prov) {
+      saveWorkspaceModelMemory(store, principal, loc.workspace_id, { ...prov, backend: policy.backend, ...(policy.dsh_provider ? { dsh_provider: policy.dsh_provider } : {}), reasoning_effort: policy.reasoning_effort || null });
+    }
+  }
   store?.audit?.(principal, 'session.policy.set', sessionId, 'done', {
     backend: policy.backend, model: policy.model, reasoning_effort: policy.reasoning_effort,
     permission_mode: policy.permission_mode, ...(modelSwitch?.mode ? { switch_mode: modelSwitch.mode } : {}),
