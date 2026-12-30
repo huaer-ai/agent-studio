@@ -191,7 +191,7 @@ describe('Wave 2.2: Live DSH 0.4 dsh-system-prompt Memory Injection & SQL Query-
     assert.ok(sp && typeof sp.assemble === 'function', 'real SystemPrompt service must mount on Cordis');
     const assembledA = await sp.assemble({ session: { id: 's-a', header: { cwd: '/a/ws-a' } } });
     const ctxTextA = renderContextSnapshot(assembledA);
-    assert.match(ctxTextA, /<studio_memory_context>/);
+    assert.match(ctxTextA, /<studio_memory_context nonce="[a-f0-9]+">/);
     assert.match(ctxTextA, /Use \{\{goal\}\} and \{\{bad syntax\}\} safely/);
     assert.match(ctxTextA, /SQLite WAL only/);
     assert.doesNotMatch(ctxTextA, /Beta-only detail/, 'must never leak other project memories');

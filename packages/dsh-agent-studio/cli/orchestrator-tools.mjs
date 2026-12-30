@@ -3,6 +3,14 @@
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { HARNESS_BACKEND_RE } from '../profiles/harness-presets.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
+import { isSubagentSession } from './assistant-home.mjs';
+
+const ASSISTANT_MUTATION_METHODS = new Set([
+  'task.create', 'task.update',
+  'memory.put', 'memory.propose', 'memory.archive',
+  'triage.resolve', 'checkpoint.park',
+  'session.create_managed', 'session.followup',
+]);
 import { isPlainObject, isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { PHASE_B_TOOL_SPECS } from './phase-b-tools.mjs';
 import { studioPresenters } from './tool-presentation.mjs';
@@ -374,15 +382,19 @@ export function installOrchestratorTools(ctx, { invoke, router, acts, anchorsRoo
   if (!ctx?.tools?.register) {
     throw new StudioError('dsh-tools-unavailable', 'ctx.tools.register is not mounted');
   }
-  const denyWorkspaceSession = meta => {
-    const code = 'forbidden-in-workspace-session';
+  const denyWith = (meta, code, msg) => {
     if (typeof onDenied === 'function') {
       onDenied({ method: meta?.method ?? meta?.name, tool: meta?.name, code });
     } else if (store) {
       auditRpcFailure(store, { method: meta?.method ?? meta?.name ?? 'orchestrator.tool', principal: principal ?? store.principal, code });
     }
-    throw new StudioError(code, 'studio_* orchestrator tools cannot be invoked from inside a managed workspace or sandbox session');
+    throw new StudioError(code, msg);
   };
+  const denyWorkspaceSession = meta => denyWith(
+    meta,
+    'forbidden-in-workspace-session',
+    'studio_* orchestrator tools cannot be invoked from inside a managed workspace or sandbox session',
+  );
   const guard = (exec, meta) => {
     if (acts?.current?.() !== undefined) denyWorkspaceSession(meta);
     const agent = exec?.agent;
@@ -392,6 +404,19 @@ export function installOrchestratorTools(ctx, { invoke, router, acts, anchorsRoo
       if (typeof candidate !== 'string') continue;
       if (router?.locate?.(candidate) !== undefined || isUnderAnchorsRoot(anchorsRoot, candidate)) {
         denyWorkspaceSession(meta);
+      }
+    }
+    if (agent?.session && ASSISTANT_MUTATION_METHODS.has(meta?.method)) {
+      if (isSubagentSession(agent.session)) {
+        denyWith(meta, 'subagent-mutation-forbidden', `subagent sessions cannot invoke mutating assistant tool "${meta?.name ?? meta?.method}" (Q16)`);
+      }
+      if (meta?.method !== 'session.followup') {
+        const presets = typeof ctx?.get === 'function' ? ctx.get('agentPresets') : ctx?.agentPresets;
+        const livePreset = typeof presets?.presetForSession === 'function' ? presets.presetForSession(agent.session) : null;
+        const effPreset = livePreset ?? agent.session?.header?.agentPreset ?? agent.session?.agentPreset ?? null;
+        if (effPreset !== 'super-agent') {
+          denyWith(meta, 'super-agent-governance-forbidden', `mutating assistant tool "${meta?.name ?? meta?.method}" requires verified super-agent preset (Q16)`);
+        }
       }
     }
     return assertAllowed?.(exec, meta);

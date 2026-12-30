@@ -251,7 +251,7 @@ export class WorkflowEngine {
     const row = this.#store.db
       .prepare('SELECT * FROM studio_workflow_runs WHERE principal_id=? AND op_id=?')
       .get(principal, String(opId));
-    return row ? formatRunRow(row, this.#stagesFor(row.workflow_run_id)) : null;
+    return row ? formatWorkflowRow(row, this.#stagesFor(row.workflow_run_id)) : null;
   }
 
   async waitForSettled(workflowRunId) { const entry = this.#activeDrivers.get(workflowRunId); if (entry?.promise) await entry.promise; }

@@ -382,7 +382,7 @@ export async function apply(ctx, config = {}) {
   const prReactions = createPrReactions({ store, workspaces, profiles: effectiveProfiles, daemons, git, coordinator, runLineage, projects, budgetLedger, dshModelSync, ensureFreshSubscription, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
   const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: effectiveProfiles, daemons, coordinator, runLineage, projects, budgetLedger, workflowEngine, dshModelSync, ensureFreshSubscription, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
-  const notifyRuntime = createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles: effectiveProfiles, daemons, coordinator, runLineage, projects, budgetLedger, assistantTriage, workflowEngine, dshModelSync, ensureFreshSubscription, getSessionPersistence: () => sessionPersistence, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger, isDisposed: () => disposed });
+  const notifyRuntime = createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles: effectiveProfiles, daemons, coordinator, runLineage, projects, budgetLedger, assistantTriage, assistantTasks, assistantMemory, workflowEngine, dshModelSync, ensureFreshSubscription, getSessionPersistence: () => sessionPersistence, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger, isDisposed: () => disposed });
   let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
@@ -420,7 +420,7 @@ export async function apply(ctx, config = {}) {
       return { ok: true, value };
     } catch (error) {
       const code = error instanceof StudioError ? error.code : 'internal';
-      auditRpcFailure(store, { method, input, principal, code });
+      if (!error?.__governanceAudited) auditRpcFailure(store, { method, input, principal, code });
       if (!(error instanceof StudioError)) ctx.logger.error('agent-studio RPC failed (%s): %s', method, error);
       return { ok: false, error: { code: `agent-studio/${code}`, message: error instanceof StudioError ? error.message : isVerboseErrorsEnabled() ? String(error?.stack ?? error) : 'Operation failed; see the server log', details: {} } };
     }

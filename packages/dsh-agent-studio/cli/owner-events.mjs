@@ -157,7 +157,7 @@ function sanitizeDetail(topic, detail) {
         : topic === 'profile'
           ? ['profile_id', 'host_id']
           : topic === 'assistant'
-            ? ['triage_id', 'checkpoint_id', 'priority', 'source_kind', 'state', 'project_id', 'environment_id', 'workflow_run_id', 'suppress_alert']
+            ? ['triage_id', 'checkpoint_id', 'task_id', 'session_id', 'agent_preset', 'status', 'priority', 'source_kind', 'state', 'project_id', 'environment_id', 'workflow_run_id', 'suppress_alert']
             : topic === 'workflow'
               ? ['workflow_run_id', 'status', 'stage_id', 'checkpoint_id', 'project_id', 'environment_id', 'error_code']
               : null;

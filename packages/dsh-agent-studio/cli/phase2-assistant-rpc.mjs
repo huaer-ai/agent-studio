@@ -141,6 +141,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     }
     case 'memory.put': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
+      if (input?.project_id && typeof projects?.get === 'function') projects.get(principal, text(input.project_id, 'project_id', 128));
       return { entry: assistantMemory.put(principal, input, { actor: serverActor, triageMode: false }) };
     }
     case 'memory.confirm': {
@@ -151,6 +152,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     }
     case 'memory.propose': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
+      if (input?.project_id && typeof projects?.get === 'function') projects.get(principal, text(input.project_id, 'project_id', 128));
       return assistantMemory.proposeFromText(principal, input ?? {}, { actor: serverActor, triageMode: false });
     }
     case 'memory.compact': {
@@ -289,8 +291,8 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
         && via !== 'mcp'
         && isVerifiedResidentAssistantCaller({ ctx, store, principal, callerSessionId: callerSid });
       return dispatchAssistantTaskRpc(method, input, signal, principal, {
-        ctx, router, store, hosts, workspaces, projects, assistantMemory, assistantTriage, assistantTasks,
-        workflowEngine, coordinator, prReactions, sessionDefaults, getSessionPersistence,
+        ctx, router, store, hosts, workspaces, profiles, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks,
+        workflowEngine, coordinator, runLineage, prReactions, sessionDefaults, dshModelSync, getSessionPersistence,
         serverActor, requireOwnerActor, resolveConsistentProjectId: (p, inp) => resolveConsistentProjectId(p, inp, { projects, workspaces }),
         isResidentCaller: isResident, callerSessionId: callerSid,
       });

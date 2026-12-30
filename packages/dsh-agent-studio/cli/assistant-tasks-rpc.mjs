@@ -1,14 +1,36 @@
 // Layer 1 Cross-Workspace Multi-Goal Tasks, Managed Session Creation & Live Super Agent Briefing RPCs (Q14, Q16, I3/I5).
 import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
+import { HARNESS_BACKEND_RE } from '../profiles/harness-presets.mjs';
 import { deliverSessionFollowup } from './assistant-dsh-bridge.mjs';
 import { resolveSessionWorkspaceAndProject } from './budget-ledger.mjs';
 import { isSubagentSession } from './assistant-home.mjs';
+import { VALID_BACKENDS, normalizeBackend, validateBackendModel } from './model-switch-helpers.mjs';
+import { withDshModelSyncProfiles } from './dsh-model-sync-helpers.mjs';
 import { SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
 import { isSuperAgentSession } from './super-agent-cockpit.mjs';
-import { deriveProviderFromPolicy } from './workspace-model-memory.mjs';
+import { deriveBackendFromProvider, deriveProviderFromPolicy } from './workspace-model-memory.mjs';
 
 const STUDIO_GOALS_CONTEXT_NAME = 'studio-assistant-goals';
 const STUDIO_GOALS_CONTEXT_ORDER = 235;
+const CLOSED_TASK_STATUSES = new Set(['done', 'cancelled']);
+const SESSION_CREATE_RATE_WINDOW_MS = 60_000;
+const SESSION_CREATE_RATE_MAX = 10;
+const sessionCreateRateBuckets = new Map();
+
+function enforceSessionCreateRateLimit(bucketKey, nowMs = Date.now()) {
+  const cutoff = nowMs - SESSION_CREATE_RATE_WINDOW_MS;
+  const list = (sessionCreateRateBuckets.get(bucketKey) ?? []).filter(ts => ts > cutoff);
+  if (list.length >= SESSION_CREATE_RATE_MAX) {
+    throw new StudioError('session-create-rate-limited', `session.create_managed rate limit (${SESSION_CREATE_RATE_MAX}/min) exceeded`);
+  }
+  list.push(nowMs);
+  sessionCreateRateBuckets.set(bucketKey, list);
+  if (sessionCreateRateBuckets.size > 256) {
+    for (const [k, v] of sessionCreateRateBuckets) {
+      if (!v.some(ts => ts > cutoff)) sessionCreateRateBuckets.delete(k);
+    }
+  }
+}
 
 export const ASSISTANT_TASK_RPC_METHODS = Object.freeze([
   'task.list',
@@ -21,7 +43,7 @@ export const ASSISTANT_TASK_RPC_METHODS = Object.freeze([
 ]);
 
 export function enrichTasksWithLiveState(principal, tasks, {
-  workspaces = null, hosts = null, coordinator = null, workflowEngine = null, prReactions = null,
+  workspaces = null, hosts = null, coordinator = null, runLineage = null, workflowEngine = null, prReactions = null,
 } = {}) {
   const list = Array.isArray(tasks) ? tasks : [];
   if (list.length === 0) return [];
@@ -43,8 +65,14 @@ export function enrichTasksWithLiveState(principal, tasks, {
 
   return list.map(t => {
     const ws = t.environment_id ? wsById.get(t.environment_id) : null;
-    const run = (t.run_id && runById.get(t.run_id)) || (t.session_id && activeRunBySess.get(t.session_id)) || null;
-    const wf = t.workflow_run_id ? wfById.get(t.workflow_run_id) : null;
+    let run = (t.run_id && runById.get(t.run_id)) || (t.session_id && activeRunBySess.get(t.session_id)) || null;
+    if (!run && t.run_id && typeof runLineage?.journal?.getRun === 'function') {
+      try { run = runLineage.journal.getRun(principal, t.run_id) ?? null; } catch (err) { void err; }
+    }
+    let wf = t.workflow_run_id ? (wfById.get(t.workflow_run_id) ?? null) : null;
+    if (!wf && t.workflow_run_id && typeof workflowEngine?.getRun === 'function') {
+      try { wf = workflowEngine.getRun(principal, t.workflow_run_id) ?? null; } catch (err) { void err; }
+    }
     const pr = t.pr_binding_id ? prById.get(t.pr_binding_id) : null;
     const connected = Boolean(ws && !ws.tombstone && ws.state === EnvironmentState.ready && !ws.error_code && ws.connection?.state === ChannelState.connected);
     return {
@@ -63,8 +91,8 @@ export function enrichTasksWithLiveState(principal, tasks, {
 }
 
 async function handleCreateManagedSession(principal, input, signal, {
-  ctx, router, store, hosts, workspaces, projects, assistantTasks, sessionDefaults, getSessionPersistence,
-  serverActor, isResidentCaller, callerSessionId, resolveConsistentProjectId,
+  ctx, router, store, hosts, workspaces, profiles, projects, budgetLedger, assistantTasks, sessionDefaults, dshModelSync,
+  getSessionPersistence, serverActor, isResidentCaller, callerSessionId, resolveConsistentProjectId,
 } = {}) {
   fields(input, [
     'environment_id', 'title', 'initial_prompt', 'backend', 'dsh_provider', 'model',
@@ -78,7 +106,7 @@ async function handleCreateManagedSession(principal, input, signal, {
   requireThat(connected, 'workspace-unavailable', `workspace "${ws.name || envId}" is not connected (state=${ws.state})`);
   requireThat(Boolean(ws.dsh_workspace_id), 'workspace-dsh-unbound', `workspace "${ws.name || envId}" has no bound DSH workspace`);
 
-  // Pre-create Q16/I3/I5 ACL: verify caller authority, project boundary, host tags, task_id, prompt, and model BEFORE minting a session.
+  // Pre-create Q16/I3/I5 ACL: verify caller authority, project boundary, host tags, rate/budget, task_id, prompt, and model BEFORE minting a session.
   const projectId = resolveConsistentProjectId(principal, { project_id: input.project_id, environment_id: envId });
   if (serverActor !== 'owner' && !isResidentCaller) {
     requireThat(Boolean(callerSessionId), 'cross-project-forbidden', 'non-owner session.create_managed requires verified Resident Assistant or same-project caller session (Q16)');
@@ -92,10 +120,19 @@ async function handleCreateManagedSession(principal, input, signal, {
   if (typeof projects?.assertWorkspaceHostAllowed === 'function' && hosts) {
     projects.assertWorkspaceHostAllowed(principal, ws, { workspaces, hosts });
   }
+  if (serverActor !== 'owner') {
+    enforceSessionCreateRateLimit(`${principal}:${callerSessionId || serverActor}`);
+  }
   const taskId = input.task_id ? text(input.task_id, 'task_id', 128) : null;
   if (taskId) {
     requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted');
-    assistantTasks.get(principal, taskId);
+    const existingTask = assistantTasks.get(principal, taskId);
+    if (existingTask.project_id && projectId && existingTask.project_id !== projectId) {
+      throw new StudioError('cross-project-forbidden', `task "${taskId}" belongs to project "${existingTask.project_id}", not "${projectId}" (Q16)`);
+    }
+    if (CLOSED_TASK_STATUSES.has(existingTask.status)) {
+      throw new StudioError('invalid-state', `task "${taskId}" is already ${existingTask.status}; reopen it before attaching a new session`);
+    }
   }
   const initialPrompt = input.initial_prompt !== undefined && input.initial_prompt !== null
     ? String(input.initial_prompt).trim()
@@ -106,6 +143,12 @@ async function handleCreateManagedSession(principal, input, signal, {
       'invalid-input',
       'initial_prompt',
     );
+    if (typeof budgetLedger?.checkAndReserve === 'function') {
+      const verdict = budgetLedger.checkAndReserve(principal, { project_id: projectId, environment_id: envId, dryRun: true });
+      if (verdict?.blocked) {
+        throw new StudioError('budget-exceeded', `budget cap reached (${verdict.period || 'budget'}); refusing to start managed session prompt`);
+      }
+    }
   }
 
   let validatedModelSelection = null;
@@ -113,19 +156,44 @@ async function handleCreateManagedSession(principal, input, signal, {
   if (input.backend !== undefined || input.dsh_provider !== undefined || input.model !== undefined || input.reasoning_effort !== undefined) {
     const hasRoute = Boolean(input.backend || input.dsh_provider);
     requireThat(hasRoute, 'invalid-input', 'backend or dsh_provider is required when specifying model or reasoning_effort');
-    const provModel = deriveProviderFromPolicy({
-      backend: input.backend,
-      dsh_provider: input.dsh_provider,
-      model: input.model,
-    });
+    const rawBackend = input.backend ? text(input.backend, 'backend', 64) : 'dsh';
+    const normBackend = normalizeBackend(rawBackend);
+    const isDsh = normBackend === 'dsh';
+    if (!isDsh) {
+      requireThat(VALID_BACKENDS.has(normBackend) || HARNESS_BACKEND_RE.test(normBackend), 'invalid-backend', `unsupported backend: ${rawBackend}`);
+      const effProfiles = withDshModelSyncProfiles(profiles, dshModelSync);
+      const profileId = effProfiles?.assigned?.(ws.host_id);
+      const profileContent = profileId ? effProfiles?.get?.(principal, profileId)?.content : null;
+      validateBackendModel(profileContent, normBackend, input.model ? text(input.model, 'model', 160) : undefined);
+    }
+    const rawDshProv = input.dsh_provider ? text(input.dsh_provider, 'dsh_provider', 128) : undefined;
+    let rawModel = input.model ? text(input.model, 'model', 160) : undefined;
+    if (isDsh && rawDshProv && rawModel?.startsWith(`${rawDshProv}/`)) rawModel = rawModel.slice(rawDshProv.length + 1);
+    const provModel = deriveProviderFromPolicy({ backend: normBackend, dsh_provider: rawDshProv, model: rawModel });
     requireThat(Boolean(provModel?.provider && provModel?.model), 'invalid-input', 'unable to resolve provider/model for session.create_managed');
     validatedEffort = input.reasoning_effort ? text(input.reasoning_effort, 'reasoning_effort', 32) : null;
+    const llm = typeof ctx?.get === 'function' ? (ctx.get('llm') ?? ctx.llm) : ctx?.llm;
+    let chosenModel = provModel.model;
+    if (!rawModel && chosenModel === 'default' && typeof llm?.listModels === 'function') {
+      try {
+        const catalog = (await llm.listModels(provModel.provider)) ?? [];
+        const firstId = typeof catalog[0] === 'string' ? catalog[0] : catalog[0]?.id;
+        if (firstId) chosenModel = firstId;
+      } catch (err) {
+        ctx?.logger?.debug?.('agent-studio: managed session catalog default lookup skipped: %s', err?.message ?? err);
+      }
+    }
+    if (rawModel && typeof llm?.isModelInCatalog === 'function') {
+      const inCatalog = await llm.isModelInCatalog(provModel.provider, chosenModel);
+      if (inCatalog === false) {
+        throw new StudioError('model-unavailable', `model "${chosenModel}" is not in provider "${provModel.provider}" catalog`);
+      }
+    }
     const candidate = {
       provider: provModel.provider,
-      model: provModel.model,
+      model: chosenModel,
       ...(validatedEffort ? { reasoningEffort: validatedEffort } : {}),
     };
-    const llm = typeof ctx?.get === 'function' ? (ctx.get('llm') ?? ctx.llm) : ctx?.llm;
     if (llm && typeof llm.resolveCallConfig === 'function') {
       try {
         await llm.resolveCallConfig(candidate);
@@ -143,13 +211,15 @@ async function handleCreateManagedSession(principal, input, signal, {
   const sessionId = created?.sessionId;
   requireThat(Boolean(sessionId), 'session-create-failed', 'sessionController.create did not return sessionId');
 
-  const title = input.title ? text(input.title, 'title', 160) : null;
-  if (title) {
+  const requestedTitle = input.title ? text(input.title, 'title', 160) : null;
+  let appliedTitle = null;
+  if (requestedTitle) {
     try {
       const titles = typeof ctx?.get === 'function' ? ctx.get('sessionTitle') : ctx?.sessionTitle;
       const liveSess = ctx?.sessions?.get?.(sessionId);
       if (titles && typeof titles.rename === 'function' && liveSess) {
-        titles.rename(liveSess, title);
+        const res = titles.rename(liveSess, requestedTitle);
+        appliedTitle = (typeof res?.title === 'string' && res.title) ? res.title : requestedTitle;
       }
     } catch (err) {
       ctx?.logger?.debug?.('agent-studio: managed session rename skipped: %s', err?.message ?? err);
@@ -161,15 +231,24 @@ async function handleCreateManagedSession(principal, input, signal, {
     if (agent && typeof agent.model?.select === 'function') {
       agent.model.select(validatedModelSelection);
     }
-    if (sessionDefaults && input.backend) {
+    if (sessionDefaults) {
+      const derived = deriveBackendFromProvider(validatedModelSelection.provider, validatedModelSelection.model);
       sessionDefaults.set(sessionId, {
-        backend: text(input.backend, 'backend', 64),
-        ...(input.dsh_provider ? { dsh_provider: text(input.dsh_provider, 'dsh_provider', 128) } : {}),
-        ...(input.model ? { model: text(input.model, 'model', 160) } : {}),
+        backend: derived.backend,
+        ...(derived.dsh_provider ? { dsh_provider: derived.dsh_provider } : {}),
+        model: derived.model,
         ...(validatedEffort ? { reasoning_effort: validatedEffort } : {}),
         dsh_synced: true,
       });
     }
+  }
+
+  if (taskId && assistantTasks) {
+    assistantTasks.update(principal, taskId, {
+      environment_id: envId,
+      session_id: sessionId,
+      ...(projectId ? { project_id: projectId } : {}),
+    }, { actor: serverActor, triageMode: false });
   }
 
   let promptQueued = false;
@@ -186,14 +265,13 @@ async function handleCreateManagedSession(principal, input, signal, {
       signal,
     });
     promptQueued = true;
-  }
-
-  if (taskId && assistantTasks) {
-    assistantTasks.update(principal, taskId, {
-      environment_id: envId,
-      session_id: sessionId,
-      ...(promptQueued ? { status: 'in_progress' } : {}),
-    }, { actor: serverActor, triageMode: false });
+    if (taskId && assistantTasks) {
+      try {
+        assistantTasks.update(principal, taskId, { status: 'in_progress' }, { actor: serverActor, triageMode: false });
+      } catch (err) {
+        ctx?.logger?.warn?.('agent-studio: managed session post-queue task status update skipped: %s', err?.message ?? err);
+      }
+    }
   }
 
   store?.audit?.(principal, 'assistant.session.create_managed', sessionId, promptQueued ? 'queued' : 'created', {
@@ -209,14 +287,14 @@ async function handleCreateManagedSession(principal, input, signal, {
     workspace_name: ws.name,
     dsh_workspace_id: ws.dsh_workspace_id,
     project_id: projectId,
-    title,
+    title: appliedTitle,
     prompt_queued: promptQueued,
     ...(taskId ? { task_id: taskId } : {}),
   };
 }
 
 function handleAssistantBriefingGet(principal, input, {
-  assistantTasks, assistantTriage, assistantMemory, workspaces, hosts, coordinator, workflowEngine, prReactions,
+  assistantTasks, assistantTriage, assistantMemory, workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions,
 } = {}) {
   fields(input ?? {}, ['project_id', 'task_limit', 'triage_limit']);
   const projectId = input?.project_id ? text(input.project_id, 'project_id', 128) : null;
@@ -224,13 +302,17 @@ function handleAssistantBriefingGet(principal, input, {
   const triageLimit = Math.max(1, Math.min(25, Number(input?.triage_limit) || 10));
 
   const rawTasks = assistantTasks ? assistantTasks.list(principal, { project_id: projectId, include_closed: false, limit: taskLimit }) : [];
-  const tasks = enrichTasksWithLiveState(principal, rawTasks, { workspaces, hosts, coordinator, workflowEngine, prReactions });
+  const tasks = enrichTasksWithLiveState(principal, rawTasks, { workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions });
   const triage = assistantTriage ? assistantTriage.listTriage(principal, { project_id: projectId, state: 'open', limit: triageLimit }) : [];
   const allMem = assistantMemory ? assistantMemory.list(principal, { project_id: projectId, include_archived: false, limit: 100 }) : [];
-  const memoryDrafts = allMem.filter(e => e && !e.confirmed && !e.archived).slice(0, 8);
+  const unconfirmed = allMem.filter(e => e && !e.confirmed && !e.archived);
+  const memoryDrafts = unconfirmed.slice(0, 8);
+  const pendingDraftCount = typeof assistantMemory?.countPendingDrafts === 'function'
+    ? assistantMemory.countPendingDrafts(principal, { project_id: projectId })
+    : unconfirmed.length;
   const checkpoints = assistantTriage ? assistantTriage.listCheckpoints(principal, { project_id: projectId, state: 'sleeping_awaiting_human', limit: 6 }) : [];
-  const tCounts = assistantTriage?.getAttentionCounts?.(principal) ?? { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 };
-  const taskCounts = assistantTasks?.getActiveCounts?.(principal) ?? { open_tasks: 0, high_priority: 0, waiting_human: 0, blocked: 0 };
+  const tCounts = assistantTriage?.getAttentionCounts?.(principal, { project_id: projectId }) ?? { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 };
+  const taskCounts = assistantTasks?.getActiveCounts?.(principal, { project_id: projectId }) ?? { open_tasks: 0, high_priority: 0, waiting_human: 0, blocked: 0 };
 
   return {
     tasks,
@@ -240,7 +322,7 @@ function handleAssistantBriefingGet(principal, input, {
     counts: {
       ...tCounts,
       ...taskCounts,
-      pending_memory_drafts: memoryDrafts.length,
+      pending_memory_drafts: pendingDraftCount,
     },
   };
 }
@@ -248,8 +330,9 @@ function handleAssistantBriefingGet(principal, input, {
 export async function dispatchAssistantTaskRpc(method, input, signal, principal, deps = {}) {
   const {
     assistantTasks, serverActor = 'owner', requireOwnerActor, resolveConsistentProjectId,
-    workspaces, hosts, coordinator, workflowEngine, prReactions,
+    workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions,
   } = deps;
+  const enrichDeps = { workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions };
   switch (method) {
     case 'task.list': {
       requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted');
@@ -261,13 +344,13 @@ export async function dispatchAssistantTaskRpc(method, input, signal, principal,
         include_closed: input?.include_closed === true,
         limit: input?.limit,
       });
-      return { tasks: enrichTasksWithLiveState(principal, rows, { workspaces, hosts, coordinator, workflowEngine, prReactions }) };
+      return { tasks: enrichTasksWithLiveState(principal, rows, enrichDeps) };
     }
     case 'task.get': {
       requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted');
       fields(input ?? {}, ['task_id'], ['task_id']);
       const row = assistantTasks.get(principal, text(input.task_id, 'task_id', 128));
-      const [enriched] = enrichTasksWithLiveState(principal, [row], { workspaces, hosts, coordinator, workflowEngine, prReactions });
+      const [enriched] = enrichTasksWithLiveState(principal, [row], enrichDeps);
       return { task: enriched };
     }
     case 'task.create': {
@@ -277,20 +360,24 @@ export async function dispatchAssistantTaskRpc(method, input, signal, principal,
         ...(input ?? {}),
         ...(projectId ? { project_id: projectId } : {}),
       }, { actor: serverActor, triageMode: false });
-      const [enriched] = enrichTasksWithLiveState(principal, [created], { workspaces, hosts, coordinator, workflowEngine, prReactions });
+      const [enriched] = enrichTasksWithLiveState(principal, [created], enrichDeps);
       return { task: enriched };
     }
     case 'task.update': {
       requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted');
       requireThat(Boolean(input?.task_id), 'invalid-input', 'task_id is required');
-      const projectId = (input.project_id || input.environment_id)
-        ? resolveConsistentProjectId(principal, input)
+      const tid = text(input.task_id, 'task_id', 128);
+      const existing = assistantTasks.get(principal, tid);
+      const mergedProject = input.project_id !== undefined ? input.project_id : existing.project_id;
+      const mergedEnv = input.environment_id !== undefined ? input.environment_id : existing.environment_id;
+      const projectId = (input.project_id !== undefined || input.environment_id !== undefined)
+        ? resolveConsistentProjectId(principal, { project_id: mergedProject, environment_id: mergedEnv })
         : undefined;
-      const updated = assistantTasks.update(principal, text(input.task_id, 'task_id', 128), {
+      const updated = assistantTasks.update(principal, tid, {
         ...input,
         ...(projectId !== undefined ? { project_id: projectId } : {}),
       }, { actor: serverActor, triageMode: false });
-      const [enriched] = enrichTasksWithLiveState(principal, [updated], { workspaces, hosts, coordinator, workflowEngine, prReactions });
+      const [enriched] = enrichTasksWithLiveState(principal, [updated], enrichDeps);
       return { task: enriched };
     }
     case 'task.remove': {

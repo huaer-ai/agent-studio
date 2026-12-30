@@ -7,6 +7,20 @@ import { RunState } from '../router/agent-run.mjs';
 import { isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
+import {
+  installResidentSessionDefaultPreset,
+  invalidateStoredPresetCache,
+  isResidentWorkspaceDir,
+  resolveStoredSessionPreset,
+  tryRealpath,
+} from './resident-preset.mjs';
+export {
+  installResidentSessionDefaultPreset,
+  invalidateStoredPresetCache,
+  isResidentWorkspaceDir,
+  resolveStoredSessionPreset,
+  tryRealpath,
+};
 
 const SUPER_AGENT_CWD_RE = /(?:^|[\\/])super-agent[\\/]?$/;
 
@@ -30,185 +44,22 @@ export function isSuperAgentSession(ctx, sessionId, cwd = '') {
   return typeof cwd === 'string' && cwd.length > 0 && SUPER_AGENT_CWD_RE.test(cwd);
 }
 
-/** Detect whether `cwd` sits inside the Studio resident Personal Assistant / Super Agent central workspace directory. */
-export function isResidentWorkspaceDir(ctx, store, principal, cwd = '') {
-  const norm = typeof cwd === 'string' && cwd.trim() ? resolve(cwd.trim()) : '';
-  if (!norm) return false;
-  const rootDir = typeof store?.path === 'string' && store.path.length > 0
-    ? dirname(store.path)
-    : (typeof store?.root === 'string' && store.root.length > 0 ? store.root : '');
-  if (rootDir) {
-    const assistantDir = resolve(join(rootDir, 'assistant'));
-    const legacyDir = resolve(join(rootDir, 'super-agent'));
-    if (norm === assistantDir || norm === legacyDir) return true;
-  }
-  try {
-    const reg = ctx?.workspaceRegistry;
-    if (reg && typeof reg.list === 'function' && store?.db) {
-      const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`studio_resident_assistant:${principal || 'owner'}`);
-      const parsed = row?.value ? JSON.parse(row.value) : null;
-      const wsId = parsed?.dsh_workspace_id;
-      if (wsId) {
-        const hit = (reg.list() ?? []).find(it => (it?.id ?? it?.workspaceId) === wsId);
-        const fromEnv = hit?.defaultEnvironmentId && typeof reg?.environments?.mainDirectory === 'function'
-          ? reg.environments.mainDirectory(hit.defaultEnvironmentId)
-          : '';
-        const hitDir = fromEnv || hit?.cwd || hit?.root || hit?.path || '';
-        if (hitDir && resolve(hitDir) === norm) return true;
-      }
-    }
-  } catch (err) {
-    ctx?.logger?.debug?.('agent-studio: resident workspace dir check skipped: %s', err?.message ?? err);
-  }
-  return false;
-}
-
-export async function resolveStoredSessionPreset(persistence, sessionId, logger = null) {
-  if (!persistence || typeof sessionId !== 'string' || !sessionId.trim()) return null;
-  if (typeof persistence.open === 'function') {
-    let handle = null;
-    try {
-      handle = await persistence.open(sessionId, 'read');
-      let preset = typeof handle?.header?.agentPreset === 'string' && handle.header.agentPreset.trim()
-        ? handle.header.agentPreset.trim()
-        : null;
-      if (typeof handle?.read === 'function') {
-        const slice = await handle.read(0);
-        const events = Array.isArray(slice?.events) ? slice.events : (Array.isArray(slice) ? slice : []);
-        for (const ev of events) {
-          if (ev?.type === 'agent-preset/selected' && typeof ev.data?.agentPreset === 'string' && ev.data.agentPreset.trim()) {
-            preset = ev.data.agentPreset.trim();
-          }
-        }
-      }
-      return preset;
-    } catch (err) {
-      logger?.debug?.('agent-studio: stored preset read skipped: %s', err?.message ?? err);
-      return null;
-    } finally {
-      if (handle && typeof handle.close === 'function') {
-        try { await handle.close(); } catch (err) { logger?.debug?.('agent-studio: stored preset close skipped: %s', err?.message ?? err); }
-      }
-    }
-  }
-  if (typeof persistence.stat === 'function') {
-    try {
-      const stat = await persistence.stat(sessionId);
-      const raw = stat?.header?.agentPreset ?? stat?.agentPreset;
-      return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
-    } catch (err) {
-      logger?.debug?.('agent-studio: stored preset stat skipped: %s', err?.message ?? err);
-    }
-  }
-  return null;
-}
-
-export async function resolveEffectiveSuperAgent(ctx, persistence, sessionId, cwd = '', { store = null, principal = 'owner' } = {}) {
+export async function resolveEffectiveSuperAgent(ctx, persistence, sessionId, cwd = '', { store = null, principal = 'owner', signal = undefined } = {}) {
   const liveSess = ctx?.sessions?.get?.(sessionId);
   const residentDir = isResidentWorkspaceDir(ctx, store, principal, cwd);
   if (!liveSess && residentDir) {
-    const storedPreset = await resolveStoredSessionPreset(persistence, sessionId, ctx?.logger);
+    const storedPreset = await resolveStoredSessionPreset(persistence, sessionId, { ctx, signal, logger: ctx?.logger });
     if (storedPreset !== null) {
       const isSuper = storedPreset === SUPER_AGENT_PRESET_ID;
       return { isSuper, residentPlain: !isSuper };
     }
   }
+  if (!liveSess && store && !residentDir) {
+    // Avoid misclassifying unrelated local repos named ".../super-agent" when Store is present (P1-2).
+    return { isSuper: false, residentPlain: false };
+  }
   const isSuper = isSuperAgentSession(ctx, sessionId, cwd);
   return { isSuper, residentPlain: !isSuper && residentDir };
-}
-
-/**
- * Default unnamed `sessionController.create` calls targeting the resident Super Agent workspace
- * to `agentPreset: 'super-agent'`, preventing DSH's blank-session reuse (`reuseLive`/`reuseSetup`)
- * from downgrading resident blank sessions back to `standard` while respecting explicit preset picks.
- */
-export function installResidentSessionDefaultPreset(ctx, { store, principal = 'owner', logger = null } = {}) {
-  if (!ctx || !store) return { dispose() {} };
-  const cleanups = [];
-  let disposed = false;
-
-  function resolveCreateTargetCwd(req) {
-    if (typeof req?.cwd === 'string' && req.cwd.trim()) return req.cwd.trim();
-    if (typeof req?.workspaceId === 'string' && req.workspaceId.trim()) {
-      const reg = ctx.workspaceRegistry ?? (typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : null);
-      const ws = reg?.get?.(req.workspaceId) ?? (reg?.list?.() ?? []).find(it => (it?.id ?? it?.workspaceId) === req.workspaceId);
-      const envDir = ws?.defaultEnvironmentId && typeof reg?.environments?.mainDirectory === 'function'
-        ? reg.environments.mainDirectory(ws.defaultEnvironmentId)
-        : '';
-      return envDir || ws?.cwd || ws?.root || ws?.path || '';
-    }
-    return '';
-  }
-
-  function wrapController(sc) {
-    if (disposed || !sc || typeof sc !== 'object' || typeof sc.create !== 'function') return () => {};
-    if (sc.create.__studioResidentDefaultWrap) return () => {};
-    const hadOwn = Object.prototype.hasOwnProperty.call(sc, 'create');
-    const prevDesc = hadOwn ? Object.getOwnPropertyDescriptor(sc, 'create') : null;
-    const protoCreate = Object.getPrototypeOf(sc)?.create;
-    const orig = (!hadOwn && typeof protoCreate === 'function') ? protoCreate : sc.create;
-    const wrapped = async function studioResidentCreate(request, ...rest) {
-      if (!disposed && request && typeof request === 'object' && request.agentPreset === undefined) {
-        const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : ctx.agentPresets;
-        if (presets) {
-          const targetCwd = resolveCreateTargetCwd(request);
-          if (targetCwd && isResidentWorkspaceDir(ctx, store, principal, targetCwd)) {
-            try {
-              return await orig.call(this, { ...request, agentPreset: SUPER_AGENT_PRESET_ID }, ...rest);
-            } catch (err) {
-              const code = err?.code ?? err?.data?.code ?? '';
-              if (code === 'agent-preset/not-found' || code === 'agent-preset/invalid' || code === 'agent-preset/no-default') {
-                logger?.debug?.('agent-studio: resident default preset fallback (%s)', code);
-                return await orig.call(this, request, ...rest);
-              }
-              throw err;
-            }
-          }
-        }
-      }
-      return await orig.call(this, request, ...rest);
-    };
-    wrapped.__studioResidentDefaultWrap = true;
-    try {
-      sc.create = wrapped;
-    } catch (err) {
-      logger?.debug?.('agent-studio: sessionController.create wrap skipped: %s', err?.message ?? err);
-      return () => {};
-    }
-    return () => {
-      try {
-        if (Object.getOwnPropertyDescriptor(sc, 'create')?.value !== wrapped) return;
-        if (hadOwn && prevDesc) Object.defineProperty(sc, 'create', prevDesc);
-        else delete sc.create;
-      } catch (err) {
-        logger?.debug?.('agent-studio: sessionController.create restore skipped: %s', err?.message ?? err);
-      }
-    };
-  }
-
-  const immediate = typeof ctx.get === 'function' ? ctx.get('sessionController') : ctx.sessionController;
-  if (immediate) cleanups.push(wrapController(immediate));
-  if (typeof ctx.inject === 'function') {
-    try {
-      const fork = ctx.inject(['sessionController'], subCtx => {
-        const sc = typeof subCtx?.get === 'function' ? subCtx.get('sessionController') : subCtx?.sessionController;
-        const restore = wrapController(sc);
-        if (typeof subCtx?.effect === 'function') subCtx.effect(() => restore);
-        else cleanups.push(restore);
-      });
-      if (typeof fork?.dispose === 'function') cleanups.push(() => { void fork.dispose(); });
-    } catch (err) {
-      logger?.debug?.('agent-studio: sessionController inject hook skipped: %s', err?.message ?? err);
-    }
-  }
-  return {
-    dispose() {
-      disposed = true;
-      for (const fn of cleanups.splice(0).reverse()) {
-        try { fn(); } catch (err) { logger?.debug?.('agent-studio: resident preset cleanup skipped: %s', err?.message ?? err); }
-      }
-    },
-  };
 }
 
 /** Build a compact, secret-free fleet readiness & USD budget summary for Super Agent's live cockpit dock. */

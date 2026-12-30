@@ -55,7 +55,7 @@ describe('Phase 2.1: AssistantMemoryService (Q14/Q16/I1)', () => {
     const appEntries = mem.list(principal, { project_id: 'prj_app' });
     assert.equal(appEntries.length, 2);
     const ctxBlock = mem.formatContext(principal, { project_id: 'prj_app' });
-    assert.match(ctxBlock, /<studio_memory_context>/);
+    assert.match(ctxBlock, /<studio_memory_context nonce="[a-f0-9]+">/);
     assert.match(ctxBlock, /Always concise Chinese/);
     assert.doesNotMatch(ctxBlock, /Godot 4/);
 

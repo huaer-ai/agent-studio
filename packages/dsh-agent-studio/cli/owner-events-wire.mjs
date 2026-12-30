@@ -1,12 +1,11 @@
-// Control-plane snapshot aggregator and event-source wiring for K9 `owner_events` SSE hub.
-import { ChannelState, EnvironmentState, HostState } from '../store.mjs';
+// Control-plane event-source wiring for K9 `owner_events` SSE hub.
+import { ChannelState } from '../store.mjs';
 import {
-  PrBindingState, PrReactionService, PreviewWsHub, PreviewService, createPreviewProxy,
-  AutopilotService, createWebhookHttpHandler, AutopilotRuleState, AutopilotRunState,
-  NotifyService, createMobileApprovalHttp,
+  PrReactionService, PreviewWsHub, PreviewService, createPreviewProxy,
+  AutopilotService, createWebhookHttpHandler, NotifyService, createMobileApprovalHttp,
 } from './extensions-port.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
-import { HIGH_SIGNAL_RUN_EVENTS, createPendingApprovalTracker, createStepEventGate } from './owner-events.mjs';
+import { createPendingApprovalTracker, createStepEventGate } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 import { startBackupScheduler } from './ops-audit-rpc.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
@@ -15,8 +14,10 @@ import { sharedMissionTracker } from './mission-tracker.mjs';
 import { attachDirectTurnAutoCheck } from './workspace-autocheck.mjs';
 import { attachTriageEventHook } from './triage-event-hook.mjs';
 import { attachAssistantProactivePush, createNotifyCommandHost } from './notify-assistant-wire.mjs';
+import { invalidateStoredPresetCache } from './super-agent-cockpit.mjs';
 import { MUTATING_RPC_TOPIC } from './audit-hygiene.mjs';
-export { MUTATING_RPC_TOPIC };
+import { buildStudioEventSnapshot, publishMutatingRpcEvent } from './owner-events-snapshot.mjs';
+export { MUTATING_RPC_TOPIC, buildStudioEventSnapshot, publishMutatingRpcEvent };
 
 const makeAgentDispatcher = opts => (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
   coordinator: opts.coordinator, runLineage: opts.runLineage, hosts: opts.hosts, workspaces: opts.workspaces, profiles: opts.profiles, daemons: opts.daemons, store: opts.store, budgetLedger: opts.budgetLedger, projects: opts.projects, dshModelSync: opts.dshModelSync, ensureFreshSubscription: opts.ensureFreshSubscription,
@@ -61,13 +62,13 @@ function extractApprovalPaths(detail) {
   return Array.isArray(raw) ? raw.filter(p => typeof p === 'string' && p.length > 0).slice(0, 20) : [];
 }
 
-export function createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage, budgetLedger, projects, assistantTriage, workflowEngine, dshModelSync, ensureFreshSubscription, getSessionPersistence, credentials, getCentralOrigin, getDesktopClientCount, admit, logger, isDisposed = () => false } = {}) {
+export function createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage, budgetLedger, projects, assistantTriage, assistantTasks, assistantMemory, workflowEngine, dshModelSync, ensureFreshSubscription, getSessionPersistence, credentials, getCentralOrigin, getDesktopClientCount, admit, logger, isDisposed = () => false } = {}) {
   let service;
   const commandHost = createNotifyCommandHost({
     ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage,
     budgetLedger, projects, assistantTriage, dshModelSync, ensureFreshSubscription, getSessionPersistence,
     getNotifyService: () => service, isDisposed, logger,
-    buildSnapshot: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, assistantTriage }),
+    buildSnapshot: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, assistantTriage, assistantTasks, assistantMemory }),
   });
   service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, logger });
   const http = createMobileApprovalHttp({ notifyService: service, admit });
@@ -250,111 +251,15 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
   return lineage;
 }
 
-/** Build a strictly sanitized control-plane summary snapshot (lightweight in-memory lineage; zero SQLite scan storm). */
-export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews, autopilot, assistantTriage, assistantTasks, assistantMemory } = {}) {
-  const hostList = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
-  const wsList = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [];
-  const rawRuns = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
-  const runList = runLineage ? runLineage.decorateRuns(rawRuns, { includeJournal: false }) : rawRuns;
-
-  const hostNameById = new Map();
-  let hostsReady = 0, hostsAttention = 0;
-  for (const h of hostList) {
-    hostNameById.set(h.host_id, h.name);
-    const daemonOnline = h.transport === 'daemon'
-      ? (typeof daemons?.getClient === 'function' ? Boolean(daemons.getClient(h.host_id)) : h.daemon_online !== false)
-      : true;
-    if (h.state === HostState.ready && !h.error_code && daemonOnline) hostsReady += 1;
-    else hostsAttention += 1;
-  }
-
-  const wsById = new Map();
-  let wsConnected = 0, wsAttention = 0;
-  for (const ws of wsList) {
-    wsById.set(ws.workspace_id, ws);
-    const connState = ws.connection?.state ?? ChannelState.disconnected;
-    if (ws.state === EnvironmentState.ready && !ws.error_code && connState === ChannelState.connected) wsConnected += 1;
-    else wsAttention += 1;
-  }
-
-  let needsAttention = 0, pendingApprovalsCount = 0, runningCount = 0, completedCount = 0, failedOrInterrupted = 0;
-  const pendingApprovals = [];
-  const activeRuns = [];
-  for (const run of runList) {
-    const active = run.state === 'running';
-    const hasApproval = active && Boolean(run.pending_approval_id);
-    const ws = active ? wsById.get(run.environment_id) : null;
-    if (hasApproval) {
-      pendingApprovalsCount += 1;
-      pendingApprovals.push({
-        run_id: run.run_id, environment_id: run.environment_id, session_id: run.session_id ?? '',
-        ...(run.parent_session_id ? { parent_session_id: run.parent_session_id } : {}),
-        ...(run.label ? { label: run.label } : {}),
-        backend: run.backend ?? '', model: run.model ?? '', approval_id: String(run.pending_approval_id),
-        workspace_name: ws?.name ?? '', host_name: ws ? (hostNameById.get(ws.host_id) ?? '') : '', updated_at: run.updated_at ?? '',
-      });
-    }
-    if (active && activeRuns.length < 32) {
-      const stepName = typeof run.latest_step?.name === 'string' ? run.latest_step.name.trim().slice(0, 48) : '';
-      const ds = run.diff_summary;
-      const diffAdds = ds ? (Number(ds.additions ?? ds.insertions ?? 0) || 0) : 0;
-      const diffDels = ds ? (Number(ds.deletions ?? 0) || 0) : 0;
-      activeRuns.push({
-        run_id: run.run_id, environment_id: run.environment_id, session_id: run.session_id ?? '',
-        ...(run.parent_session_id ? { parent_session_id: run.parent_session_id } : {}),
-        ...(run.label ? { label: run.label } : {}),
-        backend: run.backend ?? '', model: run.model ?? '',
-        workspace_name: ws?.name ?? '', host_name: ws ? (hostNameById.get(ws.host_id) ?? '') : '',
-        ...(hasApproval ? { pending_approval_id: String(run.pending_approval_id) } : {}),
-        ...(stepName ? { latest_step_name: stepName } : {}),
-        ...(diffAdds > 0 || diffDels > 0 ? { diff_adds: diffAdds, diff_dels: diffDels } : {}),
-      });
-    }
-    if (hasApproval || run.start_uncertain === true || run.state === 'failed' || (active && Boolean(run.error))) needsAttention += 1;
-    if (active) runningCount += 1;
-    else if (run.state === 'completed') completedCount += 1;
-    else if (run.state === 'failed' || run.state === 'interrupted') failedOrInterrupted += 1;
-  }
-
-  const prList = typeof prReactions?.list === 'function' ? prReactions.list(principal) : [];
-  const prs = { total: prList.length, watching: 0, reacting: 0, awaiting_human: 0, ready_to_merge: 0, paused: 0 };
-  for (const b of prList) {
-    if (b.state === PrBindingState.watching) prs.watching += 1;
-    else if (b.state === PrBindingState.reacting) prs.reacting += 1;
-    else if (b.state === PrBindingState.awaitingHuman) prs.awaiting_human += 1;
-    else if (b.state === PrBindingState.readyToMerge) prs.ready_to_merge += 1;
-    else if (b.state === PrBindingState.paused) prs.paused += 1;
-  }
-
-  const previewList = typeof previews?.list === 'function' ? previews.list(principal) : [];
-  const apRules = typeof autopilot?.listRules === 'function' ? autopilot.listRules(principal) : [];
-  const apRuns = typeof autopilot?.listRuns === 'function' ? autopilot.listRuns(principal, { limit: 100 }) : [];
-  const autopilots = {
-    enabled: apRules.filter(r => r.state === AutopilotRuleState.enabled).length,
-    running: apRuns.filter(r => r.state === AutopilotRunState.queued || r.state === AutopilotRunState.coding || r.state === AutopilotRunState.verifying).length,
-    awaiting_human: apRuns.filter(r => r.state === AutopilotRunState.awaitingHuman).length,
-  };
-
-  const pendingDrafts = assistantMemory?.list ? (assistantMemory.list(principal, { include_archived: false, limit: 100 }) ?? []).filter(e => e && !e.confirmed && !e.archived).length : null;
-  const assistant = { ...(assistantTriage?.getAttentionCounts?.(principal) ?? { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 }), ...(assistantTasks?.getActiveCounts ? assistantTasks.getActiveCounts(principal) : {}), ...(pendingDrafts !== null ? { pending_memory_drafts: pendingDrafts } : {}) };
-
-  return {
-    summary: {
-      hosts: { total: hostList.length, ready: hostsReady, attention: hostsAttention },
-      workspaces: { total: wsList.length, connected: wsConnected, attention: wsAttention },
-      runs: { total: runList.length, needs_attention: needsAttention, pending_approvals: pendingApprovalsCount, running: runningCount, completed: completedCount, failed_or_interrupted: failedOrInterrupted },
-      prs, previews: { active: previewList.length }, autopilots, assistant,
-    },
-    pending_approvals: pendingApprovals,
-    active_runs: activeRuns,
-    active_missions: sharedMissionTracker.list(principal, { includeFinished: false, limit: 12 }),
-  };
-}
-
 /** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
 export function wireOwnerEvents({ ctx, principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, assistantTriage, projects, workflowEngine, notifyRuntime, hub, logger, isDisposed = () => false }) {
   const unsubs = [];
-  if (typeof ctx?.on === 'function') unsubs.push(ctx.on('agent-preset/selected', (sid, preset) => { if (!isDisposed()) hub.publish({ topic: 'assistant', action: 'session_preset_changed', resource_id: sid ?? null, detail: { session_id: sid ?? null, agent_preset: preset ?? null } }); }));
+  if (typeof ctx?.on === 'function') {
+    unsubs.push(ctx.on('agent-preset/selected', (sid, preset) => {
+      invalidateStoredPresetCache(sid);
+      if (!isDisposed()) hub.publish({ topic: 'assistant', action: 'session_preset_changed', resource_id: sid ?? null, detail: { session_id: sid ?? null, agent_preset: preset ?? null } });
+    }));
+  }
   if (store) sharedMissionTracker.bindStore(store);
   if (workspaces && router && store) unsubs.push(attachDirectTurnAutoCheck({ principal, workspaces, router, store, coordinator, daemons, hub, isDisposed }));
   if (assistantTriage) unsubs.push(attachTriageEventHook({ principal, assistantTriage, projects, workspaces, coordinator, runLineage, prReactions, autopilot, workflowEngine, hub, onUrgentTriage: item => notifyRuntime?.notifyUrgentTriage?.(item), logger, isDisposed }));
@@ -446,25 +351,5 @@ export function wireOwnerEvents({ ctx, principal, store, router, hosts, workspac
       clientUnsubs.clear();
     });
   }
-  return () => { for (const fn of unsubs.splice(0)) { try { fn(); } catch { /* ignore */ } } };
-}
-
-/** Publish a change event after a mutating owner RPC succeeds (skips read-only attach; never throws). */
-export function publishMutatingRpcEvent(hub, method, input, value) {
-  if (!hub || typeof hub.publish !== 'function') return;
-  const topic = MUTATING_RPC_TOPIC.get(String(method));
-  if (!topic || (method === 'agent.control' && input?.command === 'attach')) return;
-  const resourceId = value?.mission_id ?? value?.run_id ?? value?.run?.run_id ?? value?.ap_run_id ?? value?.rule_id ?? value?.verifier_env_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id ?? value?.backup_id ?? value?.backup?.backup_id ?? value?.channel_id ?? value?.channel?.channel_id ?? value?.sub_id ?? value?.subscription?.sub_id ?? value?.project?.project_id ?? value?.entry?.memory_id ?? value?.item?.triage_id ?? value?.task?.task_id ?? value?.checkpoint?.checkpoint_id ?? value?.playbook?.playbook_id ?? value?.workflow?.workflow_run_id
-    ?? input?.mission_id ?? input?.run_id ?? input?.ap_run_id ?? input?.rule_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? input?.backup_id ?? input?.channel_id ?? input?.sub_id ?? input?.project_id ?? input?.memory_id ?? input?.triage_id ?? input?.task_id ?? input?.checkpoint_id ?? input?.playbook_id ?? input?.workflow_run_id ?? null;
-  try {
-    hub.publish({
-      topic,
-      action: method === 'agent.control' ? String(input?.command ?? 'control') : String(method).split('.').at(-1),
-      resource_id: resourceId,
-      detail: topic === 'run' ? (value?.run ?? value) : topic === 'assistant' ? (value?.checkpoint ?? value?.item ?? value) : value,
-    });
-    if (method === 'inbox.settle' && Array.isArray(value?.settled_triage_ids) && value.settled_triage_ids.length > 0) {
-      hub.publish({ topic: 'assistant', action: 'triage_settled', resource_id: value.settled_triage_ids[0] });
-    }
-  } catch (err) { console.warn('owner_events publish failed:', err?.message ?? err); }
+  return () => { for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { logger?.debug?.('owner-events unsub skipped: %s', err?.message ?? err); } } };
 }

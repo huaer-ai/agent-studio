@@ -48,7 +48,7 @@ function deriveDraftKey(category, valueText) {
  * from human conversation text into UNCONFIRMED drafts (never auto-confirms, skips plaintext secrets).
  */
 export function extractMemoryDrafts(rawText, { containsSecretFn = () => false, maxDrafts = 6 } = {}) {
-  const src = stripUnsafeText(String(rawText ?? '')).slice(0, 16_000);
+  const src = stripUnsafeText(String(rawText ?? '').slice(0, 32_000)).slice(0, 16_000);
   if (!src.trim()) return [];
   const cap = Math.max(1, Math.min(12, Math.round(Number(maxDrafts) || 6)));
   const seenVal = new Set();
