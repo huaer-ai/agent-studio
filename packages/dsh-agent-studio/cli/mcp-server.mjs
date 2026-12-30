@@ -98,6 +98,18 @@ export const ORCHESTRATOR_TOOLS=Object.freeze([
     schema:object({scope:{type:'string',enum:['global','project']},project_id:id,category:{type:'string',enum:['preference','decision','fact','contact','workflow_note']},key:{type:'string',minLength:1,maxLength:120},value:{type:'string',minLength:1,maxLength:4000}},['key','value'])},
   {name:'memory_archive',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'memory.archive',description:'Archive an outdated Layer 1 memory entry.',
     schema:object({memory_id:id},['memory_id'])},
+  {name:'memory_propose',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'memory.propose',description:'Propose non-secret preference/decision/workflow_note drafts (via structured { key, value, category } or raw { text }) awaiting owner confirmation (Q16).',
+    schema:object({text:{type:'string',maxLength:16000},key:{type:'string',minLength:1,maxLength:120},value:{type:'string',minLength:1,maxLength:4000},category:{type:'string',enum:['preference','decision','fact','contact','workflow_note']},scope:{type:'string',enum:['global','project']},project_id:id,max_drafts:{type:'integer',minimum:1,maximum:12}})},
+  {name:'task_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'task.list',description:'List cross-workspace personal goals/tasks enriched with live workspace, run, workflow, and PR status.',
+    schema:object({status:{type:'string',enum:['todo','in_progress','waiting_human','blocked','done','cancelled','all']},project_id:id,environment_id:id,include_closed:{type:'boolean'},limit:{type:'integer',minimum:1,maximum:200}})},
+  {name:'task_get',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'task.get',description:'Inspect one tracked cross-workspace goal/task with live status.',
+    schema:object({task_id:id},['task_id'])},
+  {name:'task_create',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'task.create',description:'Create a persistent cross-workspace personal goal/task on the Resident Assistant Goal Board (zero secrets).',
+    schema:object({title:{type:'string',minLength:1,maxLength:200},notes:{type:'string',maxLength:4000},status:{type:'string',enum:['todo','in_progress','waiting_human','blocked','done','cancelled']},priority:{type:'string',enum:['high','normal','low']},project_id:id,environment_id:id,session_id:id,workflow_run_id:id,run_id:id,pr_binding_id:id,next_step:{type:'string',maxLength:500},progress_note:{type:'string',maxLength:500},due_at:{type:'string',maxLength:64}},['title'])},
+  {name:'task_update',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},method:'task.update',description:'Update status, progress_note, next_step, priority, or linked workspace/session/workflow/PR on a tracked goal/task.',
+    schema:object({task_id:id,title:{type:'string',minLength:1,maxLength:200},notes:{type:'string',maxLength:4000},status:{type:'string',enum:['todo','in_progress','waiting_human','blocked','done','cancelled']},priority:{type:'string',enum:['high','normal','low']},project_id:id,environment_id:id,session_id:id,workflow_run_id:id,run_id:id,pr_binding_id:id,next_step:{type:'string',maxLength:500},progress_note:{type:'string',maxLength:500},due_at:{type:'string',maxLength:64}},['task_id'])},
+  {name:'assistant_briefing',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'assistant.briefing.get',description:'Read the unified Layer 1 Personal Assistant briefing (open goals, open triage items, sleeping checkpoints, pending memory drafts, and counts).',
+    schema:object({project_id:id,task_limit:{type:'integer',minimum:1,maximum:30},triage_limit:{type:'integer',minimum:1,maximum:25}})},
   {name:'triage_status',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'triage.status',description:'Inspect Layer 1 studio-triage auxiliary model routing health and fallback status.',
     schema:object({})},
   {name:'triage_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'triage.list',description:'List read-only triaged external events (PR/CI/Webhook/Run summaries).',
@@ -112,6 +124,8 @@ export const ORCHESTRATOR_TOOLS=Object.freeze([
     schema:object({project_id:id,environment_id:id,source_run_id:id,git_ref:{type:'string',maxLength:200},expected_head_sha:{type:'string',maxLength:64},native_session_id:id,title:{type:'string',minLength:1,maxLength:200},summary:{type:'string',minLength:1,maxLength:1000},resume_prompt:{type:'string',maxLength:4000},ttl_hours:{type:'integer',minimum:1,maximum:168}},['title','summary'])},
   {name:'playbook_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'playbook.list',description:'List declarative zero-eval Layer 2 Playbook packs (including built-in default-general).',
     schema:object({})},
+  {name:'playbook_get',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'playbook.get',description:'Read one declarative Layer 2 Playbook specification (roles, stages, constraints).',
+    schema:object({playbook_id:id},['playbook_id'])},
   {name:'workflow_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'workflow.list',description:'List detached async Layer 2 WorkflowRuns and their stage states.',
     schema:object({project_id:id,status:{type:'string',enum:['queued','running','sleeping_awaiting_human','completed','failed','cancelled','all']},limit:{type:'integer',minimum:1,maximum:200}})},
   {name:'workflow_get',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'workflow.get',description:'Inspect one detached Layer 2 WorkflowRun with all stage executions and verdicts.',
@@ -129,7 +143,7 @@ const ANNOTATIONS={
   orchestrator:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},
 };
 
-const MULTILINE_FIELDS=new Set(['goal','prompt','text','value','message','summary','resume_prompt']);
+const MULTILINE_FIELDS=new Set(['goal','prompt','initial_prompt','text','value','message','summary','resume_prompt','notes','next_step','progress_note']);
 
 function matchesRule(rule,value,fieldName='') {
   if(Array.isArray(rule.oneOf)) return rule.oneOf.some(sub=>matchesRule(sub,value,fieldName));
@@ -198,8 +212,7 @@ export function createServer({call,allowWrite=false,allowDestructive=false,allow
     const args=params.arguments ?? {};
     const problem=validate(tool.schema,args);
     if(problem) {
-      const hint=tool.name==='host_bootstrap' && Object.hasOwn(args,'allow_insecure') ? '; use HTTPS or ask the owner to opt in via the panel or CLI' : '';
-      return textResult(`invalid-arguments: ${problem}${hint}`,true);
+      return textResult(`invalid-arguments: ${problem}`,true);
     }
     // #74 (I5/K6): gate approval decisions behind dedicated --allow-approve and require confirm: true on high-impact orchestrator operations.
     if(tool.name==='agent_control' && args.command==='approve' && !allowApprove) {

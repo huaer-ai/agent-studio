@@ -166,8 +166,31 @@ function buildTriageItem(item, wsById, hostById) {
   };
 }
 
+function buildTaskItem(task, wsById, hostById) {
+  const ws = task.environment_id ? (wsById.get(task.environment_id) ?? null) : null;
+  const host = ws ? (hostById.get(ws.host_id) ?? null) : null;
+  return {
+    id: `task:${task.task_id}`,
+    kind: 'task',
+    task_id: task.task_id,
+    project_id: task.project_id ?? null,
+    workspace_id: task.environment_id ?? null,
+    dsh_workspace_id: ws?.dsh_workspace_id ?? null,
+    workspace_name: ws?.name ?? task.environment_id ?? '',
+    host_id: host?.host_id ?? ws?.host_id ?? null,
+    host_name: host?.name ?? '',
+    session_id: task.session_id ?? null,
+    status: task.status ?? 'waiting_human',
+    priority: task.priority ?? 'normal',
+    title: task.title ?? task.task_id,
+    next_step: task.next_step ?? '',
+    progress_note: task.progress_note ?? '',
+    timestamp: task.updated_at || task.created_at || '',
+  };
+}
+
 /** Build the unified cross-host Fleet Attention Inbox snapshot. */
-export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, daemons, prReactions, autopilot, assistantTriage } = {}) {
+export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, daemons, prReactions, autopilot, assistantTriage, assistantTasks } = {}) {
   const hostFilter = input?.host_id ? text(input.host_id, 'host_id') : '';
   const wsFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
 
@@ -298,22 +321,34 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
     if (!item.environment_id && (wsFilter || hostFilter)) continue;
     triage.push(buildTriageItem(item, wsById, hostById));
   }
+  const tasks = [];
+  const rawTasks = assistantTasks?.list?.(principal, { include_closed: false, limit: 40 }) ?? [];
+  for (const task of rawTasks) {
+    if (!task || (task.status !== 'waiting_human' && task.status !== 'blocked')) continue;
+    if (task.environment_id && !matchesFilter(task.environment_id, null)) continue;
+    if (!task.environment_id && (wsFilter || hostFilter)) continue;
+    tasks.push(buildTaskItem(task, wsById, hostById));
+  }
+  tasks.sort(byNewest);
+
   const triageUrgent = triage.filter(t => t.priority === 'urgent').length;
 
   return {
     counts: {
       approvals: approvals.length,
       ...(checkpoints.length > 0 ? { checkpoints: checkpoints.length } : {}),
+      ...(tasks.length > 0 ? { tasks: tasks.length } : {}),
       ...(triage.length > 0 ? { triage: triage.length } : {}),
       ...(triageUrgent > 0 ? { triage_urgent: triageUrgent } : {}),
       running: running.length,
       prs: prs.length,
       ...(autopilotItems.length > 0 ? { autopilot: autopilotItems.length } : {}),
       unread: clippedUnread.length,
-      total_attention: approvals.length + checkpoints.length + triageUrgent + prs.length + autopilotItems.length + clippedUnread.length,
+      total_attention: approvals.length + checkpoints.length + tasks.length + triageUrgent + prs.length + autopilotItems.length + clippedUnread.length,
     },
     approvals,
     checkpoints,
+    ...(tasks.length > 0 ? { tasks } : {}),
     triage,
     running,
     prs,

@@ -66,7 +66,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         if (res?.counts) {
           const failedUnread = (Array.isArray(res.unread) ? res.unread : [])
             .filter(u => u?.state === 'failed' || u?.state === 'interrupted').length;
-          const urgent = (res.counts.approvals ?? 0) + (res.counts.checkpoints ?? 0) + (res.counts.triage_urgent ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
+          const urgent = (res.counts.approvals ?? 0) + (res.counts.checkpoints ?? 0) + (res.counts.tasks ?? 0) + (res.counts.triage_urgent ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
           onCounts?.({
             ...res.counts,
             urgent,
@@ -207,9 +207,10 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       if (safeUrl) globalThis.window?.open?.(safeUrl, '_blank', 'noopener,noreferrer');
     };
 
-    const counts = data?.counts ?? { approvals: 0, checkpoints: 0, triage: 0, triage_urgent: 0, running: 0, prs: 0, autopilot: 0, unread: 0, total_attention: 0 };
+    const counts = data?.counts ?? { approvals: 0, checkpoints: 0, tasks: 0, triage: 0, triage_urgent: 0, running: 0, prs: 0, autopilot: 0, unread: 0, total_attention: 0 };
     const approvals = Array.isArray(data?.approvals) ? data.approvals : [];
     const checkpoints = Array.isArray(data?.checkpoints) ? data.checkpoints : [];
+    const taskItems = Array.isArray(data?.tasks) ? data.tasks : [];
     const triageItems = Array.isArray(data?.triage) ? data.triage : [];
     const urgentTriage = triageItems.filter(x => x?.priority === 'urgent');
     const running = Array.isArray(data?.running) ? data.running : [];
@@ -218,13 +219,14 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     const unread = Array.isArray(data?.unread) ? data.unread : [];
     const failedUnread = unread.filter(u => u?.state === 'failed' || u?.state === 'interrupted');
     const completedUnreadCount = unread.filter(u => u?.state === 'completed').length;
-    const actionableItems = [...approvals, ...checkpoints, ...urgentTriage, ...autopilotItems, ...prs, ...failedUnread];
+    const actionableItems = [...approvals, ...checkpoints, ...taskItems, ...urgentTriage, ...autopilotItems, ...prs, ...failedUnread];
 
     const filters = [
       { id: 'actionable', label: `! ${t.inboxFilterActionable ?? 'Needs action'} (${actionableItems.length})`, warn: actionableItems.length > 0 },
-      { id: 'all', label: `${t.inboxFilterAll ?? 'All'} (${approvals.length + checkpoints.length + triageItems.length + autopilotItems.length + prs.length + running.length + unread.length})` },
+      { id: 'all', label: `${t.inboxFilterAll ?? 'All'} (${approvals.length + checkpoints.length + taskItems.length + triageItems.length + autopilotItems.length + prs.length + running.length + unread.length})` },
       { id: 'approvals', label: `! ${t.inboxFilterApprovals ?? 'Approvals'} (${counts.approvals})`, warn: counts.approvals > 0 },
       ...(checkpoints.length > 0 ? [{ id: 'checkpoints', label: `🌙 ${t.as1InboxCheckpoints ?? 'Checkpoints'} (${checkpoints.length})`, warn: true }] : []),
+      ...(taskItems.length > 0 ? [{ id: 'tasks', label: `🎯 ${t.as1InboxTasks ?? (typeof t?.inboxTitle === 'string' && /[\u4e00-\u9fff]/.test(t.inboxTitle) ? '待拍板目标' : 'Goals')} (${taskItems.length})`, warn: true }] : []),
       ...(triageItems.length > 0 ? [{ id: 'triage', label: `🧠 ${t.as1InboxTriage ?? 'Triage'} (${triageItems.length})`, warn: urgentTriage.length > 0 }] : []),
       ...(autopilotItems.length > 0 ? [{ id: 'autopilot', label: `🤖 ${t.autopilot ?? 'Autopilot'} (${autopilotItems.length})`, warn: true }] : []),
       { id: 'prs', label: `🔀 ${t.inboxFilterPrs ?? 'PRs'} (${counts.prs})`, warn: prs.some(p => p.ci_state === 'failing' || p.ci_state === 'failed') },
@@ -236,17 +238,39 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     const visible = effectiveFilter === 'actionable' ? actionableItems
       : effectiveFilter === 'approvals' ? approvals
       : effectiveFilter === 'checkpoints' ? checkpoints
+      : effectiveFilter === 'tasks' ? taskItems
       : effectiveFilter === 'triage' ? triageItems
       : effectiveFilter === 'autopilot' ? autopilotItems
       : effectiveFilter === 'running' ? running
       : effectiveFilter === 'prs' ? prs
       : effectiveFilter === 'unread' ? unread
-      : [...approvals, ...checkpoints, ...triageItems, ...autopilotItems, ...prs, ...running, ...unread];
+      : [...approvals, ...checkpoints, ...taskItems, ...triageItems, ...autopilotItems, ...prs, ...running, ...unread];
 
     const isZh = typeof t?.inboxTitle === 'string' && /[\u4e00-\u9fff]/.test(t.inboxTitle);
+    const completeInboxTask = async taskId => {
+      if (busyId) return;
+      setBusyId(`task:${taskId}`);
+      try { await call('task.update', { task_id: taskId, status: 'done' }); await loadInbox(true); }
+      catch (err) { if (alive.current) setError(err); }
+      finally { if (alive.current) setBusyId(''); }
+    };
     const renderItem = item => {
       const where = [item.host_name, item.workspace_name].filter(Boolean).join(' / ');
       const ago = ibxRelativeTime(item.timestamp, isZh);
+      if (item.kind === 'task') {
+        const statusTxt = item.status === 'blocked' ? (isZh ? '阻塞' : 'Blocked') : (isZh ? '待你拍板' : 'Needs you');
+        return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': 'warn', 'data-testid': `inbox-item-${item.id}` },
+          h('div', { className: 'as-head' },
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🎯 ${item.title}`),
+            h('span', { className: 'as-chip', 'data-tone': 'warn' }, statusTxt),
+            ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
+          (item.next_step || item.progress_note) ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.next_step || item.progress_note).slice(0, 140)) : null,
+          h('div', { className: 'as-actions' },
+            where ? h('span', { className: 'as-chip as-mono', style: { fontSize: '11px' } }, where) : null,
+            item.session_id && onOpenSession ? h(Button, { label: isZh ? '打开会话' : 'Session', small: true, variant: 'primary', onClick: () => onOpenSession(item.session_id), testId: `inbox-task-open-${item.task_id}` })
+              : (item.dsh_workspace_id && onOpenWorkspace ? h(Button, { label: isZh ? '打开工作区' : 'Workspace', small: true, variant: 'primary', onClick: () => onOpenWorkspace({ dsh_workspace_id: item.dsh_workspace_id }), testId: `inbox-task-ws-${item.task_id}` }) : null),
+            h(Button, { label: busyId === `task:${item.task_id}` ? '…' : (isZh ? '✓ 完成' : '✓ Done'), small: true, variant: 'ghost', disabled: Boolean(busyId), onClick: () => void completeInboxTask(item.task_id), testId: `inbox-task-done-${item.task_id}` })));
+      }
       if (item.kind === 'checkpoint') {
         const driftErr = driftByCp[item.checkpoint_id] ?? null;
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': 'warn', 'data-testid': `inbox-item-${item.id}` },

@@ -95,8 +95,9 @@ test('Wave 4 F-P1-2, F-P1-3, F-P1-4, F-P2-2, F-P2-3, F-P2-5: client.js stable se
   assert.match(clientSrc, /stopModelSetup\?\.\(\)/);
 
   const cockpitSrc = readFileSync(new URL('./session-cockpit.mjs', import.meta.url), 'utf8');
-  assert.match(cockpitSrc, /scModalState\?\.ts === openedTs/);
-  assert.match(cockpitSrc, /from '\.\/profiles-tab\.mjs'/);
+  const modalSrc = readFileSync(new URL('./cockpit-quick-setup-modal.mjs', import.meta.url), 'utf8');
+  assert.match(modalSrc, /qsmModalState\?\.ts === openedTs/);
+  assert.match(modalSrc, /from '\.\/profiles-tab\.mjs'/);
   assert.doesNotMatch(cockpitSrc, /try\s*\{\s*const tb = useProjection/);
 
   const cssSrc = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');

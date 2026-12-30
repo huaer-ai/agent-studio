@@ -32,7 +32,7 @@ const DRAFT_RULES = [
   },
 ];
 
-function deriveDraftKey(category, valueText) {
+export function deriveDraftKey(category, valueText) {
   const prefix = category === 'decision' ? 'dec' : (category === 'workflow_note' ? 'wf' : (category === 'fact' ? 'fact' : 'pref'));
   const slug = String(valueText)
     .toLowerCase()

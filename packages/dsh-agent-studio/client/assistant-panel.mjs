@@ -3,6 +3,7 @@
 // Read-Only External Event Triage Queue, and Zero-Secret Long-Term Memory manager.
 // Inlined into /agent-studio-assets/profiles-tab.mjs via notify-tab.mjs; top-level names use `as1` / `AS1_` prefix.
 import { createAssistantPatrolCard } from './patrol-controls.mjs';
+import { agLocalTimeHint, createAssistantGoalsSection } from './assistant-goals-section.mjs';
 
 const AS1_CATEGORIES = ['preference', 'decision', 'fact', 'contact', 'workflow_note'];
 const AS1_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified']);
@@ -20,14 +21,16 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const AssistantPatrolCard = createAssistantPatrolCard({ React, call, isZh: () => /^zh\b/i.test(String(globalThis.document?.documentElement?.lang || globalThis.navigator?.language || '')), readTimeoutMs: 10000 });
+  const AssistantGoalsSection = createAssistantGoalsSection({ React, call, Badge, Button, Field, TextInput, Empty, SectionHead });
 
-  return function AssistantPanel({ t, run, busy, eventTick = 0, onOpenAssistant, onOpenWorkflows }) {
+  return function AssistantPanel({ t, run, busy, eventTick = 0, workspaces = [], onOpenAssistant, onOpenWorkflows, onOpenWorkspace, onOpenSession }) {
     const [digest, setDigest] = useState(null);
     const [triageStatus, setTriageStatus] = useState(null);
     const [centralModels, setCentralModels] = useState([]);
     const [editingTriageModel, setEditingTriageModel] = useState(false);
     const [triageModelPick, setTriageModelPick] = useState('');
     const [digestSched, setDigestSched] = useState(null);
+    const [tasks, setTasks] = useState([]);
     const [triage, setTriage] = useState([]);
     const [triageFilter, setTriageFilter] = useState('open');
     const [checkpoints, setCheckpoints] = useState([]);
@@ -67,15 +70,18 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
             call('triage.status', {}, opts),
             call('dsh.models.list', { refresh: false }, opts),
             call('assistant.digest_schedule.get', {}, opts),
+            call('task.list', { include_closed: true, limit: 100 }, opts),
           ]),
         ]);
-        const [prjS, stS, modS, schedS] = optSettled;
+        const [prjS, stS, modS, schedS, taskS] = optSettled;
         const prjRes = prjS.status === 'fulfilled' ? prjS.value : { projects: [] };
         const stRes = stS.status === 'fulfilled' ? stS.value : null;
         const modRes = modS.status === 'fulfilled' ? modS.value : { providers: [] };
         const schedRes = schedS.status === 'fulfilled' ? schedS.value : null;
+        const taskRes = taskS.status === 'fulfilled' ? taskS.value : { tasks: [] };
         if (!alive.current || seqRef.current !== seq) return;
         setDigest(digRes ?? null);
+        setTasks(Array.isArray(taskRes?.tasks) ? taskRes.tasks : []);
         setTriage(Array.isArray(trgRes?.items) ? trgRes.items : []);
         setCheckpoints(Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : []);
         setMemories(Array.isArray(memRes?.entries) ? memRes.entries : []);
@@ -277,6 +283,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
               if (m) void saveDigestSched({ enabled: digestSched.enabled === true, hour_utc: Number(m[1]), minute_utc: Number(m[2]) });
             },
           }),
+          agLocalTimeHint(digestSched.hour_utc, digestSched.minute_utc) ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' }, 'data-testid': 'as1-digest-local-tz' }, `(${agLocalTimeHint(digestSched.hour_utc, digestSched.minute_utc)})`) : null,
           h('span', { className: 'as-grow' }),
           h(Button, {
             label: t.as1DigestPushNow ?? 'Push now', small: true, variant: 'ghost', disabled: busy !== null, testId: 'as1-digest-push-now',
@@ -286,6 +293,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
             }),
           })) : null),
       h(AssistantPatrolCard, { eventTick, onNotice: msg => setNotice(msg), onError: err => setLocalError(err) }),
+      h(AssistantGoalsSection, { t, run, busy, tasks, workspaces, loaded, onRefresh: () => refresh(triageFilter), onNotice: msg => setNotice(msg), onOpenWorkspace, onOpenSession, onOpenWorkflows }),
 
       // 2) Zero-Process Overnight Human Checkpoints (Q17)
       h(SectionHead, { title: t.as1CheckpointsTitle ?? 'Overnight Human Checkpoints', count: checkpoints.length }),
@@ -301,35 +309,19 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
             cp.expected_head_sha ? h('code', { className: 'as-chip as-mono' }, cp.expected_head_sha.slice(0, 10)) : null,
             cp.project_id ? h('span', { className: 'as-chip' }, projName(cp.project_id)) : null,
             h('span', { className: 'as-grow' }),
-            h(Button, {
-              label: t.as1ResumeBtn ?? 'Resume', small: true, variant: 'primary', disabled: busy !== null,
-              testId: `as1-cp-resume-${cp.checkpoint_id}`, onClick: () => resumeCheckpoint(cp.checkpoint_id, false),
-            }),
+            h(Button, { label: t.as1ResumeBtn ?? 'Resume', small: true, variant: 'primary', disabled: busy !== null, testId: `as1-cp-resume-${cp.checkpoint_id}`, onClick: () => resumeCheckpoint(cp.checkpoint_id, false) }),
             !confirmingCp
-              ? h(Button, {
-                  label: t.as1CancelBtn ?? 'Cancel', small: true, variant: 'danger', disabled: busy !== null,
-                  testId: `as1-cp-cancel-${cp.checkpoint_id}`, onClick: () => setConfirmCpId(cp.checkpoint_id),
-                })
+              ? h(Button, { label: t.as1CancelBtn ?? 'Cancel', small: true, variant: 'danger', disabled: busy !== null, testId: `as1-cp-cancel-${cp.checkpoint_id}`, onClick: () => setConfirmCpId(cp.checkpoint_id) })
               : h(React.Fragment, null,
-                  h(Button, {
-                    label: t.as1CancelConfirm ?? 'Confirm cancel', small: true, variant: 'danger', disabled: busy !== null,
-                    testId: `as1-cp-cancel-confirm-${cp.checkpoint_id}`,
-                    onClick: () => { setConfirmCpId(null); return run(`cp-cancel:${cp.checkpoint_id}`, async () => { await call('checkpoint.cancel', { checkpoint_id: cp.checkpoint_id }); if (alive.current) await refresh(triageFilter); }); },
-                  }),
+                  h(Button, { label: t.as1CancelConfirm ?? 'Confirm cancel', small: true, variant: 'danger', disabled: busy !== null, testId: `as1-cp-cancel-confirm-${cp.checkpoint_id}`, onClick: () => { setConfirmCpId(null); return run(`cp-cancel:${cp.checkpoint_id}`, async () => { await call('checkpoint.cancel', { checkpoint_id: cp.checkpoint_id }); if (alive.current) await refresh(triageFilter); }); } }),
                   h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setConfirmCpId(null), testId: `as1-cp-cancel-abort-${cp.checkpoint_id}` }))),
           cp.summary ? h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, cp.summary) : null,
           driftErr ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { marginTop: '8px' }, 'data-testid': `as1-cp-drift-${cp.checkpoint_id}` },
             h('div', null, t.errors?.[driftErr.code] ?? t.as1DriftWarn ?? driftErr.message),
             driftErr.message ? h('div', { className: 'as-mono as-muted', style: { marginTop: '3px', fontSize: '11.5px' }, 'data-testid': `as1-cp-drift-detail-${cp.checkpoint_id}` }, driftErr.message) : null,
             h('div', { className: 'as-actions', style: { marginTop: '6px' } },
-              h(Button, {
-                label: t.as1ResumeDriftBtn ?? 'Resume anyway (allow HEAD drift)', small: true, variant: 'danger', disabled: busy !== null,
-                testId: `as1-cp-resume-drift-${cp.checkpoint_id}`, onClick: () => resumeCheckpoint(cp.checkpoint_id, true),
-              }),
-              h(Button, {
-                label: t.cancel, small: true, variant: 'ghost',
-                onClick: () => setDriftByCp(prev => { const next = { ...prev }; delete next[cp.checkpoint_id]; return next; }),
-              }))) : null);
+              h(Button, { label: t.as1ResumeDriftBtn ?? 'Resume anyway (allow HEAD drift)', small: true, variant: 'danger', disabled: busy !== null, testId: `as1-cp-resume-drift-${cp.checkpoint_id}`, onClick: () => resumeCheckpoint(cp.checkpoint_id, true) }),
+              h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setDriftByCp(prev => { const next = { ...prev }; delete next[cp.checkpoint_id]; return next; }) }))) : null);
       }),
 
       // 3) Read-Only External Event Triage Queue (Q14/Q16)
@@ -347,23 +339,15 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
           item.project_id ? h('span', { className: 'as-chip' }, projName(item.project_id)) : null,
           h('span', { className: 'as-grow' }),
           item.state === 'open' ? h('div', { className: 'as-actions', style: { flexWrap: 'nowrap', flex: 'none' } },
-            h(Button, {
-              label: t.as1PromoteAssistantBtn ?? t.as1PromoteBtn ?? 'Send to Assistant', small: true, variant: 'primary', disabled: busy !== null,
-              testId: `as1-triage-promote-${item.triage_id}`,
-              onClick: () => promoteTriage(item, 'assistant'),
-            }),
-            item.environment_id ? h(Button, {
-              label: t.as1PromoteWorkflowBtn ?? 'Start Workflow', small: true, variant: 'ghost', disabled: busy !== null,
-              testId: `as1-triage-workflow-${item.triage_id}`,
-              onClick: () => promoteTriage(item, 'workflow'),
-            }) : null,
-            h(Button, {
-              label: t.as1DismissBtn ?? 'Dismiss', small: true, variant: 'ghost', disabled: busy !== null,
-              testId: `as1-triage-dismiss-${item.triage_id}`,
-              onClick: () => run(`triage-dismiss:${item.triage_id}`, async () => { await call('triage.resolve', { triage_id: item.triage_id, state: 'dismissed' }); if (alive.current) await refresh(triageFilter); }),
-            })) : h(React.Fragment, null,
+            h(Button, { label: t.as1PromoteAssistantBtn ?? t.as1PromoteBtn ?? 'Send to Assistant', small: true, variant: 'primary', disabled: busy !== null, testId: `as1-triage-promote-${item.triage_id}`, onClick: () => promoteTriage(item, 'assistant') }),
+            item.environment_id ? h(Button, { label: t.as1PromoteWorkflowBtn ?? 'Start Workflow', small: true, variant: 'ghost', disabled: busy !== null, testId: `as1-triage-workflow-${item.triage_id}`, onClick: () => promoteTriage(item, 'workflow') }) : null,
+            h(Button, { label: t.as1DismissBtn ?? 'Dismiss', small: true, variant: 'ghost', disabled: busy !== null, testId: `as1-triage-dismiss-${item.triage_id}`, onClick: () => run(`triage-dismiss:${item.triage_id}`, async () => { await call('triage.resolve', { triage_id: item.triage_id, state: 'dismissed' }); if (alive.current) await refresh(triageFilter); }) }))
+            : h(React.Fragment, null,
               h(Badge, { state: item.state, label: t.as1TriageStates?.[item.state] ?? item.state }),
-              item.promoted_ref ? h('code', { className: 'as-chip as-mono' }, item.promoted_ref) : null)),
+              item.promoted_ref ? h('button', {
+                type: 'button', className: 'as-chip as-mono', 'data-testid': `as1-triage-ref-${item.triage_id}`, style: { cursor: 'pointer' },
+                onClick: () => { const ref = String(item.promoted_ref); if (/^(?:wfr|wf)[_-]/i.test(ref)) onOpenWorkflows?.(); else if (onOpenSession) onOpenSession(ref); else onOpenAssistant?.(); },
+              }, `${item.promoted_ref} ↗`) : null)),
         item.summary ? h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, item.summary) : null,
         item.suggested_action ? h('div', { className: 'as-mono as-muted', style: { marginTop: '3px', fontSize: '11.5px' } }, `→ ${item.suggested_action}`) : null)),
 

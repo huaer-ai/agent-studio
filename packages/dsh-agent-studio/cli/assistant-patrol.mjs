@@ -12,10 +12,10 @@ const MAX_INTERVAL_MIN = 1440;
 export const PROACTIVE_PATROL_TITLE = 'Agent Studio 主动巡检 (Multi-Goal Patrol)';
 export const PROACTIVE_PATROL_PROMPT = [
   '[Agent Studio Proactive Multi-Goal Patrol]',
-  'Inspect all active goals, workspaces, workflows, stalled tasks, and pending checkpoints in one pass:',
+  'Inspect all active goals, workspaces, workflows, stalled runs, and pending checkpoints in one pass:',
   '1. Call `studio_task_list`, `studio_triage_digest`, `studio_workflow_list`, `studio_checkpoint_list`, and `studio_agent_list` (do NOT restrict yourself to a single `goal`).',
-  '2. If nothing needs attention (0 active tasks needing follow-up, 0 urgent/action triage, 0 stalled/failed runs, 0 newly completed stages, 0 sleeping checkpoints), reply with one concise line ("巡检正常，无新增待办") and stop.',
-  '3. Otherwise, update `studio_task_update` with fresh progress/blockers, summarize concrete status across all active goals, propose next steps, and safely advance already-approved work via `studio_session_followup`, `studio_session_create`, or `studio_workflow_start` — never self-approve #162 prompts or auto-merge PRs.',
+  '2. Stay genuinely quiet when nothing needs attention: if there are 0 tasks needing follow-up, 0 urgent/action triage items, 0 stalled/failed runs, 0 newly completed stages, and 0 sleeping checkpoints, emit no status chatter (reply strictly with `NO_ACTION` or minimal empty acknowledgment) and stop immediately.',
+  '3. Only when concrete progress, a blocker, a failure, or a human decision exists: update `studio_task_update` with fresh progress/next_step, report only what changed across active goals, and advance ONLY explicitly user-authorized queued goals via `studio_session_followup` or `studio_workflow_start` (never spawn unsolicited new sessions, never self-approve #162 prompts, never auto-merge PRs).',
 ].join('\n');
 
 function patrolKey(principal) {

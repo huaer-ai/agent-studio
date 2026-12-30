@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { StudioError, fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
-import { extractMemoryDrafts, planMemoryCompaction } from './assistant-memory-ops.mjs';
+import { deriveDraftKey, extractMemoryDrafts, planMemoryCompaction } from './assistant-memory-ops.mjs';
 
 export const MemoryScope = Object.freeze({
   global: 'global',
@@ -267,13 +267,30 @@ export class AssistantMemoryService {
     return this.get(principal, row.memory_id);
   }
 
-  /** Extract candidate preferences/decisions from conversation text as unconfirmed drafts for owner review (Q16). */
+  /** Extract candidate preferences/decisions from text OR structured { key, value, category } as unconfirmed drafts (Q16). */
   proposeFromText(principal, input = {}, { actor = 'owner', triageMode = false } = {}) {
     assertWriteAllowed({ actor, triageMode });
     this.#ensure();
-    fields(input, ['text', 'scope', 'project_id', 'max_drafts'], ['text']);
+    fields(input, ['text', 'scope', 'project_id', 'max_drafts', 'category', 'key', 'value']);
+    const hasText = typeof input.text === 'string' && input.text.trim().length > 0;
+    const hasValue = typeof input.value === 'string' && input.value.trim().length > 0;
+    requireThat(hasText || hasValue, 'invalid-input', 'text or value is required');
     const scope = input.scope ? text(input.scope, 'scope', 32) : (input.project_id ? MemoryScope.project : MemoryScope.global);
-    const drafts = extractMemoryDrafts(input.text, { containsSecretFn: containsPlaintextSecret, maxDrafts: input.max_drafts ?? 6 });
+    let drafts;
+    if (hasValue) {
+      const cat = input.category ? text(input.category, 'category', 32) : MemoryCategory.preference;
+      requireThat(VALID_CATEGORIES.has(cat), 'invalid-input', 'category');
+      requireThat(typeof input.value === 'string' && input.value.length <= 4000, 'invalid-input', 'value must be a string up to 4000 chars');
+      requireThat(!containsPlaintextSecret(input.value), 'memory-secret-forbidden', 'refusing to store plaintext secrets, tokens, private keys, or credentials in long-term memory (I1/I17)');
+      const cleanVal = stripUnsafeText(input.value).trim();
+      requireThat(Boolean(cleanVal), 'invalid-input', 'value');
+      const key = input.key ? stripUnsafeText(text(input.key, 'key', 120)).trim() : deriveDraftKey(cat, cleanVal);
+      requireThat(Boolean(key), 'invalid-input', 'key');
+      requireThat(!containsPlaintextSecret(key), 'memory-secret-forbidden', 'refusing to store plaintext secrets, tokens, private keys, or credentials in long-term memory (I1/I17)');
+      drafts = [{ category: cat, key, value: cleanVal }];
+    } else {
+      drafts = extractMemoryDrafts(input.text, { containsSecretFn: containsPlaintextSecret, maxDrafts: input.max_drafts ?? 6 });
+    }
     const existing = this.list(principal, input.project_id
       ? { project_id: input.project_id, include_archived: true, limit: 200 }
       : { scope, include_archived: true, limit: 200 });

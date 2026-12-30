@@ -338,16 +338,12 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const wsName = id => data.workspaces?.find(w => w.workspace_id === id)?.name ?? id;
     const ruleName = id => rules.find(r => r.rule_id === id)?.name ?? '';
 
-    const subSwitch = h('div', { className: 'as-seg' },
-      h(Button, { label: `🔁 ${t.apSubRules ?? t.autopilot}`, small: true, pressed: subView === 'rules', onClick: () => setSubView('rules'), testId: 'ap-sub-rules' }),
-      h(Button, { label: `🧩 ${t.apSubWorkflows ?? 'Playbooks & Workflows'}`, small: true, pressed: subView === 'workflows', onClick: () => setSubView('workflows'), testId: 'ap-sub-workflows' }));
     if (subView === 'workflows') {
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'autopilot-tab' },
-        subSwitch, h(WorkflowsPanel, { t, workspaces: data?.workspaces ?? [], run, busy, eventTick }));
+        h(WorkflowsPanel, { t, workspaces: data?.workspaces ?? [], run, busy, eventTick }));
     }
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'autopilot-tab' },
-      subSwitch,
       h(SectionHead, { title: t.autopilot, count: rules.length },
         h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: refresh, testId: 'autopilot-refresh' }),
         h(Button, { label: t.autopilotNewRule, small: true, variant: 'primary', disabled: busy !== null, onClick: () => setEditing('new'), testId: 'autopilot-new' })),

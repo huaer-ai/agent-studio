@@ -145,6 +145,15 @@ export function formatResult(argv, value, format) {
       return table(['STATUS', 'PLAYBOOK', 'STAGE', 'GOAL', 'WORKFLOW ID'], (value.workflows ?? value).map(w => [
         status(w.status, w.error_code), w.playbook_id, w.current_stage_id ?? '-', String(w.goal ?? '').slice(0, 48), w.workflow_run_id,
       ]));
+    case 'task list':
+      return table(['STATUS', 'PRIORITY', 'WORKSPACE', 'TITLE', 'NEXT STEP', 'TASK ID'], (value.tasks ?? value).map(t => [
+        t.status, t.priority, t.workspace_name ?? t.environment_id ?? '-', String(t.title ?? '').slice(0, 44), String(t.next_step ?? '').slice(0, 36), t.task_id,
+      ]));
+    case 'assistant briefing':
+      return table(['OPEN GOALS', 'NEEDS HUMAN', 'BLOCKED', 'URGENT TRIAGE', 'CHECKPOINTS', 'DRAFTS'], [[
+        value.counts?.open_tasks ?? 0, value.counts?.waiting_human ?? 0, value.counts?.blocked ?? 0,
+        value.counts?.urgent_triage ?? 0, value.counts?.sleeping_checkpoints ?? 0, value.counts?.pending_memory_drafts ?? 0,
+      ]]);
     default: return json();
   }
 }
