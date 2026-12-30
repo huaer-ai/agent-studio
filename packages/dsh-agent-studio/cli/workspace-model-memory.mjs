@@ -145,14 +145,47 @@ export function saveCwdModelMemory(store, principal, cwd, rec) {
   });
 }
 
-function sessionHasExistingChoiceOrTurn(session) {
-  const evs = session?.events;
+async function sessionHasExistingChoiceOrTurn(session) {
+  if (!session || typeof session !== 'object') return false;
+  if (Number(session.inheritedEventCount) > 0) return true;
+  let evs = null;
+  if (typeof session.readEvents === 'function') {
+    evs = await session.readEvents();
+  } else if (session.events && typeof session.events[Symbol.iterator] === 'function') {
+    evs = session.events;
+  }
   if (!evs || typeof evs[Symbol.iterator] !== 'function') return false;
   for (const ev of evs) {
     if (!ev || typeof ev !== 'object') continue;
     if (ev.type === 'model/selection' || ev.type === 'request/header' || ev.type === 'turn/start') return true;
   }
   return false;
+}
+
+function extractSelectionFromEvent(event) {
+  if (!event || typeof event !== 'object') return null;
+  if (event.type === 'model/selection') {
+    const provider = typeof event.data?.provider === 'string' ? event.data.provider.trim() : '';
+    const model = typeof event.data?.model === 'string' ? event.data.model.trim() : '';
+    if (!provider || !model) return null;
+    const reasoningEffort = typeof event.data?.reasoningEffort === 'string' && event.data.reasoningEffort.trim()
+      ? event.data.reasoningEffort.trim()
+      : null;
+    return { provider, model, reasoningEffort };
+  }
+  if (event.type === 'request/header') {
+    const hdr = event.data?.header;
+    const cfg = hdr?.config;
+    const provider = typeof cfg?.provider === 'string' ? cfg.provider.trim() : '';
+    const model = typeof cfg?.model === 'string' ? cfg.model.trim() : '';
+    if (!provider || !model) return null;
+    const defaulted = hdr?.adapterDefaults?.reasoningEffort === true;
+    const reasoningEffort = !defaulted && typeof cfg?.reasoningEffort === 'string' && cfg.reasoningEffort.trim()
+      ? cfg.reasoningEffort.trim()
+      : null;
+    return { provider, model, reasoningEffort };
+  }
+  return null;
 }
 
 async function validateSelection(ctx, candidate) {
@@ -212,18 +245,17 @@ export function installWorkspaceModelMemory(ctx, {
   const restoring = new Set();
   const disposers = [];
 
-  disposers.push(ctx.on('session/event', payload => {
+  disposers.push(ctx.on('session/event', (sessionOrPayload, maybeEvent) => {
     try {
-      const sessionId = payload?.sessionId;
-      const event = payload?.event;
-      if (!sessionId || event?.type !== 'model/selection' || restoring.has(sessionId)) return;
-      const provider = typeof event.data?.provider === 'string' ? event.data.provider.trim() : '';
-      const model = typeof event.data?.model === 'string' ? event.data.model.trim() : '';
-      if (!provider || !model) return;
-      const reasoningEffort = typeof event.data?.reasoningEffort === 'string' && event.data.reasoningEffort.trim()
-        ? event.data.reasoningEffort.trim()
-        : null;
-      const live = ctx.sessions?.get?.(sessionId);
+      const hasTwoArgs = Boolean(maybeEvent && typeof maybeEvent === 'object');
+      const sessionObj = hasTwoArgs ? sessionOrPayload : null;
+      const event = hasTwoArgs ? maybeEvent : sessionOrPayload?.event;
+      const sessionId = hasTwoArgs ? sessionObj?.id : sessionOrPayload?.sessionId;
+      if (!sessionId || restoring.has(sessionId)) return;
+      const sel = extractSelectionFromEvent(event);
+      if (!sel) return;
+      const { provider, model, reasoningEffort } = sel;
+      const live = sessionObj ?? ctx.sessions?.get?.(sessionId);
       if (!live || isSubagentSession(live)) return;
       const cwd = typeof live.header?.cwd === 'string' ? live.header.cwd : '';
       if (isSuperAgentSession(ctx, sessionId, cwd)) {
@@ -266,7 +298,7 @@ export function installWorkspaceModelMemory(ctx, {
     const source = payload?.source;
     if (source !== 'startup' || !agent?.id || typeof agent.model?.select !== 'function') return;
     if (isSubagentSession(agent.session)) return;
-    if (sessionHasExistingChoiceOrTurn(agent.session)) return;
+    if (await sessionHasExistingChoiceOrTurn(agent.session)) return;
     const cwd = typeof agent.session?.header?.cwd === 'string' ? agent.session.header.cwd : '';
     const isSa = isSuperAgentExec(ctx, { agent }) || isSuperAgentSession(ctx, agent.id, cwd);
     const loc = !isSa && cwd && router?.locate ? router.locate(cwd) : null;

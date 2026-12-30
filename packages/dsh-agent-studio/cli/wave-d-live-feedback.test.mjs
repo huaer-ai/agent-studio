@@ -189,8 +189,8 @@ describe('Wave D — Live feedback fixes (HTML preview, model memory, proactive 
           };
         },
       };
-      const emit = async (ev, payload) => {
-        for (const fn of [...(listeners.get(ev) ?? [])]) await fn(payload);
+      const emit = async (ev, ...args) => {
+        for (const fn of [...(listeners.get(ev) ?? [])]) await fn(...args);
       };
       const router = {
         locate(cwd) {
@@ -202,29 +202,33 @@ describe('Wave D — Live feedback fixes (HTML preview, model memory, proactive 
       const sessionDefaults = new Map();
       const memHook = installWorkspaceModelMemory(ctx, { store, router, sessionDefaults, principal: 'owner' });
 
-      // Simulate selecting models in Workspace A, Workspace B, and Super Agent
-      sessionsMap.set('s-a1', { header: { cwd: '/anchors/ws-a' } });
-      sessionsMap.set('s-b1', { header: { cwd: '/anchors/ws-b' } });
-      sessionsMap.set('s-sa1', { header: { cwd: '/state/assistant', agentPreset: 'super-agent' } });
+      // Simulate REAL DSH 0.4 2-arg `session/event(session, event)` in Workspace A, Workspace B, and Super Agent
+      const sA1 = { id: 's-a1', header: { cwd: '/anchors/ws-a' } };
+      const sB1 = { id: 's-b1', header: { cwd: '/anchors/ws-b' } };
+      const sSa1 = { id: 's-sa1', header: { cwd: '/state/assistant', agentPreset: 'super-agent' } };
+      sessionsMap.set('s-a1', sA1);
+      sessionsMap.set('s-b1', sB1);
+      sessionsMap.set('s-sa1', sSa1);
 
-      await emit('session/event', { sessionId: 's-a1', event: { type: 'model/selection', data: { provider: 'studio:opencode', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } } });
-      await emit('session/event', { sessionId: 's-b1', event: { type: 'model/selection', data: { provider: 'studio:claude-code', model: 'claude-sonnet-4-6', reasoningEffort: 'medium' } } });
-      await emit('session/event', { sessionId: 's-sa1', event: { type: 'model/selection', data: { provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' } } });
+      await emit('session/event', sA1, { type: 'model/selection', data: { provider: 'studio:opencode', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } });
+      await emit('session/event', sB1, { type: 'request/header', data: { header: { config: { provider: 'studio:claude-code', model: 'claude-sonnet-4-6', reasoningEffort: 'medium' } } } });
+      await emit('session/event', sSa1, { type: 'model/selection', data: { provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' } });
       // Remote studio:* selection on Super Agent must NOT poison sa_model_mem
-      await emit('session/event', { sessionId: 's-sa1', event: { type: 'model/selection', data: { provider: 'studio:opencode', model: 'x' } } });
+      await emit('session/event', sSa1, { type: 'model/selection', data: { provider: 'studio:opencode', model: 'x' } });
 
       assert.equal(readWorkspaceModelMemory(store, 'owner', 'ws-a')?.provider, 'studio:opencode');
       assert.equal(readWorkspaceModelMemory(store, 'owner', 'ws-a')?.reasoning_effort, 'high');
       assert.equal(readWorkspaceModelMemory(store, 'owner', 'ws-b')?.provider, 'studio:claude-code');
+      assert.equal(readWorkspaceModelMemory(store, 'owner', 'ws-b')?.reasoning_effort, 'medium');
       assert.equal(readSuperAgentModelMemory(store, 'owner')?.reasoning_effort, 'max');
 
-      // New session in Workspace A restores ws-a's model + effort
+      // New session in Workspace A restores ws-a's model + effort (using DSH 0.4 async readEvents())
       const selectedA = [];
       await emit('agent/created', {
         source: 'startup',
         agent: {
           id: 's-a2',
-          session: { header: { cwd: '/anchors/ws-a' }, events: [] },
+          session: { id: 's-a2', inheritedEventCount: 0, header: { cwd: '/anchors/ws-a' }, readEvents: async () => [] },
           model: { select: s => selectedA.push(s) },
         },
       });
@@ -239,19 +243,27 @@ describe('Wave D — Live feedback fixes (HTML preview, model memory, proactive 
         agent: {
           id: 's-sa2',
           agentPreset: 'super-agent',
-          session: { header: { cwd: '/state/assistant', agentPreset: 'super-agent' }, events: [] },
+          session: { id: 's-sa2', inheritedEventCount: 0, header: { cwd: '/state/assistant', agentPreset: 'super-agent' }, readEvents: async () => [] },
           model: { select: s => selectedSa.push(s) },
         },
       });
       assert.deepEqual(selectedSa, [{ provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }]);
 
-      // Resumed / forked sessions MUST NOT be overwritten
+      // Forked (inheritedEventCount > 0) & resumed sessions MUST NOT be overwritten
       const selectedFork = [];
       await emit('agent/created', {
         source: 'startup',
         agent: {
           id: 's-fork',
-          session: { header: { cwd: '/anchors/ws-a' }, events: [{ type: 'turn/start' }] },
+          session: { id: 's-fork', inheritedEventCount: 4, header: { cwd: '/anchors/ws-a' }, readEvents: async () => [] },
+          model: { select: s => selectedFork.push(s) },
+        },
+      });
+      await emit('agent/created', {
+        source: 'startup',
+        agent: {
+          id: 's-seeded',
+          session: { id: 's-seeded', inheritedEventCount: 0, header: { cwd: '/anchors/ws-a' }, readEvents: async () => [{ type: 'turn/start' }] },
           model: { select: s => selectedFork.push(s) },
         },
       });
@@ -259,7 +271,7 @@ describe('Wave D — Live feedback fixes (HTML preview, model memory, proactive 
         source: 'resume',
         agent: {
           id: 's-resume',
-          session: { header: { cwd: '/anchors/ws-a' }, events: [] },
+          session: { id: 's-resume', inheritedEventCount: 0, header: { cwd: '/anchors/ws-a' }, readEvents: async () => [] },
           model: { select: s => selectedFork.push(s) },
         },
       });
