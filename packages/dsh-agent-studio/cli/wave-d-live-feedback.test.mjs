@@ -256,14 +256,14 @@ describe('Wave D — Live feedback fixes (HTML preview, model memory, proactive 
       });
       assert.deepEqual(selectedSa, [{ provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }]);
 
-      // Forked (inheritedEventCount > 0) & resumed sessions MUST NOT be overwritten
-      const selectedFork = [];
+      // Forked (inheritedEventCount > 0), non-blank resumed, and fresher-selection blank sessions MUST NOT be overwritten
+      const selectedUntouched = [];
       await emit('agent/created', {
         source: 'startup',
         agent: {
           id: 's-fork',
           session: { id: 's-fork', inheritedEventCount: 4, header: { cwd: '/anchors/ws-a' }, readEvents: async () => [] },
-          model: { select: s => selectedFork.push(s) },
+          model: { select: s => selectedUntouched.push(s) },
         },
       });
       await emit('agent/created', {
@@ -271,18 +271,90 @@ describe('Wave D — Live feedback fixes (HTML preview, model memory, proactive 
         agent: {
           id: 's-seeded',
           session: { id: 's-seeded', inheritedEventCount: 0, header: { cwd: '/anchors/ws-a' }, readEvents: async () => [{ type: 'turn/start' }] },
-          model: { select: s => selectedFork.push(s) },
+          model: { select: s => selectedUntouched.push(s) },
         },
       });
       await emit('agent/created', {
         source: 'resume',
         agent: {
-          id: 's-resume',
-          session: { id: 's-resume', inheritedEventCount: 0, header: { cwd: '/anchors/ws-a' }, readEvents: async () => [] },
-          model: { select: s => selectedFork.push(s) },
+          id: 's-resume-active',
+          session: {
+            id: 's-resume-active',
+            inheritedEventCount: 0,
+            header: { cwd: '/anchors/ws-a' },
+            readEvents: async () => [{ type: 'turn/start', time: 1000 }],
+          },
+          model: { select: s => selectedUntouched.push(s) },
         },
       });
-      assert.deepEqual(selectedFork, []);
+      await emit('agent/created', {
+        source: 'resume',
+        agent: {
+          id: 's-resume-fresher-blank',
+          session: {
+            id: 's-resume-fresher-blank',
+            inheritedEventCount: 0,
+            header: { cwd: '/state/assistant', agentPreset: 'super-agent' },
+            readEvents: async () => [{
+              type: 'model/selection',
+              time: Date.now() + 60_000,
+              data: { provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash', reasoningEffort: 'low' },
+            }],
+          },
+          model: { select: s => selectedUntouched.push(s) },
+        },
+      });
+      assert.deepEqual(selectedUntouched, []);
+
+      // DSH 0.4 reuses an old blank session in the Super Agent workspace dir (even with `standard` preset) via `source: 'resume'`
+      const selectedStaleBlankSa = [];
+      await emit('agent/created', {
+        source: 'resume',
+        agent: {
+          id: 's-sa-stale-blank',
+          session: {
+            id: 's-sa-stale-blank',
+            inheritedEventCount: 0,
+            header: { cwd: join(dir, 'super-agent'), agentPreset: 'standard' },
+            readEvents: async () => [{
+              type: 'model/selection',
+              time: 1700000000000,
+              data: { provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash' },
+            }],
+          },
+          model: { select: s => selectedStaleBlankSa.push(s) },
+        },
+      });
+      assert.deepEqual(selectedStaleBlankSa, [{ provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' }]);
+
+      // Live sibling blank session in same scope syncs when user switches effort on another session (for DSH reuseLive)
+      const siblingBlankUpdates = [];
+      const siblingActiveUpdates = [];
+      const otherWsBlankUpdates = [];
+      ctx.agents = {
+        list: () => [
+          {
+            id: 's-sa-live-blank',
+            session: { id: 's-sa-live-blank', inheritedEventCount: 0, header: { cwd: '/state/assistant', agentPreset: 'super-agent' }, readEvents: async () => [] },
+            model: { select: s => siblingBlankUpdates.push(s) },
+          },
+          {
+            id: 's-sa-live-active',
+            session: { id: 's-sa-live-active', inheritedEventCount: 0, header: { cwd: '/state/assistant', agentPreset: 'super-agent' }, readEvents: async () => [{ type: 'turn/start' }] },
+            model: { select: s => siblingActiveUpdates.push(s) },
+          },
+          {
+            id: 's-a-live-blank',
+            session: { id: 's-a-live-blank', inheritedEventCount: 0, header: { cwd: '/anchors/ws-a' }, readEvents: async () => [] },
+            model: { select: s => otherWsBlankUpdates.push(s) },
+          },
+        ],
+      };
+      await emit('session/event', sSa1, { type: 'model/selection', data: { provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } });
+      await new Promise(r => setTimeout(r, 20));
+      assert.deepEqual(siblingBlankUpdates, [{ provider: 'hroze-anthropic', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }]);
+      assert.deepEqual(siblingActiveUpdates, []);
+      assert.deepEqual(otherWsBlankUpdates, []);
 
       // Verify runStartSuperAgent no longer clobbers reasoningEffort via unconditional selectDshModel
       const selectCalls = [];
