@@ -156,9 +156,12 @@ export function createWorkflowEnginePorts({
     return { project, profileBackends, profileMcpNames, hostTags, gitRef, headSha };
   };
 
-  const dispatchAgent = async (principal, { op_id, environment_id, backend, model, prompt, label, workflow_run_id, permission_mode, onRunRegistered }) => {
+  const dispatchAgent = async (principal, { op_id, environment_id, backend, model, prompt, label, workflow_run_id, permission_mode, allowed_tools, allowed_mcp, onRunRegistered }) => {
     requireThat(Boolean(coordinator && typeof coordinator.dispatchAgentRun === 'function'), 'coordinator-unavailable', 'agent coordinator is not mounted');
     requireThat(Boolean(environment_id), 'invalid-input', 'environment_id is required to run agent workflow stage');
+    if (permission_mode === 'read_only') {
+      requireThat(typeof runLineage?.withDispatchMeta === 'function', 'read-only-enforcement-unavailable', 'read_only workflow role requires runLineage dispatch metadata hook');
+    }
     const harness = resolveDispatchHarness(principal, { backend, environment_id }, { workspaces, profiles, daemons });
     const ws = workspaces?.get ? workspaces.get(principal, environment_id) : null;
     let effectiveModel = typeof model === 'string' && model.trim() ? model.trim() : undefined;
@@ -177,6 +180,9 @@ export function createWorkflowEnginePorts({
       // Fail-fast on expired/broken subscription routes instead of dispatching with a dead token (P0-2).
       subBinding = (await ensureFreshSubscription(ws.host_id, backend)) ?? null;
     }
+    const roleEnv = {};
+    if (Array.isArray(allowed_tools) && allowed_tools.length > 0) roleEnv.AGENT_STUDIO_ROLE_ALLOWED_TOOLS = allowed_tools.join(',');
+    if (Array.isArray(allowed_mcp) && allowed_mcp.length > 0) roleEnv.AGENT_STUDIO_ROLE_ALLOWED_MCP = allowed_mcp.join(',');
     const sessionId = `wf-${workflow_run_id}`;
     const meta = { label: label || 'workflow', ...(permission_mode ? { permission_mode } : {}) };
     const handleRegistered = rid => {
@@ -191,6 +197,7 @@ export function createWorkflowEnginePorts({
       ...(harness ? { harness } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(permission_mode ? { permission_mode } : {}),
+      ...(Object.keys(roleEnv).length > 0 ? { env: roleEnv } : {}),
       prompt,
       label: label || 'workflow',
       onRunRegistered: handleRegistered,

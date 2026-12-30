@@ -1,7 +1,7 @@
 // Super Agent session detection, live fleet telemetry, durable resume summary,
 // and remote studio-sandbox subagent folder lookup (for Better Sidebar 0.36+ agentCardBadges).
 import { mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { isUnderAnchorsRoot } from './rpc-validators.mjs';
@@ -23,8 +23,43 @@ export function isSuperAgentSession(ctx, sessionId, cwd = '') {
     } catch (err) {
       ctx?.logger?.debug?.('agent-studio: presetForSession lookup skipped: %s', err?.message ?? err);
     }
+    // Live session explicitly running with a non-Super-Agent preset MUST NOT be misclassified via cwd (Wave C1).
+    return false;
   }
   return typeof cwd === 'string' && cwd.length > 0 && SUPER_AGENT_CWD_RE.test(cwd);
+}
+
+/** Detect whether `cwd` sits inside the Studio resident Personal Assistant / Super Agent central workspace directory. */
+export function isResidentWorkspaceDir(ctx, store, principal, cwd = '') {
+  const norm = typeof cwd === 'string' && cwd.trim() ? resolve(cwd.trim()) : '';
+  if (!norm) return false;
+  const rootDir = typeof store?.path === 'string' && store.path.length > 0
+    ? dirname(store.path)
+    : (typeof store?.root === 'string' && store.root.length > 0 ? store.root : '');
+  if (rootDir) {
+    const assistantDir = resolve(join(rootDir, 'assistant'));
+    const legacyDir = resolve(join(rootDir, 'super-agent'));
+    if (norm === assistantDir || norm === legacyDir) return true;
+  }
+  try {
+    const reg = ctx?.workspaceRegistry;
+    if (reg && typeof reg.list === 'function' && store?.db) {
+      const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`studio_resident_assistant:${principal || 'owner'}`);
+      const parsed = row?.value ? JSON.parse(row.value) : null;
+      const wsId = parsed?.dsh_workspace_id;
+      if (wsId) {
+        const hit = (reg.list() ?? []).find(it => (it?.id ?? it?.workspaceId) === wsId);
+        const fromEnv = hit?.defaultEnvironmentId && typeof reg?.environments?.mainDirectory === 'function'
+          ? reg.environments.mainDirectory(hit.defaultEnvironmentId)
+          : '';
+        const hitDir = fromEnv || hit?.cwd || hit?.root || hit?.path || '';
+        if (hitDir && resolve(hitDir) === norm) return true;
+      }
+    }
+  } catch (err) {
+    ctx?.logger?.debug?.('agent-studio: resident workspace dir check skipped: %s', err?.message ?? err);
+  }
+  return false;
 }
 
 /** Build a compact, secret-free fleet readiness & USD budget summary for Super Agent's live cockpit dock. */

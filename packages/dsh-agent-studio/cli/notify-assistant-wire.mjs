@@ -8,8 +8,23 @@ import { assertResidentTargetSafeAsync, ensureResidentAssistantHome, getResident
 
 const IM_ASSISTANT_WINDOW_MS = 60_000;
 const IM_ASSISTANT_MAX_PER_MIN = 10;
+const IM_ASSISTANT_REPLY_TIMEOUT_MS = 90_000;
+const IM_ASSISTANT_MAX_WAITERS = 8;
 const STALLED_RUNNING_HOURS = 2;
 const STALLED_WAITING_HOURS = 6;
+
+function extractAssistantTextBlocks(message) {
+  if (!message || typeof message !== 'object') return '';
+  if (typeof message.content === 'string') return message.content.trim();
+  if (!Array.isArray(message.content)) return '';
+  const parts = [];
+  for (const blk of message.content) {
+    if (blk && blk.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
+      parts.push(blk.text.trim());
+    }
+  }
+  return parts.join('\n\n').trim();
+}
 
 /** Collect cross-day stalled workflows, overnight checkpoints, PR reactions & long-running runs for Layer 1 Morning Digest. */
 export function collectStalledWork(principal, {
@@ -115,9 +130,11 @@ export function buildDigestWithBudget(principal, {
 export function createNotifyCommandHost({
   ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage,
   budgetLedger, projects, assistantTriage, dshModelSync, ensureFreshSubscription, getSessionPersistence,
-  buildSnapshot,
+  buildSnapshot, getNotifyService = null, isDisposed = () => false, logger = null,
+  imReplyTimeoutMs = IM_ASSISTANT_REPLY_TIMEOUT_MS,
 } = {}) {
   const imRateMap = new Map();
+  const activeReplyWaiters = new Set();
   const checkImRate = actorKey => {
     const nowMs = Date.now();
     const list = (imRateMap.get(actorKey) ?? []).filter(t => nowMs - t < IM_ASSISTANT_WINDOW_MS);
@@ -128,7 +145,119 @@ export function createNotifyCommandHost({
     imRateMap.set(actorKey, list);
     if (imRateMap.size > 200) imRateMap.delete(imRateMap.keys().next().value);
   };
+
+  /** Pre-subscribe to resident session turn events before followup so replies push back to the originating IM channel (Wave C2). */
+  const prepareImReplyWatcher = ({ principal, residentSid, channelId, chatId }) => {
+    const notifySvc = typeof getNotifyService === 'function' ? getNotifyService() : null;
+    if (!channelId || !residentSid || typeof ctx?.on !== 'function' || typeof notifySvc?.sendChannelTextReply !== 'function') {
+      return null;
+    }
+    if (activeReplyWaiters.size >= IM_ASSISTANT_MAX_WAITERS) return null;
+    let messageId = null;
+    let activeTurn = null;
+    let matchedTurn = null;
+    let latestText = '';
+    let settled = false;
+    let timer = null;
+    const buffered = [];
+    const unsubs = [];
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      for (const fn of unsubs.splice(0)) {
+        try { fn(); } catch (err) { logger?.debug?.('agent-studio: IM reply waiter unsub failed: %s', err?.message ?? err); }
+      }
+      activeReplyWaiters.delete(cleanup);
+    };
+
+    const pushReply = replyText => {
+      if (isDisposed()) return;
+      const svc = typeof getNotifyService === 'function' ? getNotifyService() : null;
+      if (typeof svc?.sendChannelTextReply !== 'function') return;
+      void svc.sendChannelTextReply(principal, channelId, { text: replyText, chatId: chatId || '' })
+        .catch(err => logger?.warn?.('agent-studio: IM /assistant reply push failed: %s', err?.message ?? err));
+    };
+
+    const handleSessionEvent = (session, event) => {
+      if (settled || !session || String(session.id) !== String(residentSid) || !event?.type) return;
+      if (event.type === 'turn/start' || event.type === 'step/start') {
+        if (event.data?.turn !== undefined) activeTurn = event.data.turn;
+        return;
+      }
+      if (event.type === 'user/message') {
+        if (messageId && event.data?.id === messageId) matchedTurn = activeTurn ?? event.data?.turn ?? 0;
+        return;
+      }
+      if (event.type === 'assistant/message') {
+        const turn = event.data?.turn ?? activeTurn;
+        if (matchedTurn !== null && turn === matchedTurn) {
+          const txt = extractAssistantTextBlocks(event.data?.message);
+          if (txt) latestText = txt;
+        }
+        return;
+      }
+      if (event.type === 'turn/end') {
+        const turn = event.data?.turn ?? activeTurn;
+        if (matchedTurn !== null && turn === matchedTurn) {
+          const kind = event.data?.reason?.kind ?? 'completed';
+          cleanup();
+          if (kind === 'completed' || kind === 'max-tokens') {
+            pushReply(latestText || 'Resident Assistant completed with no text reply — open Studio for details.');
+          } else {
+            pushReply(`Resident Assistant turn ended (${kind}) — open Studio for details.`);
+          }
+        }
+      }
+    };
+
+    unsubs.push(ctx.on('session/event', (session, event) => {
+      if (settled) return;
+      if (!messageId) {
+        if (session && String(session.id) === String(residentSid) && buffered.length < 64) buffered.push([session, event]);
+        return;
+      }
+      handleSessionEvent(session, event);
+    }, { global: true }));
+
+    unsubs.push(ctx.on('agent/inbox/discarded', (session, info) => {
+      if (settled || !messageId) return;
+      const discardedId = info?.id ?? info?.messageId ?? info?.message?.id;
+      if (session && String(session.id) === String(residentSid) && discardedId === messageId) {
+        cleanup();
+        pushReply('Resident Assistant request was cancelled before execution.');
+      }
+    }, { global: true }));
+
+    unsubs.push(ctx.on('session/disposed', session => {
+      if (!settled && session && String(session.id) === String(residentSid)) cleanup();
+    }, { global: true }));
+
+    activeReplyWaiters.add(cleanup);
+    return {
+      bind(msgId) {
+        if (settled || !msgId) { cleanup(); return false; }
+        messageId = msgId;
+        timer = setTimeout(() => {
+          if (settled) return;
+          cleanup();
+          const sec = Math.max(1, Math.round(imReplyTimeoutMs / 1000));
+          pushReply(`Resident Assistant is still working (${sec}s wait exceeded); open Studio/PWA for the full reply.`);
+        }, Math.max(100, Number(imReplyTimeoutMs) || IM_ASSISTANT_REPLY_TIMEOUT_MS));
+        timer.unref?.();
+        for (const [s, ev] of buffered.splice(0)) handleSessionEvent(s, ev);
+        return true;
+      },
+      cancel: cleanup,
+    };
+  };
+
   return {
+    dispose() {
+      for (const fn of [...activeReplyWaiters]) fn();
+      activeReplyWaiters.clear();
+    },
     getStatus: principal => buildSnapshot(principal).summary,
     listRuns: principal => ({
       runs: typeof coordinator?.list === 'function' ? coordinator.list(principal) : [],
@@ -142,7 +271,7 @@ export function createNotifyCommandHost({
     getDigest: principal => buildDigestWithBudget(principal, { assistantTriage, budgetLedger, maxItems: 8 }),
     listTriage: principal => assistantTriage?.listTriage?.(principal, { state: 'open', limit: 10 }) ?? [],
     listCheckpoints: principal => assistantTriage?.listCheckpoints?.(principal, { state: 'sleeping_awaiting_human', limit: 10 }) ?? [],
-    askAssistant: async (principal, { op_id, message, actorUserId }) => {
+    askAssistant: async (principal, { op_id, message, actorUserId, channel_id = '', chat_id = '' }) => {
       checkImRate(`${principal}:${actorUserId || 'owner'}`);
       let residentSid = getResidentAssistantSessionId(store, principal);
       if (!residentSid && ctx) {
@@ -156,8 +285,9 @@ export function createNotifyCommandHost({
       const controller = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
       if (residentSid && controller && typeof controller.resolveAgent === 'function') {
         await assertResidentTargetSafeAsync(ctx, residentSid, { sessionPersistence: getSessionPersistence });
+        const watcher = prepareImReplyWatcher({ principal, residentSid, channelId: channel_id, chatId: chat_id });
         try {
-          return await deliverSessionFollowup({
+          const res = await deliverSessionFollowup({
             ctx, router, workspaces, projects, store, principal,
             sessionPersistence: getSessionPersistence,
             targetSessionId: residentSid,
@@ -165,7 +295,14 @@ export function createNotifyCommandHost({
             message: `[IM /assistant from ${actorUserId || 'owner'}]\n${message}`,
             actor: 'owner',
           });
+          if (watcher && res?.queued && res?.message_id) {
+            const bound = watcher.bind(res.message_id);
+            return { ...res, reply_pending: bound };
+          }
+          watcher?.cancel();
+          return res;
         } catch (err) {
+          watcher?.cancel();
           console.warn('agent-studio: IM /assistant direct followup fallback to triage:', err?.message ?? err);
         }
       }

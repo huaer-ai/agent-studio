@@ -4,7 +4,7 @@
 // Strictly preserves #162: approval rows jump to session / Runs review, never approving inline.
 // Inlined into workspaces-tab.mjs via assets.mjs (`ibx` / `IBX_` prefix).
 
-const IBX_SYNTHETIC_SESS_RE = /^(?:subagent|pr-fix|autopilot|race|verifier)-/i;
+const IBX_SYNTHETIC_SESS_RE = /^(?:subagent|pr-fix|autopilot|race|verifier|wf)-/i;
 const IBX_CHIME_KEY = 'agent-studio-chime';
 
 export function ibxIsSyntheticSession(sid) {

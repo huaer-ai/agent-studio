@@ -38,15 +38,20 @@ export function attachTriageEventHook({
     inFlight += 1;
     if (dedupeKey) inFlightKeys.add(dedupeKey);
     const projectId = input.project_id ?? resolveProjectId(input.environment_id);
-    void Promise.resolve()
-      .then(() => assistantTriage.ingestEvent(principal, {
+    let ingestPromise;
+    try {
+      ingestPromise = Promise.resolve(assistantTriage.ingestEvent(principal, {
         ...input,
         title: cleanTitle,
         ...(dedupeKey ? { dedupe_key: dedupeKey } : {}),
         ...(projectId ? { project_id: projectId } : {}),
-      }))
+      }));
+    } catch (err) {
+      ingestPromise = Promise.reject(err);
+    }
+    void ingestPromise
       .then(res => {
-        if (!closed && !isDisposed() && res && !res.deduplicated) {
+        if (!closed && !isDisposed() && res && !res.deduplicated && !res.auto_resolved && res.item) {
           const item = res.item;
           const isWorkflowSleep = String(item?.dedupe_key ?? dedupeKey ?? '').startsWith('wf:workflow_sleeping:');
           hub?.publish?.({

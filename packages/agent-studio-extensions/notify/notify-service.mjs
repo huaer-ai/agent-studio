@@ -13,7 +13,7 @@ import {
   assessApprovalRisk, formatImCardPayload, sendImCard,
 } from './im-adapters.mjs';
 import { claimDurableReplayKey, pruneDurableReplayKeys } from './im-commands.mjs';
-import { deliverAssistantEvent } from './notify-assistant-push.mjs';
+import { deliverAssistantEvent, deliverChannelTextReply } from './notify-assistant-push.mjs';
 import {
   handleImCallbackFlow, pollTelegramUpdatesFlow, readTelegramOffset, writeTelegramOffset,
 } from './notify-im-inbound.mjs';
@@ -458,6 +458,14 @@ export class NotifyService {
   /** Handle Mode 7B signed IM interactive callback & M7.2 commands (`POST /agent-studio/im-callback/:channel_id`; I17, F14). */
   handleImCallback(args) {
     return handleImCallbackFlow(this.#imInboundDeps(), args);
+  }
+
+  /** Deliver an I17-sanitized assistant text reply back to an enabled IM channel (Wave C2). */
+  sendChannelTextReply(principal, channelId, { text: rawText, chatId = '', maxChars = 1500 } = {}) {
+    return deliverChannelTextReply({
+      store: this.#store, principal, channelId, rawChannel: (p, cid) => this.#rawChannel(p, cid),
+      resolveSecret: ref => this.#resolveSecret(ref), text: rawText, chatId, maxChars, fetchImpl: this.#fetchImpl, logger: this.#logger,
+    });
   }
 
   /** Optional NAT-friendly outbound Telegram Long-Polling (`getUpdates`) handler (M7-D3, M7.2). */

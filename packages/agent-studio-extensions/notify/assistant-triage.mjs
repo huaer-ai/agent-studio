@@ -8,7 +8,9 @@ import {
   HumanCheckpointState, cancelHumanCheckpoint, ensureHumanCheckpointsTable, getHumanCheckpoint,
   listHumanCheckpoints, parkHumanCheckpoint, resumeHumanCheckpoint, sanitizeDigestLine,
 } from './assistant-checkpoints.mjs';
-import { buildTriagePrompts, compactStalledWorkItems, fallbackClassifyTriage } from './assistant-memory-ops.mjs';
+import {
+  buildTriagePrompts, compactStalledWorkItems, createSettledPrefixTracker, fallbackClassifyTriage,
+} from './assistant-memory-ops.mjs';
 
 export { HumanCheckpointState };
 
@@ -144,6 +146,7 @@ export class AssistantTriageService {
   #ready = false;
   #inFlightRunner = 0;
   #pendingDedupe = new Map();
+  #settledTracker = createSettledPrefixTracker();
   #lastRunnerError = null;
 
   constructor({
@@ -211,68 +214,80 @@ export class AssistantTriageService {
       const pending = this.#pendingDedupe.get(inFlightKey);
       if (pending) {
         const res = await pending;
-        return { item: res.item, deduplicated: true };
+        return { item: res.item, deduplicated: true, ...(res.auto_resolved ? { auto_resolved: true, resolved_state: res.resolved_state } : {}) };
       }
     }
 
     const inFlightKey = dedupeKey ? `${principal}\0${dedupeKey}` : null;
+    const op = this.#settledTracker.beginIngest(principal, dedupeKey, signal);
+    const checkSettled = () => (dedupeKey ? this.#settledTracker.findSettledAfter(principal, dedupeKey, op.ingestSeq, this.#nowMsFn()) : null);
     const runIngest = async () => {
-      let classified = null;
-      if (typeof this.#triageRunner === 'function' && this.#inFlightRunner < MAX_CONCURRENT_TRIAGE_CALLS) {
-        this.#inFlightRunner += 1;
-        try {
-          const prompts = buildTriagePrompts({ source_kind: sourceKind, title, sanitizedPayload });
-          const out = await this.#triageRunner({ ...prompts, project_id: projectId, environment_id: envId, signal });
-          if (out && VALID_PRIORITIES.has(out.priority)) {
-            this.#lastRunnerError = null;
-            classified = {
-              priority: out.priority,
-              summary: sanitizeDigestLine(out.summary || title, 400),
-              suggested_action: sanitizeDigestLine(out.suggested_action || '', 240),
-              requires_human: Boolean(out.requires_human),
-              triage_model: out.model ? String(out.model).slice(0, 120) : 'auxiliary',
+      try {
+        let classified = null;
+        if (typeof this.#triageRunner === 'function' && this.#inFlightRunner < MAX_CONCURRENT_TRIAGE_CALLS) {
+          this.#inFlightRunner += 1;
+          try {
+            const prompts = buildTriagePrompts({ source_kind: sourceKind, title, sanitizedPayload });
+            const out = await this.#triageRunner({ ...prompts, project_id: projectId, environment_id: envId, signal: op.signal });
+            if (out && VALID_PRIORITIES.has(out.priority)) {
+              this.#lastRunnerError = null;
+              classified = {
+                priority: out.priority,
+                summary: sanitizeDigestLine(out.summary || title, 400),
+                suggested_action: sanitizeDigestLine(out.suggested_action || '', 240),
+                requires_human: Boolean(out.requires_human),
+                triage_model: out.model ? String(out.model).slice(0, 120) : 'auxiliary',
+              };
+            }
+          } catch (err) {
+            const settled = checkSettled();
+            if (settled) return { item: null, deduplicated: true, auto_resolved: true, resolved_state: settled.resolvedState };
+            this.#lastRunnerError = {
+              code: err?.code ?? err?.failure?.code ?? 'triage-runner-failed',
+              message: sanitizeDigestLine(err?.message ?? String(err), 200),
+              at: new Date(this.#nowMsFn()).toISOString(),
             };
+            console.warn('agent-studio: auxiliary triage runner fallback:', err?.message ?? err);
+          } finally {
+            this.#inFlightRunner = Math.max(0, this.#inFlightRunner - 1);
           }
-        } catch (err) {
-          this.#lastRunnerError = {
-            code: err?.code ?? err?.failure?.code ?? 'triage-runner-failed',
-            message: sanitizeDigestLine(err?.message ?? String(err), 200),
-            at: new Date(this.#nowMsFn()).toISOString(),
-          };
-          console.warn('agent-studio: auxiliary triage runner fallback:', err?.message ?? err);
-        } finally {
-          this.#inFlightRunner = Math.max(0, this.#inFlightRunner - 1);
         }
-      }
-      if (!classified) classified = fallbackClassifyTriage({ source_kind: sourceKind, title, payloadText: sanitizedPayload, priorityEnum: TriagePriority, ciSourceKind: TriageSourceKind.ciEvent });
+        const preSettled = checkSettled();
+        if (preSettled) return { item: null, deduplicated: true, auto_resolved: true, resolved_state: preSettled.resolvedState };
+        if (!classified) classified = fallbackClassifyTriage({ source_kind: sourceKind, title, payloadText: sanitizedPayload, priorityEnum: TriagePriority, ciSourceKind: TriageSourceKind.ciEvent });
 
-      const writeTx = () => {
-        const dup = findFixedWindowDup();
-        if (dup) {
-          this.#store.db.prepare('UPDATE studio_triage_items SET updated_at=? WHERE triage_id=?').run(ts, dup.triage_id);
-          return { item: formatTriageRow({ ...dup, updated_at: ts }), deduplicated: true };
+        const writeTx = () => {
+          const settled = checkSettled();
+          if (settled) return { item: null, deduplicated: true, auto_resolved: true, resolved_state: settled.resolvedState };
+          const dup = findFixedWindowDup();
+          if (dup) {
+            this.#store.db.prepare('UPDATE studio_triage_items SET updated_at=? WHERE triage_id=?').run(ts, dup.triage_id);
+            return { item: formatTriageRow({ ...dup, updated_at: ts }), deduplicated: true };
+          }
+          const triageId = id('trg');
+          this.#store.db.prepare(`
+            INSERT INTO studio_triage_items(
+              triage_id, principal_id, project_id, environment_id, source_kind, dedupe_key,
+              priority, title, summary, suggested_action, requires_human, state, triage_model,
+              created_at, updated_at, resolved_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?,NULL)
+          `).run(
+            triageId, principal, projectId, envId, sourceKind, dedupeKey,
+            classified.priority, title, classified.summary, classified.suggested_action,
+            classified.requires_human ? 1 : 0, classified.triage_model, ts, ts,
+          );
+          return { item: formatTriageRow(this.#store.db.prepare('SELECT * FROM studio_triage_items WHERE triage_id=?').get(triageId)), deduplicated: false };
+        };
+        const result = typeof this.#store.transaction === 'function' ? this.#store.transaction(writeTx) : writeTx();
+        if (!result.deduplicated && !result.auto_resolved && result.item) {
+          this.#store.audit?.(principal, 'triage.ingest', result.item.triage_id, classified.priority, {
+            source_kind: sourceKind, project_id: projectId, requires_human: classified.requires_human,
+          });
         }
-        const triageId = id('trg');
-        this.#store.db.prepare(`
-          INSERT INTO studio_triage_items(
-            triage_id, principal_id, project_id, environment_id, source_kind, dedupe_key,
-            priority, title, summary, suggested_action, requires_human, state, triage_model,
-            created_at, updated_at, resolved_at
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?,NULL)
-        `).run(
-          triageId, principal, projectId, envId, sourceKind, dedupeKey,
-          classified.priority, title, classified.summary, classified.suggested_action,
-          classified.requires_human ? 1 : 0, classified.triage_model, ts, ts,
-        );
-        return { item: formatTriageRow(this.#store.db.prepare('SELECT * FROM studio_triage_items WHERE triage_id=?').get(triageId)), deduplicated: false };
-      };
-      const result = typeof this.#store.transaction === 'function' ? this.#store.transaction(writeTx) : writeTx();
-      if (!result.deduplicated) {
-        this.#store.audit?.(principal, 'triage.ingest', result.item.triage_id, classified.priority, {
-          source_kind: sourceKind, project_id: projectId, requires_human: classified.requires_human,
-        });
+        return result;
+      } finally {
+        op.finish();
       }
-      return result;
     };
 
     if (!inFlightKey) return runIngest();
@@ -315,7 +330,7 @@ export class AssistantTriageService {
     }
     this.#ensure();
     const tRows = this.#store.db.prepare(
-      "SELECT priority, COUNT(*) AS cnt FROM studio_triage_items WHERE principal_id=? AND state='open' GROUP BY priority",
+      "SELECT priority, COUNT(*) AS cnt FROM studio_triage_items WHERE principal_id=? AND state='open' AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'wf:workflow_sleeping:%') GROUP BY priority",
     ).all(principal);
     let urgent = 0, action = 0, open = 0;
     for (const r of tRows) {
@@ -356,7 +371,9 @@ export class AssistantTriageService {
     if (!clean) return 0;
     this.#ensure();
     const safeState = VALID_TRIAGE_RESOLVE.has(state) ? state : TriageState.dismissed;
-    const ts = new Date(this.#nowMsFn()).toISOString();
+    const nowMs = this.#nowMsFn();
+    this.#settledTracker.markSettled(principal, clean, { state: safeState, promoted_ref: promoted_ref ?? null, nowMs });
+    const ts = new Date(nowMs).toISOString();
     const escaped = clean.replace(/[\\%_]/g, '\\$&');
     const res = this.#store.db.prepare(
       "UPDATE studio_triage_items SET state=?, promoted_ref=COALESCE(?, promoted_ref), resolved_at=?, updated_at=? WHERE principal_id=? AND state='open' AND dedupe_key LIKE ? ESCAPE '\\'",

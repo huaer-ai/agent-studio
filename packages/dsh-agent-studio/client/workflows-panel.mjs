@@ -1,5 +1,6 @@
 // Business Layer 2 Declarative Playbooks & Detached Async Workflows UI (Q15, Q16, Q17).
 // Inlined into /agent-studio-assets/profiles-tab.mjs via autopilot-tab.mjs; top-level names use `wf` / `WF_` prefix.
+import { createPlaybookBuilder, pbbStripServerFields } from './playbook-builder.mjs';
 
 const WF_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified']);
 
@@ -34,6 +35,7 @@ function wfTriggerDownload(filename, obj) {
 export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
+  const { PlaybookBuilder, PlaybookImportPreview } = createPlaybookBuilder({ React, Button, Field, TextInput });
 
   return function WorkflowsPanel({ t, workspaces = [], run, busy, eventTick = 0 }) {
     const [playbooks, setPlaybooks] = useState([]);
@@ -41,7 +43,9 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
     const [projects, setProjects] = useState([]);
     const [statusFilter, setStatusFilter] = useState('all');
     const [registerOpen, setRegisterOpen] = useState(false);
+    const [editorMode, setEditorMode] = useState('visual');
     const [specText, setSpecText] = useState('');
+    const [importState, setImportState] = useState(null); // { bundle, overwrite, preview }
     const [startForm, setStartForm] = useState({ playbook_id: 'default-general', environment_id: '', project_id: '', goal: '', inputsText: '' });
     const [expandedId, setExpandedId] = useState(null);
     const [stageDetailKey, setStageDetailKey] = useState(null);
@@ -55,6 +59,7 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
     const alive = useRef(true);
     const seqRef = useRef(0);
     const ctrlRef = useRef(null);
+    const fileInputRef = useRef(null);
     const lastTickRef = useRef(eventTick);
 
     const refresh = useCallback(async (nextFilter = statusFilter) => {
@@ -245,6 +250,27 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
 
       // 2) Declarative Playbooks Registry
       h(SectionHead, { title: t.wfPlaybooksTitle ?? 'Declarative Playbooks', count: playbooks.length },
+        h('input', {
+          ref: fileInputRef, type: 'file', accept: '.json,application/json', style: { display: 'none' },
+          'data-testid': 'wf-pb-import-file',
+          onChange: async e => {
+            const file = e.target?.files?.[0];
+            if (e.target) e.target.value = '';
+            if (!file) return;
+            await run('pb-import-preview', async () => {
+              setLocalError(null);
+              let bundle;
+              try { bundle = JSON.parse(await file.text()); }
+              catch (err) { throw Object.assign(new Error(err?.message || 'invalid JSON'), { code: 'invalid-json' }); }
+              const preview = await call('playbook.import', { bundle, overwrite: false, dry_run: true });
+              if (alive.current) setImportState({ bundle, overwrite: false, preview });
+            });
+          },
+        }),
+        h(Button, {
+          label: t.pbbImportFileBtn ?? 'Import file', small: true, variant: 'ghost', disabled: busy !== null, testId: 'wf-pb-import-btn',
+          onClick: () => fileInputRef.current?.click?.(),
+        }),
         h(Button, {
           label: t.wfExportBundleBtn ?? 'Export bundle', small: true, variant: 'ghost', disabled: busy !== null, testId: 'wf-pb-export',
           onClick: () => run('pb-export', async () => {
@@ -253,23 +279,54 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
             if (alive.current) setNotice(`Exported ${(bundle?.playbooks ?? []).length} playbook(s).`);
           }),
         }),
-        h(Button, { label: t.wfRegisterBtn ?? 'Register / Import JSON', small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setRegisterOpen(v => !v), testId: 'wf-pb-register-toggle' })),
+        h(Button, {
+          label: t.wfRegisterBtn ?? 'Register / Import JSON', small: true, variant: 'ghost', disabled: busy !== null,
+          testId: 'wf-pb-register-toggle',
+          onClick: () => {
+            setRegisterOpen(v => {
+              if (!v && !specText.trim()) setSpecText(JSON.stringify(WF_EXAMPLE_PLAYBOOK, null, 2));
+              return !v;
+            });
+          },
+        })),
+      importState ? h(PlaybookImportPreview, {
+        t, preview: importState.preview, overwrite: importState.overwrite, busy: busy !== null,
+        onCancel: () => setImportState(null),
+        onToggleOverwrite: nextOw => run('pb-import-preview', async () => {
+          const preview = await call('playbook.import', { bundle: importState.bundle, overwrite: nextOw, dry_run: true });
+          if (alive.current) setImportState({ bundle: importState.bundle, overwrite: nextOw, preview });
+        }),
+        onConfirm: () => run('pb-import-apply', async () => {
+          const res = await call('playbook.import', { bundle: importState.bundle, overwrite: importState.overwrite, dry_run: false });
+          if (!alive.current) return;
+          setImportState(null);
+          const imp = Number(res?.count ?? res?.imported?.length ?? 0);
+          const sk = Array.isArray(res?.skipped) ? res.skipped.length : 0;
+          setNotice(t.pbbImportDone ? t.pbbImportDone(imp, sk) : `Imported ${imp} playbook(s).`);
+          await refresh(statusFilter);
+        }),
+      }) : null,
       registerOpen ? h('form', { className: 'as-card', 'data-testid': 'wf-pb-form', onSubmit: registerPlaybook },
-        h('div', { className: 'as-row', style: { marginBottom: '6px' } },
+        h('div', { className: 'as-row', style: { marginBottom: '8px', flexWrap: 'wrap', gap: '6px' } },
+          h('div', { className: 'as-seg' },
+            h(Button, { label: t.pbbModeVisual ?? 'Visual Builder', small: true, pressed: editorMode === 'visual', onClick: () => setEditorMode('visual'), testId: 'wf-pb-mode-visual' }),
+            h(Button, { label: t.pbbModeJson ?? 'JSON Source', small: true, pressed: editorMode === 'json', onClick: () => setEditorMode('json'), testId: 'wf-pb-mode-json' })),
           h(Button, { label: t.wfLoadExampleBtn ?? 'Load example template', small: true, variant: 'ghost', onClick: () => setSpecText(JSON.stringify(WF_EXAMPLE_PLAYBOOK, null, 2)), testId: 'wf-pb-load-example' }),
           h('span', { className: 'as-grow' }),
           h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setRegisterOpen(false), testId: 'wf-pb-cancel' })),
-        h('textarea', {
-          className: 'as-input as-mono', style: { minHeight: '140px', width: '100%', fontSize: '12px' },
-          value: specText, placeholder: t.wfSpecPlaceholder ?? 'Paste Playbook JSON…', spellCheck: false,
-          'data-testid': 'wf-pb-json', onChange: e => setSpecText(e.target.value),
-        }),
+        h(PlaybookBuilder, { t, specText, onChangeSpec: setSpecText, mode: editorMode, onChangeMode: setEditorMode, disabled: busy !== null }),
         h('div', { className: 'as-actions', style: { marginTop: '8px' } },
           h(Button, { label: t.save, small: true, variant: 'primary', submit: true, disabled: busy !== null || !specText.trim(), testId: 'wf-pb-save' }))) : null,
       ...playbooks.map(pb => {
         const confirming = confirmPbId === pb.playbook_id;
         const roleCount = Object.keys(pb.roles ?? {}).length;
         const stageCount = Array.isArray(pb.stages) ? pb.stages.length : 0;
+        const openEditorWith = cloned => {
+          const clean = pbbStripServerFields(pb, { clone: cloned });
+          setSpecText(JSON.stringify(clean, null, 2));
+          setEditorMode('visual');
+          setRegisterOpen(true);
+        };
         return h('div', { key: pb.playbook_id, className: 'as-card', 'data-testid': 'wf-playbook-row', 'data-playbook-id': pb.playbook_id },
           h('div', { className: 'as-row' },
             h('strong', null, pb.name),
@@ -278,6 +335,8 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
             h('span', { className: 'as-chip' }, t.wfRolesStages ? t.wfRolesStages(roleCount, stageCount) : `${roleCount}r · ${stageCount}s`),
             pb.constraints?.max_budget_usd > 0 ? h('span', { className: 'as-chip as-mono' }, `≤ $${pb.constraints.max_budget_usd}`) : null,
             h('span', { className: 'as-grow' }),
+            h(Button, { label: t.pbbCloneBtn ?? 'Clone', small: true, variant: 'ghost', disabled: busy !== null, onClick: () => openEditorWith(true), testId: `wf-pb-clone-${pb.playbook_id}` }),
+            !pb.builtin ? h(Button, { label: t.pbbEditBtn ?? 'Edit', small: true, variant: 'ghost', disabled: busy !== null, onClick: () => openEditorWith(false), testId: `wf-pb-edit-${pb.playbook_id}` }) : null,
             !pb.builtin ? (!confirming
               ? h(Button, { label: t.remove, small: true, variant: 'danger', disabled: busy !== null, onClick: () => setConfirmPbId(pb.playbook_id), testId: `wf-pb-remove-${pb.playbook_id}` })
               : h(React.Fragment, null,

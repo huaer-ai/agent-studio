@@ -148,12 +148,22 @@ export function importPlaybookBundle(registry, principal, rawBundle, {
   }
   requireThat(rawItems.length >= 1 && rawItems.length <= MAX_BUNDLE_PLAYBOOKS, 'playbook-invalid', `bundle must contain 1..${MAX_BUNDLE_PLAYBOOKS} playbooks`);
 
+  const isBundleArray = Array.isArray(rawBundle.playbooks);
   const existingIds = new Set(registry.list(principal).map(p => p.playbook_id));
   const validated = [];
   const seenInBundle = new Set();
   for (const item of rawItems) {
     const spec = validateSpec(item);
-    requireThat(spec.playbook_id !== defaultPlaybookId, 'playbook-builtin-immutable', `bundle cannot overwrite built-in "${defaultPlaybookId}"`);
+    if (spec.playbook_id === defaultPlaybookId) {
+      if (isBundleArray && !overwrite) {
+        if (!seenInBundle.has(spec.playbook_id)) {
+          seenInBundle.add(spec.playbook_id);
+          validated.push({ spec, action: 'skip', builtin: true });
+        }
+        continue;
+      }
+      requireThat(false, 'playbook-builtin-immutable', `bundle cannot overwrite built-in "${defaultPlaybookId}"`);
+    }
     requireThat(!seenInBundle.has(spec.playbook_id), 'playbook-invalid', `duplicate playbook_id "${spec.playbook_id}" in bundle`);
     seenInBundle.add(spec.playbook_id);
     const exists = existingIds.has(spec.playbook_id);

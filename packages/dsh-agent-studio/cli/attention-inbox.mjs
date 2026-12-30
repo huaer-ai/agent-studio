@@ -351,7 +351,7 @@ export async function buildAttentionInboxEnriched(principal, input = {}, deps = 
   return inbox;
 }
 
-const SYNTHETIC_SESSION = /^(?:subagent|pr-fix|autopilot|race|verifier)-/;
+const SYNTHETIC_SESSION = /^(?:subagent|pr-fix|autopilot|race|verifier|wf)-/i;
 
 export async function readSessionTitles(ids, ctx) {
   const titles = new Map();
@@ -418,6 +418,9 @@ export function settleInboxItems(principal, input = {}, { runLineage, assistantT
       try {
         journal.markRead(principal, rid, true);
         settled.push(rid);
+        // Prevent settled failed runs from reappearing as zombie triage cards (Wave C5).
+        try { assistantTriage?.autoResolveByDedupePrefix?.(principal, `run_fail:${rid}`, { state: 'dismissed' }); }
+        catch (tErr) { console.warn('agent-studio: inbox settle triage sync skipped for %s: %s', rid, tErr?.message ?? tErr); }
       } catch (err) {
         if (input.all_unread !== true) throw err;
         console.warn('agent-studio: inbox settle skipped for %s: %s', rid, err?.message ?? err);

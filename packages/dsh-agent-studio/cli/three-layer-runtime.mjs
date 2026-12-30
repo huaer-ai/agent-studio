@@ -15,6 +15,7 @@ import {
 import { dispatchProjectRpc, isProjectRpc } from './phase1-rpc.mjs';
 import { createStudioTriageBridge } from './assistant-dsh-bridge.mjs';
 import { installStudioMemoryContext } from './assistant-home.mjs';
+import { installTurnEndMemoryHook } from './assistant-turn-memory.mjs';
 import { dispatchAssistantRpc, isAssistantRpc } from './phase2-assistant-rpc.mjs';
 import { createWorkflowEnginePorts, dispatchWorkflowRpc, isWorkflowRpc } from './phase3-workflow-rpc.mjs';
 
@@ -34,6 +35,10 @@ export function createThreeLayerRuntime({
   const assistantTriage = new AssistantTriageService({ store, budgetGuard: dynamicBudgetPort });
   const memoryPromptHook = installStudioMemoryContext(ctx, {
     assistantMemory, router, workspaces, projects, principal: store.principal, logger,
+  });
+  let eventHub = null;
+  const turnMemoryHook = installTurnEndMemoryHook(ctx, {
+    assistantMemory, router, workspaces, principal: store.principal, getHub: () => eventHub, logger,
   });
   const playbooks = new PlaybookRegistry({ store });
   const workflowEngine = new WorkflowEngine({
@@ -56,7 +61,8 @@ export function createThreeLayerRuntime({
     })
     : null;
 
-  function enableWorkflowReconciliation() {
+  function enableWorkflowReconciliation({ hub = null } = {}) {
+    if (hub) eventHub = hub;
     workflowReconcileReady = true;
     workflowEngine.reconcilePendingRuns(store.principal, { envlessOnly: true });
     if (typeof workspaces?.list === 'function') {
@@ -120,6 +126,7 @@ export function createThreeLayerRuntime({
       workflowReconcileReady = false;
       try { unsubWorkspaceConn?.(); } catch (err) { logger?.debug?.('agent-studio: three-layer ws unsub skipped: %s', err?.message ?? err); }
       memoryPromptHook?.dispose?.();
+      turnMemoryHook?.dispose?.();
       workflowEngine.dispose();
       assistantTriage.setTriageRunner(null);
       triageBridge?.dispose?.();
