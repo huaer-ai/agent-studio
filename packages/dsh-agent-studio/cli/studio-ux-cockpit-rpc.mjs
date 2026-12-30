@@ -385,9 +385,10 @@ export async function handleSessionPolicySet(principal, input, {
   if (switchApplied && (input.backend !== undefined || input.model !== undefined || input.reasoning_effort !== undefined || input.dsh_provider !== undefined)) {
     const cwdNow = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? '';
     const loc = cwdNow && router?.locate ? router.locate(cwdNow) : null;
+    const wsId = loc?.workspace_id ?? (loc?.anchor ? workspaces?.byAnchor?.(principal, loc.anchor)?.workspace_id : null);
     const prov = deriveProviderFromPolicy(policy);
-    if (loc?.workspace_id && prov) {
-      saveWorkspaceModelMemory(store, principal, loc.workspace_id, { ...prov, backend: policy.backend, ...(policy.dsh_provider ? { dsh_provider: policy.dsh_provider } : {}), reasoning_effort: policy.reasoning_effort || null });
+    if (wsId && prov) {
+      saveWorkspaceModelMemory(store, principal, wsId, { ...prov, backend: policy.backend, ...(policy.dsh_provider ? { dsh_provider: policy.dsh_provider } : {}), reasoning_effort: policy.reasoning_effort || null });
     }
   }
   store?.audit?.(principal, 'session.policy.set', sessionId, 'done', {

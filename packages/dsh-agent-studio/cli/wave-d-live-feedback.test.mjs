@@ -194,13 +194,20 @@ describe('Wave D — Live feedback fixes (HTML preview, model memory, proactive 
       };
       const router = {
         locate(cwd) {
-          if (cwd === '/anchors/ws-a') return { workspace_id: 'ws-a' };
-          if (cwd === '/anchors/ws-b') return { workspace_id: 'ws-b' };
+          if (cwd === '/anchors/ws-a') return { anchor: '/anchors/ws-a', root: '/remote/a' };
+          if (cwd === '/anchors/ws-b') return { anchor: '/anchors/ws-b', root: '/remote/b' };
+          return null;
+        },
+      };
+      const workspaces = {
+        byAnchor(_principal, anchor) {
+          if (anchor === '/anchors/ws-a') return { workspace_id: 'ws-a' };
+          if (anchor === '/anchors/ws-b') return { workspace_id: 'ws-b' };
           return null;
         },
       };
       const sessionDefaults = new Map();
-      const memHook = installWorkspaceModelMemory(ctx, { store, router, sessionDefaults, principal: 'owner' });
+      const memHook = installWorkspaceModelMemory(ctx, { store, router, workspaces, sessionDefaults, principal: 'owner' });
 
       // Simulate REAL DSH 0.4 2-arg `session/event(session, event)` in Workspace A, Workspace B, and Super Agent
       const sA1 = { id: 's-a1', header: { cwd: '/anchors/ws-a' } };
