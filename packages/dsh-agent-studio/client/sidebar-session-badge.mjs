@@ -11,8 +11,13 @@ export function ssbComputeSessionBadgeState({ sessionId, ws, host, runs = [], hi
   const activeRun = runs.find(r => r?.session_id === sessionId && (r.state === 'running' || r.state === 'queued')) ?? null;
   const hasApproval = Boolean(activeRun?.pending_approval_id) || pendingApprovals.some(a => a?.session_id === sessionId);
   const unreadForSession = historyRuns.filter(r => r?.session_id === sessionId && !r.read_at && r.read !== true);
-  const hasUnreadFailed = unreadForSession.some(r => r.state === 'failed' || r.state === 'interrupted');
-  const hasUnreadDone = unreadForSession.some(r => r.state === 'completed');
+  const tsOf = r => Date.parse(r?.finished_at || r?.updated_at || r?.started_at || '') || 0;
+  const allTerminal = [...runs, ...historyRuns].filter(r => r?.session_id === sessionId && r.state !== 'running' && r.state !== 'queued');
+  const latestAny = allTerminal.reduce((best, r) => (!best || tsOf(r) > tsOf(best) ? r : best), null);
+  const latestUnread = unreadForSession.reduce((best, r) => (!best || tsOf(r) > tsOf(best) ? r : best), null);
+  const supersededBySuccess = Boolean(latestAny && latestAny.state === 'completed' && latestUnread && tsOf(latestAny) > tsOf(latestUnread));
+  const hasUnreadFailed = Boolean(!supersededBySuccess && latestUnread && (latestUnread.state === 'failed' || latestUnread.state === 'interrupted'));
+  const hasUnreadDone = Boolean(!hasUnreadFailed && latestUnread && latestUnread.state === 'completed');
   const pinned = Boolean(sessionMeta?.pinned);
   const branch = sessionMeta?.branch || ws?.worktree?.branch || '';
   const diffAdds = sessionMeta?.diff_additions ?? 0;

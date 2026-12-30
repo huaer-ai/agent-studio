@@ -134,9 +134,21 @@ export const THREE_LAYER_TEXT = {
     as1Hint: 'Read-only external event triage (outside main chat history), zero-process overnight checkpoints, and long-term preferences.',
     as1DigestTitle: 'Morning & Attention Digest',
     as1DigestClear: 'All clear — no open triage items or sleeping overnight checkpoints.',
+    as1DigestHeadline: (c, usd) => {
+      const parts = [];
+      if (c?.stalled > 0) parts.push(`${c.stalled} stalled`);
+      if (c?.sleeping_checkpoints > 0) parts.push(`${c.sleeping_checkpoints} overnight checkpoint(s)`);
+      if (c?.urgent > 0) parts.push(`${c.urgent} urgent`);
+      if (c?.action > 0) parts.push(`${c.action} action`);
+      if (c?.info > 0) parts.push(`${c.info} info`);
+      if (typeof usd === 'number' && usd > 0) parts.push(`today $${usd.toFixed(2)}`);
+      return parts.length > 0 ? `Studio Digest: ${parts.join(' · ')}` : 'All clear — no open triage items or sleeping overnight checkpoints.';
+    },
     as1DigestUrgent: n => `${n} urgent`,
     as1DigestAction: n => `${n} action`,
     as1DigestCheckpoints: n => `${n} sleeping checkpoint(s)`,
+    as1StalledChip: n => `${n} stalled`,
+    as1DigestTimeLabel: 'Time (UTC)',
     as1CheckpointsTitle: 'Overnight Human Checkpoints',
     as1CheckpointsEmpty: 'No sleeping checkpoints awaiting review.',
     as1ResumeBtn: 'Resume',
@@ -173,6 +185,11 @@ export const THREE_LAYER_TEXT = {
     as1MemoryTitle: 'Long-Term Memory',
     as1MemoryHint: 'Preferences, decisions, and workflow notes. Plaintext tokens and keys are mechanically rejected.',
     as1MemoryAddBtn: 'Add memory',
+    as1MemoryCompactBtn: 'Compact',
+    as1ConfirmBtn: 'Confirm',
+    as1DraftBadge: 'draft',
+    as1CompactEmpty: 'Memory is already compact (0 duplicates).',
+    as1CompactedMsg: n => `Compacted memory: archived ${n} duplicate(s).`,
     as1MemoryEmpty: 'No long-term memory entries yet.',
     as1MemoryScope: 'Scope',
     as1MemoryScopeGlobal: 'Global',
@@ -195,9 +212,12 @@ export const THREE_LAYER_TEXT = {
     // Autopilot <-> Playbooks & Workflows switcher & Layer 2
     apSubRules: 'Autopilot Rules',
     apSubWorkflows: 'Playbooks & Workflows',
+    apPlaybookId: 'Layer 2 Playbook (optional)',
+    apPlaybookDirectOpt: 'Direct Coder → Verifier (no playbook)',
     wfTitle: 'Layer 2 Declarative Playbooks & Detached Workflows',
     wfHint: 'Zero-eval declarative Playbook packs with subtractive privilege checks and crash-safe detached async WorkflowRuns.',
     wfPlaybooksTitle: 'Declarative Playbooks',
+    wfExportBundleBtn: 'Export bundle',
     wfRegisterBtn: 'Register Playbook JSON',
     wfLoadExampleBtn: 'Load example template',
     wfBuiltinBadge: 'Built-in',
@@ -208,6 +228,7 @@ export const THREE_LAYER_TEXT = {
     wfProjectLabel: 'Project (optional)',
     wfGoalLabel: 'Goal',
     wfGoalPh: 'Describe the engineering goal for this multi-stage workflow…',
+    wfInputsLabel: 'Inputs JSON (optional, for {{input.*}})',
     wfStartBtn: 'Start workflow',
     wfStartedNotice: id => `Detached workflow ${id} started and persisted.`,
     wfReconcileBtn: 'Reconcile pending',
@@ -217,6 +238,11 @@ export const THREE_LAYER_TEXT = {
     wfFilterAll: 'All',
     wfFilterActive: 'Running',
     wfFilterSleeping: 'Sleeping',
+    wfFilterCompleted: 'Completed',
+    wfFilterFailed: 'Failed',
+    wfStageReplayBtn: 'Logs',
+    wfStageDiffBtn: 'Diff',
+    wfStageHideLogs: 'Hide',
     wfExpandStages: 'Stages',
     wfHideStages: 'Hide stages',
     wfResumeBtn: 'Resume gate',
@@ -284,9 +310,21 @@ export const THREE_LAYER_TEXT = {
     as1Hint: '外部事件无工具只读分诊（不污染主对话历史）、零活进程过夜检查点，以及个人长期偏好记忆。',
     as1DigestTitle: '晨间摘要与注意力压缩',
     as1DigestClear: '一切平稳——暂无待处理分诊事件或过夜休眠检查点。',
+    as1DigestHeadline: (c, usd) => {
+      const parts = [];
+      if (c?.stalled > 0) parts.push(`${c.stalled} 项停滞`);
+      if (c?.sleeping_checkpoints > 0) parts.push(`${c.sleeping_checkpoints} 个过夜检查点`);
+      if (c?.urgent > 0) parts.push(`${c.urgent} 项紧急`);
+      if (c?.action > 0) parts.push(`${c.action} 项待办`);
+      if (c?.info > 0) parts.push(`${c.info} 条信息`);
+      if (typeof usd === 'number' && usd > 0) parts.push(`今日 $${usd.toFixed(2)}`);
+      return parts.length > 0 ? `晨间摘要：${parts.join(' · ')}` : '一切平稳——暂无待处理分诊事件或过夜休眠检查点。';
+    },
     as1DigestUrgent: n => `${n} 项紧急`,
     as1DigestAction: n => `${n} 项待办`,
     as1DigestCheckpoints: n => `${n} 个过夜检查点`,
+    as1StalledChip: n => `${n} 项停滞`,
+    as1DigestTimeLabel: '推送时间 (UTC)',
     as1CheckpointsTitle: '过夜人工检查点',
     as1CheckpointsEmpty: '当前没有休眠等待审批的过夜检查点。',
     as1ResumeBtn: '恢复执行',
@@ -317,12 +355,17 @@ export const THREE_LAYER_TEXT = {
     as1TriagePromoted: (id, ref) => `${id} 已推进至 ${ref}。`,
     as1TriageNeedsSession: '请先打开一次常驻助手初始化会话后再重试。',
     as1TriageStates: { open: '待处理', promoted: '已推进', dismissed: '已忽略' },
-    as1SumAssistant: n => `${n} 助手待办`,
+    as1SumAssistant: n => `${n} 助手紧急`,
     as1InboxCheckpoints: '过夜检查点',
     as1InboxTriage: '只读分诊',
     as1MemoryTitle: '长期记忆',
     as1MemoryHint: '记录个人偏好、架构决策与工作流备注；机械拦截明文密钥与令牌。',
     as1MemoryAddBtn: '新增记忆',
+    as1MemoryCompactBtn: '去重整理',
+    as1ConfirmBtn: '确认生效',
+    as1DraftBadge: '草稿',
+    as1CompactEmpty: '长期记忆已很精简（0 条重复）。',
+    as1CompactedMsg: n => `已整理长期记忆：归档 ${n} 条重复项。`,
     as1MemoryEmpty: '还没有长期记忆条目。',
     as1MemoryScope: '作用域',
     as1MemoryScopeGlobal: '全局',
@@ -344,9 +387,12 @@ export const THREE_LAYER_TEXT = {
     as1CpStates: { sleeping_awaiting_human: '休眠待审', resumed: '已恢复', cancelled: '已取消', expired: '已过期' },
     apSubRules: 'Autopilot 规则',
     apSubWorkflows: 'Playbook 与异步编排',
+    apPlaybookId: 'Layer 2 Playbook 编排模板（可选）',
+    apPlaybookDirectOpt: '直接执行 Coder → Verifier（不使用 Playbook）',
     wfTitle: 'Layer 2 声明式 Playbook 与分离异步编排',
     wfHint: '纯声明式零 eval 外部配置包（权限只减不增），确定性 op_id 崩溃续跑与过夜人工闸门。',
     wfPlaybooksTitle: '声明式 Playbook 配置包',
+    wfExportBundleBtn: '导出配置包',
     wfRegisterBtn: '导入 Playbook JSON',
     wfLoadExampleBtn: '载入示例模板',
     wfBuiltinBadge: '出厂内置',
@@ -357,6 +403,7 @@ export const THREE_LAYER_TEXT = {
     wfProjectLabel: '归属项目（可选）',
     wfGoalLabel: '任务目标',
     wfGoalPh: '描述希望该多阶段编排自动完成的研发目标…',
+    wfInputsLabel: '输入参数 JSON（可选，用于 {{input.*}}）',
     wfStartBtn: '立即启动',
     wfStartedNotice: id => `异步编排 ${id} 已持久化并进入后台推进。`,
     wfReconcileBtn: '对账续跑',
@@ -366,6 +413,11 @@ export const THREE_LAYER_TEXT = {
     wfFilterAll: '全部',
     wfFilterActive: '运行中',
     wfFilterSleeping: '休眠待审',
+    wfFilterCompleted: '已完成',
+    wfFilterFailed: '失败',
+    wfStageReplayBtn: '日志',
+    wfStageDiffBtn: '改动',
+    wfStageHideLogs: '收起',
     wfExpandStages: '阶段明细',
     wfHideStages: '收起阶段',
     wfResumeBtn: '放行闸门',

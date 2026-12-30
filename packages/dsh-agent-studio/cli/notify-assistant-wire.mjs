@@ -4,7 +4,7 @@ import { createDigestPushScheduler } from './extensions-port.mjs';
 import { StudioError } from '../store.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { deliverSessionFollowup } from './assistant-dsh-bridge.mjs';
-import { assertResidentTargetSafeAsync, getResidentAssistantSessionId } from './assistant-home.mjs';
+import { assertResidentTargetSafeAsync, ensureResidentAssistantHome, getResidentAssistantSessionId } from './assistant-home.mjs';
 
 const IM_ASSISTANT_WINDOW_MS = 60_000;
 const IM_ASSISTANT_MAX_PER_MIN = 10;
@@ -114,7 +114,7 @@ export function buildDigestWithBudget(principal, {
 
 export function createNotifyCommandHost({
   ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage,
-  budgetLedger, projects, assistantTriage, ensureFreshSubscription, getSessionPersistence,
+  budgetLedger, projects, assistantTriage, dshModelSync, ensureFreshSubscription, getSessionPersistence,
   buildSnapshot,
 } = {}) {
   const imRateMap = new Map();
@@ -135,7 +135,7 @@ export function createNotifyCommandHost({
       workspaces: typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [],
     }),
     dispatchRun: (principal, req) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
-      coordinator, runLineage, workspaces, profiles, daemons, store, budgetLedger, projects, ensureFreshSubscription,
+      coordinator, runLineage, hosts, workspaces, profiles, daemons, store, budgetLedger, projects, dshModelSync, ensureFreshSubscription,
     }),
     askRun: (principal, { op_id, run_id, text }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'input', text }),
     cancelRun: (principal, { op_id, run_id, reason }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'interrupt', reason }),
@@ -144,7 +144,15 @@ export function createNotifyCommandHost({
     listCheckpoints: principal => assistantTriage?.listCheckpoints?.(principal, { state: 'sleeping_awaiting_human', limit: 10 }) ?? [],
     askAssistant: async (principal, { op_id, message, actorUserId }) => {
       checkImRate(`${principal}:${actorUserId || 'owner'}`);
-      const residentSid = getResidentAssistantSessionId(store, principal);
+      let residentSid = getResidentAssistantSessionId(store, principal);
+      if (!residentSid && ctx) {
+        try {
+          const home = await ensureResidentAssistantHome(principal, { ctx, workspaces, store, getSessionPersistence });
+          residentSid = home?.session_id ?? null;
+        } catch (err) {
+          console.warn('agent-studio: IM /assistant auto-adopt home skipped:', err?.message ?? err);
+        }
+      }
       const controller = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
       if (residentSid && controller && typeof controller.resolveAgent === 'function') {
         await assertResidentTargetSafeAsync(ctx, residentSid, { sessionPersistence: getSessionPersistence });

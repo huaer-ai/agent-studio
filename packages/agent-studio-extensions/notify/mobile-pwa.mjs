@@ -419,6 +419,10 @@ export function createMobileApprovalHttp({ notifyService, admit, rateLimitMax = 
       sendStatic(req, res, 'text/javascript; charset=utf-8', `${MOBILE_COPY_JS}\n${MOBILE_REMOTE_JS}\n${MOBILE_ASSISTANT_JS}\n${MOBILE_APP_JS}`, base);
       return;
     }
+    if (pathname !== MOBILE_PWA_PREFIX && pathname !== `${MOBILE_PWA_PREFIX}/` && pathname !== `${MOBILE_PWA_PREFIX}/index.html`) {
+      writeJson(res, 404, { ok: false, error: 'not-found' });
+      return;
+    }
     sendStatic(req, res, 'text/html; charset=utf-8', MOBILE_HTML, {
       ...base,
       'x-frame-options': 'DENY',

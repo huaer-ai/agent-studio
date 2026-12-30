@@ -236,19 +236,19 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
             : (t.as1TriageEngineOk ? t.as1TriageEngineOk(triageStatus.route) : `AI Triage · ${triageStatus.route}`)) : null,
           h(Button, { label: t.as1TriageConfigBtn ?? 'Model', small: true, variant: 'ghost', onClick: () => setEditingTriageModel(v => !v), testId: 'as1-triage-config-toggle' }),
           h('span', { className: 'as-grow' }),
-          counts.stalled > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'as1-digest-stalled-chip' }, `${counts.stalled} stalled`) : null,
+          counts.stalled > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'as1-digest-stalled-chip' }, t.as1StalledChip ? t.as1StalledChip(counts.stalled) : `${counts.stalled} stalled`) : null,
           counts.urgent > 0 ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, t.as1DigestUrgent ? t.as1DigestUrgent(counts.urgent) : `${counts.urgent} urgent`) : null,
           counts.action > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.as1DigestAction ? t.as1DigestAction(counts.action) : `${counts.action} action`) : null,
           counts.sleeping_checkpoints > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.as1DigestCheckpoints ? t.as1DigestCheckpoints(counts.sleeping_checkpoints) : `${counts.sleeping_checkpoints} checkpoints`) : null),
         h('div', { className: 'as-muted', style: { marginTop: '6px' }, 'data-testid': 'as1-digest-headline' },
           ((counts.urgent ?? 0) + (counts.action ?? 0) + (counts.info ?? 0) + (counts.sleeping_checkpoints ?? 0) + (counts.stalled ?? 0)) === 0
             ? (t.as1DigestClear ?? 'All clear.')
-            : (digest?.headline || (t.as1DigestClear ?? 'All clear.'))),
+            : (typeof t.as1DigestHeadline === 'function' ? t.as1DigestHeadline(counts, digest?.today_usd) : (digest?.headline || (t.as1DigestClear ?? 'All clear.')))),
         Array.isArray(digest?.stalled) && digest.stalled.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '8px' }, 'data-testid': 'as1-stalled-radar' },
           ...digest.stalled.map(st => h('div', { key: `${st.kind}:${st.ref_id}`, className: 'as-note', 'data-tone': st.severity === 'urgent' ? 'bad' : 'warn', style: { fontSize: '12px' } },
             h('strong', null, st.title),
             st.suggested_action ? h('div', { className: 'as-mono as-muted', style: { fontSize: '11px' } }, `→ ${st.suggested_action}`) : null))) : null,
-        triageStatus?.last_runner_error?.message ? h('div', { className: 'as-mono as-muted', style: { marginTop: '4px', fontSize: '11px' }, 'data-testid': 'as1-triage-last-err' },
+        triageDegraded && triageStatus?.last_runner_error?.message ? h('div', { className: 'as-mono as-muted', style: { marginTop: '4px', fontSize: '11px' }, 'data-testid': 'as1-triage-last-err' },
           `⚠ ${triageStatus.last_runner_error.code || 'triage'}: ${triageStatus.last_runner_error.message}`) : null,
         editingTriageModel ? h('div', { className: 'as-row', style: { marginTop: '8px', gap: '6px' }, 'data-testid': 'as1-triage-model-picker' },
           h('select', { className: 'as-input as-grow', value: triageModelPick, 'data-testid': 'as1-triage-model-select', onChange: e => setTriageModelPick(e.target.value) },
@@ -265,7 +265,16 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
               type: 'checkbox', checked: digestSched.enabled === true, disabled: busy !== null, 'data-testid': 'as1-digest-sched-toggle',
               onChange: e => saveDigestSched({ enabled: e.target.checked, hour_utc: digestSched.hour_utc, minute_utc: digestSched.minute_utc }),
             }),
-            h('span', { className: 'as-muted' }, `${t.as1DigestSchedEnable ?? 'Daily push (UTC)'} ${String(digestSched.hour_utc).padStart(2, '0')}:${String(digestSched.minute_utc).padStart(2, '0')}`)),
+            h('span', { className: 'as-muted' }, t.as1DigestSchedEnable ?? 'Daily push (UTC)')),
+          h('input', {
+            type: 'time', className: 'as-input as-mono', style: { width: '92px', padding: '2px 6px', fontSize: '12px' },
+            disabled: busy !== null, 'aria-label': t.as1DigestTimeLabel ?? 'Time (UTC)', 'data-testid': 'as1-digest-sched-time',
+            value: `${String(digestSched.hour_utc).padStart(2, '0')}:${String(digestSched.minute_utc).padStart(2, '0')}`,
+            onChange: e => {
+              const m = /^(\d{2}):(\d{2})$/.exec(String(e.target.value ?? ''));
+              if (m) void saveDigestSched({ enabled: digestSched.enabled === true, hour_utc: Number(m[1]), minute_utc: Number(m[2]) });
+            },
+          }),
           h('span', { className: 'as-grow' }),
           h(Button, {
             label: t.as1DigestPushNow ?? 'Push now', small: true, variant: 'ghost', disabled: busy !== null, testId: 'as1-digest-push-now',
@@ -334,7 +343,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
           item.triage_model === 'deterministic-fallback' ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': `as1-triage-fb-${item.triage_id}` }, t.as1FallbackBadge ?? 'regex fallback') : null,
           item.project_id ? h('span', { className: 'as-chip' }, projName(item.project_id)) : null,
           h('span', { className: 'as-grow' }),
-          item.state === 'open' ? h(React.Fragment, null,
+          item.state === 'open' ? h('div', { className: 'as-actions', style: { flexWrap: 'nowrap', flex: 'none' } },
             h(Button, {
               label: t.as1PromoteAssistantBtn ?? t.as1PromoteBtn ?? 'Send to Assistant', small: true, variant: 'primary', disabled: busy !== null,
               testId: `as1-triage-promote-${item.triage_id}`,
@@ -363,9 +372,9 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
           onClick: () => run('mem-compact', async () => {
             const preview = await call('memory.compact', { dry_run: true });
             const dupes = preview?.archive_candidates?.length ?? 0;
-            if (dupes === 0) { if (alive.current) setNotice('Memory is already compact (0 duplicates).'); return; }
+            if (dupes === 0) { if (alive.current) setNotice(t.as1CompactEmpty ?? 'Memory is already compact (0 duplicates).'); return; }
             const done = await call('memory.compact', { dry_run: false });
-            if (alive.current) { setNotice(`Compacted memory: archived ${done?.archived_count ?? dupes} duplicate(s).`); await refresh(triageFilter); }
+            if (alive.current) { setNotice(t.as1CompactedMsg ? t.as1CompactedMsg(done?.archived_count ?? dupes) : `Compacted memory: archived ${done?.archived_count ?? dupes} duplicate(s).`); await refresh(triageFilter); }
           }),
         }),
         h(Button, {
@@ -402,7 +411,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
         return h('div', { key: mem.memory_id, className: 'as-card', 'data-testid': 'as1-mem-row', 'data-memory-id': mem.memory_id },
           h('div', { className: 'as-row' },
             h('code', { className: 'as-mono' }, mem.key),
-            mem.confirmed === false ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': `as1-mem-draft-${mem.memory_id}` }, 'draft') : null,
+            mem.confirmed === false ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': `as1-mem-draft-${mem.memory_id}` }, t.as1DraftBadge ?? 'draft') : null,
             h('span', { className: 'as-chip' }, t.as1Categories?.[mem.category] ?? mem.category),
             h('span', { className: 'as-chip' }, mem.scope === 'project' && mem.project_id ? projName(mem.project_id) : (t.as1MemoryScopeGlobal ?? 'Global')),
             h('span', { className: 'as-grow' }),

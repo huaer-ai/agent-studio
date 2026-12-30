@@ -4,12 +4,14 @@ import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { StudioError, requireThat } from '../store.mjs';
 import { shellQuote } from './code-agents-auth.mjs';
+import { extractConciseStderrError } from './dsh-llm-bridge-format.mjs';
 import {
   buildOAuthRefreshRequest, normalizeInstallationId, parseOAuthRefreshResponse, parseRawSubscriptionAuth,
 } from './subscription-auth-parse.mjs';
 
 export async function runDaemonExecWithStdin(client, { execId, argv, env = {}, stdinText, timeoutMs = 25000 }) {
   let stdout = '';
+  let stderr = '';
   let exitCode = -1;
   await new Promise((resolve, reject) => {
     let settled = false;
@@ -34,6 +36,9 @@ export async function runDaemonExecWithStdin(client, { execId, argv, env = {}, s
       if (ev.kind === 'stdout') {
         const b64 = typeof ev.data_b64 === 'string' ? ev.data_b64 : (typeof ev.data?.base64 === 'string' ? ev.data.base64 : '');
         stdout += b64 ? Buffer.from(b64, 'base64').toString('utf8') : (typeof ev.data?.text === 'string' ? ev.data.text : '');
+      } else if (ev.kind === 'stderr') {
+        const b64 = typeof ev.data_b64 === 'string' ? ev.data_b64 : (typeof ev.data?.base64 === 'string' ? ev.data.base64 : '');
+        stderr += b64 ? Buffer.from(b64, 'base64').toString('utf8') : (typeof ev.data?.text === 'string' ? ev.data.text : '');
       } else if (ev.kind === 'exit' || ev.kind === 'exited') {
         exitCode = ev.exit_code ?? ev.data?.exit_code ?? 0;
         done();
@@ -48,7 +53,7 @@ export async function runDaemonExecWithStdin(client, { execId, argv, env = {}, s
       return typeof client.execStdin === 'function' ? client.execStdin(stdinPayload) : client.call('exec.stdin', stdinPayload);
     }).catch(done);
   });
-  return { stdout, exitCode };
+  return { stdout, stderr, exitCode };
 }
 
 /**
@@ -85,15 +90,17 @@ export async function refreshAgyViaHostCli({ client, cliPath, proxyEnv = {}, rec
   }
   scriptParts.push(
     'cat > "$T/.gemini/antigravity-cli/antigravity-oauth-token"',
-    `HOME="$T" ${shellQuote(cliPath)} usage >/dev/null 2>&1 || true`,
+    `HOME="$T" ${shellQuote(cliPath)} usage >&2 || true`,
     'cat "$T/.gemini/antigravity-cli/antigravity-oauth-token"',
   );
-  const { stdout, exitCode } = await runDaemonExecWithStdin(client, {
+  const { stdout, stderr, exitCode } = await runDaemonExecWithStdin(client, {
     execId, argv: ['/bin/sh', '-c', scriptParts.join('; ')], env: proxyEnv, stdinText: seedDoc, timeoutMs: 25000,
   });
-  requireThat(exitCode === 0 && stdout.trim().startsWith('{'), 'subscription-refresh-failed', `agy refresh helper exited with code ${exitCode}`);
+  const detail = extractConciseStderrError(stderr);
+  const detailSuffix = detail ? ` (${detail.slice(0, 180)})` : '';
+  requireThat(exitCode === 0 && stdout.trim().startsWith('{'), 'subscription-refresh-failed', `agy refresh helper exited with code ${exitCode}${detailSuffix}`);
   const refreshed = parseRawSubscriptionAuth('agy', stdout);
-  requireThat(refreshed.expires_at > nowSec() + 60, 'subscription-refresh-failed', 'agy token did not advance expiry during refresh (check host proxy or re-authenticate)');
+  requireThat(refreshed.expires_at > nowSec() + 60, 'subscription-refresh-failed', `agy token did not advance expiry during refresh (check host proxy or re-authenticate)${detailSuffix}`);
   return refreshed;
 }
 

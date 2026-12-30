@@ -90,7 +90,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
   const SecretRefInput = createSecretRefInput({ React, call, Button });
   const WorkflowsPanel = createWorkflowsPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead });
 
-  function AutopilotRuleForm({ t, workspaces, profiles = [], initial, busy, onCancel, onSubmit }) {
+  function AutopilotRuleForm({ t, workspaces, profiles = [], playbooks = [], initial, busy, onCancel, onSubmit }) {
     const [form, setForm] = useState(() => initial ? apFormFromRule(initial) : apEmptyForm());
     const [webhookSecretValue, setWebhookSecretValue] = useState('');
     const [credMap, setCredMap] = useState({});
@@ -196,8 +196,13 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
               ...backendChoices.map(b => h('option', { key: b, value: b }, b)))),
           h(Field, { label: t.autopilotCoderPrompt },
             h(TextInput, { value: form.coder_prompt, onChange: v => set('coder_prompt', v), placeholder: t.apCoderPromptPh ?? 'Run tests and fix regressions', testId: 'autopilot-coder-prompt' })),
-          h(Field, { label: t.apPlaybookId ?? 'Layer 2 Playbook ID (optional)', wide: true },
-            h(TextInput, { value: form.playbook_id, onChange: v => set('playbook_id', v), placeholder: 'default-general (leave blank for direct Coder->Verifier)', mono: true, testId: 'autopilot-playbook-id' }))) : null,
+          h(Field, { label: t.apPlaybookId ?? 'Layer 2 Playbook (optional)', wide: true },
+            h('select', { className: 'as-input', value: form.playbook_id, 'data-testid': 'autopilot-playbook-id', onChange: e => set('playbook_id', e.target.value) },
+              h('option', { value: '' }, t.apPlaybookDirectOpt ?? 'Direct Coder → Verifier (no playbook)'),
+              ...(form.playbook_id && !playbooks.some(pb => pb.playbook_id === form.playbook_id)
+                ? [h('option', { key: form.playbook_id, value: form.playbook_id }, form.playbook_id)]
+                : []),
+              ...playbooks.map(pb => h('option', { key: pb.playbook_id, value: pb.playbook_id }, `${pb.name} (${pb.playbook_id})`))))) : null,
         form.template_kind !== 'single_sandbox' ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotVerifierBackend },
             h('select', { className: 'as-input', value: form.verifier_backend, 'data-testid': 'autopilot-verifier-backend', onChange: e => set('verifier_backend', e.target.value) },
@@ -229,6 +234,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const [subView, setSubView] = useState(() => (intent?.view === 'workflows' ? 'workflows' : 'rules'));
     const [rules, setRules] = useState([]);
     const [runs, setRuns] = useState([]);
+    const [playbooks, setPlaybooks] = useState([]);
     const [loaded, setLoaded] = useState(false);
     const [localError, setLocalError] = useState(null);
     const [notice, setNotice] = useState(null);
@@ -248,13 +254,15 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
       ctrlRef.current = ctrl;
       const seq = ++seqRef.current;
       try {
-        const [rList, runList] = await Promise.all([
+        const [rList, runList, pbRes] = await Promise.all([
           call('autopilot.list', {}, { signal: ctrl?.signal ?? null }),
           call('autopilot.runs', { limit: 30 }, { signal: ctrl?.signal ?? null }),
+          call('playbook.list', {}, { signal: ctrl?.signal ?? null }).catch(() => ({ playbooks: [] })),
         ]);
         if (alive.current && seqRef.current === seq) {
           setRules(Array.isArray(rList) ? rList : []);
           setRuns(Array.isArray(runList) ? runList : []);
+          setPlaybooks(Array.isArray(pbRes?.playbooks) ? pbRes.playbooks : []);
           setLoaded(true);
           setLocalError(null);
         }
@@ -350,7 +358,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         h(Button, { label: '×', small: true, variant: 'ghost', title: t.close ?? 'Dismiss', ariaLabel: t.close ?? 'Dismiss', onClick: () => setNotice(null), testId: 'autopilot-notice-dismiss' })) : null,
       editing ? h(AutopilotRuleForm, {
         key: editing === 'new' ? 'form:new' : `form:${editing.rule_id}`,
-        t, workspaces: data.workspaces, profiles: data.profiles, initial: editing === 'new' ? null : editing, busy,
+        t, workspaces: data.workspaces, profiles: data.profiles, playbooks, initial: editing === 'new' ? null : editing, busy,
         onCancel: () => setEditing(null),
         onSubmit: (payload, secrets = []) => run('autopilot-save', async () => {
           for (const s of secrets) if (s.ref && s.value) await call('credential.set', { ref: s.ref, value: s.value });
@@ -420,6 +428,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             ruleName(item.rule_id) ? h('strong', { style: { fontSize: '12.5px' }, 'data-testid': `autopilot-run-rule-${item.ap_run_id}` }, ruleName(item.rule_id)) : null,
             h(Badge, { state: item.state, label: t.apStates?.[item.state] ?? item.state }),
             item.verdict ? h('span', { className: 'as-chip', 'data-tone': item.verdict === 'pass' ? 'ok' : item.verdict === 'fail' ? 'bad' : 'warn' }, t.verifierVerdicts?.[item.verdict] ?? item.verdict) : null,
+            item.workflow_run_id ? h(Button, { label: `🧩 ${item.workflow_run_id.slice(0, 12)} ↗`, small: true, variant: 'ghost', testId: `autopilot-wf-link-${item.ap_run_id}`, onClick: () => setSubView('workflows') }) : null,
             h('span', { className: 'as-muted' }, `${t.apTriggers?.[item.trigger_kind] ?? item.trigger_kind} · ${item.trigger_key}`),
             h('span', { className: 'as-grow' }),
             held ? h(Button, {

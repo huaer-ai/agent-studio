@@ -6,6 +6,9 @@ import { resolveDispatchHarness } from '../profiles/harness-presets.mjs';
 import { effectiveRunCostUsd } from './budget-ledger.mjs';
 import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
 import { createWorkflowWorktreePorts, extractProfileMcpNames } from './workflow-worktree-port.mjs';
+import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
+import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
+import { extractConciseStderrError } from './dsh-llm-bridge-format.mjs';
 
 export const WORKFLOW_RPC_METHODS = Object.freeze([
   'playbook.list',
@@ -69,14 +72,17 @@ export function extractProfileAllowedBackends(content) {
   return set.size > 0 ? [...set] : null;
 }
 
-function reconstructReplayTail(runLineage, principal, runId) {
+function reconstructReplayTail(runLineage, principal, runId, { stderrOnly = false } = {}) {
   if (!runLineage?.journal?.replayEvents) return '';
   try {
     const replayed = runLineage.journal.replayEvents(principal, runId, { after_seq: 0, limit: 200 });
     let tail = '';
     for (const ev of replayed?.events ?? []) {
-      const piece = ev?.data?.text ?? ev?.data?.delta ?? (typeof ev?.data === 'string' ? ev.data : '');
-      if (typeof piece === 'string' && piece) tail = (tail + piece).slice(-MAX_BUFFER_CHARS);
+      const isErrKind = ev?.kind === 'stderr' || ev?.kind === 'error';
+      if (stderrOnly && !isErrKind) continue;
+      if (!stderrOnly && isErrKind) continue;
+      const piece = ev?.data?.text ?? ev?.data?.delta ?? ev?.data?.error ?? ev?.data?.message ?? (typeof ev?.data === 'string' ? ev.data : '');
+      if (typeof piece === 'string' && piece) tail = (tail + (tail && isErrKind ? '\n' : '') + piece).slice(-MAX_BUFFER_CHARS);
     }
     return tail.slice(-2000);
   } catch (err) {
@@ -88,8 +94,16 @@ function reconstructReplayTail(runLineage, principal, runId) {
 /** Build thin control_plane dependency ports injected into pure-Node `WorkflowEngine` (N1). */
 export function createWorkflowEnginePorts({
   store, workspaces, hosts, profiles, daemons, coordinator, runLineage, git, getGit,
-  projects, budgetLedger, assistantTriage, ensureFreshSubscription,
+  projects, budgetLedger, assistantTriage, dshModelSync = null, codeAgents = null, ensureFreshSubscription,
 } = {}) {
+  const resolveMergedProfile = async (principal, hostId) => {
+    const base = profiles?.assignedForExecution ? (profiles.assignedForExecution(principal, hostId)?.content ?? null) : null;
+    if (dshModelSync && dshModelSync.lastRefreshedAt === 0 && typeof dshModelSync.refresh === 'function') {
+      await dshModelSync.refresh().catch(err => console.warn('agent-studio: workflow dshModelSync refresh skipped:', err?.message ?? err));
+    }
+    return mergeDshModelsIntoProfile(base, dshModelSync) ?? base;
+  };
+
   const resolveContext = async (principal, { project_id = null, environment_id = null } = {}) => {
     let ws = null;
     if (environment_id && workspaces?.get) {
@@ -118,11 +132,21 @@ export function createWorkflowEnginePorts({
         try { hostTags = hosts.get(principal, ws.host_id)?.tags ?? []; }
         catch (err) { console.warn('agent-studio: workflow host tags probe skipped:', err?.message ?? err); }
       }
-      if (profiles?.assignedForExecution) {
+      if (profiles?.assignedForExecution || dshModelSync) {
         try {
-          const content = profiles.assignedForExecution(principal, ws.host_id)?.content ?? null;
+          const content = await resolveMergedProfile(principal, ws.host_id);
           profileBackends = extractProfileAllowedBackends(content);
           profileMcpNames = extractProfileMcpNames(content);
+          if (codeAgents && Array.isArray(profileBackends)) {
+            const mergedSet = new Set(profileBackends);
+            for (const subB of ['claude-code', 'codex', 'agy']) {
+              const meta = codeAgents.subAuthHub?.getMeta?.(subB) ?? null;
+              const clusterValid = Boolean(meta && !(meta.expired && (!meta.has_refresh || meta.last_refresh_error)));
+              const hostAuth = codeAgents.getCachedAuth?.(ws.host_id, subB);
+              if (clusterValid || hostAuth?.authenticated) mergedSet.add(subB);
+            }
+            profileBackends = [...mergedSet];
+          }
         } catch (err) {
           console.warn('agent-studio: workflow profile backends probe skipped:', err?.message ?? err);
         }
@@ -136,33 +160,44 @@ export function createWorkflowEnginePorts({
     requireThat(Boolean(coordinator && typeof coordinator.dispatchAgentRun === 'function'), 'coordinator-unavailable', 'agent coordinator is not mounted');
     requireThat(Boolean(environment_id), 'invalid-input', 'environment_id is required to run agent workflow stage');
     const harness = resolveDispatchHarness(principal, { backend, environment_id }, { workspaces, profiles, daemons });
-    let subBinding = null;
-    if (!harness && typeof ensureFreshSubscription === 'function' && workspaces?.get) {
+    const ws = workspaces?.get ? workspaces.get(principal, environment_id) : null;
+    let effectiveModel = typeof model === 'string' && model.trim() ? model.trim() : undefined;
+    if (!effectiveModel && !harness && ws?.host_id && (profiles?.assignedForExecution || dshModelSync)) {
       try {
-        const ws = workspaces.get(principal, environment_id);
-        if (ws?.host_id) subBinding = await ensureFreshSubscription(ws.host_id, backend);
+        effectiveModel = resolveDefaultBackendModel(await resolveMergedProfile(principal, ws.host_id), backend);
       } catch (err) {
-        console.warn('agent-studio: workflow subscription refresh skipped:', err?.message ?? err);
+        console.warn('agent-studio: workflow default model lookup skipped:', err?.message ?? err);
       }
     }
+    let subBinding = null;
+    const modelStr = String(effectiveModel ?? '');
+    const usesSub = !harness && (modelStr.startsWith('subscription/') || modelStr.startsWith('subscription:')
+      || (['agy', 'claude-code', 'codex'].includes(backend) && (!modelStr || !modelStr.includes('/'))));
+    if (usesSub && typeof ensureFreshSubscription === 'function' && ws?.host_id) {
+      // Fail-fast on expired/broken subscription routes instead of dispatching with a dead token (P0-2).
+      subBinding = (await ensureFreshSubscription(ws.host_id, backend)) ?? null;
+    }
     const sessionId = `wf-${workflow_run_id}`;
-    const meta = { label: label || 'workflow' };
+    const meta = { label: label || 'workflow', ...(permission_mode ? { permission_mode } : {}) };
     const handleRegistered = rid => {
       subBinding?.recordRun?.(rid);
       runLineage?.recordDispatched?.(principal, {
-        run_id: rid, environment_id, session_id: sessionId, backend, model: model ?? '', state: RunState.running, last_seq: 0,
+        run_id: rid, environment_id, session_id: sessionId, backend, model: effectiveModel ?? '', state: RunState.running, last_seq: 0,
       }, meta);
       onRunRegistered?.(rid);
     };
-    const run = await coordinator.dispatchAgentRun(principal, {
+    const doDispatch = () => coordinator.dispatchAgentRun(principal, {
       op_id, environment_id, session_id: sessionId, backend,
       ...(harness ? { harness } : {}),
-      ...(model ? { model } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(permission_mode ? { permission_mode } : {}),
       prompt,
       label: label || 'workflow',
       onRunRegistered: handleRegistered,
     });
+    const run = typeof runLineage?.withDispatchMeta === 'function'
+      ? await runLineage.withDispatchMeta(meta, doDispatch)
+      : await doDispatch();
     subBinding?.recordRun?.(run.run_id);
     runLineage?.recordDispatched?.(principal, run, meta);
     return { run_id: run.run_id };
@@ -224,6 +259,7 @@ export function createWorkflowEnginePorts({
     let timer = null;
     let onAbort = null;
     let tail = '';
+    let errTail = '';
     const finish = out => {
       if (settled) return;
       settled = true;
@@ -247,6 +283,9 @@ export function createWorkflowEnginePorts({
         if (ev?.kind === 'assistant_delta' || ev?.kind === 'stdout') {
           const piece = ev.data?.text ?? ev.data?.delta ?? (typeof ev.data === 'string' ? ev.data : '');
           if (typeof piece === 'string' && piece) tail = (tail + piece).slice(-MAX_BUFFER_CHARS);
+        } else if (ev?.kind === 'stderr' || ev?.kind === 'error') {
+          const piece = ev.data?.text ?? ev.data?.error ?? ev.data?.message ?? (typeof ev.data === 'string' ? ev.data : '');
+          if (typeof piece === 'string' && piece) errTail = (errTail + (errTail ? '\n' : '') + piece).slice(-MAX_BUFFER_CHARS);
         } else if (ev?.kind === 'output' && typeof ev.data === 'string') {
           tail = (tail + ev.data).slice(-MAX_BUFFER_CHARS);
         } else if (ev?.kind === 'exited') {
@@ -257,10 +296,15 @@ export function createWorkflowEnginePorts({
             ? (st === RunState.completed && (exitCode === undefined || exitCode === null || exitCode === 0))
             : exitCode === 0;
           const hist = runLineage?.journal?.getRun?.(principal, runId);
+          const conciseErr = !ok
+            ? ((ev.data?.error && ev.data.error !== 'failed' ? ev.data.error : '')
+              || extractConciseStderrError(errTail || reconstructReplayTail(runLineage, principal, runId, { stderrOnly: true }))
+              || (st && st !== RunState.completed ? st : `exit ${exitCode}`))
+            : null;
           finish({
             ok,
             summary: tail.slice(-2000) || reconstructReplayTail(runLineage, principal, runId),
-            error: ok ? null : (ev.data?.error ?? (st && st !== RunState.completed ? st : `exit ${exitCode}`)),
+            error: conciseErr,
             costUsd: hist ? effectiveRunCostUsd(hist) : 0,
           });
         }

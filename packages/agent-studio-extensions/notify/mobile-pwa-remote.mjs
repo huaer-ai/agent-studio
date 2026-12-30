@@ -334,11 +334,14 @@ function renderRunsPane(runs, wsNames) {
   el.innerHTML = '<div class="card" data-testid="mobile-runs-card">' + sorted.map(r => {
     const tone = r.state === 'failed' ? 'bad' : (r.state === 'running' ? 'warn' : 'ok');
     const mod = r.model ? String(r.model).split('/').pop() : c.defaultModel;
-    const wsLbl = wsNames.get(r.environment_id) || r.environment_id || '';
+    const wsLbl = wsNames.get(r.environment_id)
+      || (r.diff_summary && r.diff_summary.branch ? String(r.diff_summary.branch) : '')
+      || (r.environment_id ? String(r.environment_id).slice(0, 11) : '');
+    const runTag = r.label ? (' · ' + String(r.label).slice(0, 36)) : '';
     const stLbl = (c.state && c.state[r.state]) || r.state || '';
     const activeCls = remoteState.selectedRunId === r.run_id ? ' data-selected="1"' : '';
     return '<div class="run-item run-clickable"' + activeCls + ' data-run-id="' + esc(r.run_id) + '">'
-      + '<div class="run-top"><div class="run-main"><strong>' + esc(r.backend || 'agent') + '</strong> <span class="muted">· ' + esc(mod) + (wsLbl ? ' · ' + esc(wsLbl) : '') + '</span></div>'
+      + '<div class="run-top"><div class="run-main"><strong>' + esc(r.backend || 'agent') + '</strong> <span class="muted">· ' + esc(mod) + runTag + (wsLbl ? ' · ' + esc(wsLbl) : '') + '</span></div>'
       + '<span class="chip ' + tone + '">' + esc(stLbl) + '</span>'
       + '<span class="muted" style="font-size:12px;flex:none;">' + esc(relTime(r.finished_at || r.updated_at || r.started_at)) + '</span></div>'
       + (r.state === 'failed' && r.error ? '<div class="run-err">⚠ ' + esc(String(r.error).slice(0, 140)) + '</div>' : '')

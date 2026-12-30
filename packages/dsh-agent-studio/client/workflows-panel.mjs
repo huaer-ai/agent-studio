@@ -44,6 +44,8 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
     const [specText, setSpecText] = useState('');
     const [startForm, setStartForm] = useState({ playbook_id: 'default-general', environment_id: '', project_id: '', goal: '', inputsText: '' });
     const [expandedId, setExpandedId] = useState(null);
+    const [stageDetailKey, setStageDetailKey] = useState(null);
+    const [stageDetailMap, setStageDetailMap] = useState({});
     const [confirmPbId, setConfirmPbId] = useState(null);
     const [confirmWfId, setConfirmWfId] = useState(null);
     const [driftByWf, setDriftByWf] = useState({});
@@ -161,8 +163,39 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
       }
     });
 
+    const toggleStageDetail = async (key, runId, kind) => {
+      if (stageDetailKey === key) { setStageDetailKey(null); return; }
+      setStageDetailKey(key);
+      if (!runId) return;
+      setStageDetailMap(prev => ({ ...prev, [key]: { loading: true, text: '' } }));
+      try {
+        if (kind === 'diff') {
+          const res = await call('agent.diff', { run_id: runId });
+          const files = Array.isArray(res?.files) ? res.files : [];
+          const header = `${res?.branch ? `⎇ ${res.branch} · ` : ''}${files.length} file(s) (+${res?.additions ?? 0}/-${res?.deletions ?? 0})`;
+          const body = files.slice(0, 30).map(f => `${f.status || 'M'} ${f.path} (+${f.additions ?? 0}/-${f.deletions ?? 0})`).join('\n');
+          if (alive.current) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: body ? `${header}\n${body}` : (res?.diff || header) } }));
+        } else {
+          const res = await call('agent.replay', { run_id: runId, after_seq: 0, limit: 80 });
+          const lines = (Array.isArray(res?.events) ? res.events : []).map(e => {
+            const d = e?.data ?? {};
+            const txt = d.text ?? d.delta ?? d.error ?? d.message ?? d.command ?? d.summary ?? (e.kind === 'exited' ? `exit=${d.exit_code ?? 0}` : '');
+            return txt ? `[${e.kind}] ${String(txt).slice(0, 260)}` : '';
+          }).filter(Boolean).join('\n');
+          if (alive.current) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: lines || (t.apLogNoEvents ?? '(no events)') } }));
+        }
+      } catch (err) {
+        if (alive.current) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: err?.message || String(err) } }));
+      }
+    };
+
     const readyWorkspaces = workspaces.filter(w => w.state === 'ready');
-    const wsName = id => workspaces.find(w => w.workspace_id === id)?.name ?? id;
+    const wsName = id => {
+      const hit = workspaces.find(w => w.workspace_id === id);
+      if (hit?.name) return hit.name;
+      return typeof id === 'string' && id.length > 16 ? `${id.slice(0, 11)}…` : id;
+    };
+    const pbBudget = pbId => playbooks.find(p => p.playbook_id === pbId)?.constraints?.max_budget_usd ?? 0;
     const selectedPb = playbooks.find(p => p.playbook_id === startForm.playbook_id);
     const needsEnv = !selectedPb || (selectedPb.stages ?? []).some(s => s.kind !== 'human_gate');
     const canStart = Boolean(startForm.goal.trim()) && (!needsEnv || Boolean(startForm.environment_id));
@@ -279,7 +312,9 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
         h('div', { className: 'as-seg' },
           h(Button, { label: t.wfFilterAll ?? 'All', small: true, pressed: statusFilter === 'all', onClick: () => setStatusFilter('all'), testId: 'wf-filter-all' }),
           h(Button, { label: t.wfFilterActive ?? 'Running', small: true, pressed: statusFilter === 'running', onClick: () => setStatusFilter('running'), testId: 'wf-filter-running' }),
-          h(Button, { label: t.wfFilterSleeping ?? 'Sleeping', small: true, pressed: statusFilter === 'sleeping_awaiting_human', onClick: () => setStatusFilter('sleeping_awaiting_human'), testId: 'wf-filter-sleeping' }))),
+          h(Button, { label: t.wfFilterSleeping ?? 'Sleeping', small: true, pressed: statusFilter === 'sleeping_awaiting_human', onClick: () => setStatusFilter('sleeping_awaiting_human'), testId: 'wf-filter-sleeping' }),
+          h(Button, { label: t.wfFilterCompleted ?? 'Completed', small: true, pressed: statusFilter === 'completed', onClick: () => setStatusFilter('completed'), testId: 'wf-filter-completed' }),
+          h(Button, { label: t.wfFilterFailed ?? 'Failed', small: true, pressed: statusFilter === 'failed', onClick: () => setStatusFilter('failed'), testId: 'wf-filter-failed' }))),
       loaded && workflows.length === 0 ? h(Empty, { text: t.wfNoRuns ?? 'No workflow runs yet.' }) : null,
       ...workflows.map(wf => {
         const isSleeping = wf.status === 'sleeping_awaiting_human';
@@ -287,12 +322,17 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
         const expanded = expandedId === wf.workflow_run_id;
         const driftErr = driftByWf[wf.workflow_run_id] ?? null;
         const confirmingWf = confirmWfId === wf.workflow_run_id;
+        const spentUsd = Number(wf.artifacts?._spent_usd ?? 0) || 0;
+        const maxBudget = pbBudget(wf.playbook_id);
+        const shortWfId = wf.workflow_run_id.length > 14 ? wf.workflow_run_id.slice(0, 12) : wf.workflow_run_id;
         return h('div', { key: wf.workflow_run_id, className: 'as-card', 'data-testid': 'wf-run-row', 'data-workflow-id': wf.workflow_run_id },
           h('div', { className: 'as-row' },
-            h('code', { className: 'as-mono' }, wf.workflow_run_id),
+            h('strong', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '340px' }, title: wf.goal || wf.workflow_run_id }, wf.goal || wf.workflow_run_id),
+            h('code', { className: 'as-chip as-mono', title: wf.workflow_run_id }, shortWfId),
             h('span', { className: 'as-chip as-mono' }, wf.playbook_id),
             h(Badge, { state: wf.status, label: t.wfStatuses?.[wf.status] ?? wf.status }),
-            wf.environment_id ? h('span', { className: 'as-muted' }, wsName(wf.environment_id)) : null,
+            (spentUsd > 0 || maxBudget > 0) ? h('span', { className: 'as-chip as-mono' }, maxBudget > 0 ? `$${spentUsd.toFixed(2)}/$${maxBudget}` : `$${spentUsd.toFixed(2)}`) : null,
+            wf.environment_id ? h('span', { className: 'as-muted', title: wf.environment_id }, wsName(wf.environment_id)) : null,
             h('span', { className: 'as-grow' }),
             isSleeping ? h(Button, {
               label: t.wfResumeBtn ?? 'Resume gate', small: true, variant: 'primary', disabled: busy !== null,
@@ -315,7 +355,6 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
                     onClick: () => { setConfirmWfId(null); return run(`wf-cancel:${wf.workflow_run_id}`, async () => { await call('workflow.cancel', { workflow_run_id: wf.workflow_run_id }); if (alive.current) await refresh(statusFilter); }); },
                   }),
                   h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setConfirmWfId(null), testId: `wf-cancel-abort-${wf.workflow_run_id}` }))) : null),
-          h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, wf.goal),
           wf.error_message ? h('div', { className: 'as-mono', style: { marginTop: '4px', fontSize: '11.5px', color: 'var(--as-danger, #d6453d)' } }, `${wf.error_code ?? 'error'}: ${wf.error_message}`) : null,
           driftErr ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { marginTop: '8px' }, 'data-testid': `wf-drift-${wf.workflow_run_id}` },
             h('div', null, t.errors?.[driftErr.code] ?? t.as1DriftWarn ?? driftErr.message),
@@ -331,15 +370,33 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
               h('div', { key: `art-${k}`, className: 'as-note', style: { fontSize: '11.5px' }, 'data-testid': `wf-art-${wf.workflow_run_id}-${k}` },
                 h('strong', { className: 'as-mono' }, `artifact.${k}: `),
                 h('span', { className: 'as-muted' }, String(v ?? '').slice(0, 240)))),
-            ...(wf.stages ?? []).map(st => h('div', { key: st.stage_id, className: 'as-note', style: { fontSize: '12px' }, 'data-testid': `wf-stage-${wf.workflow_run_id}-${st.stage_id}` },
-              h('div', { className: 'as-row' },
-                h('strong', null, st.stage_id),
-                h('span', { className: 'as-chip as-mono' }, st.kind),
-                h(Badge, { state: st.status, label: t.wfStatuses?.[st.status] ?? st.status }),
-                st.verdict ? h('span', { className: 'as-chip', 'data-tone': st.verdict === 'pass' ? 'ok' : st.verdict === 'fail' ? 'bad' : 'warn' }, st.verdict) : null,
-                st.deterministic_op_id ? h('code', { className: 'as-mono as-muted' }, st.deterministic_op_id) : null),
-              st.output_summary ? h('div', { className: 'as-muted', style: { marginTop: '4px', whiteSpace: 'pre-wrap' } }, st.output_summary.slice(0, 300)) : null,
-              st.error_message ? h('div', { className: 'as-mono', style: { marginTop: '4px', color: 'var(--as-danger, #d6453d)' } }, st.error_message) : null))) : null);
+            ...(wf.stages ?? []).map(st => {
+              const logKey = `${wf.workflow_run_id}:${st.stage_id}:log`;
+              const diffKey = `${wf.workflow_run_id}:${st.stage_id}:diff`;
+              const activeKey = stageDetailKey === logKey ? logKey : (stageDetailKey === diffKey ? diffKey : null);
+              const detailState = activeKey ? stageDetailMap[activeKey] : null;
+              return h('div', { key: st.stage_id, className: 'as-note', style: { fontSize: '12px' }, 'data-testid': `wf-stage-${wf.workflow_run_id}-${st.stage_id}` },
+                h('div', { className: 'as-row' },
+                  h('strong', null, st.stage_id),
+                  h('span', { className: 'as-chip as-mono' }, st.kind),
+                  h(Badge, { state: st.status, label: t.wfStatuses?.[st.status] ?? st.status }),
+                  st.verdict ? h('span', { className: 'as-chip', 'data-tone': st.verdict === 'pass' ? 'ok' : st.verdict === 'fail' ? 'bad' : 'warn' }, st.verdict) : null,
+                  st.kind === 'human_gate' && wf.checkpoint_id ? h('code', { className: 'as-chip as-mono' }, wf.checkpoint_id.slice(0, 14)) : null,
+                  st.deterministic_op_id ? h('code', { className: 'as-mono as-muted' }, st.deterministic_op_id) : null,
+                  h('span', { className: 'as-grow' }),
+                  st.remote_run_id ? h(Button, { label: stageDetailKey === logKey ? (t.wfStageHideLogs ?? 'Hide') : `🔍 ${t.wfStageReplayBtn ?? 'Logs'}`, small: true, variant: 'ghost', testId: `wf-stage-log-${wf.workflow_run_id}-${st.stage_id}`, onClick: () => void toggleStageDetail(logKey, st.remote_run_id, 'log') }) : null,
+                  st.remote_run_id ? h(Button, { label: stageDetailKey === diffKey ? (t.wfStageHideLogs ?? 'Hide') : `± ${t.wfStageDiffBtn ?? 'Diff'}`, small: true, variant: 'ghost', testId: `wf-stage-diff-${wf.workflow_run_id}-${st.stage_id}`, onClick: () => void toggleStageDetail(diffKey, st.remote_run_id, 'diff') }) : null),
+                Array.isArray(st.tasks) && st.tasks.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', marginTop: '4px' } },
+                  ...st.tasks.map(tk => h('div', { key: tk.task_id, className: 'as-row', style: { fontSize: '11.5px', gap: '6px' } },
+                    h('code', { className: 'as-mono' }, tk.task_id),
+                    h(Badge, { state: tk.status, label: t.wfStatuses?.[tk.status] ?? tk.status }),
+                    tk.remote_run_id ? h('code', { className: 'as-mono as-muted' }, tk.remote_run_id.slice(0, 12)) : null,
+                    tk.error_message ? h('span', { className: 'as-mono', style: { color: 'var(--as-danger, #d6453d)' } }, tk.error_message.slice(0, 140)) : null))) : null,
+                st.output_summary ? h('div', { className: 'as-muted', style: { marginTop: '4px', whiteSpace: 'pre-wrap' } }, st.output_summary.slice(0, 300)) : null,
+                st.error_message ? h('div', { className: 'as-mono', style: { marginTop: '4px', color: 'var(--as-danger, #d6453d)' } }, st.error_message) : null,
+                activeKey ? h('pre', { className: 'as-ri-tool-out as-mono', style: { maxHeight: '180px', marginTop: '6px', whiteSpace: 'pre-wrap' }, 'data-testid': `wf-stage-detail-${wf.workflow_run_id}-${st.stage_id}` },
+                  detailState?.loading ? (t.loading ?? 'Loading…') : (detailState?.text || '')) : null);
+            })) : null);
       }));
   };
 }

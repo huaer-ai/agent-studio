@@ -112,7 +112,7 @@ export class AssistantMemoryService {
   }
 
   /** Upsert a long-term memory entry (idempotent by principal + scope + project_id + key). */
-  put(principal, input = {}, { actor = 'owner', triageMode = false } = {}) {
+  put(principal, input = {}, { actor = 'owner', triageMode = false, allowGlobalDraft = false } = {}) {
     assertWriteAllowed({ actor, triageMode });
     this.#ensure();
     fields(input, ['scope', 'project_id', 'category', 'key', 'value', 'confirmed'], ['key', 'value']);
@@ -133,7 +133,7 @@ export class AssistantMemoryService {
     }
     const sourceActor = String(actor || 'owner').trim().toLowerCase().slice(0, 64);
     const isActionActor = sourceActor === 'assistant_action';
-    if (isActionActor && scope !== MemoryScope.project) {
+    if (isActionActor && scope !== MemoryScope.project && !(allowGlobalDraft && input.confirmed === false)) {
       throw new StudioError(
         'memory-global-write-forbidden',
         'assistant_action cannot write global long-term memory; only human owner can mutate global memory (Q16)',
@@ -282,7 +282,7 @@ export class AssistantMemoryService {
       const saved = this.put(principal, {
         scope, ...(scope === MemoryScope.project ? { project_id: input.project_id } : {}),
         category: d.category, key: d.key, value: d.value, confirmed: false,
-      }, { actor, triageMode });
+      }, { actor, triageMode, allowGlobalDraft: true });
       proposed.push(saved);
       existingVals.add(sig);
     }

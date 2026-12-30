@@ -169,9 +169,11 @@ export async function dispatchCheckpointRpc(method, input, signal, principal, {
           currentGitRef: liveGit.gitRef,
           allow_head_drift: input.allow_head_drift === true,
         });
+        assistantTriage.autoResolveByDedupePrefix?.(principal, `wf:workflow_sleeping:${existing.workflow_run_id}:`, { state: 'promoted', promoted_ref: existing.workflow_run_id });
+        assistantTriage.autoResolveByDedupePrefix?.(principal, `cp:${cpId}`, { state: 'promoted', promoted_ref: cpId });
         return { checkpoint: assistantTriage.getCheckpoint(principal, cpId), workflow: wfRes.workflow, delegated_to_workflow: true };
       }
-      return assistantTriage.resumeCheckpoint(principal, cpId, {
+      const resumed = await assistantTriage.resumeCheckpoint(principal, cpId, {
         currentHeadSha: liveGit.headSha,
         currentGitRef: liveGit.gitRef,
         allow_head_drift: input.allow_head_drift === true,
@@ -237,6 +239,8 @@ export async function dispatchCheckpointRpc(method, input, signal, principal, {
           return { mode: 'acknowledged' };
         },
       });
+      assistantTriage.autoResolveByDedupePrefix?.(principal, `cp:${cpId}`, { state: 'promoted', promoted_ref: cpId });
+      return resumed;
     }
     case 'checkpoint.cancel': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
@@ -251,9 +255,13 @@ export async function dispatchCheckpointRpc(method, input, signal, principal, {
           `checkpoint ${cpId} is not owned by workflow ${existing.workflow_run_id}`,
         );
         const wfRes = await workflowEngine.cancelWorkflow(principal, existing.workflow_run_id);
+        assistantTriage.autoResolveByDedupePrefix?.(principal, `wf:workflow_sleeping:${existing.workflow_run_id}:`, { state: 'dismissed' });
+        assistantTriage.autoResolveByDedupePrefix?.(principal, `cp:${cpId}`, { state: 'dismissed' });
         return { checkpoint: assistantTriage.getCheckpoint(principal, cpId), workflow: wfRes.workflow, delegated_to_workflow: true };
       }
-      return { checkpoint: assistantTriage.cancelCheckpoint(principal, cpId) };
+      const cancelled = assistantTriage.cancelCheckpoint(principal, cpId);
+      assistantTriage.autoResolveByDedupePrefix?.(principal, `cp:${cpId}`, { state: 'dismissed' });
+      return { checkpoint: cancelled };
     }
     default:
       return undefined;

@@ -345,6 +345,9 @@ export class CodeAgentsService {
       const models = [], seen = new Set();
       const pushModel = item => { const k = `${item.dsh_provider}:${item.id}`; if (!seen.has(k)) { seen.add(k); models.push(item); } };
       const clusterMeta = spec.supports_subscription ? (this.subAuthHub?.getMeta?.(spec.id) ?? null) : null;
+      const clusterDead = Boolean(clusterMeta?.expired && (!clusterMeta.has_refresh || clusterMeta.last_refresh_error));
+      const clusterUsable = Boolean(clusterMeta && !clusterDead);
+      const tokenState = !clusterMeta ? 'none' : clusterDead ? 'expired' : clusterMeta.expired ? 'refreshable' : 'valid';
       const hostStatus = scopedHosts.map(h => {
         const cliPath = spec.cli_name ? (typeof h.tools?.[spec.cli_name] === 'string' ? h.tools[spec.cli_name] : null) : 'central';
         const auth = spec.supports_subscription ? this.getCachedAuth(h.host_id, spec.id) : null;
@@ -356,12 +359,13 @@ export class CodeAgentsService {
         return {
           host_id: h.host_id, host_name: h.name, daemon_online: Boolean(this.daemons?.getClient?.(h.host_id)),
           cli_installed: spec.id === 'dsh' ? true : Boolean(cliPath), cli_path: cliPath,
-          subscription_authenticated: Boolean(clusterMeta || auth?.authenticated), subscription_source: subSrc,
+          subscription_authenticated: Boolean(clusterUsable || auth?.authenticated), subscription_source: subSrc,
+          ...(clusterMeta ? { token_expired: Boolean(clusterMeta.expired), token_state: tokenState } : {}),
           local_adoptable: Boolean(!clusterMeta && auth?.authenticated && (auth.local_source === 'ambient' || auth.local_source === 'managed' || auth.source === 'ambient' || auth.source === 'managed')),
           sandbox_proxy_ready: sbReady, agy_sandbox_token_support: agySb, ...(proxyHint ? { proxy_hint: proxyHint } : {}),
         };
       });
-      const anySubscription = Boolean(clusterMeta) || hostStatus.some(hs => hs.subscription_authenticated);
+      const anySubscription = clusterUsable || hostStatus.some(hs => hs.subscription_authenticated);
       const anyCli = spec.id === 'dsh' || hostStatus.some(hs => hs.cli_installed);
 
       if (spec.id === 'dsh') {
@@ -432,7 +436,7 @@ export class CodeAgentsService {
         cli_name: spec.cli_name, protocols: spec.protocols, supports_subscription: spec.supports_subscription,
         headless_login_supported: spec.headless_login_supported === true,
         subscription_label: spec.subscription_label, subscription_label_en: spec.subscription_label_en,
-        ...(clusterMeta ? { cluster_auth: clusterMeta } : {}),
+        ...(clusterMeta ? { cluster_auth: clusterMeta, token_expired: Boolean(clusterMeta.expired), token_state: tokenState } : {}),
         ...(this.subPool && spec.supports_subscription ? { subscription_pool: this.subPool.describeBackend(spec.id) } : {}),
         cli_installed: anyCli, subscription_authenticated: anySubscription,
         ready: anyCli && (anySubscription || hasConfiguredModel), models, hosts: hostStatus,

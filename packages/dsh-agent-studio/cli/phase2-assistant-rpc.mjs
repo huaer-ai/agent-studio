@@ -177,6 +177,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     case 'triage.config.set': {
       requireOwnerActor('triage.config.set');
       const override = saveTriageModelOverride(store, principal, input ?? {}, { ctx });
+      assistantTriage?.clearLastRunnerError?.();
       const status = typeof getTriageStatus === 'function' ? await getTriageStatus(signal) : { configured: Boolean(override), override };
       return { override, status: { ...status, last_runner_error: assistantTriage?.getLastRunnerError?.() ?? null } };
     }

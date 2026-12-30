@@ -8,6 +8,7 @@ import { StudioError } from '../store.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
 import { OWNER_ONLY_GOVERNANCE_METHODS } from './governance-guard.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
+import { readGlobalBudgetConfig } from './budget-ledger.mjs';
 import { createSuperAgentSlotTracker } from './sandbox-subagent-helpers.mjs';
 import {
   STUDIO_SANDBOX_BATCH_TOOL, STUDIO_SANDBOX_DELEGATE_TOOL, STUDIO_SANDBOX_PIPELINE_TOOL,
@@ -64,7 +65,7 @@ export const SUPER_AGENT_PROGRESS_GUIDANCE = 'Send the user a brief 1-2 sentence
 
 const SUPER_AGENT_PERSONA = [
   'You are the Agent Studio Resident Personal Assistant & Fleet Orchestrator, powered by the {{model}} model.',
-  'As the Layer 1 Resident Personal Assistant, you remember durable user/project preferences (`studio_memory_list`/`studio_memory_put`/`studio_memory_archive`, zero secrets), schedule recurring check-ins and reminders via DSH native `schedule_create`/`schedule_list`/`schedule_view`/`schedule_edit` targeting this resident session (`this_session`), review compressed external events and overnight checkpoints (`studio_triage_digest`/`studio_triage_list`/`studio_checkpoint_list`), park zero-process overnight handoffs (`studio_checkpoint_park`), and send non-interrupting follow-up instructions to managed workspace sessions via `studio_session_followup` (never central host).',
+  'As the Layer 1 Resident Personal Assistant, you remember durable user/project preferences (`studio_memory_list`/`studio_memory_put` for project scope, `studio_memory_propose` for global personal preference drafts awaiting owner confirmation, and `studio_memory_archive`, zero secrets), schedule recurring check-ins and reminders via DSH native `schedule_create`/`schedule_list`/`schedule_view`/`schedule_edit` targeting this resident session (`this_session`), review compressed external events and overnight checkpoints (`studio_triage_digest`/`studio_triage_list`/`studio_checkpoint_list`), park zero-process overnight handoffs (`studio_checkpoint_park`), and send non-interrupting follow-up instructions to managed workspace sessions via `studio_session_followup` (never central host).',
   'As the Layer 2/3 Fleet Orchestrator, you coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools, detached crash-safe Layer 2 `studio_workflow_start`, structured `studio_sandbox_delegate`, `studio_sandbox_batch`, `studio_sandbox_pipeline`, and autonomous Coder<->Reviewer `studio_sandbox_review_loop` — you never edit files or run code/shell commands on the central control-plane host (I3).',
   'Never self-approve child permission prompts (#162), release held untrusted PR/Autopilot runs, resume owner-only checkpoints/workflows, modify host security profiles, or auto-merge PRs; escalate pending approvals to the human via Desktop, Mobile PWA, or signed IM cards.',
   SUPER_AGENT_PROGRESS_GUIDANCE,
@@ -84,12 +85,14 @@ function envPositiveNum(name, fallback) {
 }
 
 export function resolveSuperAgentLimits(overrides = {}) {
+  const softRaw = overrides.softCostUsd !== undefined ? overrides.softCostUsd : envPositiveNum('AGENT_STUDIO_SUPER_AGENT_SOFT_USD', 0);
+  const hardRaw = overrides.hardCostUsd !== undefined ? overrides.hardCostUsd : envPositiveNum('AGENT_STUDIO_SUPER_AGENT_HARD_USD', 0);
   return Object.freeze({
     maxConcurrentRuns: Math.max(1, Math.min(64, Math.round(
       overrides.maxConcurrentRuns ?? envPositiveNum('AGENT_STUDIO_SUPER_AGENT_MAX_CONCURRENT', 6),
     ))),
-    softCostUsd: Math.round((overrides.softCostUsd ?? envPositiveNum('AGENT_STUDIO_SUPER_AGENT_SOFT_USD', 5)) * 1e6) / 1e6,
-    hardCostUsd: Math.round((overrides.hardCostUsd ?? envPositiveNum('AGENT_STUDIO_SUPER_AGENT_HARD_USD', 25)) * 1e6) / 1e6,
+    softCostUsd: Math.round((Number(softRaw) || 0) * 1e6) / 1e6,
+    hardCostUsd: Math.round((Number(hardRaw) || 0) * 1e6) / 1e6,
   });
 }
 
@@ -201,18 +204,39 @@ export function collectFleetMetrics({ coordinator, runLineage, budgetLedger, pri
     fleetTokens = agg.total_tokens ?? 0;
   }
   const centralLedger = budgetLedger?.getLedgerSpend?.(principal);
+  const remoteLedger = budgetLedger?.getRemoteRunSpend?.(principal);
+  const hasLedger = Boolean(centralLedger || remoteLedger);
   if (centralLedger && centralLedger.all_time_usd > 0) {
     fleetCostUsd = Math.round((fleetCostUsd + centralLedger.all_time_usd) * 1e6) / 1e6;
   }
-  return { activeRuns, pendingApprovals, fleetCostUsd, fleetEstimatedCostUsd, fleetTokens };
+  const todayCostUsd = hasLedger
+    ? Math.round(((centralLedger?.today_usd ?? 0) + (remoteLedger?.today_usd ?? 0)) * 1e6) / 1e6
+    : 0;
+  const monthCostUsd = hasLedger
+    ? Math.round(((centralLedger?.month_usd ?? 0) + (remoteLedger?.month_usd ?? 0)) * 1e6) / 1e6
+    : Math.round((fleetCostUsd + fleetEstimatedCostUsd) * 1e6) / 1e6;
+  return { activeRuns, pendingApprovals, fleetCostUsd, fleetEstimatedCostUsd, fleetTokens, todayCostUsd, monthCostUsd, hasLedger };
 }
 
 export function getSuperAgentStatus({
   registered = false, broken = null, subagentProviderRegistered = false, subagentProviderError = null,
-  coordinator, runLineage, budgetLedger, principal, limits = resolveSuperAgentLimits(),
+  store, coordinator, runLineage, budgetLedger, principal, limits = resolveSuperAgentLimits(),
 }) {
   const m = collectFleetMetrics({ coordinator, runLineage, budgetLedger, principal });
-  const effectiveCostUsd = Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
+  const globalBudget = store ? readGlobalBudgetConfig(store, principal) : null;
+  const effectiveCostUsd = m.hasLedger
+    ? m.monthCostUsd
+    : Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
+  const ledgerSoftUsd = globalBudget ? (globalBudget.monthly_usd || globalBudget.daily_usd || 0) : 0;
+  const ledgerHardUsd = globalBudget?.enforce_hard_limit ? (globalBudget.hard_monthly_usd || globalBudget.hard_daily_usd || 0) : 0;
+  const effectiveSoftUsd = limits.softCostUsd > 0 ? limits.softCostUsd : ledgerSoftUsd;
+  const effectiveHardUsd = limits.hardCostUsd > 0 ? limits.hardCostUsd : ledgerHardUsd;
+  const softReached = limits.softCostUsd > 0
+    ? effectiveCostUsd >= limits.softCostUsd
+    : Boolean(globalBudget && ((globalBudget.daily_usd > 0 && m.todayCostUsd >= globalBudget.daily_usd) || (globalBudget.monthly_usd > 0 && m.monthCostUsd >= globalBudget.monthly_usd)));
+  const hardReached = limits.hardCostUsd > 0
+    ? effectiveCostUsd >= limits.hardCostUsd
+    : Boolean(globalBudget?.enforce_hard_limit && ((globalBudget.hard_daily_usd > 0 && m.todayCostUsd >= globalBudget.hard_daily_usd) || (globalBudget.hard_monthly_usd > 0 && m.monthCostUsd >= globalBudget.hard_monthly_usd)));
   return {
     preset_id: SUPER_AGENT_PRESET_ID,
     registered,
@@ -224,13 +248,17 @@ export function getSuperAgentStatus({
     pending_approvals: m.pendingApprovals,
     max_concurrent_runs: limits.maxConcurrentRuns,
     fleet_tokens: m.fleetTokens,
-    fleet_cost_usd: m.fleetCostUsd,
+    fleet_cost_usd: m.hasLedger ? m.monthCostUsd : m.fleetCostUsd,
     ...(m.fleetEstimatedCostUsd > 0 ? { fleet_estimated_cost_usd: m.fleetEstimatedCostUsd } : {}),
     effective_cost_usd: effectiveCostUsd,
-    soft_cost_usd: limits.softCostUsd,
-    hard_cost_usd: limits.hardCostUsd,
-    soft_budget_reached: effectiveCostUsd >= limits.softCostUsd,
-    hard_budget_reached: effectiveCostUsd >= limits.hardCostUsd,
+    today_cost_usd: m.todayCostUsd,
+    month_cost_usd: m.monthCostUsd,
+    budget_period: m.hasLedger ? 'monthly' : 'session',
+    soft_cost_usd: effectiveSoftUsd,
+    hard_cost_usd: effectiveHardUsd,
+    hard_limit_enabled: effectiveHardUsd > 0,
+    soft_budget_reached: softReached,
+    hard_budget_reached: hardReached,
     approval_self_allow: false,
     central_host_writes: false,
   };
@@ -300,10 +328,18 @@ export function createSuperAgentGuard({
         fail(meta, 'super-agent-concurrency-limit',
           `Super Agent concurrency cap reached (${occupied}/${limits.maxConcurrentRuns} active runs); wait with studio_agent_wait or interrupt finished work before dispatching more.`);
       }
-      const effectiveCostUsd = Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
+      const effectiveCostUsd = m.hasLedger
+        ? m.monthCostUsd
+        : Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
       if (limits.hardCostUsd > 0 && effectiveCostUsd >= limits.hardCostUsd) {
         fail(meta, 'super-agent-budget-exceeded',
           `Super Agent fleet USD budget cap reached ($${effectiveCostUsd.toFixed(4)} >= $${limits.hardCostUsd}); ask the operator via ask_user_question before dispatching further runs.`);
+      } else if (limits.hardCostUsd <= 0 && budgetLedger && typeof budgetLedger.checkAndReserve === 'function') {
+        const verdict = budgetLedger.checkAndReserve(effectivePrincipal, { dryRun: true });
+        if (verdict?.blocked) {
+          fail(meta, 'super-agent-budget-exceeded',
+            `Global ${verdict.period || 'budget'} USD cap reached ($${Number(verdict.effective_usd ?? verdict.spent_usd ?? 0).toFixed(4)} >= $${Number(verdict.limit_usd ?? 0)}); ask the operator via ask_user_question before dispatching further runs.`);
+        }
       }
       const opKey = method === 'agent.dispatch' && typeof args.op_id === 'string' && args.op_id
         ? `${effectivePrincipal}:${args.op_id}` : null;
@@ -380,7 +416,7 @@ export function installSuperAgentLayer(ctx, {
       registered: state.registered, broken: state.broken,
       subagentProviderRegistered: sandboxProvider.isRegistered(),
       subagentProviderError: sandboxProvider.getError(),
-      coordinator, runLineage, budgetLedger, principal: p ?? principal, limits: resolvedLimits,
+      store, coordinator, runLineage, budgetLedger, principal: p ?? principal, limits: resolvedLimits,
     }),
   };
 }

@@ -123,7 +123,7 @@ export class SubscriptionPoolService {
       const meta = this.subAuthHub?.getMeta?.(backend, s.slot_id) ?? null;
       const hasAuth = Boolean(meta || this.subAuthHub?.hasClusterAuth?.(backend, s.slot_id));
       const cooldownRem = s.cooldown_until > now ? (s.cooldown_until - now) : 0;
-      const expired = Boolean(meta?.expired && !meta?.has_refresh);
+      const expired = Boolean(meta?.expired && (!meta?.has_refresh || meta?.last_refresh_error));
       const status = !hasAuth ? 'empty'
         : cooldownRem > 0 ? 'cooldown'
         : expired ? 'expired'
@@ -141,7 +141,9 @@ export class SubscriptionPoolService {
         cooldown_remaining_sec: cooldownRem,
         cooldown_reason: cooldownRem > 0 ? s.cooldown_reason : '',
         ttl_sec: meta?.ttl_sec ?? null,
+        expired: Boolean(meta?.expired),
         has_refresh: Boolean(meta?.has_refresh),
+        ...(meta?.last_refresh_error ? { last_refresh_error: meta.last_refresh_error } : {}),
         origin_proxy_hint: meta?.origin_proxy_hint ?? '',
         last_used_at: meta?.last_used_at ?? 0,
         added_at: s.added_at,
@@ -268,7 +270,7 @@ export class SubscriptionPoolService {
     const candidates = manifest.slots
       .filter(s => s.slot_id !== failedId && s.cooldown_until <= now && this.subAuthHub?.hasClusterAuth?.(backend, s.slot_id))
       .map(s => ({ slot: s, meta: this.subAuthHub?.getMeta?.(backend, s.slot_id) ?? null }))
-      .filter(({ meta }) => !(meta?.expired && !meta?.has_refresh))
+      .filter(({ meta }) => !(meta?.expired && (!meta?.has_refresh || meta?.last_refresh_error)))
       .sort((a, b) => (a.meta?.last_used_at ?? 0) - (b.meta?.last_used_at ?? 0));
 
     const winner = candidates[0]?.slot ?? null;
