@@ -7,7 +7,7 @@ import {
 } from './constants.mjs';
 import { parseCron } from './cron-parser.mjs';
 import { normalizeApprovalPolicy } from './verifier-runner.mjs';
-import { WorkflowStatus, validateWorkflowInputs } from './workflow-helpers.mjs';
+import { WorkflowStatus, validateWorkflowInputs } from '../../agent-studio-assistant/index.mjs';
 
 const VALID_TRIGGERS = new Set(Object.values(AutopilotTriggerKind));
 const VALID_TEMPLATES = new Set(Object.values(AutopilotTemplateKind));

@@ -7,27 +7,19 @@ kernel:
   non_goals:
     - "不改 dsh 核心（N4）、不做 ProfileVersion、不拆多库；不承接 L1 记忆与 L2 行业流程；失效不回退锚点"
   status: confirmed
-  date: "2026-12-29"
+  date: "2026-12-30"
   acceptance: acceptance/
 
 scenario:
   S1:
-    title: 档案与主机纳管
-    def: 管单版本档案并纳管主机
+    title: 档案、主机与环境生命周期
+    def: 管单版本档案、纳管主机并建/对账环境
     actor: owner
-    steps: [manageProfile, manageHost]
-    outcome: 非密文落隔离目录，真密文留网关
-    examples: [E1, E2]
+    steps: [manageProfile, manageHost, manageEnvironment, syncEnvironmentChannel]
+    outcome: 真密文留网关、物理隔离，删容器/换机 fail-closed
+    examples: [E1, E2, E3, E4]
     source: human
   S2:
-    title: 启停环境与对账
-    def: 建裸机/沙箱并对账
-    actor: owner
-    steps: [manageHost, manageEnvironment, syncEnvironmentChannel]
-    outcome: 物理隔离，删容器/换机 fail-closed
-    examples: [E3, E4]
-    source: human
-  S3:
     title: 会话直驱与文件/Git
     def: 切模型并透明读写文件/Git
     actor: owner
@@ -35,21 +27,13 @@ scenario:
     outcome: 落地执行端，中央锚点为空
     examples: [E5, E6, E9, E10]
     source: human
-  S4:
-    title: 调度与审批接管
-    def: 派发子任务，审批交人
+  S3:
+    title: 调度、审批与断线续传
+    def: 派发子任务、人工接管并挂起保活按 last_seq 续传
     actor: orchestrator
-    steps: [dispatchAgentRun, controlAgentRun]
-    outcome: op_id 幂等，人工接管
-    examples: [E7, E8]
-    source: human
-  S5:
-    title: 断线续传与保护
-    def: 挂起保活按 last_seq 续传
-    actor: runtime
-    steps: [syncEnvironmentChannel, controlAgentRun, manageEnvironment]
-    outcome: 零丢输出，墓碑跨重启 fail-closed
-    examples: [E4, E8]
+    steps: [syncEnvironmentChannel, dispatchAgentRun, controlAgentRun]
+    outcome: op_id 幂等、零丢输出，墓碑跨重启 fail-closed
+    examples: [E4, E7, E8]
     source: human
 
 value:
@@ -188,7 +172,7 @@ link:
 
 module:
   store:
-    def: SQLite 内核与 v20 迁移
+    def: SQLite 内核与 v21 迁移
     kind: kernel
     paths: [store.mjs, store-migrations.mjs]
     depends_on: []
@@ -358,7 +342,7 @@ action:
     module: providers
     on: [Environment, EnvironmentChannel]
     writes: [Environment.generation, EnvironmentChannel.generation]
-    calls: [daemon_rpc, openssh]
+    calls: [daemon_rpc, openssh, assistant_api]
     emits: [owner_events, lifecycle_events]
     requires: [I5]
     actors: [owner, orchestrator, runtime]
@@ -602,6 +586,15 @@ failure:
     user_sees: file-changed / outside-workspace / git-unsafe-config
     error: store.mjs::StudioError
     source: human
+  F7:
+    def: L1/L2 引擎不可用或编排续跑拒绝
+    during: [syncEnvironmentChannel]
+    cause: unavailable
+    dependency: assistant_api
+    response: fail
+    user_sees: assistant-unavailable / workflow-policy-denied
+    error: store.mjs::StudioError
+    source: human
 
 contract:
   dsh_runtime_seam:
@@ -638,7 +631,7 @@ contract:
     consumers: [Sidebar]
     source: human
   sqlite_schema:
-    def: 单一 SQLite（Schema v20：L1–L3 9 表与 hosts.transport）
+    def: 单一 SQLite（Schema v21：L1–L3 10 表含目标任务与 hosts.transport）
     kind: db
     exposes: [Host, Profile, Environment]
     spec: store.mjs
@@ -682,13 +675,22 @@ dependency:
     why: 主机数据面与沙箱运行时
     source: human
   extensions_api:
-    def: 扩展与 L1/L2 RPC（单端口）
+    def: M4–M7 交付与执行扩展（单端口）
     kind: service
     provided_by: extensions.extensions_api
     port: [cli/extensions-port.mjs]
     assumes: exports 窄边界
     replaceable: easy
     why: 解耦自动化与交付扩展
+    source: human
+  assistant_api:
+    def: L1 个人助手与 L2 通用编排引擎（单端口）
+    kind: service
+    provided_by: assistant.assistant_api
+    port: [cli/extensions-port.mjs]
+    assumes: exports 窄边界
+    replaceable: easy
+    why: 按 Q13/Q19 解耦 L1/L2 领域内核并维持单适配端口
     source: human
 
 quality:

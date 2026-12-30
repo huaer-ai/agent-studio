@@ -1,34 +1,12 @@
 // SQLite schema, safe template interpolation, policy guards & row formatters for Business Layer 2 WorkflowEngine (Q15, Q17).
 // Pure Node, zero DSH dependency (N1).
 import { StudioError } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../sanitize.mjs';
 
 const MAX_WORKFLOW_INPUTS_BYTES = 16_384;
 
-export const WorkflowStatus = Object.freeze({
-  queued: 'queued',
-  running: 'running',
-  sleepingAwaitingHuman: 'sleeping_awaiting_human',
-  completed: 'completed',
-  failed: 'failed',
-  cancelled: 'cancelled',
-});
-
-export const StageStatus = Object.freeze({
-  pending: 'pending',
-  running: 'running',
-  sleepingAwaitingHuman: 'sleeping_awaiting_human',
-  completed: 'completed',
-  failed: 'failed',
-  skipped: 'skipped',
-  cancelled: 'cancelled',
-});
-
-export const TERMINAL_WORKFLOW_STATUSES = new Set([
-  WorkflowStatus.completed,
-  WorkflowStatus.failed,
-  WorkflowStatus.cancelled,
-]);
+import { StageStatus, TERMINAL_WORKFLOW_STATUSES, WorkflowStatus } from '../schema.mjs';
+export { StageStatus, TERMINAL_WORKFLOW_STATUSES, WorkflowStatus };
 
 export function ensureWorkflowTables(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;

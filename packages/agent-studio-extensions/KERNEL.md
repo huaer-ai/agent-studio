@@ -1,7 +1,7 @@
 # 系统内核：extensions
 
 > **由 `kernel.yaml` 生成（内核元模型 v2），不要手改。** 改内核就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
-> **状态：** 已确认 · 2026-12-29 · 元素 74 · 待决问题 0 · 未经人确认 0
+> **状态：** 已确认 · 2026-12-30 · 元素 76 · 待决问题 0 · 未经人确认 0
 > **给 AI：** 紧凑版：每一行都是硬约束，用编号引用；肉体可自由实现，其余只能提议修改；代码要和锚点配对。
 
 ## 0. 维度
@@ -18,9 +18,9 @@
 
 ## 1. 系统做什么
 
-纯 Node 零 DSH 依赖引擎（N1）：L1 助手 + L2 声明式 Playbook 编排壳 + M4–M7。
+纯 Node 零 DSH 扩展（N1）：M4 PR、M5 预览、M6 Autopilot/:ro、M7 PWA/IM。
 
-**刻意不做（边界）：** 禁自动合 PR/未验签 Webhook/匿名审批/降级 :ro 与 auto_allow；零原生 App/DSH 依赖/三方 WebPush/三方 JS；分诊禁写记忆
+**刻意不做（边界）：** 禁自动合 PR/未验签 Webhook/匿名审批/降级 :ro 与 auto_allow；零原生 App/DSH/三方 WebPush
 
 ### 核心场景（用户旅程）
 
@@ -67,12 +67,12 @@ _（无）_
 
 | 模块 | 层 | 负责 | 路径 | 可以依赖（白名单） |
 | --- | --- | --- | --- | --- |
-| `ext_schema` | 内核 | Schema 16–18 迁移与状态枚举 | `schema.mjs` | （不依赖任何模块） |
-| `forge` | 树枝 | M4 PR 反应与输入清洗 | `forge/` | ext_schema |
-| `preview` | 树枝 | M5 零打洞预览代理与 preview-ws | `preview/` | ext_schema |
-| `autopilot` | 树枝 | M6 调度预算熔断与 :ro Verifier | `automation/` | ext_schema, forge |
-| `notify` | 树枝 | M7 纯 Node WebPush/PWA 与 IM 适配 | `notify/` | ext_schema, forge |
-| `ext_entry` | 树枝 | 对外装配导出（index.mjs） | `index.mjs` | ext_schema, forge, preview, autopilot, notify |
+| `ext_schema` | 内核 | Schema 16–18 与枚举 | `schema.mjs` | （不依赖任何模块） |
+| `forge` | 树枝 | M4 PR 反应 | `forge/` | ext_schema |
+| `preview` | 树枝 | M5 预览代理 | `preview/` | ext_schema |
+| `autopilot` | 树枝 | M6 Autopilot/:ro Verifier | `automation/` | ext_schema, forge |
+| `notify` | 树枝 | M7 WebPush/PWA 与 IM | `notify/` | ext_schema, forge |
+| `ext_entry` | 树枝 | 导出装配 | `index.mjs` | ext_schema, forge, preview, autopilot, notify |
 
 ## 3. 动词：系统怎么变
 
@@ -151,12 +151,12 @@ _（无）_
 | 动作 | 做什么 | 作用于 | 效果 | 前置 | 调用 | 模块 | 锚点 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `bindPullRequest()` | 校验分支绑定 GitHub/GitLab PR | PrBinding | 创建 PrBinding | — | code_forge | forge | `forge/pr-reactions.mjs::bind` |
-| `reactToPullRequest()` | ETag 轮询、清洗、路径守卫与预算修复 | PrBinding | [编排]；PrBindingState: watching→reacting；PrBindingState: watching→awaiting_human；PrBindingState: watching→ready_to_merge；PrBindingState: reacting→watching；PrBindingState: reacting→awaiting_human；改 PrBinding.auto_rounds_used | — | code_forge, daemon_rpc | forge | `forge/pr-reactions.mjs::pollAndReact` |
+| `reactToPullRequest()` | ETag 轮询清洗与预算修复 | PrBinding | [编排]；PrBindingState: watching→reacting；PrBindingState: watching→awaiting_human；PrBindingState: watching→ready_to_merge；PrBindingState: reacting→watching；PrBindingState: reacting→awaiting_human；改 PrBinding.auto_rounds_used | — | code_forge, daemon_rpc, assistant_api | forge | `forge/pr-reactions.mjs::pollAndReact` |
 | `controlPullRequestBinding()` | 启停、重置预算、触发或解绑 | PrBinding | PrBindingState: watching→paused；PrBindingState: paused→watching；PrBindingState: awaiting_human→watching；PrBindingState: awaiting_human→reacting；PrBindingState: watching→closed；PrBindingState: paused→closed；PrBindingState: awaiting_human→closed；PrBindingState: ready_to_merge→closed；改 PrBinding.auto_rounds_used | — | code_forge | forge | `forge/pr-reactions.mjs::control` |
 | `openPreview()` | 校验端口与配额创建 Mode 5A/5B 租约 | PreviewSession | 创建 PreviewSession | — | preview_ws | preview | `preview/preview-service.mjs::open` |
 | `closePreview()` | 关闭或随环境挂起瞬时终止流返 410 | PreviewSession | PreviewState: active→closed | — | preview_ws | preview | `preview/preview-service.mjs::close` |
 | `manageAutopilotRule()` | 校验 >=5m Cron/验签与禁 auto_allow | AutopilotRule | AutopilotRuleState: enabled→paused；AutopilotRuleState: paused→enabled；AutopilotRuleState: enabled→removed；AutopilotRuleState: paused→removed；创建 AutopilotRule；改 AutopilotRule.daily_run_cap, AutopilotRule.approval_on_timeout | — | — | autopilot | `automation/autopilot-service.mjs::createRule` |
-| `triggerAutopilot(trigger_key: string)` | 验签/Cron/预算熔断并编排 Coder->Verifier | AutopilotRule, AutopilotRun | [编排]；AutopilotRunState: queued→coding；AutopilotRunState: queued→verifying；AutopilotRunState: queued→awaiting_human；AutopilotRunState: awaiting_human→queued；AutopilotRunState: coding→verifying；AutopilotRunState: coding→completed；AutopilotRunState: coding→failed；AutopilotRunState: verifying→completed；AutopilotRunState: verifying→coding；AutopilotRunState: verifying→awaiting_human；AutopilotRunState: verifying→failed；AutopilotRunState: queued→cancelled；AutopilotRunState: awaiting_human→cancelled；AutopilotRunState: coding→cancelled；AutopilotRunState: verifying→cancelled；创建 AutopilotRun；改 AutopilotRun.verdict；编排 runReadOnlyVerifier | — | daemon_rpc | autopilot | `automation/autopilot-service.mjs::handleWebhook` |
+| `triggerAutopilot(trigger_key: string)` | 验签/Cron/预算熔断并编排 Coder->Verifier | AutopilotRule, AutopilotRun | [编排]；AutopilotRunState: queued→coding；AutopilotRunState: queued→verifying；AutopilotRunState: queued→awaiting_human；AutopilotRunState: awaiting_human→queued；AutopilotRunState: coding→verifying；AutopilotRunState: coding→completed；AutopilotRunState: coding→failed；AutopilotRunState: verifying→completed；AutopilotRunState: verifying→coding；AutopilotRunState: verifying→awaiting_human；AutopilotRunState: verifying→failed；AutopilotRunState: queued→cancelled；AutopilotRunState: awaiting_human→cancelled；AutopilotRunState: coding→cancelled；AutopilotRunState: verifying→cancelled；创建 AutopilotRun；改 AutopilotRun.verdict；编排 runReadOnlyVerifier | — | daemon_rpc, assistant_api | autopilot | `automation/autopilot-service.mjs::handleWebhook` |
 | `runReadOnlyVerifier()` | 拉起 /workspace:ro 临时沙箱审查并清理 | AutopilotRun | [编排] | — | daemon_rpc | autopilot | `automation/verifier-runner.mjs::runReadOnlyVerifier` |
 | `manageNotificationChannel()` | 防 SSRF 订阅 WebPush 及维护 IM 通道 | PushSubscription, NotificationChannel | PushSubscriptionState: active→revoked；NotificationChannelState: enabled→paused；NotificationChannelState: paused→enabled；NotificationChannelState: enabled→removed；NotificationChannelState: paused→removed；创建 PushSubscription；创建 NotificationChannel | — | push_and_im | notify | `notify/notify-service.mjs::createChannel` |
 | `handleMobileApprovalCallback(action_nonce: string)` | 验签、白名单与单次 Nonce 核销及 M7.2 轻指令 | NotificationChannel | [编排] | — | push_and_im | notify | `notify/notify-service.mjs::handleImCallback` |
@@ -189,7 +189,7 @@ _（无）_
 | --- | --- | --- | --- |
 | `owner` | human | 人类所有者 | bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback |
 | `orchestrator` | system | 受控行动代理（禁自批与治理提权） | bindPullRequest, reactToPullRequest, openPreview, closePreview, triggerAutopilot, runReadOnlyVerifier |
-| `automation` | system | 后台 Webhook/Cron 熔断触发与 7B 回调 | controlPullRequestBinding, triggerAutopilot, runReadOnlyVerifier, handleMobileApprovalCallback |
+| `automation` | system | Webhook/Cron 触发与 7B 回调 | controlPullRequestBinding, triggerAutopilot, runReadOnlyVerifier, handleMobileApprovalCallback |
 
 | 对象 | 归属属性 | 租户属性 | 谁看得见 |
 | --- | --- | --- | --- |
@@ -223,6 +223,7 @@ _（无）_
 | F12 | openPreview, closePreview | unavailable（preview_ws） | fail | PreviewState.closed | preview-port-forbidden / 410 | — |
 | F13 | reactToPullRequest, triggerAutopilot, runReadOnlyVerifier | rejected（daemon_rpc）（违反 I16） | fail | AutopilotRunState.awaiting_human | 401 / 429 / read-only-unsupported | — |
 | F14 | manageNotificationChannel, handleMobileApprovalCallback | unavailable（push_and_im） | fail | PushSubscriptionState.revoked | 401 / 403 / 410 | — |
+| F15 | reactToPullRequest, triggerAutopilot | unavailable（assistant_api） | fail | — | unavailable | — |
 
 ## 4. 承诺：对外承诺了什么（不可逆）
 
@@ -244,6 +245,7 @@ _（无）_
 | `push_and_im` | WebPush 与 IM | RFC 8291/8292 | `notify/` | — | F14 | 容易 |
 | `daemon_rpc` | Daemon RPC | daemon-rpc.v1 | `forge/`, `automation/` | — | F13 | 困难 |
 | `preview_ws` | 预览隧道 | preview.sock | `preview/` | — | F12 | 困难 |
+| `assistant_api` | 清洗与 L2 桥接 | exports | `forge/`, `automation/` | — | F15 | 容易 |
 
 ### K11 数据生命周期
 

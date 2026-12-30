@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { Store } from '../store.mjs';
-import { AssistantTriageService, PlaybookRegistry, WorkflowEngine } from '../../agent-studio-extensions/index.mjs';
+import { AssistantTriageService, PlaybookRegistry, WorkflowEngine } from './extensions-port.mjs';
 import { ProjectRegistry } from './project-registry.mjs';
 import { attachTriageEventHook } from './triage-event-hook.mjs';
 import { publishMutatingRpcEvent, wireOwnerEvents } from './owner-events-wire.mjs';

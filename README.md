@@ -32,13 +32,13 @@ agent-studio status
 
 详见 [首次使用指南](docs/13-getting-started.md)：远程浏览器登录、可信私网的风险、接入检查、档案、CLI、重启与排错。请保留安装目录。
 
-> **架构唯一真相源**：根系统地图 [kernel.yaml](kernel.yaml) / [KERNEL.md](KERNEL.md)（3 子系统无截断拆分：[daemon/KERNEL.md](daemon/KERNEL.md) · [packages/dsh-agent-studio/KERNEL.md](packages/dsh-agent-studio/KERNEL.md) · [packages/agent-studio-extensions/KERNEL.md](packages/agent-studio-extensions/KERNEL.md)）。
+> **架构唯一真相源**：根系统地图 [kernel.yaml](kernel.yaml) / [KERNEL.md](KERNEL.md)（4 子系统无截断拆分：[daemon/KERNEL.md](daemon/KERNEL.md) · [packages/dsh-agent-studio/KERNEL.md](packages/dsh-agent-studio/KERNEL.md) · [packages/agent-studio-extensions/KERNEL.md](packages/agent-studio-extensions/KERNEL.md) · [packages/agent-studio-assistant/KERNEL.md](packages/agent-studio-assistant/KERNEL.md)）。
 
-## 当前状态（v1.0 · 三层业务架构 Q13–Q17 + M1–M8）
+## 当前状态（v1.0 · 三层业务架构 Q13–Q19 + M1–M8）
 
 | 模块 / 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| **三子系统内核与存储 v20** | 顶层系统地图 + `daemon` / `control_plane` / `extensions` 三子系统拆分（清零 `C18`/`C29` 告警）；单 SQLite 原子事务演进至 Schema v20（[store.mjs](packages/dsh-agent-studio/store.mjs) + [schema.mjs](packages/agent-studio-extensions/schema.mjs) 含 `run_history` / `run_events` 与 9 张 L1–L3 业务表、`hosts.transport IN ('ssh','daemon')`）；单版本 `Profile`（含 `harnesses`）、跨重启删除墓碑与 `K11` 自动留存裁剪 | **已完成并验证** |
+| **四子系统内核与存储 v21** | 顶层系统地图 + `daemon` / `control_plane` / `extensions` / `assistant` 四子系统无环拆分（清零 `C18`/`C29` 告警，运行态维持单 SQLite / 单插件 / 单面板）；单 SQLite 原子事务演进至 Schema v21（[store.mjs](packages/dsh-agent-studio/store.mjs) + [schema.mjs](packages/agent-studio-extensions/schema.mjs) + [assistant/schema.mjs](packages/agent-studio-assistant/schema.mjs) 含 `run_history` / `run_events` 与 10 张 L1–L3 业务表含 `studio_assistant_tasks`、`hosts.transport IN ('ssh','daemon')`）；单版本 `Profile`（含 `harnesses`）、跨重启删除墓碑与 `K11` 自动留存裁剪 | **已完成并验证** |
 | **静态 Go `Host Daemon` & 容器外 `Egress Gateway`** | 零第三方依赖 Go 模块 [daemon/](daemon/)：`CGO_ENABLED=0` 双架构静态构建（`linux/amd64` + `linux/arm64`）、容器外 UDS `Egress Gateway`（默认拒绝 + 目标分流 + 外置 LLM/Git/MCP/Proxy/Forge 密文注入，密钥永不进容器）、Docker `--network none` 沙箱与机械 `:ro` Verifier 挂载、反向 `preview.sock` 隧道、5 后端 + **M8 声明式 ACP/NDJSON/Text CLI Harness** 进程保活与单调 `seq` 环形缓冲续播 | **已完成并验证**（Go `-race` + 双架构静态 ELF + Node↔Go 端到端） |
 | **Phase A（M1–M3 + D6-B + v0.8 UX）管理与审阅体验闭环** | M1 实时 SSE 事件流与多标签页 Web Locks 收件箱；M2 安全 `git worktree` / 沙箱克隆及 **批量安全清理已完成 Worktree**（`worktree prune`）；M3 电平触发 `agent.wait`、**D6-B 持久化 Run 日志与跨重启父子 Run 树/事件回放/工作区变更审阅卡**（`agent history/replay/diff`）；**多主机 4 列 Kanban 任务看板、全局 `Cmd+K` 命令面板与单次/舰队 Token·费用·时长汇总**（`agent usage`）；0 行修改 `dsh` 核心源码（`N4`） | **已完成并验证**（含 Chromium 真浏览器 E2E） |
 | **Phase B（M4–M6）自动化与交付闭环** | M4 GitHub + 自建 GitLab PR/CI 自动反应（防注入、受保护路径守卫、跨 `head_sha` 累计预算、禁自动合并）；M5 零打洞端口预览（Mode 5A 独立域 / Mode 5B 强 CSP、硬禁 `18080`、挂起瞬时 `410`）；M6 Cron/验签 Webhook Autopilot 与 Linux VFS `:ro` 物理只读 Verifier 编排 | **已完成并验证**（Node↔Go 集成 + 桌面 Tab + CLI/MCP） |

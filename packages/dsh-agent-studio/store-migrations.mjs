@@ -1,4 +1,4 @@
-// Single-SQLite schema migrations (Schema v16-v20) with ZERO reverse imports from extensions (KC-01, KC-05, KC-09).
+// Single-SQLite schema migrations (Schema v16-v21) with ZERO reverse imports from extensions/assistant (KC-01, KC-05, KC-09, Q19).
 // Keeps `module: store` strictly leaf (`depends_on: []`) while guaranteeing atomic single-DB VACUUM INTO consistency (N2).
 
 export const AutopilotRuleState = Object.freeze({ enabled: 'enabled', paused: 'paused', removed: 'removed' });
@@ -24,6 +24,10 @@ export const THREE_LAYER_V20_TABLES = Object.freeze({
   studio_playbooks: 'studio_playbooks',
   studio_workflow_runs: 'studio_workflow_runs',
   studio_workflow_stages: 'studio_workflow_stages',
+});
+
+export const THREE_LAYER_V21_TABLES = Object.freeze({
+  studio_assistant_tasks: 'studio_assistant_tasks',
 });
 
 function defaultPhaseBMigrations(store, version, now) {
@@ -302,4 +306,37 @@ export function applyControlPlaneMigrations(store, version, now) {
       if (fkBad.length > 0) throw new Error(`schema-v20-fk-check-failed: ${fkBad.length} foreign key violation(s)`);
     }
   }
+
+  if (version < 21) store.transaction(() => {
+    const cur = store.db.prepare('PRAGMA user_version').get().user_version;
+    if (cur >= 21) return;
+    if (cur < 20) throw new Error(`schema-migration-order: expected user_version>=20 before v21, got ${cur}`);
+    store.db.exec(`
+      CREATE TABLE IF NOT EXISTS studio_assistant_tasks(
+        task_id TEXT PRIMARY KEY,
+        principal_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'todo' CHECK(status IN ('todo','in_progress','waiting_human','blocked','done','cancelled')),
+        priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('high','normal','low')),
+        project_id TEXT,
+        environment_id TEXT,
+        session_id TEXT,
+        workflow_run_id TEXT,
+        run_id TEXT,
+        pr_binding_id TEXT,
+        next_step TEXT NOT NULL DEFAULT '',
+        progress_note TEXT NOT NULL DEFAULT '',
+        due_at TEXT,
+        created_by TEXT NOT NULL DEFAULT 'owner',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS studio_tasks_principal_status ON studio_assistant_tasks(principal_id, status, updated_at);
+      CREATE INDEX IF NOT EXISTS studio_tasks_principal_env ON studio_assistant_tasks(principal_id, environment_id);
+    `);
+    store.db.exec('PRAGMA user_version=21;');
+    store.db.prepare('INSERT INTO schema_migrations VALUES(21,?)').run(now());
+  });
 }

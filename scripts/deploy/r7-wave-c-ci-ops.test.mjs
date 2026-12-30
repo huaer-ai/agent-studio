@@ -16,7 +16,9 @@ test('ENG-01: CI node-unit and run-offline.sh include root-level extension audit
   const release = readRepo('.github/workflows/release.yml');
 
   assert.match(ci, /packages\/agent-studio-extensions\/\*\.test\.mjs/);
+  assert.match(ci, /packages\/agent-studio-assistant\/\*\/\*\.test\.mjs/);
   assert.match(offline, /packages\/agent-studio-extensions\/\*\.test\.mjs/);
+  assert.match(offline, /packages\/agent-studio-assistant\/\*\/\*\.test\.mjs/);
   assert.match(release, /^\s{2}node-client-browser:/m);
   assert.match(release, /^\s{2}sandbox-smoke:/m);
   assert.match(release, /needs:\s*\[verify,\s*node-client-browser,\s*sandbox-smoke\]/);
@@ -153,7 +155,7 @@ test('ENG-10 + KC-07: install-and-test --remote cleans stale tracked dirs, build
   const doc10 = readRepo('docs/10-sandbox-design.md');
   const doc12 = readRepo('docs/12-upgrade-and-rollback.md');
 
-  assert.match(install, /rm -rf packages\/dsh-agent-studio packages\/agent-studio-extensions daemon\/internal daemon\/cmd daemon\/proto scripts && tar -xf -/);
+  assert.match(install, /rm -rf packages\/dsh-agent-studio packages\/agent-studio-extensions packages\/agent-studio-assistant daemon\/internal daemon\/cmd daemon\/proto scripts && tar -xf -/);
   assert.match(buildAll, /Pre-push local build & --network none smoke check/);
   assert.doesNotMatch(readme, /studio_host_bootstrap/);
   assert.doesNotMatch(doc10, /Q1=C/);

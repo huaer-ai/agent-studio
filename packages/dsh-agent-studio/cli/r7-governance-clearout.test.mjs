@@ -29,19 +29,19 @@ function walkMjs(dir, out = []) {
   return out;
 }
 
-test('KC-01 & KC-02: single extensions-port boundary, zero store->extensions imports, zero cross-system SQL', () => {
+test('KC-01 & KC-02: single extensions-port boundary, zero store->extensions/assistant imports, zero cross-system SQL', () => {
   const prodFiles = walkMjs(PKG_ROOT);
   const directExtImports = [];
   for (const file of prodFiles) {
     const rel = relative(PKG_ROOT, file);
     if (rel === 'cli/extensions-port.mjs') continue;
     const src = readFileSync(file, 'utf8');
-    if (/from\s+['"][^'"]*agent-studio-extensions|import\s*\([^)]*agent-studio-extensions/.test(src)) directExtImports.push(rel);
+    if (/from\s+['"][^'"]*agent-studio-(?:extensions|assistant)|import\s*\([^)]*agent-studio-(?:extensions|assistant)/.test(src)) directExtImports.push(rel);
   }
-  assert.deepEqual(directExtImports, [], `production control_plane files must import extensions only via cli/extensions-port.mjs: ${directExtImports.join(', ')}`);
+  assert.deepEqual(directExtImports, [], `production control_plane files must import extensions/assistant only via cli/extensions-port.mjs: ${directExtImports.join(', ')}`);
 
   const storeMigSrc = readFileSync(join(PKG_ROOT, 'store-migrations.mjs'), 'utf8');
-  assert.doesNotMatch(storeMigSrc, /from\s+['"][^'"]*agent-studio-extensions/);
+  assert.doesNotMatch(storeMigSrc, /from\s+['"][^'"]*agent-studio-(?:extensions|assistant)/);
 
   const wpSrc = readFileSync(join(PKG_ROOT, 'providers/workspace-provider.mjs'), 'utf8');
   assert.doesNotMatch(wpSrc, /UPDATE\s+pr_bindings/i);
@@ -50,14 +50,14 @@ test('KC-01 & KC-02: single extensions-port boundary, zero store->extensions imp
   assert.doesNotMatch(fleetSrc, /UPDATE\s+workspaces\s+SET/i);
 });
 
-test('KC-05 & KC-09: Schema v20 includes all 9 L1/L2/L3 tables, hosts.transport=daemon, and backup/verify validation', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'as-r7-v20-'));
+test('KC-05 & KC-09 & Q19: Schema v21 includes all 10 L1/L2/L3 tables (incl. studio_assistant_tasks), hosts.transport=daemon, and backup/verify validation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'as-r7-v21-'));
   const backupDir = join(dir, 'backup');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(join(dir, 'state'));
   t.after(() => store.close());
-  assert.equal(CURRENT_SCHEMA_VERSION, 20);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 20);
+  assert.equal(CURRENT_SCHEMA_VERSION, 21);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 21);
 
   const hosts = new HostProvider({ store });
   const h = await hosts.registerBootstrapped(store.principal, {
@@ -68,13 +68,14 @@ test('KC-05 & KC-09: Schema v20 includes all 9 L1/L2/L3 tables, hosts.transport=
   assert.equal(rawTransport, 'daemon');
 
   const backed = backupState({ state: join(dir, 'state'), out: backupDir });
-  assert.equal(backed.schema_version, 20);
+  assert.equal(backed.schema_version, 21);
   assert.equal(backed.rows.studio_projects, 0);
+  assert.equal(backed.rows.studio_assistant_tasks, 0);
   assert.equal(backed.rows.studio_workflow_runs, 0);
   const verified = verifyBackup(backupDir);
-  assert.equal(verified.manifest.schema_version, 20);
+  assert.equal(verified.manifest.schema_version, 21);
 
-  // Drop one L2 table from a tampered backup snapshot -> verifyBackup must fail closed on Schema v20.
+  // Drop one L2 table from a tampered backup snapshot -> verifyBackup must fail closed on Schema v21.
   const tamperedDir = join(dir, 'tampered');
   backupState({ state: join(dir, 'state'), out: tamperedDir });
   const { DatabaseSync } = await import('node:sqlite');
@@ -86,6 +87,17 @@ test('KC-05 & KC-09: Schema v20 includes all 9 L1/L2/L3 tables, hosts.transport=
   manifest.sha256 = createHash('sha256').update(readFileSync(join(tamperedDir, 'bindings.sqlite'))).digest('hex');
   writeFileSync(join(tamperedDir, 'manifest.json'), JSON.stringify(manifest));
   assert.throws(() => verifyBackup(tamperedDir), err => err?.code === 'backup-corrupt' && /studio_workflow_stages/.test(err.message));
+
+  // Drop Schema v21 studio_assistant_tasks table -> verifyBackup must fail closed (Q19).
+  const tamperedTasksDir = join(dir, 'tampered-tasks');
+  backupState({ state: join(dir, 'state'), out: tamperedTasksDir });
+  const tDb2 = new DatabaseSync(join(tamperedTasksDir, 'bindings.sqlite'));
+  tDb2.exec('DROP TABLE studio_assistant_tasks;');
+  tDb2.close();
+  const manifest2 = JSON.parse(readFileSync(join(tamperedTasksDir, 'manifest.json'), 'utf8'));
+  manifest2.sha256 = createHash('sha256').update(readFileSync(join(tamperedTasksDir, 'bindings.sqlite'))).digest('hex');
+  writeFileSync(join(tamperedTasksDir, 'manifest.json'), JSON.stringify(manifest2));
+  assert.throws(() => verifyBackup(tamperedTasksDir), err => err?.code === 'backup-corrupt' && /studio_assistant_tasks/.test(err.message));
 });
 
 test('KC-02: PushSubscription re-subscribe replaces revoked row with fresh sub_id & PR cascade works via lifecycle_events', async t => {
@@ -223,6 +235,7 @@ test('KC-10: installProfile excludes *.test.mjs, panel-browser.mjs, acceptance &
 
   const studioSrc = join(repo, 'packages/dsh-agent-studio');
   const extSrc = join(repo, 'packages/agent-studio-extensions');
+  const astSrc = join(repo, 'packages/agent-studio-assistant');
   put(join(studioSrc, 'package.json'), { name: 'agent-studio-dsh' });
   put(join(studioSrc, 'plugin.mjs'), 'export const name = "agent-studio";\n');
   mkdirSync(join(studioSrc, 'cli'), { recursive: true });
@@ -235,6 +248,9 @@ test('KC-10: installProfile excludes *.test.mjs, panel-browser.mjs, acceptance &
   put(join(extSrc, 'package.json'), { name: 'agent-studio-extensions', type: 'module' });
   put(join(extSrc, 'index.mjs'), 'export const ok = true;\n');
   put(join(extSrc, 'acceptance/extensions-acceptance.test.mjs'), 'ext acc');
+  put(join(astSrc, 'package.json'), { name: 'agent-studio-assistant', type: 'module' });
+  put(join(astSrc, 'index.mjs'), 'export const ok = true;\n');
+  put(join(astSrc, 'acceptance/assistant-acceptance.test.mjs'), 'ast acc');
 
   const profileDir = join(home, '.dsh/profiles/agent-studio');
   installProfile({ home, repo, sdk });
@@ -246,4 +262,6 @@ test('KC-10: installProfile excludes *.test.mjs, panel-browser.mjs, acceptance &
   assert.equal(existsSync(join(profileDir, 'studio/ext-test-sdk.mjs')), false);
   assert.equal(existsSync(join(profileDir, 'agent-studio-extensions/index.mjs')), true);
   assert.equal(existsSync(join(profileDir, 'agent-studio-extensions/acceptance')), false);
+  assert.equal(existsSync(join(profileDir, 'agent-studio-assistant/index.mjs')), true);
+  assert.equal(existsSync(join(profileDir, 'agent-studio-assistant/acceptance')), false);
 });

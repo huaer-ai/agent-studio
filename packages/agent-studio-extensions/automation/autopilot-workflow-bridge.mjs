@@ -2,7 +2,7 @@
 // Pure Node, zero DSH dependency (N1). Does NOT write `autopilot_runs.state` directly (K4 FSM stays in autopilot-executor).
 import { StudioError, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { AutopilotRunState } from '../schema.mjs';
-import { WorkflowStatus } from './workflow-helpers.mjs';
+import { WorkflowStatus } from '../../agent-studio-assistant/index.mjs';
 
 const WF_SUMMARY_ID_RE = /\[workflow:(wfr-[A-Za-z0-9-]+)\b/;
 

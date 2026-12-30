@@ -136,6 +136,32 @@ test('deploys sibling agent-studio-extensions with ext-sdk shim and enforces pre
   assert.equal(mod.CORE_TOKEN, 'ok-from-studio');
 });
 
+test('deploys sibling agent-studio-assistant with ext-sdk shim and enforces preflight symlink guards (Q19)', async t => {
+  const { options, dir, put } = fixture(t);
+  const astSrc = join(options.repo, 'packages/agent-studio-assistant');
+  const studioSrc = join(options.repo, 'packages/dsh-agent-studio');
+  put(join(astSrc, 'package.json'), { name: 'agent-studio-assistant', type: 'module' });
+  writeFileSync(join(studioSrc, 'ext-sdk.mjs'), 'export const AST_TOKEN = "ok-from-studio-ast";\n');
+  mkdirSync(join(astSrc, 'l1'), { recursive: true });
+  writeFileSync(join(astSrc, 'l1/mod.mjs'), 'export { AST_TOKEN } from "../../dsh-agent-studio/ext-sdk.mjs";\n');
+  writeFileSync(join(astSrc, 'index.mjs'), 'export { AST_TOKEN } from "./l1/mod.mjs";\n');
+
+  const foreign = join(options.home, 'foreign-ast');
+  mkdirSync(foreign, { recursive: true });
+  put(join(dir, 'package.json'), { name: 'agent-studio-host-profile' });
+  symlinkSync(foreign, join(dir, 'agent-studio-assistant'));
+  assert.throws(() => installProfile({ ...options, checkOnly: true }), /Refusing profile symlink/);
+
+  const { rmSync } = await import('node:fs');
+  rmSync(join(dir, 'agent-studio-assistant'));
+  installProfile(options);
+  assert.equal(existsSync(join(dir, 'agent-studio-assistant/index.mjs')), true);
+  assert.equal(existsSync(join(dir, 'dsh-agent-studio/ext-sdk.mjs')), true);
+  const { pathToFileURL } = await import('node:url');
+  const mod = await import(pathToFileURL(join(dir, 'agent-studio-assistant/index.mjs')).href);
+  assert.equal(mod.AST_TOKEN, 'ok-from-studio-ast');
+});
+
 test('upgrades an existing v0.5 profile without extensions cleanly to v0.6 sibling layout', async t => {
   const { options, dir, put } = fixture(t);
   // 1) Initial v0.5 install before packages/agent-studio-extensions existed.

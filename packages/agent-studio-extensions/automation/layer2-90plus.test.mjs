@@ -13,11 +13,11 @@ import { Store } from '../../dsh-agent-studio/ext-sdk.mjs';
 import {
   PLAYBOOK_BUNDLE_FORMAT, PlaybookRegistry, ParallelIsolation, ParallelMergeStrategy,
   StageFailurePolicy, StageKind, validatePlaybookSpec,
-} from './playbook-registry.mjs';
-import { WorkflowEngine, WorkflowStatus } from './workflow-engine.mjs';
+} from '../../agent-studio-assistant/index.mjs';
+import { WorkflowEngine, WorkflowStatus } from '../../agent-studio-assistant/index.mjs';
 import { AutopilotService } from './autopilot-service.mjs';
 import { AutopilotRunState, AutopilotTemplateKind, AutopilotTriggerKind } from './constants.mjs';
-import { AssistantTriageService } from '../notify/assistant-triage.mjs';
+import { AssistantTriageService } from '../../agent-studio-assistant/index.mjs';
 
 function makeStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'as-l2-90-'));

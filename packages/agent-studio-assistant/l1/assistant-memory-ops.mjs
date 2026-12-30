@@ -1,6 +1,6 @@
 // Pure-Node Layer 1 helpers: safe preference/decision draft extraction, memory deduplication/compaction & stalled-work radar (Q14, Q16, I17).
 import { createHash, randomBytes } from 'node:crypto';
-import { redactForgeSecrets, sanitizeCommentBody, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { redactForgeSecrets, sanitizeCommentBody, stripUnsafeText } from '../sanitize.mjs';
 
 const CJK_RE = /[\u4e00-\u9fff]/;
 const DRAFT_RULES = [

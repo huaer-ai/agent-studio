@@ -14,12 +14,14 @@ import { switchSessionModel } from '../cli/orchestrator-tools.mjs';
 import { relativePath } from '../transfer/file-transfer.mjs';
 import { parseStatus, unsafeConfigKeys } from '../git/git-parse.mjs';
 
-test('E1, E2, E3, E4: ProfileService, HostProvider, WorkspaceProvider & SessionRouter enforce I1-I6, I9-I10 across Schema v20', async t => {
+test('E1, E2, E3, E4: ProfileService, HostProvider, WorkspaceProvider & SessionRouter enforce I1-I6, I9-I10 across Schema v21', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'as-core-acc-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
   t.after(() => store.close());
-  assert.equal(CURRENT_SCHEMA_VERSION, 20);
+  assert.equal(CURRENT_SCHEMA_VERSION, 21);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 21);
+  assert.ok(store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='studio_assistant_tasks'").get());
 
   // E1: ProfileService rejects plaintext secrets (I2) & incompatible bindings (I9), updates in-place (Q9=A).
   const profiles = new ProfileService({ store, credentials: () => ({ describe: async () => [], resolve: async () => null }) });
