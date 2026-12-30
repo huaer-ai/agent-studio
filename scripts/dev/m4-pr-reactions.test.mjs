@@ -5,11 +5,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  ChannelState, EnvironmentKind, EnvironmentState, ForgeProvider, HostState, PrBindingState, Store,
+  ChannelState, EnvironmentKind, EnvironmentState, HostState, Store,
 } from '../../packages/dsh-agent-studio/store.mjs';
+import { ForgeProvider, PrBindingState } from '../../packages/agent-studio-extensions/schema.mjs';
 import { ProfileService } from '../../packages/dsh-agent-studio/profiles/profile-service.mjs';
 import { PrReactionService } from '../../packages/agent-studio-extensions/forge/pr-reactions.mjs';
 import { dispatchPrRpc } from '../../packages/dsh-agent-studio/cli/pr-rpc.mjs';
+import { wireOwnerEvents } from '../../packages/dsh-agent-studio/cli/owner-events-wire.mjs';
 import { SessionRouter } from '../../packages/dsh-agent-studio/router/session-router.mjs';
 import { WorkspaceProvider } from '../../packages/dsh-agent-studio/providers/workspace-provider.mjs';
 
@@ -301,9 +303,11 @@ describe('M4 PR Reactions Acceptance Suite (E20-E23)', () => {
       registry: { list: () => [], async delete() {} },
       anchorsRoot: join(h.dir, 'anchors'),
     });
+    const unwire = wireOwnerEvents({ hub: { publish: () => {} }, workspaces: wp, prReactions: h.service });
     try {
       await wp.remove(h.principal, 'env1', { retire_offline_host: true, force: true });
     } finally {
+      unwire();
       await wp.dispose();
     }
     assert.equal(h.service.get(h.principal, bound2.binding_id).state, PrBindingState.closed);
