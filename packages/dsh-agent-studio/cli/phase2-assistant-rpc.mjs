@@ -6,12 +6,16 @@ import {
   ensureResidentAssistantHome, isVerifiedResidentAssistantCaller, promoteTriageItem,
   saveResidentAssistantSession, saveTriageModelOverride,
 } from './assistant-home.mjs';
+import { configureAssistantPatrol, readAssistantPatrolStatus } from './assistant-patrol.mjs';
+import { readSuperAgentModelMemory } from './workspace-model-memory.mjs';
 import { dispatchCheckpointRpc } from './phase2-checkpoint-rpc.mjs';
 import { buildDigestWithBudget } from './notify-assistant-wire.mjs';
 
 export const ASSISTANT_RPC_METHODS = Object.freeze([
   'assistant.home.open',
   'assistant.home.bind',
+  'assistant.patrol.status',
+  'assistant.patrol.set',
   'assistant.digest_schedule.get',
   'assistant.digest_schedule.set',
   'memory.list',
@@ -83,14 +87,24 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
   switch (method) {
     case 'assistant.home.open': {
       fields(input, ['new_thread']);
-      return ensureResidentAssistantHome(principal, {
+      const home = await ensureResidentAssistantHome(principal, {
         ctx, workspaces, store, getSessionPersistence, forceNewSession: input.new_thread === true,
       });
+      const remembered = readSuperAgentModelMemory(store, principal);
+      return { ...home, ...(remembered ? { remembered_model: remembered } : {}) };
     }
     case 'assistant.home.bind': {
       requireOwnerActor('assistant.home.bind');
       fields(input, ['dsh_workspace_id', 'session_id']);
       return saveResidentAssistantSession(store, principal, input, { ctx, workspaces, sessionPersistence: getSessionPersistence });
+    }
+    case 'assistant.patrol.status': {
+      fields(input, []);
+      return { patrol: await readAssistantPatrolStatus(principal, { ctx, store }) };
+    }
+    case 'assistant.patrol.set': {
+      requireOwnerActor('assistant.patrol.set');
+      return { patrol: await configureAssistantPatrol(principal, input ?? {}, { ctx, store, workspaces, getSessionPersistence }) };
     }
     case 'assistant.digest_schedule.get': {
       fields(input, []);

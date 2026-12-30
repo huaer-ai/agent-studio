@@ -246,16 +246,6 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
     }
     if (centralId) {
       if (typeof uiWs.openWorkspace === 'function') {
-        let targetSel = null;
-        if (typeof selectDshModel === 'function') {
-          try {
-            const snap = await call('dsh.models.list', { refresh: false }, { timeoutMs: readTimeoutMs });
-            const prov = (snap?.providers ?? []).find(p => p?.configured && Array.isArray(p.models) && p.models.length > 0 && !String(p.route ?? '').toLowerCase().startsWith('studio:') && String(p.route ?? '').toLowerCase() !== 'studio-harness');
-            const firstModel = prov?.models?.[0];
-            const modelId = typeof firstModel === 'string' ? firstModel : firstModel?.id;
-            if (prov?.route && modelId) targetSel = { provider: prov.route, model: modelId };
-          } catch (err) { console.warn('agent-studio: super-agent native model lookup skipped', err); }
-        }
         let openedSessionId = null;
         try {
           await uiWs.openWorkspace(centralId, sid => { openedSessionId = sid; }, { agentPreset: 'super-agent' });
@@ -264,15 +254,9 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
           openStudioTab?.('runs');
           return null;
         }
-        if (openedSessionId) {
-          if (!newThread) {
-            try { await call('assistant.home.bind', { dsh_workspace_id: centralId, session_id: openedSessionId }, { timeoutMs: readTimeoutMs }); }
-            catch (err) { console.warn('agent-studio: assistant.home.bind skipped', err); }
-          }
-          if (targetSel && typeof selectDshModel === 'function') {
-            try { await selectDshModel({ sessionId: openedSessionId, ...targetSel }); }
-            catch (err) { console.warn('agent-studio: super-agent model select skipped', err); }
-          }
+        if (openedSessionId && !newThread) {
+          try { await call('assistant.home.bind', { dsh_workspace_id: centralId, session_id: openedSessionId }, { timeoutMs: readTimeoutMs }); }
+          catch (err) { console.warn('agent-studio: assistant.home.bind skipped', err); }
         }
         return { sessionId: openedSessionId, workspaceId: centralId };
       }

@@ -16,11 +16,12 @@ import { dispatchProjectRpc, isProjectRpc } from './phase1-rpc.mjs';
 import { createStudioTriageBridge } from './assistant-dsh-bridge.mjs';
 import { installStudioMemoryContext } from './assistant-home.mjs';
 import { installTurnEndMemoryHook } from './assistant-turn-memory.mjs';
+import { installWorkspaceModelMemory } from './workspace-model-memory.mjs';
 import { dispatchAssistantRpc, isAssistantRpc } from './phase2-assistant-rpc.mjs';
 import { createWorkflowEnginePorts, dispatchWorkflowRpc, isWorkflowRpc } from './phase3-workflow-rpc.mjs';
 
 export function createThreeLayerRuntime({
-  ctx, router, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, git, getGit,
+  ctx, router, store, workspaces, hosts, profiles, daemons, runLineage, coordinator, sessionDefaults = null, git, getGit,
   dshModelSync = null, codeAgents = null, ensureFreshSubscription, deferWorkflowReconcile = false, logger,
 } = {}) {
   const projects = new ProjectRegistry({ store });
@@ -39,6 +40,9 @@ export function createThreeLayerRuntime({
   let eventHub = null;
   const turnMemoryHook = installTurnEndMemoryHook(ctx, {
     assistantMemory, router, workspaces, principal: store.principal, getHub: () => eventHub, logger,
+  });
+  const modelMemoryHook = installWorkspaceModelMemory(ctx, {
+    store, router, sessionDefaults, principal: store.principal, logger,
   });
   const playbooks = new PlaybookRegistry({ store });
   const workflowEngine = new WorkflowEngine({
@@ -127,6 +131,7 @@ export function createThreeLayerRuntime({
       try { unsubWorkspaceConn?.(); } catch (err) { logger?.debug?.('agent-studio: three-layer ws unsub skipped: %s', err?.message ?? err); }
       memoryPromptHook?.dispose?.();
       turnMemoryHook?.dispose?.();
+      modelMemoryHook?.dispose?.();
       workflowEngine.dispose();
       assistantTriage.setTriageRunner(null);
       triageBridge?.dispose?.();

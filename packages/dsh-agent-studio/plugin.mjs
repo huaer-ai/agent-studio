@@ -213,7 +213,8 @@ export async function apply(ctx, config = {}) {
   opsPruneTimer.unref?.();
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
   const effectiveProfiles = withDshModelSyncProfiles(profiles, dshModelSync);
-  const threeLayer = createThreeLayerRuntime({ ctx, router, store, workspaces, hosts, profiles: effectiveProfiles, daemons, runLineage, coordinator, getGit: () => git, dshModelSync, codeAgents, ensureFreshSubscription, deferWorkflowReconcile: true, logger: ctx.logger });
+  const sessionDefaults = new Map();
+  const threeLayer = createThreeLayerRuntime({ ctx, router, store, workspaces, hosts, profiles: effectiveProfiles, daemons, runLineage, coordinator, sessionDefaults, getGit: () => git, dshModelSync, codeAgents, ensureFreshSubscription, deferWorkflowReconcile: true, logger: ctx.logger });
   const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, playbooks, workflowEngine } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
@@ -250,8 +251,6 @@ export async function apply(ctx, config = {}) {
     skillPicker = routeSessionRequests(scope.sessionSkillCatalog, { agents: ctx.agents, persistence: scope.sessionPersistence }, acts, ['list']);
     scope.effect(() => () => { skillPicker.dispose(); skillPicker = { dispose() {} }; });
   });
-
-  const sessionDefaults = new Map();
 
   // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4) + Q14/Q16 llm/stream & auxiliary triage slot.
   ctx.inject(['llm'], scope => {
