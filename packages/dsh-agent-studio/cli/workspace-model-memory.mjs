@@ -234,12 +234,24 @@ async function findFallbackCentralSelection(ctx, preferredEffort) {
   return null;
 }
 
+function resolveWorkspaceIdForCwd(cwd, { router, workspaces, principal }) {
+  if (!cwd || !router?.locate) return null;
+  const hit = router.locate(cwd);
+  if (!hit) return null;
+  if (hit.workspace_id) return hit.workspace_id;
+  if (hit.anchor && typeof workspaces?.byAnchor === 'function') {
+    try { return workspaces.byAnchor(principal, hit.anchor)?.workspace_id ?? null; }
+    catch { return null; }
+  }
+  return null;
+}
+
 /**
  * Install zero-fork DSH 0.4 hooks that remember per-workspace & Super Agent `{ provider, model, reasoningEffort }`
  * and restore them automatically on brand-new sessions (`agent/created` with `source === 'startup'`).
  */
 export function installWorkspaceModelMemory(ctx, {
-  store, router = null, sessionDefaults = null, principal = 'owner', logger = null,
+  store, router = null, workspaces = null, sessionDefaults = null, principal = 'owner', logger = null,
 } = {}) {
   if (!ctx || typeof ctx.on !== 'function' || !store?.db) return { dispose() {} };
   const restoring = new Set();
@@ -264,10 +276,10 @@ export function installWorkspaceModelMemory(ctx, {
         }
         return;
       }
-      const loc = cwd && router?.locate ? router.locate(cwd) : null;
-      if (loc?.workspace_id) {
+      const wsId = resolveWorkspaceIdForCwd(cwd, { router, workspaces, principal });
+      if (wsId) {
         const derived = deriveBackendFromProvider(provider, model);
-        saveWorkspaceModelMemory(store, principal, loc.workspace_id, {
+        saveWorkspaceModelMemory(store, principal, wsId, {
           provider,
           model,
           backend: derived.backend,
@@ -301,7 +313,7 @@ export function installWorkspaceModelMemory(ctx, {
     if (await sessionHasExistingChoiceOrTurn(agent.session)) return;
     const cwd = typeof agent.session?.header?.cwd === 'string' ? agent.session.header.cwd : '';
     const isSa = isSuperAgentExec(ctx, { agent }) || isSuperAgentSession(ctx, agent.id, cwd);
-    const loc = !isSa && cwd && router?.locate ? router.locate(cwd) : null;
+    const wsId = !isSa ? resolveWorkspaceIdForCwd(cwd, { router, workspaces, principal }) : null;
     try {
       let candidate = null;
       if (isSa) {
@@ -319,8 +331,8 @@ export function installWorkspaceModelMemory(ctx, {
             candidate = await findFallbackCentralSelection(ctx, def.reasoningEffort);
           }
         }
-      } else if (loc?.workspace_id) {
-        const mem = readWorkspaceModelMemory(store, principal, loc.workspace_id);
+      } else if (wsId) {
+        const mem = readWorkspaceModelMemory(store, principal, wsId);
         if (mem) {
           candidate = {
             provider: mem.provider,
@@ -347,7 +359,7 @@ export function installWorkspaceModelMemory(ctx, {
       } finally {
         restoring.delete(agent.id);
       }
-      if (loc?.workspace_id && sessionDefaults) {
+      if (wsId && sessionDefaults) {
         const derived = deriveBackendFromProvider(validated.provider, validated.model);
         sessionDefaults.set(agent.id, {
           backend: derived.backend,

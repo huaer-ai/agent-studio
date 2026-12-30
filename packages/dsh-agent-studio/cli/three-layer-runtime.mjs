@@ -42,7 +42,7 @@ export function createThreeLayerRuntime({
     assistantMemory, router, workspaces, principal: store.principal, getHub: () => eventHub, logger,
   });
   const modelMemoryHook = installWorkspaceModelMemory(ctx, {
-    store, router, sessionDefaults, principal: store.principal, logger,
+    store, router, workspaces, sessionDefaults, principal: store.principal, logger,
   });
   const playbooks = new PlaybookRegistry({ store });
   const workflowEngine = new WorkflowEngine({
