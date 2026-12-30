@@ -401,9 +401,8 @@ export function installWorkspaceModelMemory(ctx, {
         if (!presets || typeof presets.select !== 'function') return;
         const liveAgent = typeof ctx?.agents?.get === 'function' ? (ctx.agents.get(agent.id) ?? agent) : agent;
         const curPreset = typeof presets.presetForSession === 'function' ? presets.presetForSession(liveAgent.session) : null;
-        const defaultPreset = presets.defaultId ?? 'standard';
-        if (curPreset && curPreset !== 'standard' && curPreset !== defaultPreset) return;
-        if (curPreset === SUPER_AGENT_PRESET_ID) return;
+        // Only auto-upgrade truly unrecorded blank sessions (curPreset === null); explicit 'standard'/'plan' picks are preserved (P0-2).
+        if (curPreset) return;
         void analyzeSessionModelState(liveAgent.session).then(latest => {
           if (disposed || !latest.isBlank) return;
           return presets.select(liveAgent, SUPER_AGENT_PRESET_ID);

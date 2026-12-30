@@ -94,12 +94,12 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
 }) {
   fields(input, ['session_id', 'refresh_diff'], ['session_id']);
   const sessionId = text(input.session_id, 'session_id');
-  const cwd = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), sessionId);
+  const cwd = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), sessionId, { signal });
   const hit = cwd && router?.locate?.(cwd);
   if (!hit) {
     if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };
     const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage, { store });
-    const { isSuper, residentPlain } = await resolveEffectiveSuperAgent(ctx, getSessionPersistence?.(), sessionId, cwd, { store, principal });
+    const { isSuper, residentPlain } = await resolveEffectiveSuperAgent(ctx, getSessionPersistence?.(), sessionId, cwd, { store, principal, signal });
     if (isSuper || residentPlain || sessionRuns.length > 0) {
       const fleet = buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus, store });
       return {

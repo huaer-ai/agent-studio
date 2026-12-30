@@ -90,7 +90,7 @@ describe('Wave E — Muse-class Layer 1 Personal Assistant Core (Desktop)', () =
       const saText = registeredCtx.text({ session: mockCtx.sessions.get('s-sa') });
       const plainCentralText = registeredCtx.text({ session: mockCtx.sessions.get('s-plain-central') });
       const wsText = registeredCtx.text({ session: mockCtx.sessions.get('s-ws') });
-      assert.match(saText, /<studio_assistant_goals>/);
+      assert.match(saText, /<studio_assistant_goals nonce="[a-f0-9]+">/);
       assert.match(saText, /Unblock PR review/);
       assert.equal(plainCentralText, '', 'plain standard session in super-agent dir must NOT receive unframed Goal Board');
       assert.equal(wsText, '');
@@ -299,19 +299,29 @@ describe('Wave E — Muse-class Layer 1 Personal Assistant Core (Desktop)', () =
       const hook = installWorkspaceModelMemory(ctx, { store, principal: 'owner' });
       const emit = async (ev, payload) => { for (const fn of listeners.get(ev) ?? []) await fn(payload); };
 
-      // Blank session in Super Agent dir auto-switches to super-agent asynchronously (never blocking serial agent/created)
+      // Unrecorded blank session in Super Agent dir auto-switches to super-agent asynchronously (never blocking serial agent/created)
+      currentPreset = null;
       await emit('agent/created', {
         source: 'startup',
         agent: {
           id: 's-new-sa',
-          session: { id: 's-new-sa', inheritedEventCount: 0, header: { cwd: join(dir, 'super-agent'), agentPreset: 'standard' }, readEvents: async () => [] },
+          session: { id: 's-new-sa', inheritedEventCount: 0, header: { cwd: join(dir, 'super-agent') }, readEvents: async () => [] },
           model: { select: () => {} },
         },
       });
       await new Promise(r => setTimeout(r, 20));
       assert.deepEqual(presetSwitches, [['s-new-sa', 'super-agent']]);
 
-      // Explicit custom preset on a blank session is NOT clobbered
+      // Explicit standard / custom preset on a blank session is NOT clobbered (P0-6)
+      currentPreset = 'standard';
+      await emit('agent/created', {
+        source: 'startup',
+        agent: {
+          id: 's-explicit-std',
+          session: { id: 's-explicit-std', inheritedEventCount: 0, header: { cwd: join(dir, 'super-agent'), agentPreset: 'standard' }, readEvents: async () => [] },
+          model: { select: () => {} },
+        },
+      });
       currentPreset = 'custom-researcher';
       await emit('agent/created', {
         source: 'startup',

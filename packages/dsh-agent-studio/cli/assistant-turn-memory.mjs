@@ -3,7 +3,8 @@
 // Strictly ignores subagents, triage/untrusted envelopes, schedule/goal/relay sources, and tool outputs;
 // proposes UNCONFIRMED (`confirmed: false`) global drafts asynchronously so human review stays mandatory.
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
+import { isUnderAnchorsRoot } from './rpc-validators.mjs';
+import { isSubagentSession } from './assistant-home.mjs';
 
 const UNTRUSTED_ENVELOPE_RE = /<untrusted_(?:triage_event|triage_data|triage_digest|triage_list|forge_feedback|event)\b|<system-reminder>|<goal_round\b/i;
 const DEFAULT_COOLDOWN_MS = 3_000;
@@ -11,31 +12,14 @@ const DEFAULT_HASH_TTL_MS = 10 * 60_000;
 const MAX_HASH_CACHE = 256;
 const MAX_ACTIVE_TURNS = 128;
 
-function isUnderAnchorsRoot(anchorsRoot, cwd) {
-  if (!anchorsRoot || !cwd) return false;
-  const root = resolve(String(anchorsRoot));
-  const target = resolve(String(cwd));
-  return target === root || target.startsWith(`${root}/`);
-}
-
-function isSubagentOrSideSession(session) {
-  const header = session?.header ?? {};
-  return header.origin === 'subagent'
-    || header.origin === 'side'
-    || Boolean(header.parentSession)
-    || Boolean(header.parentSessionId)
-    || Number(header.delegationDepth) > 0
-    || Number(session?.delegationDepth) > 0;
-}
-
 function isSuperAgentSession(ctx, session) {
   if (!session) return false;
   try {
     const presets = typeof ctx?.get === 'function' ? ctx.get('agentPresets') : ctx?.agentPresets;
     const preset = typeof presets?.presetForSession === 'function' ? presets.presetForSession(session) : null;
-    if (preset === 'super-agent' || preset === 'agent-studio-super-agent') return true;
+    if (preset) return preset === 'super-agent' || preset === 'agent-studio-super-agent';
   } catch (err) {
-    void err;
+    ctx?.logger?.debug?.('agent-studio: turn-memory preset check skipped: %s', err?.message ?? err);
   }
   const hdrPreset = session?.header?.agentPreset ?? session?.agentPreset ?? '';
   return hdrPreset === 'super-agent' || hdrPreset === 'agent-studio-super-agent';
@@ -80,7 +64,7 @@ export function installTurnEndMemoryHook(ctx, {
   };
 
   const isEligibleSession = session => {
-    if (!session?.id || isSubagentOrSideSession(session)) return false;
+    if (!session?.id || isSubagentSession(session)) return false;
     if (!isSuperAgentSession(ctx, session)) return false;
     const cwd = String(session.cwd ?? session.header?.cwd ?? '').trim();
     if (cwd) {

@@ -321,7 +321,9 @@ export function createSuperAgentGuard({
       }
     }
     if (!isSuperAgentExec(ctx, exec)) return undefined;
-    if (RUN_SPAWN_METHODS.has(method)) {
+    const spawnsRun = RUN_SPAWN_METHODS.has(method)
+      || (method === 'session.create_managed' && Boolean(String(args.initial_prompt ?? '').trim()));
+    if (spawnsRun) {
       const m = collectFleetMetrics({ coordinator, runLineage, budgetLedger, principal: effectivePrincipal });
       const occupied = m.activeRuns + slotTracker.unregisteredCount(coordinator);
       if (occupied >= limits.maxConcurrentRuns) {

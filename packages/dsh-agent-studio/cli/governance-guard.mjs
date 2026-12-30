@@ -9,9 +9,9 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'host.register', 'host.profile', 'host.bootstrap_token', 'host.daemon.upgrade',
   'project.create', 'project.update', 'project.archive', 'project.bind_workspace', 'project.unbind_workspace',
   'playbook.register', 'playbook.import', 'playbook.remove', 'workflow.resume',
-  'checkpoint.resume', 'memory.confirm', 'memory.remove',
+  'checkpoint.resume', 'memory.confirm', 'memory.remove', 'task.remove',
   'triage.config.set', 'triage.promote', 'triage.digest.push',
-  'assistant.home.bind', 'assistant.digest_schedule.set',
+  'assistant.home.bind', 'assistant.digest_schedule.set', 'assistant.patrol.set',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove',
   'notify.channel.pause', 'notify.channel.resume',
   'notify.push.subscribe', 'notify.push.unsubscribe',
@@ -31,15 +31,17 @@ export function isOwnerOnlyGovernanceMethod(method, via) {
 export function assertOwnerGovernanceAllowed(method, via, { store, principal } = {}) {
   if (via !== 'mcp' && via !== 'orchestrator') return;
   if (!isOwnerOnlyGovernanceMethod(method, via)) return;
+  const err = new StudioError(
+    'owner-only-governance',
+    `governance mutation "${method}" is owner-only (desktop panel or CLI) and cannot be invoked via ${via} (I5/K6/Q16)`,
+  );
   if (store) {
     auditRpcFailure(store, {
       method: String(method || 'governance'),
       principal: principal ?? store.principal,
       code: 'owner-only-governance',
     });
+    err.__governanceAudited = true;
   }
-  throw new StudioError(
-    'owner-only-governance',
-    `governance mutation "${method}" is owner-only (desktop panel or CLI) and cannot be invoked via ${via} (I5/K6/Q16)`,
-  );
+  throw err;
 }

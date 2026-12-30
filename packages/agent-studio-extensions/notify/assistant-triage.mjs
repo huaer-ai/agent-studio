@@ -324,14 +324,15 @@ export class AssistantTriageService {
     return formatTriageRow(row);
   }
 
-  getAttentionCounts(principal) {
+  getAttentionCounts(principal, { project_id = null } = {}) {
     if (!this.#store?.db || typeof this.#store.db.exec !== 'function') {
       return { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 };
     }
     this.#ensure();
-    const tRows = this.#store.db.prepare(
-      "SELECT priority, COUNT(*) AS cnt FROM studio_triage_items WHERE principal_id=? AND state='open' AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'wf:workflow_sleeping:%') GROUP BY priority",
-    ).all(principal);
+    const pid = project_id ? String(project_id).trim() : null;
+    const tRows = pid
+      ? this.#store.db.prepare("SELECT priority, COUNT(*) AS cnt FROM studio_triage_items WHERE principal_id=? AND project_id=? AND state='open' AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'wf:workflow_sleeping:%') GROUP BY priority").all(principal, pid)
+      : this.#store.db.prepare("SELECT priority, COUNT(*) AS cnt FROM studio_triage_items WHERE principal_id=? AND state='open' AND (dedupe_key IS NULL OR dedupe_key NOT LIKE 'wf:workflow_sleeping:%') GROUP BY priority").all(principal);
     let urgent = 0, action = 0, open = 0;
     for (const r of tRows) {
       const n = Number(r?.cnt) || 0;
@@ -340,9 +341,9 @@ export class AssistantTriageService {
       else if (r?.priority === TriagePriority.action) action += n;
     }
     const nowIso = new Date(this.#nowMsFn()).toISOString();
-    const cpRow = this.#store.db.prepare(
-      "SELECT COUNT(*) AS cnt FROM studio_human_checkpoints WHERE principal_id=? AND state='sleeping_awaiting_human' AND (expires_at IS NULL OR expires_at>?)",
-    ).get(principal, nowIso);
+    const cpRow = pid
+      ? this.#store.db.prepare("SELECT COUNT(*) AS cnt FROM studio_human_checkpoints WHERE principal_id=? AND project_id=? AND state='sleeping_awaiting_human' AND (expires_at IS NULL OR expires_at>?)").get(principal, pid, nowIso)
+      : this.#store.db.prepare("SELECT COUNT(*) AS cnt FROM studio_human_checkpoints WHERE principal_id=? AND state='sleeping_awaiting_human' AND (expires_at IS NULL OR expires_at>?)").get(principal, nowIso);
     return {
       urgent_triage: urgent,
       action_triage: action,

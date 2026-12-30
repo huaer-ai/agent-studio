@@ -16,7 +16,10 @@ export function resolveAutopilotWorkflowId(workflowEngine, principal, apRunId, s
     try {
       const existing = workflowEngine.findRunByOpId(principal, `ap:${apRunId}`);
       if (existing?.workflow_run_id) return existing.workflow_run_id;
-    } catch { /* fallback to summary */ }
+    } catch (err) {
+      if (err instanceof ReferenceError || err instanceof TypeError || err instanceof SyntaxError) throw err;
+      console.warn('agent-studio: autopilot workflow op_id lookup fallback:', err?.message ?? err);
+    }
   }
   return extractWorkflowIdFromSummary(summary);
 }

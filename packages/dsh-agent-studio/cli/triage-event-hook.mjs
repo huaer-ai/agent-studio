@@ -4,14 +4,18 @@
 // control-plane listeners or injecting raw untrusted event text into main assistant chat history.
 
 const DEFAULT_MAX_IN_FLIGHT = 4;
+const DEFAULT_MAX_QUEUE = 64;
 
 export function attachTriageEventHook({
   principal, assistantTriage, projects, workspaces, coordinator, runLineage = null, prReactions, autopilot, workflowEngine,
-  hub = null, onUrgentTriage = null, logger = null, maxInFlight = DEFAULT_MAX_IN_FLIGHT, isDisposed = () => false,
+  hub = null, onUrgentTriage = null, logger = null, maxInFlight = DEFAULT_MAX_IN_FLIGHT, maxQueue = DEFAULT_MAX_QUEUE, isDisposed = () => false,
 } = {}) {
   if (!assistantTriage || typeof assistantTriage.ingestEvent !== 'function') return () => {};
   const unsubs = [];
   const inFlightKeys = new Set();
+  const queuedKeys = new Set();
+  const pendingQueue = [];
+  const abortCtrl = new AbortController();
   let inFlight = 0;
   let closed = false;
 
@@ -25,16 +29,17 @@ export function attachTriageEventHook({
     }
   };
 
-  const enqueue = input => {
+  const isUrgentEntry = entry => Boolean(
+    entry?.urgent
+    || String(entry?.dedupeKey ?? '').startsWith('wf:workflow_sleeping:')
+    || String(entry?.input?.source_kind ?? '') === 'approval'
+    || String(entry?.input?.event_type ?? '').includes('awaiting_human')
+    || String(entry?.input?.event_type ?? '').includes('failed'),
+  );
+
+  const runEntry = entry => {
     if (closed || isDisposed()) return;
-    const cleanTitle = String(input?.title ?? '').replace(/[\u0000-\u001f]+/g, ' ').trim().slice(0, 200);
-    if (!cleanTitle) return;
-    const dedupeKey = input?.dedupe_key ? String(input.dedupe_key).replace(/[\u0000-\u001f]+/g, ' ').trim().slice(0, 200) : null;
-    if (dedupeKey && inFlightKeys.has(dedupeKey)) return;
-    if (inFlight >= maxInFlight) {
-      logger?.debug?.('agent-studio: triage auto-ingest backpressure drop (%s)', dedupeKey ?? cleanTitle);
-      return;
-    }
+    const { input, cleanTitle, dedupeKey } = entry;
     inFlight += 1;
     if (dedupeKey) inFlightKeys.add(dedupeKey);
     const projectId = input.project_id ?? resolveProjectId(input.environment_id);
@@ -45,7 +50,7 @@ export function attachTriageEventHook({
         title: cleanTitle,
         ...(dedupeKey ? { dedupe_key: dedupeKey } : {}),
         ...(projectId ? { project_id: projectId } : {}),
-      }));
+      }, { signal: abortCtrl.signal }));
     } catch (err) {
       ingestPromise = Promise.reject(err);
     }
@@ -68,14 +73,44 @@ export function attachTriageEventHook({
         }
       })
       .catch(err => {
-        if (!closed && !isDisposed()) {
+        if (!closed && !isDisposed() && !abortCtrl.signal.aborted) {
           logger?.warn?.('agent-studio: triage auto-ingest failed: %s', err?.message ?? err);
         }
       })
       .finally(() => {
         inFlight = Math.max(0, inFlight - 1);
         if (dedupeKey) inFlightKeys.delete(dedupeKey);
+        while (!closed && !isDisposed() && inFlight < maxInFlight && pendingQueue.length > 0) {
+          const next = pendingQueue.shift();
+          if (next?.dedupeKey) queuedKeys.delete(next.dedupeKey);
+          if (next && (!next.dedupeKey || !inFlightKeys.has(next.dedupeKey))) runEntry(next);
+        }
       });
+  };
+
+  const enqueue = input => {
+    if (closed || isDisposed()) return;
+    const cleanTitle = String(input?.title ?? '').replace(/[\u0000-\u001f]+/g, ' ').trim().slice(0, 200);
+    if (!cleanTitle) return;
+    const dedupeKey = input?.dedupe_key ? String(input.dedupe_key).replace(/[\u0000-\u001f]+/g, ' ').trim().slice(0, 200) : null;
+    if (dedupeKey && (inFlightKeys.has(dedupeKey) || queuedKeys.has(dedupeKey))) return;
+    const entry = { input, cleanTitle, dedupeKey };
+    if (inFlight >= maxInFlight) {
+      if (pendingQueue.length >= maxQueue) {
+        if (!isUrgentEntry(entry)) {
+          logger?.debug?.('agent-studio: triage queue full, dropping low-priority (%s)', dedupeKey ?? cleanTitle);
+          return;
+        }
+        const dropIdx = pendingQueue.findLastIndex(e => !isUrgentEntry(e));
+        const removed = pendingQueue.splice(dropIdx >= 0 ? dropIdx : pendingQueue.length - 1, 1)[0];
+        if (removed?.dedupeKey) queuedKeys.delete(removed.dedupeKey);
+      }
+      if (isUrgentEntry(entry)) pendingQueue.unshift(entry);
+      else pendingQueue.push(entry);
+      if (dedupeKey) queuedKeys.add(dedupeKey);
+      return;
+    }
+    runEntry(entry);
   };
 
   const autoResolve = (prefix, { state = 'dismissed', promoted_ref = null } = {}) => {
@@ -287,6 +322,9 @@ export function attachTriageEventHook({
 
   return () => {
     closed = true;
+    abortCtrl.abort();
+    pendingQueue.length = 0;
+    queuedKeys.clear();
     for (const fn of unsubs.splice(0)) {
       try { fn(); } catch (err) { logger?.debug?.('agent-studio: triage hook unsub skipped: %s', err?.message ?? err); }
     }

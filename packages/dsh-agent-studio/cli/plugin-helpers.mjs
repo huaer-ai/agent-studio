@@ -76,9 +76,9 @@ export function workspaceFileScopes(sessions, router) {
   };
 }
 
-export async function storedSessionCwd(persistence, sessionId) {
+export async function storedSessionCwd(persistence, sessionId, { signal } = {}) {
   try {
-    const stat = await persistence?.stat?.(sessionId);
+    const stat = await persistence?.stat?.(sessionId, signal ? { signal } : undefined);
     return stat?.header?.cwd ?? stat?.cwd;
   } catch (err) {
     void err;
