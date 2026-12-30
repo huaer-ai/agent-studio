@@ -95,17 +95,17 @@
 
 | 编号 | 类型 | 规则 | 约束 | 为什么 | 由什么强制 |
 | --- | --- | --- | --- | --- | --- |
-| I1 | 不变量 | 容器外分流、防 SSRF 与零密钥入容器：沙箱强制 --network none，仅经容器外 Egress Gateway UDS 出网，默认拦截未显式放行的私网/回环/元数据 IP 与私有 DNS | EgressRouteTable.revision | 物理杜绝沙箱绕过代理或读取上游密文 | `internal/egress/gateway.go`, `internal/egress/ssrf.go`, `internal/egress/policy_hardening_test.go` |
-| I2 | 不变量 | 机械只读 :ro Verifier 挂载与安全根目录守卫：禁止挂载系统/家目录/凭据目录；verify_source_env_id 仅在 workspace_read_only=true 且严格匹配托管 worktree 非符号链接目录时放行，巡检核验 RW=false 与 read_only 标签 | SandboxContainer.read_only | 防止沙箱破坏宿主敏感路径或 Verifier 篡改代码凑绿 | `internal/sandbox/verifier_mount.go`, `internal/sandbox/root_guard.go`, `internal/sandbox/verifier_ro_test.go` |
-| I3 | 不变量 | 预览端口防反弹与每环境 UDS 隔离：目标端口严格限定 1024..65535 并硬禁 18080 及常见基础端口；每环境独立 preview.sock 互不串流，托管进程严格维护单调 seq 环形缓冲 | PreviewTunnel.socket_path, ManagedAgentProcess.last_seq | 防止通过回环预览反弹访问 Egress Gateway 凭据注入路由并保证断线补播不丢序 | `internal/preview/hub.go`, `internal/preview/channel.go`, `internal/preview/preview_test.go`, `internal/ringbuf/ringbuf.go` |
+| I1 | 不变量 | 容器外分流、防 SSRF 与零密钥入容器（含 Q1 显式限定的目标可写 agy 单容器短效只读 OAuth 投影，严禁挂入非 agy 与 :ro Verifier）：沙箱强制 --network none，仅经容器外 Egress Gateway UDS 出网，默认拦截未显式放行的私网/回环/元数据 IP 与私有 DNS | EgressRouteTable.revision | 物理杜绝沙箱绕过代理或读取上游密文 | `internal/egress/gateway.go::UpdatePolicy`, `internal/egress/ssrf.go::safeDialContextPolicy`, `internal/egress/policy_hardening_test.go` |
+| I2 | 不变量 | 机械只读 :ro Verifier 挂载与安全根目录守卫：禁止挂载系统/家目录/凭据目录；verify_source_env_id 仅在 workspace_read_only=true 且严格匹配托管 worktree 非符号链接目录时放行，巡检核验 RW=false 与 read_only 标签 | SandboxContainer.read_only | 防止沙箱破坏宿主敏感路径或 Verifier 篡改代码凑绿 | `internal/sandbox/start.go::StartWithGuard`, `internal/sandbox/verifier_mount.go::ValidateWorkspaceRootForSandbox`, `internal/sandbox/root_guard.go::ValidateWorkspaceRoot`, `internal/sandbox/verifier_ro_test.go` |
+| I3 | 不变量 | 预览端口防反弹与每环境 UDS 隔离：目标端口严格限定 1024..65535 并硬禁 18080 及常见基础端口；每环境独立 preview.sock 互不串流，托管进程严格维护单调 seq 有界环形缓冲（超限发 resync_required） | PreviewTunnel.socket_path, ManagedAgentProcess.last_seq | 防止通过回环预览反弹访问 Egress Gateway 凭据注入路由并保证断线补播不丢序不 OOM | `internal/preview/hub.go::EnsureEnvListener`, `internal/preview/channel.go::ChannelOpen`, `internal/runner/runner.go::Start`, `internal/ringbuf/ringbuf.go::AppendOnly`, `internal/preview/preview_test.go`, `internal/ringbuf/r7_ringbuf_test.go` |
 
 不变量由谁守住：改了它约束的数据的动作，都可能让它不成立。
 
 | 不变量 | 可能破坏它的动作 | 怎么守住 |
 | --- | --- | --- |
-| I1 | reloadEgressRules（写 EgressRouteTable.revision；例子 E2） | 例子验证 |
-| I2 | manageSandbox（创建 SandboxContainer；例子 E3） | 例子验证 |
-| I3 | runManagedAgent（创建 ManagedAgentProcess、写 ManagedAgentProcess.last_seq；例子 E4, E6）；tunnelPreviewStream（创建 PreviewTunnel；例子 E5） | 例子验证 |
+| I1 | reloadEgressRules（写 EgressRouteTable.revision；例子 E2） | 这些动作都要调用 `UpdatePolicy`, `safeDialContextPolicy`（检查器核对） |
+| I2 | manageSandbox（创建 SandboxContainer；例子 E3） | 这些动作都要调用 `StartWithGuard`, `ValidateWorkspaceRootForSandbox`, `ValidateWorkspaceRoot`（检查器核对） |
+| I3 | runManagedAgent（创建 ManagedAgentProcess、写 ManagedAgentProcess.last_seq；例子 E4, E6）；tunnelPreviewStream（创建 PreviewTunnel；例子 E5） | 这些动作都要调用 `EnsureEnvListener`, `ChannelOpen`, `Start`, `AppendOnly`（检查器核对） |
 
 ### K6 权限与归属
 

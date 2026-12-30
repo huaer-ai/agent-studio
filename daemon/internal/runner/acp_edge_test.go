@@ -10,6 +10,18 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
+func waitUntilEdge(t *testing.T, timeout time.Duration, pred func() bool) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pred() {
+			return true
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return pred()
+}
+
 func TestPhase2ProcessExitFailsClosedAndPhase2ModelMismatchAdoptsConfirmedModel(t *testing.T) {
 	dir, managed := setupOrderingProfile(t)
 	binDir := filepath.Join(dir, "bin")
@@ -58,7 +70,10 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-exit4", Model: "oaic/second", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "run-already-exited") {
 		t.Fatalf("Phase 2 child exit 4 must return run-already-exited error (never nil), got: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond)
+	waitUntilEdge(t, 2*time.Second, func() bool {
+		r := findRun(sup, "ws-edge", "run-exit4")
+		return r.State.IsTerminal() && r.ExitCode != nil
+	})
 	exited := findRun(sup, "ws-edge", "run-exit4")
 	if !exited.State.IsTerminal() || exited.ExitCode == nil || *exited.ExitCode != 4 || exited.Model != "oaic/second" || exited.UnappliedReasoningEffort != "" {
 		t.Fatalf("exited run must preserve Phase 1 oaic/second with failed/exit=4 and zero fake unapplied switched state: %+v", exited)
@@ -105,7 +120,10 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-p2-late", Model: "oaic/second", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
 		t.Fatalf("expected effort timeout unknown, got: %v", err)
 	}
-	time.Sleep(450 * time.Millisecond)
+	waitUntilEdge(t, 2*time.Second, func() bool {
+		r := findRun(sup, "ws-edge", "run-p2-late")
+		return r.Model == "oaic/third" && r.ReasoningEffort == "high"
+	})
 	curLate := findRun(sup, "ws-edge", "run-p2-late")
 	if curLate.Model != "oaic/third" || curLate.ReasoningEffort != "high" {
 		t.Fatalf("late Phase 2 ACK confirming oaic/third + high must update List to oaic/third + high, got: %+v", curLate)
@@ -202,7 +220,10 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-meta-2", Model: "oaic/second", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
 		t.Fatalf("expected timeout on B/high, got: %v", err)
 	}
-	time.Sleep(450 * time.Millisecond)
+	waitUntilEdge(t, 2*time.Second, func() bool {
+		r := findRun(sup, "ws-meta", "run-meta-2")
+		return r.Model == "oaic/second" && r.ReasoningEffort == "high" && r.UnappliedReasoningEffort == ""
+	})
 	cur2 := findRun(sup, "ws-meta", "run-meta-2")
 	if cur2.Model != "oaic/second" || cur2.ReasoningEffort != "high" || cur2.UnappliedReasoningEffort != "" {
 		t.Fatalf("late model ACK confirming high must clear unapplied_reasoning_effort, got: %+v", cur2)

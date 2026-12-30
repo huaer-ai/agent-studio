@@ -71,7 +71,7 @@
 | provider | 实现 | 状态 |
 |---|---|---|
 | `sandbox-docker` | host agent 调用主机 Docker；每个沙箱一个容器加一个数据卷；容器标签记录 environment_id 与世代；可选 rootless Docker 或 gVisor 运行时；网络策略按档案设置 | 首期 |
-| `sandbox-coder` | 复用 v0.4 的 Coder broker 与[模板](../infra/coder-fresh/template/main.tf) | 可选，后续 |
+| `sandbox-coder` | 复用 v0.4 归档的 Coder broker 思路与[模板](../archive/v0.4/infra/coder-fresh/template/main.tf) | 可选，后续 |
 | Kubernetes、VM、云沙箱 | 新 provider 插件 | 后续 |
 
 沙箱内的文件与进程访问复用主机连接：helper 在容器内执行，或经 Docker exec 进入容器。这样 fs 与进程语义与主机模式一致。

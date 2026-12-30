@@ -233,6 +233,11 @@ test('v2.9 sandbox inspect_image, restart, and rebuild preserve workspace/sessio
       },
       close: async () => {},
       connect: async () => { reconnects += 1; },
+      updateRebuiltSandbox: (p, id, { containerId = null, generation, errorCode = null } = {}) => (
+        generation !== undefined
+          ? store.db.prepare('UPDATE workspaces SET container_id=?,generation=?,error_code=?,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0').run(containerId, generation, errorCode, new Date().toISOString(), id, p, EnvironmentState.ready)
+          : store.db.prepare('UPDATE workspaces SET container_id=?,error_code=?,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0').run(containerId, errorCode, new Date().toISOString(), id, p, EnvironmentState.ready)
+      ),
     };
     const hosts = { get: () => ({ host_id: 'h1', name: 'rb-arm64', state: HostState.ready, docker_ready: true, identity: 'c'.repeat(64), generation: 1 }) };
     const profiles = { assignedForExecution: () => ({ content: { sandbox_spec: { image: 'agent-studio-sandbox:v2', cpus: 2, memory_mb: 2048 } } }) };

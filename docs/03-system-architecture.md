@@ -74,7 +74,7 @@
 | 装配 | 接收档案版本，在环境内落地配置；返回装配摘要用于核验 |
 | 事件 | 推送世代变化、健康变化、外部删除 |
 
-首期实现 `host` 与 `sandbox-docker`。后续 provider 可独立发布为插件；Coder 模板见[Coder 模板](../infra/coder-fresh/template/main.tf)（旧 v0.4 `adapters/coder_broker.py` 已按内核 Q5=C 退役）。
+首期实现 `host` 与 `sandbox-docker`。后续 provider 可独立发布为插件；历史归档的 Coder 模板见[Coder 模板](../archive/v0.4/infra/coder-fresh/template/main.tf)（旧 v0.4 `adapters/coder_broker.py` 已按内核 Q5=C 退役）。
 
 ## 6. 工作区数据面
 

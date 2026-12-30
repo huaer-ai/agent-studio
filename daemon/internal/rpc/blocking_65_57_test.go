@@ -128,7 +128,7 @@ func TestBlockingExecStdinAndFIFODoNotFreezeHostConnection_65(t *testing.T) {
 	bigB64 := base64.StdEncoding.EncodeToString(make([]byte, 256*1024))
 	start := time.Now()
 	send(2, "exec.stdin", map[string]any{"id": "blk-1", "data_b64": bigB64})
-	send(3, "fs.stat", map[string]any{"target": map[string]any{"targetKey": root, "displayPath": root}})
+	send(3, "fs.stat", map[string]any{"root": root, "target": map[string]any{"targetKey": root, "displayPath": root}})
 	send(4, "exec.kill", map[string]any{"id": "blk-1", "grace_ms": 100})
 
 	r3 := waitResp(3, time.Second)
@@ -148,10 +148,10 @@ func TestBlockingExecStdinAndFIFODoNotFreezeHostConnection_65(t *testing.T) {
 	}
 	tgt := map[string]any{"targetKey": fifoPath, "displayPath": fifoPath}
 	startFifo := time.Now()
-	send(5, "fs.readText", map[string]any{"target": tgt})
-	send(6, "fs.readBytes", map[string]any{"target": tgt, "maxBytes": 64})
-	send(7, "fs.readRange", map[string]any{"target": tgt, "offset": 0, "length": 64})
-	send(8, "fs.stat", map[string]any{"target": map[string]any{"targetKey": root, "displayPath": root}})
+	send(5, "fs.readText", map[string]any{"root": root, "target": tgt})
+	send(6, "fs.readBytes", map[string]any{"root": root, "target": tgt, "maxBytes": 64})
+	send(7, "fs.readRange", map[string]any{"root": root, "target": tgt, "offset": 0, "length": 64})
+	send(8, "fs.stat", map[string]any{"root": root, "target": map[string]any{"targetKey": root, "displayPath": root}})
 
 	for _, id := range []int{5, 6, 7} {
 		r := waitResp(id, time.Second)
@@ -202,29 +202,35 @@ func TestPTYSurvivesDisconnectAndReplaysViaExecAttach_57(t *testing.T) {
 	_ = inW1.Close()
 	<-done1
 
-	// Wait for PTY to produce AFTER_DROP and exit while disconnected.
-	time.Sleep(450 * time.Millisecond)
-
-	// Connection 2 attaches with last_seq=0 and recovers BOTH outputs + exit event (#57.3).
+	// Connection 2 polls exec.attach until PTY produces AFTER_DROP and exits while disconnected (#57.3, ENG-06).
 	send2, waitResp2, _ := startRPCConn(t, srv)
-	send2(2, "exec.attach", map[string]any{"id": "pty-survive-1", "last_seq": 0})
-	att := waitResp2(2, 2*time.Second)
-	if att["error"] != nil {
-		t.Fatalf("exec.attach failed: %+v", att)
-	}
-	res := att["result"].(map[string]any)
-	rawEvs, _ := json.Marshal(res["events"])
-	var evs []hostexec.Event
-	_ = json.Unmarshal(rawEvs, &evs)
 	var out strings.Builder
 	var sawExit bool
-	for _, ev := range evs {
-		if ev.Kind == "stdout" {
-			b, _ := base64.StdEncoding.DecodeString(ev.DataB64)
-			out.Write(b)
-		} else if ev.Kind == "exit" && ev.ExitCode != nil && *ev.ExitCode == 0 {
-			sawExit = true
+	deadline := time.Now().Add(3 * time.Second)
+	for reqID := 2; time.Now().Before(deadline); reqID++ {
+		send2(reqID, "exec.attach", map[string]any{"id": "pty-survive-1", "last_seq": 0})
+		att := waitResp2(reqID, 2*time.Second)
+		if att["error"] != nil {
+			t.Fatalf("exec.attach failed: %+v", att)
 		}
+		res := att["result"].(map[string]any)
+		rawEvs, _ := json.Marshal(res["events"])
+		var evs []hostexec.Event
+		_ = json.Unmarshal(rawEvs, &evs)
+		out.Reset()
+		sawExit = false
+		for _, ev := range evs {
+			if ev.Kind == "stdout" {
+				b, _ := base64.StdEncoding.DecodeString(ev.DataB64)
+				out.Write(b)
+			} else if ev.Kind == "exit" && ev.ExitCode != nil && *ev.ExitCode == 0 {
+				sawExit = true
+			}
+		}
+		if strings.Contains(out.String(), "AFTER_DROP") && sawExit {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	if !strings.Contains(out.String(), "AFTER_DROP") || !sawExit {
 		t.Fatalf("expected missed AFTER_DROP and exit 0 on exec.attach, got out=%q sawExit=%v", out.String(), sawExit)

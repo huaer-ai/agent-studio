@@ -47,7 +47,7 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 4. **启动与核对**。用新安装输出的 `Launch command` 启动，另开终端按输出设置 CLI。核对 `agent-studio host list`、`agent-studio workspace list` 和 `agent-studio files list <工作区 ID>`；等连接回到 `connected`，确认档案绑定不变。在**原会话**打开已知的非空文件，再在**新会话**用 `pwd` 核对项目位置。若不符，停止写入并检查启动路径，不要靠删除、重建工作区来修复。
 5. **仅 SSH 回退主机**：用 `agent-studio host refresh <主机 ID>` 校验并安装同版 helper；使用自定义 Node 或安装根时沿用 `--node`、`--install-root`。执行 `agent-studio workspace reconnect <工作区 ID>` 后复查原文件。新旧 helper 分目录保留。反向连接的 Go Daemon 不需要 SSH helper。
 
-新版本如需迁移旧数据库，会在启动时逐步执行事务。**当前完整版（含 M4–M8 与 D6-B 持久化 Run 日志）对应 Studio Schema v19**（从旧版 Schema 14–18 升级时自动向前执行增量事务迁移）；相同或相邻 schema 均不可混用 Web Profile、依赖和会话数据。
+新版本如需迁移旧数据库，会在启动时逐步执行事务。**当前完整版（含 L1–L3 三层业务表、`hosts.transport='daemon'`、M4–M8 与 D6-B 持久化 Run 日志）对应 Studio Schema v20**（从旧版 Schema 14–19 含 Schema v19 升级时自动向前执行增量事务迁移）；相同或相邻 schema 均不可混用 Web Profile、依赖和会话数据。
 
 ### 从 v0.5 单包插件升级到 v0.6+ 三子系统布局（含 `agent-studio-extensions`）
 

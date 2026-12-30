@@ -9,6 +9,7 @@ import {
 import { aggregateBatchTotals, runSandboxDelegationTask } from './sandbox-delegation.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
 import { studioPresenters } from './tool-presentation.mjs';
+import { compilePipelineToPlaybook, launchDetachedWorkflow } from './workflow-convergence.mjs';
 
 export const STUDIO_SANDBOX_PIPELINE_TOOL = 'studio_sandbox_pipeline';
 const MAX_STAGES = 8;
@@ -77,7 +78,7 @@ function buildTaskSchema() {
  */
 export function createSandboxPipelineTool({
   ctx, providerName = 'studio-sandbox', limits, router, acts, anchorsRoot, store, principal,
-  workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator, missionTracker = sharedMissionTracker,
+  workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator, playbooks = null, workflowEngine = null, missionTracker = sharedMissionTracker,
 }) {
   return {
     name: STUDIO_SANDBOX_PIPELINE_TOOL,
@@ -103,6 +104,11 @@ export function createSandboxPipelineTool({
         },
         max_concurrency: { type: 'integer', minimum: 1, maximum: 64 },
         stop_on_stage_error: { type: 'boolean' },
+        detached: { type: 'boolean', description: 'When true, compile to a declarative Playbook and execute durably via Layer 2 WorkflowEngine (returns workflow_run_id immediately and survives restarts).' },
+        op_id: { type: 'string' },
+        environment_id: { type: 'string' },
+        project_id: { type: 'string' },
+        goal: { type: 'string' },
       },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
@@ -122,6 +128,13 @@ export function createSandboxPipelineTool({
         totalDeclared += st.tasks.length;
       }
       requireThat(totalDeclared <= MAX_TOTAL_TASKS, 'invalid-input', `pipeline exceeds ${MAX_TOTAL_TASKS} total tasks`);
+
+      if (args.detached === true) {
+        const firstWs = args.environment_id || args.stages.flatMap(s => s.tasks).find(t => t?.workspace)?.workspace;
+        const goal = args.goal || args.stages.map((s, i) => s.name || `stage-${i + 1}`).join(' -> ');
+        const spec = compilePipelineToPlaybook({ stages: args.stages, goal, maxBudgetUsd: limits?.hardCostUsd });
+        return launchDetachedWorkflow({ workflowEngine, playbooks, principal, workspaces, environmentCandidate: firstWs, projectId: args.project_id, opId: args.op_id, goal, playbookSpec: spec });
+      }
 
       const parent = exec?.agent;
       requireThat(parent !== undefined, 'subagent-context-unavailable', 'studio_sandbox_pipeline requires a live parent agent');

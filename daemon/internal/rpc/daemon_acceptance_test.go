@@ -55,7 +55,7 @@ func callDaemonRPC(t *testing.T, srv *Server, method string, params any) json.Ra
 }
 
 // Real behavioral Daemon subsystem kernel acceptance suite (E1-E6, I1-I3, QA-P0-8).
-func TestDaemonKernelAcceptanceE1ToE5(t *testing.T) {
+func TestDaemonKernelAcceptanceE1ToE6(t *testing.T) {
 	root := testutil.SocketDir(t)
 	managedDir := filepath.Join(root, "managed")
 	egressDir := filepath.Join(root, "egress")
@@ -186,12 +186,22 @@ func TestDaemonKernelAcceptanceE1ToE5(t *testing.T) {
 		t.Fatal("acc-run-1 did not reach terminal state in time")
 	})
 
-	t.Run("E5_tunnelPreviewStream_blocks_egress_port_18080", func(t *testing.T) {
+	t.Run("E5_tunnelPreviewStream_blocks_egress_port_18080_and_isolates_env_sockets", func(t *testing.T) {
 		if err := preview.ValidatePreviewPort(18080); err == nil {
 			t.Fatal("port 18080 must be hard-blocked")
 		}
 		if err := preview.ValidatePreviewPort(3000); err != nil {
 			t.Fatalf("port 3000 should be allowed: %v", err)
+		}
+		pm := preview.NewManager(context.Background(), preview.ManagerConfig{StateRoot: filepath.Join(root, "pv")})
+		defer pm.Close()
+		s1, err := pm.EnsureEnvListener("env-a")
+		if err != nil || s1 == "" {
+			t.Fatalf("EnsureEnvListener env-a failed: %v", err)
+		}
+		s2, err := pm.EnsureEnvListener("env-b")
+		if err != nil || s2 == "" || s2 == s1 {
+			t.Fatalf("per-env preview.sock must be distinct: s1=%q s2=%q err=%v", s1, s2, err)
 		}
 	})
 

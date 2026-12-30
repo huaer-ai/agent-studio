@@ -315,7 +315,7 @@ export function createSuperAgentGuard({
 
 /** Mount Layer 2 `studio_*` tools, `studio-sandbox` SubagentProvider, `studio_sandbox_batch`, AND `super-agent` preset. */
 export function installSuperAgentLayer(ctx, {
-  installOrchestratorTools, studioToolNames, router, acts, anchorsRoot, store, principal, workspaces, hosts, projects = null, coordinator, runLineage, budgetLedger, invoke, limits,
+  installOrchestratorTools, studioToolNames, router, acts, anchorsRoot, store, principal, workspaces, hosts, projects = null, coordinator, runLineage, budgetLedger, playbooks = null, workflowEngine = null, invoke, limits,
 }) {
   const resolvedLimits = resolveSuperAgentLimits(limits);
   const state = { registered: false, broken: null };
@@ -334,7 +334,7 @@ export function installSuperAgentLayer(ctx, {
     });
     const delegationDeps = {
       ctx: scope, limits: resolvedLimits, router, acts, anchorsRoot, store, principal,
-      workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator,
+      workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator, playbooks, workflowEngine,
     };
     const disposeDelegate = scope.tools.register(createSandboxDelegateTool(delegationDeps));
     const disposeBatch = scope.tools.register(createSandboxBatchTool(delegationDeps));

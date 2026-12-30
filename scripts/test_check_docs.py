@@ -23,10 +23,11 @@ class DocumentationChecks(unittest.TestCase):
             shutil.copytree(ROOT / 'daemon', self.root / 'daemon', ignore=shutil.ignore_patterns('dist'))
         shutil.copytree(ROOT / 'docs', self.root / 'docs')
         shutil.copytree(ROOT / 'scripts', self.root / 'scripts')
-        shutil.copytree(ROOT / 'infra', self.root / 'infra')
         shutil.copytree(ROOT / 'packages', self.root / 'packages')
-        shutil.copytree(ROOT / 'profiles', self.root / 'profiles')
         shutil.copytree(ROOT / 'archive', self.root / 'archive')
+        for opt_dir in ('infra', 'profiles'):
+            if (ROOT / opt_dir).exists():
+                shutil.copytree(ROOT / opt_dir, self.root / opt_dir)
 
     def run_checker(self):
         result = subprocess.run(
@@ -78,11 +79,11 @@ class DocumentationChecks(unittest.TestCase):
         ))
 
     def test_missing_linked_template_fails(self):
-        (self.root / 'infra/coder-fresh/template/main.tf').unlink()
+        (self.root / 'archive/v0.4/infra/coder-fresh/template/main.tf').unlink()
         code, result = self.run_checker()
         self.assertNotEqual(code, 0)
         self.assertTrue(any(
-            'broken local link: ../infra/coder-fresh/template/main.tf' in error
+            'broken local link: ../archive/v0.4/infra/coder-fresh/template/main.tf' in error
             for error in result['errors']
         ))
 

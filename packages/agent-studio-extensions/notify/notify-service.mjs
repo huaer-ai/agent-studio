@@ -127,13 +127,19 @@ export class NotifyService {
     if (!existing || existing.state !== PushSubscriptionState.active) {
       requireThat(count < NOTIFY_LIMITS.maxSubscriptionsPerOwner, 'notify-quota-exceeded', 'maximum active push subscriptions reached');
     }
-    const ts = now(), subId = existing?.sub_id ?? id('psub'), ua = String(user_agent ?? '').slice(0, 200);
-    if (existing) {
-      this.#store.db.prepare('UPDATE push_subscriptions SET label=?, p256dh=?, auth_secret=?, user_agent=?, state=?, last_error=NULL, updated_at=? WHERE sub_id=?')
-        .run(cleanLabel, cleanP256, cleanAuth, ua, PushSubscriptionState.active, ts, subId);
+    const ts = now(), ua = String(user_agent ?? '').slice(0, 200);
+    let subId;
+    if (existing && existing.state === PushSubscriptionState.active) {
+      subId = existing.sub_id;
+      this.#store.db.prepare('UPDATE push_subscriptions SET label=?, p256dh=?, auth_secret=?, user_agent=?, last_error=NULL, updated_at=? WHERE sub_id=?')
+        .run(cleanLabel, cleanP256, cleanAuth, ua, ts, subId);
     } else {
-      this.#store.db.prepare('INSERT INTO push_subscriptions(sub_id,principal_id,label,endpoint,p256dh,auth_secret,user_agent,state,last_ok_at,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,NULL,NULL,?,?)')
-        .run(subId, principal, cleanLabel, cleanEndpoint, cleanP256, cleanAuth, ua, PushSubscriptionState.active, ts, ts);
+      subId = id('psub');
+      this.#store.transaction(() => {
+        if (existing) this.#store.db.prepare('DELETE FROM push_subscriptions WHERE sub_id=?').run(existing.sub_id);
+        this.#store.db.prepare('INSERT INTO push_subscriptions(sub_id,principal_id,label,endpoint,p256dh,auth_secret,user_agent,state,last_ok_at,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,NULL,NULL,?,?)')
+          .run(subId, principal, cleanLabel, cleanEndpoint, cleanP256, cleanAuth, ua, PushSubscriptionState.active, ts, ts);
+      });
     }
     this.#store.audit(principal, 'notify.push.subscribe', subId, PushSubscriptionState.active, { label: cleanLabel });
     return formatSubRow(this.#store.db.prepare('SELECT * FROM push_subscriptions WHERE sub_id=?').get(subId));

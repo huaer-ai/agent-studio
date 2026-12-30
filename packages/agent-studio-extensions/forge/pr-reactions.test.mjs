@@ -331,7 +331,7 @@ describe('M4 I12/I13: PrReactionService core loop, budget, trust allowlist, auto
       const rl = await fx.service.pollAndReact(fx.store.principal, bound.binding_id, { force: true });
       assert.equal(rl.error_code, 'forge-rate-limited');
 
-      // K11: WorkspaceProvider.remove cascades active pr_bindings to closed.
+      // K11: WorkspaceProvider.remove cascades active pr_bindings to closed via lifecycle_events.
       const wp = new WorkspaceProvider({
         store: fx.store,
         hosts: { environments: new Map(), onEvent: () => () => {} },
@@ -339,9 +339,13 @@ describe('M4 I12/I13: PrReactionService core loop, budget, trust allowlist, auto
         registry: { list: () => [], async delete() {} },
         anchorsRoot: join(fx.dir, 'anchors'),
       });
+      const unsubCascade = wp.onEvent(ev => {
+        if (ev?.type === 'removed' && ev.workspace_id) fx.service.closeForEnvironment(ev.workspace_id, 'workspace-removed');
+      });
       try {
         await wp.remove(fx.store.principal, fx.wsId, { retire_offline_host: true, force: true });
       } finally {
+        unsubCascade();
         await wp.dispose();
       }
       const afterRemove = fx.service.get(fx.store.principal, bound.binding_id);

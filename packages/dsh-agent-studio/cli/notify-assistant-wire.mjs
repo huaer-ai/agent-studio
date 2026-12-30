@@ -1,6 +1,6 @@
 // Control-plane wiring for Layer 1 Proactive Notifications, Scheduled Morning Digest & IM Assistant Commands (Q14, Q17, I17).
 // Extracted from owner-events-wire.mjs to keep both modules compact (<= 450 lines, N2).
-import { createDigestPushScheduler } from '../../agent-studio-extensions/index.mjs';
+import { createDigestPushScheduler } from './extensions-port.mjs';
 import { StudioError } from '../store.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { deliverSessionFollowup } from './assistant-dsh-bridge.mjs';

@@ -3,10 +3,9 @@ metamodel: 2
 
 kernel:
   name: extensions
-  purpose: "纯 Node 零 DSH 依赖领域引擎（N1）：L1 薄助手核心（记忆/分诊/压缩）+ L2 异步通用编排壳（声明式 Playbook/默认编排）+ M4–M7。"
+  purpose: "纯 Node 零 DSH 依赖引擎（N1）：L1 助手 + L2 声明式 Playbook 编排壳 + M4–M7。"
   non_goals:
-    - "禁自动合并 PR、未验签 Webhook、匿名审批、docker -p 与降级 :ro/auto_allow；零原生 App/DSH 依赖/三方 WebPush"
-    - "内核不写死行业流程、不加载三方 JS（仅声明式 Playbook）；不重造 DSH 0.4 调度；分诊态禁写记忆与跨项目发指令"
+    - "禁自动合 PR/未验签 Webhook/匿名审批/降级 :ro 与 auto_allow；零原生 App/DSH 依赖/三方 WebPush/三方 JS；分诊禁写记忆"
   status: confirmed
   date: "2026-12-29"
   acceptance: acceptance/
@@ -311,7 +310,7 @@ machine:
       - { from: awaiting_human, to: cancelled, by: triggerAutopilot }
       - { from: coding, to: cancelled, by: triggerAutopilot }
       - { from: verifying, to: cancelled, by: triggerAutopilot }
-    writes_in: [automation/autopilot-service.mjs, automation/autopilot-executor.mjs]
+    writes_in: [automation/autopilot-service.mjs, automation/autopilot-executor.mjs, automation/autopilot-helpers.mjs]
     scope: [automation/]
     anchor: schema.mjs::AutopilotRunState
     source: human
@@ -482,45 +481,45 @@ action:
 
 rule:
   I12:
-    def: PR 去 ANSI/BiDi/密文，禁推受保护路径
+    def: PR 清洗并禁推受保护路径
     kind: invariant
     on: [PrBinding.provider]
-    enforced_by: [forge/forge-sanitize.mjs]
+    enforced_by: [forge/forge-sanitize.mjs::stripUnsafeText, forge/pr-reactions.mjs::bind]
     why: 防注入
     source: human
   I13:
-    def: 跨 head_sha 累计预算，未信评审挂起，禁合并
+    def: 累计预算，未信评审挂起，禁合
     kind: invariant
     on: [PrBinding.auto_rounds_used]
-    enforced_by: [forge/pr-reactions.mjs]
+    enforced_by: [forge/pr-reactions.mjs::bind, forge/pr-reactions.mjs::pollAndReact, forge/pr-reactions.mjs::control]
     why: 防失控
     source: human
   I14:
-    def: 禁 18080，5A 剥 Cookie/5B 强 CSP，挂起 410
+    def: 禁 18080，5A 剥 Cookie/5B CSP，挂起 410
     kind: invariant
     on: [PreviewSession.target_port, PreviewSession.mode]
-    enforced_by: [preview/preview-proxy.mjs]
+    enforced_by: [preview/preview-service.mjs::open, preview/preview-proxy.mjs::createPreviewProxy]
     why: 防反弹
     source: human
   I15:
     def: 缺 :ro 立拒，禁 auto_allow，缺结论 needs_human
     kind: invariant
     on: [AutopilotRule.approval_on_timeout, AutopilotRun.verdict]
-    enforced_by: [automation/verifier-runner.mjs]
+    enforced_by: [automation/autopilot-service.mjs::createRule, automation/autopilot-service.mjs::handleWebhook, automation/verifier-runner.mjs::runReadOnlyVerifier]
     why: 保只读
     source: human
   I16:
-    def: 先验签后解析，trigger_key 去重，Cron>=5m，3 错熔断
+    def: 先验签，trigger_key 去重，Cron>=5m，3 错熔断
     kind: invariant
     on: [AutopilotRule.daily_run_cap, AutopilotRun.trigger_key]
-    enforced_by: [automation/webhook-guard.mjs]
+    enforced_by: [automation/autopilot-service.mjs::createRule, automation/autopilot-service.mjs::handleWebhook]
     why: 防滥用
     source: human
   I17:
-    def: 防 SSRF、零密文推送，7B 验签/单次 Nonce，高危回 PWA
+    def: 防 SSRF/零密文，7B 验签/单次 Nonce，高危回 PWA
     kind: invariant
     on: [PushSubscription.endpoint, NotificationChannel.callback_mode]
-    enforced_by: [notify/notify-service.mjs]
+    enforced_by: [notify/notify-service.mjs::createChannel, notify/notify-service.mjs::handleImCallback]
     why: 防泄密重放
     source: human
 
@@ -533,7 +532,7 @@ role:
     source: human
   orchestrator:
     term: 总控
-    def: 受控行动代理（禁自批 #162 与治理提权）
+    def: "受控行动代理（禁自批与治理提权）"
     kind: system
     anchor: index.mjs::AutopilotService
     source: human
@@ -672,18 +671,18 @@ quality:
     source: human
 
 example:
-  E20: { given: CI 失败与敏感路径, when: reactToPullRequest, then: 清洗并禁推敏感路径（I12）, verifies: [I12], source: human }
-  E21: { given: 未信评审或超预算, when: reactToPullRequest, then: 挂起且禁合并（I13）, ends_in: PrBindingState.awaiting_human, verifies: [I12, I13], source: human }
-  E22: { given: Worktree 绑定 PR, when: bindPullRequest, then: 校验并进入 watching, ends_in: PrBindingState.watching, verifies: [I12, I13], source: human }
-  E23: { given: 控制或级联移除, when: controlPullRequestBinding, then: 审计并关闭, ends_in: PrBindingState.closed, verifies: [I13], source: human }
-  E24: { given: 开启 18080/3000 预览, when: openPreview, then: 拒 18080 放 3000（I14）, ends_in: PreviewState.active, verifies: [I14], source: human }
-  E25: { given: 5A/5B 挂起关闭, when: closePreview, then: 剥 Cookie/强 CSP，挂起 410（I14）, ends_in: PreviewState.closed, verifies: [I14], source: human }
-  E26: { given: Cron 积压/Webhook, when: triggerAutopilot, then: skip-misfire/401/429（I16）, verifies: [I16], source: human }
-  E27: { given: Coder->:ro Verifier, when: triggerAutopilot, then: 超时 deny，:ro 清理（I15）, verifies: [I15, I16], source: human }
-  E28: { given: <5m Cron/auto_allow, when: manageAutopilotRule, then: 立拒非法配置（I15/I16）, ends_in: AutopilotRuleState.enabled, verifies: [I15, I16], source: human }
-  E29: { given: 独立 :ro Verifier, when: runReadOnlyVerifier, then: 强 :ro，缺结论 needs_human（I15）, verifies: [I15], source: human }
-  E30: { given: WebPush/PWA, when: manageNotificationChannel, then: 防 SSRF/零密文/401（I17）, ends_in: PushSubscriptionState.active, verifies: [I17], source: human }
-  E31: { given: 7B 飞书回调, when: handleMobileApprovalCallback, then: 高危回 PWA/单次 Nonce 410（I17）, verifies: [I17], source: human }
+  E20: { given: CI 失败, when: reactToPullRequest, then: 清洗禁敏（I12）, verifies: [I12], source: human }
+  E21: { given: 未信评审/超预算, when: reactToPullRequest, then: 挂起禁合（I13）, ends_in: PrBindingState.awaiting_human, verifies: [I12, I13], source: human }
+  E22: { given: 绑定 PR, when: bindPullRequest, then: 进 watching, ends_in: PrBindingState.watching, verifies: [I12, I13], source: human }
+  E23: { given: 控/删环境, when: controlPullRequestBinding, then: 审计关闭, ends_in: PrBindingState.closed, verifies: [I13], source: human }
+  E24: { given: 18080/3000, when: openPreview, then: 拒 18080 放 3000（I14）, ends_in: PreviewState.active, verifies: [I14], source: human }
+  E25: { given: 挂起关闭, when: closePreview, then: 剥 Cookie/410（I14）, ends_in: PreviewState.closed, verifies: [I14], source: human }
+  E26: { given: Cron/Webhook, when: triggerAutopilot, then: 401/429 去重（I16）, verifies: [I16], source: human }
+  E27: { given: Coder->:ro, when: triggerAutopilot, then: 超时 deny 清理（I15）, verifies: [I15, I16], source: human }
+  E28: { given: 非法规则, when: manageAutopilotRule, then: 拒 <5m/auto_allow, ends_in: AutopilotRuleState.enabled, verifies: [I15, I16], source: human }
+  E29: { given: :ro Verifier, when: runReadOnlyVerifier, then: 强 :ro 缺结论挂起, verifies: [I15], source: human }
+  E30: { given: WebPush, when: manageNotificationChannel, then: 防 SSRF 零密文, ends_in: PushSubscriptionState.active, verifies: [I17], source: human }
+  E31: { given: 7B 回调, when: handleMobileApprovalCallback, then: 高危回 PWA/Nonce 410, verifies: [I17], source: human }
 
 check:
   view: compact

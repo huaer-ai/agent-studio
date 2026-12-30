@@ -429,7 +429,7 @@ export async function apply(ctx, config = {}) {
   // Layer 2 Central Orchestrator `studio_*` tools + DSH Super Agent (`preset-super-agent`) with #162 & USD guardrails (#53).
   superAgentLayer = installSuperAgentLayer(ctx, {
     installOrchestratorTools, studioToolNames: ORCHESTRATOR_TOOL_NAMES, router, acts, anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot,
-    store, principal: store.principal, workspaces, hosts, projects, coordinator, runLineage, budgetLedger,
+    store, principal: store.principal, workspaces, hosts, projects, coordinator, runLineage, budgetLedger, playbooks, workflowEngine,
     invoke: async (method, payload, signal) => {
       const tagged = payload !== null && typeof payload === 'object' && !Array.isArray(payload) ? { ...payload, _via: payload._via ?? 'orchestrator' } : { _via: 'orchestrator' };
       const res = await rpc(method, tagged, signal, { principal: { kind: 'owner' } });

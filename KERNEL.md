@@ -52,7 +52,7 @@ _（无）_
 
 | 编号 | 问题 | 选择 | 理由 | 影响 | 日期 |
 | --- | --- | --- | --- | --- | --- |
-| Q1 | 强隔离沙箱的网络与出网凭据边界？ | B：--network none + 容器外 Egress Gateway UDS + 零密钥入容器 | 物理阻断绕过分流代理与容器内偷读真密钥 | — | — |
+| Q1 | 强隔离沙箱的网络与出网凭据边界？ | B：--network none + 容器外 Egress Gateway UDS + 零模型/Git/MCP/代理密钥入容器（显式限定例外：仅目标可写 agy 容器允许只读单挂宿主私有目录的短效 Antigravity OAuth 令牌，严禁挂入非 agy 与 :ro Verifier） | 物理阻断绕过分流代理与容器内偷读真密钥，同时为 agy CLI 订阅鉴权定义最小可审计的短效单容器只读边界 | — | — |
 | Q2 | 环境移除后重启中央控制面如何处理旧会话？ | B：持久化移除墓碑跨重启 fail-closed | 防止重启后旧会话误回退到中央空锚点 | — | — |
 | Q3 | 启动时发现外部删容器或孤儿容器如何处理？ | B：按 owner/environment/generation 标签启动对账补偿 | 保证宿主事实与控制面状态严格一致 | — | — |
 | Q4 | 文件写冲突语义如何选择？ | B：交互编辑强 CAS、批量上传显式原子覆写 | 防止编辑器静默覆盖同时兼顾批量上传体验 | — | — |
@@ -65,6 +65,7 @@ _（无）_
 | Q15 | 业务 Layer 2 通用编排壳、外部行业场景包与 M6 Autopilot 如何收敛与定界？ | A：Studio Layer 2 仅提供分离异步持久化通用编排引擎（start 即返 workflow_run_id、确定性 op_id、重启经 reconcileEnvironment 续接，统一收敛 sandbox_pipeline / sandbox_review_loop / Autopilot 执行核）+ 纯声明式、零 eval、权限只减不增（Project Profile 白名单交集）的外部 Playbook 配置包契约 + 1 个默认通用编排；M6 Autopilot 保留为后台 Webhook/Cron 熔断触发源与 dsh-schedule 交互提醒分责；行业自定义代码走沙箱内 M8/MCP 或独立上游 DSH 插件 | 杜绝第三方可执行代码进入持有全量凭据与主机 RPC 的中控进程（守住 I1/I2/I3/I10），消除同步 tool.execute 重启即死问题并统一 3 套重复编排核 | — | — |
 | Q16 | Layer 1 接入外部事件与长期记忆后，如何机械守住安全边界与全栈成本上限？ | A：机械切分无工具只读分诊态（外部事件禁写记忆、禁跨项目发指令、禁入主助手历史）与人类驱动态，拆分 owner / assistant_action / assistant_triage / automation 角色边界（收回 orchestrator 越权）；引入 Project 与全栈唯一 BudgetLedger，经 llm/stream 同步抛 LlmError 硬熔断（禁 pre-step reject 吞消息与 finish error 死循环，补保守兜底单价禁 $0 漏计并加并发预扣），收口中控助手/Verifier/Autopilot/交互远端回合 | 彻底封堵外部事件间接注入投毒长期记忆与零审批跨项目横向劫持的致命三元组，修复现有 4 处预算漏口与默认模型 $0 计费盲区 | — | — |
 | Q17 | 离桌与过夜场景下，短期高危审批与长周期人工决策如何解耦？ | A：保持短期高危审批 Nonce 与签名卡片/PWA 校验（I17），将过夜等待实现为零活进程、阶段边界持久化检查点（sleeping_awaiting_human 存 git ref / expected_head_sha / native_session_id 并释放进程与并发槽）；非审批晨间摘要严格走 I17 脱敏与最小载荷，晨醒复核快照与 BudgetLedger 后重新触发并签发新短期 Nonce | 适配非 ACP 后端启动即关 stdin 及 OAuth/看门狗/Egress 驱逐的机械事实，既守住短期防重放与零密文推送底线，又防止晨醒 TOCTOU 错跑 | — | — |
+| Q18 | Round 7 架构治理收口（依赖环、Schema v20、不变量锚点与验收、编排核收敛与 v0.4 遗留清理）如何落地？ | A：① store 零反向导入 extensions 且所有 control_plane->extensions 经单一 cli/extensions-port.mjs 端口收口；② 升至 Schema v20 将 9 张 L1/L2/L3 表纳入正式迁移与 verifyBackup 并扩展 hosts.transport 为 ('ssh','daemon')；③ 19 条 I# 补 ::Symbol 锚点并实测化三套验收套件；④ sandbox_pipeline/sandbox_review_loop 接入 Layer 2 WorkflowEngine 持久化执行；⑤ 清理/归档 v0.4 遗留目录与死测试并从生产 Profile 排除测试夹具 | 彻底消除隐性循环、备份盲区与验收假绿，使定义态内核与运行态代码 100% 咬合 | — | — |
 
 ## 6. 变更记录
 
@@ -75,3 +76,4 @@ _（无）_
 | 2026-12-19 | 将单文件 182 元素 / 107 KB 内核拆分为顶层系统地图 + daemon / control_plane / extensions 三子系统内核，清零 C18/C29 告警并保持单 SQLite 事务一致性 | 消除 AGENTS.md 24 KB 截断并确保每个子系统内核独立可读、跨系统仅经显式 exports 与契约协作 | daemon, control_plane, extensions |
 | 2026-12-20 | v0.7 扩展 M8 声明式 ACP/CLI Harness 协议与 D6-B 持久化 Run 日志（SQLite Schema 19 run_history/run_events）及 M7.2 双向 IM 轻指令 | 零改代码纳管 Grok Build/Muse/Cursor CLI/Kimi/Pi、跨重启保留父子 Run 树与历史回放，并补齐移动端 IM 轻调度闭环 | daemon, control_plane, extensions |
 | 2026-12-29 | 确立三层业务架构并经双路独立红队实测修订 Q13–Q17（解耦单库单插件部署与内核拆分、精确化 DSH 0.4 复用边界与无工具分诊、锁定零 eval 声明式 Playbook 与分离异步引擎、llm/stream 同步硬熔断、零进程过夜检查点，并清理子系统内核越权与陈旧失实项） | 消除原 Super Agent 职责混同、修正 orchestrator 越权与 4 处陈旧失实，并提前规避 DSH 0.4 源码实测陷阱 | control_plane, extensions |
+| 2026-12-29 | Round 7 全量治理清零（Q1 显式限定 agy 短效只读单容器例外、Q18 锁定 Schema v20/单端口解耦/19 条 I# ::Symbol 锚点与实测验收/编排核收敛/v0.4 归档清理，并加固 ringbuf OOM 上限与 gitguard lfs/alternates） | 清零 Round 7 全仓安全、可靠性与内核一致性审计全部遗留项 | daemon, control_plane, extensions |
