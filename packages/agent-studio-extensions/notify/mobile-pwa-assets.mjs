@@ -88,8 +88,11 @@ export const MOBILE_HTML = `<!doctype html>
   h1 { font-size: 18px; margin: 0; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 16px 0 8px; }
   .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
-  .tab-btn { flex: 1 1 0; min-height: 38px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer; }
+  .tab-btn { flex: 1 1 0; min-width: 0; min-height: 38px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; padding: 4px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tab-btn[data-active="1"] { color: var(--ink); border-color: #38bdf8; box-shadow: inset 0 0 0 1px #38bdf866; }
+  @media (max-width: 460px) { .tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .wf-form { display: flex; flex-direction: column; gap: 4px; }
+  .wf-field { width: 100%; max-width: 100%; min-width: 0; min-height: 38px; border-radius: 10px; border: 1px solid var(--border); background: var(--pre-bg); color: var(--ink); padding: 6px 10px; font-size: 14px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 12px; min-width: 0; max-width: 100%; overflow: hidden; overflow-wrap: anywhere; word-break: break-word; }
   .card[data-focused="1"] { border-color: #38bdf8; box-shadow: 0 0 0 2px #38bdf855; }
   .meta { font-size: 12px; color: var(--muted); margin-bottom: 6px; overflow-wrap: anywhere; }
@@ -111,7 +114,7 @@ export const MOBILE_HTML = `<!doctype html>
   button:disabled { opacity: 0.5; }
   .muted { color: var(--muted); font-size: 14px; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
   .stat-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
-  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: var(--chip-bg); border: 1px solid var(--border); color: var(--chip-ink); white-space: nowrap; flex: none; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: var(--chip-bg); border: 1px solid var(--border); color: var(--chip-ink); white-space: nowrap; flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .chip.ok { border-color: #22c55e66; color: var(--ok-ink); }
   .chip.bad { border-color: #ef444466; color: var(--bad-ink); }
   .chip.warn { border-color: #eab30866; color: var(--warn-ink); }
@@ -139,6 +142,7 @@ export const MOBILE_HTML = `<!doctype html>
 <nav id="mobile-tabs" class="tabs" data-testid="mobile-tabs">
   <button type="button" class="tab-btn" data-tab="approvals" data-active="1" data-testid="mobile-tab-approvals">Approvals</button>
   <button type="button" class="tab-btn" data-tab="assistant" data-active="0" data-testid="mobile-tab-assistant">Assistant</button>
+  <button type="button" class="tab-btn" data-tab="workflows" data-active="0" data-testid="mobile-tab-workflows">Workflows</button>
   <button type="button" class="tab-btn" data-tab="runs" data-active="0" data-testid="mobile-tab-runs">Remote Runs</button>
 </nav>
 <div id="status" class="muted" role="status" aria-live="polite" style="margin-bottom:12px;">Loading pending approvals…</div>
@@ -151,6 +155,10 @@ export const MOBILE_HTML = `<!doctype html>
   <section id="assistant-digest"></section>
   <section id="assistant-checkpoints"></section>
   <section id="assistant-triage"></section>
+</div>
+<div id="workflows-pane" hidden>
+  <section id="workflows-start"></section>
+  <section id="workflows-list"></section>
 </div>
 <div id="runs-pane" hidden>
   <section id="runs-list"></section>
@@ -179,7 +187,12 @@ const COPY = {
     fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
     runningRuns: n => n + ' running', failedRuns: n => n + ' failed',
     noRecentRuns: 'No recent agent runs.', desktopTip: 'Tap any run to inspect output/diff or steer; open Desktop Console above for full controls.',
-    tabApprovals: 'Approvals', tabAssistant: 'Assistant', tabRuns: 'Remote Runs', highRiskTag: 'High Risk', confirmHighRisk: 'Tap again to confirm Allow',
+    tabApprovals: 'Approvals', tabAssistant: 'Assistant', tabWorkflows: 'Workflows', tabRuns: 'Remote Runs', highRiskTag: 'High Risk', confirmHighRisk: 'Tap again to confirm Allow',
+    wfStartTitle: 'Quick-Start Playbook', wfPlaybookLbl: 'Playbook', wfWorkspaceLbl: 'Workspace', wfGoalLbl: 'Goal', wfGoalPh: 'Describe workflow goal…', wfStartBtn: 'Start Workflow',
+    wfNeedWorkspace: 'Select a ready workspace for this Playbook.', wfStarted: id => 'Workflow ' + id + ' started.',
+    wfRunsTitle: 'Detached Workflows', wfEmpty: 'No workflow runs yet.', wfStages: 'Stages', wfHideStages: 'Hide stages',
+    wfReviewGate: 'Review Gate', wfCancel: 'Cancel', wfResumed: id => 'Workflow ' + id + ' resumed.', wfCancelled: id => 'Workflow ' + id + ' cancelled.',
+    wfStatus: { queued: 'queued', running: 'running', sleeping_awaiting_human: 'awaiting sign-off', completed: 'done', failed: 'failed', cancelled: 'cancelled', pending: 'pending', skipped: 'skipped' },
     asDigestTitle: 'Morning & Attention Digest', asDigestClear: 'All clear — no open triage or checkpoints.',
     asUrgentCnt: n => n + ' urgent', asActionCnt: n => n + ' action', asCpCnt: n => n + ' checkpoint(s)',
     asPriority: { urgent: 'urgent', action: 'action', info: 'info', noise: 'noise' },
@@ -212,7 +225,12 @@ const COPY = {
     fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
     runningRuns: n => '运行中 ' + n, failedRuns: n => '失败 ' + n,
     noRecentRuns: '暂无近期运行记录。', desktopTip: '点击任意运行可实时查看输出/Diff 或远程 Steer；如需新建会话或调整档案，可点击上方「桌面端」。',
-    tabApprovals: '待审批', tabAssistant: '助手摘要', tabRuns: '远程运行', highRiskTag: '高危操作', confirmHighRisk: '再次点击确认批准',
+    tabApprovals: '待审批', tabAssistant: '助手摘要', tabWorkflows: '异步编排', tabRuns: '远程运行', highRiskTag: '高危操作', confirmHighRisk: '再次点击确认批准',
+    wfStartTitle: '快捷启动 Playbook', wfPlaybookLbl: '编排模板', wfWorkspaceLbl: '目标工作区', wfGoalLbl: '任务目标', wfGoalPh: '输入本轮编排目标…', wfStartBtn: '启动编排',
+    wfNeedWorkspace: '请先为该 Playbook 选择一个就绪工作区。', wfStarted: id => '编排 ' + id + ' 已启动。',
+    wfRunsTitle: '异步编排任务', wfEmpty: '暂无异步编排运行记录。', wfStages: '阶段明细', wfHideStages: '收起阶段',
+    wfReviewGate: '去审批闸门', wfCancel: '中止', wfResumed: id => '编排 ' + id + ' 已放行继续。', wfCancelled: id => '编排 ' + id + ' 已中止。',
+    wfStatus: { queued: '排队中', running: '运行中', sleeping_awaiting_human: '休眠待审', completed: '已完成', failed: '失败', cancelled: '已取消', pending: '待执行', skipped: '已跳过' },
     asDigestTitle: '晨间摘要与注意力队列', asDigestClear: '全部清空 — 暂无待处理分诊或过夜检查点。',
     asUrgentCnt: n => '紧急 ' + n, asActionCnt: n => '待处理 ' + n, asCpCnt: n => '过夜检查点 ' + n,
     asPriority: { urgent: '紧急', action: '待处理', info: '提示', noise: '低优' },

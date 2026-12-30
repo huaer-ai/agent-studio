@@ -62,12 +62,14 @@ function extractApprovalPaths(detail) {
 }
 
 export function createNotifyRuntime({ ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage, budgetLedger, projects, assistantTriage, workflowEngine, dshModelSync, ensureFreshSubscription, getSessionPersistence, credentials, getCentralOrigin, getDesktopClientCount, admit, logger, isDisposed = () => false } = {}) {
+  let service;
   const commandHost = createNotifyCommandHost({
     ctx, router, store, hosts, workspaces, profiles, daemons, coordinator, runLineage,
     budgetLedger, projects, assistantTriage, dshModelSync, ensureFreshSubscription, getSessionPersistence,
+    getNotifyService: () => service, isDisposed, logger,
     buildSnapshot: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, assistantTriage }),
   });
-  const service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, logger });
+  service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, logger });
   const http = createMobileApprovalHttp({ notifyService: service, admit });
   const assistantPush = attachAssistantProactivePush({
     principal: store?.principal, store, assistantTriage, workflowEngine, budgetLedger, notifyService: service, logger, isDisposed,
@@ -190,8 +192,8 @@ export function createNotifyRuntime({ ctx, router, store, hosts, workspaces, pro
       return () => { assistantPush.stop(); disposeHttp?.(); service.dispose(); };
     },
     dispose() {
-      assistantPush.stop();
-      for (const fn of unsubs.splice(0)) { try { fn(); } catch { /* ignore */ } }
+      assistantPush.stop(); commandHost.dispose?.();
+      for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { logger?.debug?.('notify unsub skipped: %s', err?.message ?? err); } }
       pendingApprovals.clear();
       service.dispose();
     },

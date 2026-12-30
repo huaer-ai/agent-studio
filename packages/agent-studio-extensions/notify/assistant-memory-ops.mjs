@@ -2,10 +2,30 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { redactForgeSecrets, sanitizeCommentBody, stripUnsafeText } from '../forge/forge-sanitize.mjs';
 
+const CJK_RE = /[\u4e00-\u9fff]/;
 const DRAFT_RULES = [
-  { category: 'preference', re: /(?:^|[\n。！？!?;；])\s*(?:记住|请记住|以后统一|以后都|偏好|我喜欢|默认使用|remember(?:\s+that)?|prefer|always\s+use|my\s+preference\s+is)\s*[:：]?\s*([^\n。！？!?;；]{6,220})/gi },
-  { category: 'decision', re: /(?:^|[\n。！？!?;；])\s*(?:决定|确定方案|约定|拍板|decision|we\s+decided(?:\s+to)?|architecture\s+decision)\s*[:：]?\s*([^\n。！？!?;；]{6,220})/gi },
-  { category: 'workflow_note', re: /(?:^|[\n。！？!?;；])\s*(?:流程约定|发布前必须|合并前必须|每次部署|workflow\s+rule|release\s+checklist)\s*[:：]?\s*([^\n。！？!?;；]{6,220})/gi },
+  // Negation-preserving preference rules (must keep negation verb inside captured value to avoid polarity flip)
+  {
+    category: 'preference',
+    re: /(?:^|[\n。！？!?;；,，])\s*(?:请|帮我|以后|请以后|以后请|记住|请记住|帮我记住)?\s*((?:不要|千万不要|绝不要|别再|禁止|严禁)[^\n。！？!?;；,，]{3,200})/gi,
+  },
+  {
+    category: 'preference',
+    re: /(?:^|[\n。！？!?;；,])\s*(?:please\s+|remember\s+(?:to\s+)?|from\s+now\s+on[,\s]+)?((?:never|do\s+not|don't)\s+[^\n.!?;\r]{5,200})/gi,
+  },
+  // Positive preference rules (Chinese & English)
+  {
+    category: 'preference',
+    re: /(?:^|[\n。！？!?;；,，])\s*(?:(?:请|帮我|我)?(?:记住|记一下)|(?:请)?以后(?:统一|都|一律|默认)?|(?:我)?(?:偏好|喜欢|习惯(?:是)?)|默认(?:使用|用)|一律(?:使用|用)|优先(?:使用|用)|(?:please\s+)?remember(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?|(?:i\s+)?prefer|(?:i\s+)?always\s+use|from\s+now\s+on|going\s+forward|my\s+preference\s+is|our\s+convention\s+is)\s*[:：,，]?\s*([^\n。！？!?;；]{3,220})/gi,
+  },
+  {
+    category: 'decision',
+    re: /(?:^|[\n。！？!?;；,，])\s*(?:决定|确定方案|约定|拍板|decision|we\s+decided(?:\s+to)?|architecture\s+decision)\s*[:：,，]?\s*([^\n。！？!?;；]{4,220})/gi,
+  },
+  {
+    category: 'workflow_note',
+    re: /(?:^|[\n。！？!?;；,，])\s*(?:流程约定|发布前必须|合并前必须|每次部署|workflow\s+rule|release\s+checklist)\s*[:：,，]?\s*([^\n。！？!?;；]{4,220})/gi,
+  },
 ];
 
 function deriveDraftKey(category, valueText) {
@@ -33,8 +53,12 @@ export function extractMemoryDrafts(rawText, { containsSecretFn = () => false, m
     rule.re.lastIndex = 0;
     let m;
     while ((m = rule.re.exec(src)) !== null) {
+      const endChar = src[m.index + m[0].length] ?? '';
+      if (endChar === '?' || endChar === '？') continue;
       const val = stripUnsafeText(String(m[1] ?? '')).replace(/\s+/g, ' ').trim();
-      if (val.length < 6 || containsSecretFn(val)) continue;
+      if (/[?？]$/.test(val) || /[吗呢]$/.test(val)) continue;
+      const minLen = CJK_RE.test(val) ? 3 : 6;
+      if (val.length < minLen || containsSecretFn(val)) continue;
       const norm = val.toLowerCase();
       if (seenVal.has(norm)) continue;
       seenVal.add(norm);
@@ -203,4 +227,71 @@ export function buildTriagePrompts({ source_kind, title, sanitizedPayload }) {
     `</untrusted_event nonce="${nonce}">`,
   ].join('\n');
   return { systemPrompt, userPrompt };
+}
+
+/**
+ * Monotonic sequence tracker closing the async race between in-flight LLM triage classification
+ * (`ingestEvent`) and fast settlement (`autoResolveByDedupePrefix`) without suppressing later stages.
+ */
+export function createSettledPrefixTracker({ ttlMs = 5 * 60_000, maxEntries = 512 } = {}) {
+  let seq = 0;
+  const settled = new Map();
+  const inFlight = new Map();
+
+  const prune = nowMs => {
+    for (const [k, v] of settled) {
+      if (v.expiresAtMs <= nowMs) settled.delete(k);
+    }
+    while (settled.size > maxEntries) {
+      const oldest = settled.keys().next().value;
+      if (oldest === undefined) break;
+      settled.delete(oldest);
+    }
+  };
+
+  return {
+    beginIngest(principal, dedupeKey, callerSignal) {
+      const ingestSeq = ++seq;
+      const controller = new AbortController();
+      let composedSignal = controller.signal;
+      if (callerSignal) {
+        if (callerSignal.aborted) controller.abort(callerSignal.reason);
+        else if (typeof AbortSignal?.any === 'function') composedSignal = AbortSignal.any([callerSignal, controller.signal]);
+        else callerSignal.addEventListener('abort', () => controller.abort(callerSignal.reason), { once: true });
+      }
+      const token = Symbol('triage-ingest');
+      if (dedupeKey) inFlight.set(token, { principal, dedupeKey, seq: ingestSeq, controller });
+      return {
+        ingestSeq,
+        signal: composedSignal,
+        finish() { inFlight.delete(token); },
+      };
+    },
+    markSettled(principal, prefix, opts = {}) {
+      const nowMs = opts.nowMs ?? Date.now();
+      const resolvedState = opts.state ?? 'dismissed';
+      const promotedRef = opts.promoted_ref ?? null;
+      prune(nowMs);
+      const settleSeq = ++seq;
+      settled.set(`${principal}\0${prefix}`, {
+        principal, prefix, seq: settleSeq, resolvedState, promoted_ref: promotedRef, expiresAtMs: nowMs + ttlMs,
+      });
+      for (const entry of inFlight.values()) {
+        if (entry.principal === principal && entry.dedupeKey.startsWith(prefix) && entry.seq < settleSeq) {
+          entry.controller.abort(new Error('triage-auto-resolved'));
+        }
+      }
+      return settleSeq;
+    },
+    findSettledAfter(principal, dedupeKey, ingestSeq, nowMs = Date.now()) {
+      if (!dedupeKey) return null;
+      prune(nowMs);
+      for (const entry of settled.values()) {
+        if (entry.principal === principal && entry.seq > ingestSeq && dedupeKey.startsWith(entry.prefix)) {
+          return entry;
+        }
+      }
+      return null;
+    },
+  };
 }

@@ -272,19 +272,29 @@ export class AssistantMemoryService {
     fields(input, ['text', 'scope', 'project_id', 'max_drafts'], ['text']);
     const scope = input.scope ? text(input.scope, 'scope', 32) : (input.project_id ? MemoryScope.project : MemoryScope.global);
     const drafts = extractMemoryDrafts(input.text, { containsSecretFn: containsPlaintextSecret, maxDrafts: input.max_drafts ?? 6 });
-    const existing = this.list(principal, input.project_id ? { project_id: input.project_id, limit: 200 } : { scope, limit: 200 });
+    const existing = this.list(principal, input.project_id
+      ? { project_id: input.project_id, include_archived: true, limit: 200 }
+      : { scope, include_archived: true, limit: 200 });
     const existingVals = new Set(existing.map(e => `${e.scope}:${e.project_id ?? ''}:${e.value.toLowerCase().replace(/\s+/g, ' ').trim()}`));
     const proposed = [];
     const skipped = [];
     for (const d of drafts) {
       const sig = `${scope}:${scope === MemoryScope.project ? (input.project_id ?? '') : ''}:${d.value.toLowerCase().replace(/\s+/g, ' ').trim()}`;
       if (existingVals.has(sig)) { skipped.push({ key: d.key, reason: 'already_present' }); continue; }
-      const saved = this.put(principal, {
-        scope, ...(scope === MemoryScope.project ? { project_id: input.project_id } : {}),
-        category: d.category, key: d.key, value: d.value, confirmed: false,
-      }, { actor, triageMode, allowGlobalDraft: true });
-      proposed.push(saved);
-      existingVals.add(sig);
+      try {
+        const saved = this.put(principal, {
+          scope, ...(scope === MemoryScope.project ? { project_id: input.project_id } : {}),
+          category: d.category, key: d.key, value: d.value, confirmed: false,
+        }, { actor, triageMode, allowGlobalDraft: true });
+        proposed.push(saved);
+        existingVals.add(sig);
+      } catch (err) {
+        if (err?.code === 'memory-owner-overwrite-forbidden' || err?.code === 'memory-secret-forbidden') {
+          skipped.push({ key: d.key, reason: err.code });
+          continue;
+        }
+        throw err;
+      }
     }
     return { proposed, skipped, count: proposed.length };
   }

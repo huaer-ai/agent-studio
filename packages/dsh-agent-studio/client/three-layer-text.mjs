@@ -1,6 +1,7 @@
 // Bilingual EN/ZH copy for 3-Business-Layer Architecture UI (Q13-Q17):
 // Layer 3 Projects & BudgetLedger, Layer 1 Personal Assistant (Digest/Triage/Checkpoints/Memory),
 // and Layer 2 Declarative Playbooks & Detached Workflows. Inlined into /agent-studio-assets/i18n.mjs.
+import { PLAYBOOK_BUILDER_TEXT } from './playbook-builder-text.mjs';
 
 export const THREE_LAYER_ERRORS = {
   en: {
@@ -260,6 +261,7 @@ export const THREE_LAYER_TEXT = {
       pending: 'pending',
       skipped: 'skipped',
     },
+    ...PLAYBOOK_BUILDER_TEXT.en,
   },
   zh: {
     wsSubWorkspaces: '工作区',
@@ -435,5 +437,6 @@ export const THREE_LAYER_TEXT = {
       pending: '待执行',
       skipped: '已跳过',
     },
+    ...PLAYBOOK_BUILDER_TEXT.zh,
   },
 };

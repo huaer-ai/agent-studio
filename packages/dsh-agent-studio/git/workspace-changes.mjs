@@ -91,12 +91,14 @@ export function installWorkspaceChangesBridge({ ctx, router, anchorsRoot, config
     if (byId.get(session.id) === rec) byId.delete(session.id);
     return rec.dispose();
   };
+  const forgottenSessions = new Set();
 
   const recorderFor = (session, cwd) => {
     const hit = router.locate(cwd);
     if (!hit) return undefined;
     let entry;
     try { entry = router.serving(hit.anchor); } catch { return undefined; }
+    forgottenSessions.delete(session.id);
     let rec = recorders.get(session);
     if (rec && (rec.anchor !== hit.anchor || rec.entryKey !== entry.key || rec.entryGeneration !== entry.generation)) {
       void dropRecorder(session);
@@ -177,7 +179,22 @@ export function installWorkspaceChangesBridge({ ctx, router, anchorsRoot, config
           return rec.summary(seq);
         }
         const live = ctx.sessions?.get?.(sessionId);
-        if (live && isStudioSession(live)) return undefined;
+        if (live && isStudioSession(live)) {
+          // Historical connected remote session reopened after restart: return empty valid summary instead of 404 (Wave C5),
+          // while staying fail-closed (`undefined`) when the anchor was forgotten or disconnected.
+          if (forgottenSessions.has(sessionId)) return undefined;
+          const cwd = live.header?.cwd;
+          const hit = cwd ? router.locate(cwd) : null;
+          if (hit) {
+            try {
+              router.serving(hit.anchor);
+              return { turn: 1, cwd, files: [], total: 0, added: 0, deleted: 0 };
+            } catch (err) {
+              void err;
+            }
+          }
+          return undefined;
+        }
         return origSummary?.call(this, sessionId, seq);
       },
     });
@@ -210,7 +227,10 @@ export function installWorkspaceChangesBridge({ ctx, router, anchorsRoot, config
     forgetAnchor(anchor) {
       const jobs = [];
       for (const [session, rec] of [...recorders.entries()]) {
-        if (rec.anchor === anchor) jobs.push(dropRecorder(session));
+        if (rec.anchor === anchor) {
+          forgottenSessions.add(session.id);
+          jobs.push(dropRecorder(session));
+        }
       }
       return Promise.all(jobs);
     },

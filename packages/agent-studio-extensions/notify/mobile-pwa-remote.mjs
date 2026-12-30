@@ -164,12 +164,13 @@ function readDeepLinkParams() {
   } catch { return { approvalId: '', runId: '', tab: '' }; }
 }
 
-function renderTabs(pendingCount, runningCount, assistantCount = 0) {
+function renderTabs(pendingCount, runningCount, assistantCount = 0, workflowCount = (typeof workflowAttentionCount === 'function' ? workflowAttentionCount() : 0)) {
   const tabsEl = document.getElementById('mobile-tabs');
   if (!tabsEl) return;
   const c = tr();
   const bAp = tabsEl.querySelector('[data-tab=approvals]');
   const bAs = tabsEl.querySelector('[data-tab=assistant]');
+  const bWf = tabsEl.querySelector('[data-tab=workflows]');
   const bRuns = tabsEl.querySelector('[data-tab=runs]');
   if (bAp) {
     bAp.textContent = c.tabApprovals + (pendingCount > 0 ? (' (' + pendingCount + ')') : '');
@@ -179,15 +180,21 @@ function renderTabs(pendingCount, runningCount, assistantCount = 0) {
     bAs.textContent = (c.tabAssistant || 'Assistant') + (assistantCount > 0 ? (' (' + assistantCount + ')') : '');
     bAs.dataset.active = remoteState.tab === 'assistant' ? '1' : '0';
   }
+  if (bWf) {
+    bWf.textContent = (c.tabWorkflows || 'Workflows') + (workflowCount > 0 ? (' (' + workflowCount + ')') : '');
+    bWf.dataset.active = remoteState.tab === 'workflows' ? '1' : '0';
+  }
   if (bRuns) {
     bRuns.textContent = c.tabRuns + (runningCount > 0 ? (' (' + runningCount + ')') : '');
     bRuns.dataset.active = remoteState.tab === 'runs' ? '1' : '0';
   }
   const apWrap = document.getElementById('approvals-pane');
   const asWrap = document.getElementById('assistant-pane');
+  const wfWrap = document.getElementById('workflows-pane');
   const runsWrap = document.getElementById('runs-pane');
   if (apWrap) apWrap.hidden = remoteState.tab !== 'approvals';
   if (asWrap) asWrap.hidden = remoteState.tab !== 'assistant';
+  if (wfWrap) wfWrap.hidden = remoteState.tab !== 'workflows';
   if (runsWrap) runsWrap.hidden = remoteState.tab !== 'runs';
 }
 

@@ -399,7 +399,7 @@ export async function apply(ctx, config = {}) {
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
   const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, projects, workflowEngine, notifyRuntime, hub: ownerEvents, logger: ctx.logger, isDisposed: () => disposed });
-  threeLayer.enableWorkflowReconciliation();
+  threeLayer.enableWorkflowReconciliation({ hub: ownerEvents });
 
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);
   const principalOf = peer => { requireThat(peer?.principal?.kind === 'owner', 'unauthorized'); return store.principal; };
@@ -454,7 +454,7 @@ export async function apply(ctx, config = {}) {
 
   void ctx.loader.await().then(() => {
     if (disposed) return;
-    threeLayer.enableWorkflowReconciliation();
+    threeLayer.enableWorkflowReconciliation({ hub: ownerEvents });
     const origin = ctx.webServer.getOrigin();
     const loginFile = join(root, 'login.url');
     const loginTemp = join(root, 'login.url.tmp');

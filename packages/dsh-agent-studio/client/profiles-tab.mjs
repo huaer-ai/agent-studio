@@ -399,3 +399,5 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
 export { createAgentsTab } from './agents-tab.mjs';
 export { createAutopilotTab } from './autopilot-tab.mjs';
 export { createNotifyTab } from './notify-tab.mjs';
+export { createWorkflowsPanel } from './workflows-panel.mjs';
+export { createAssistantPanel } from './assistant-panel.mjs';

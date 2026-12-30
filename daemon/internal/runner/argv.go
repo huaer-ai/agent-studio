@@ -47,6 +47,7 @@ func resolveArgvWithSub(p proto.AgentStartParams, backend proto.BackendName, man
 		}
 		args = append(args, managedFlags...)
 		args = append(args, permissionFlagsForBackend(backend, p.PermissionMode, p.ContainerID != "", p.Prompt != "")...)
+		args = append(args, claudeRoleToolFlags(p.Env)...)
 		if p.Prompt == "" {
 			args = append(args, "--input-format", "stream-json")
 		}

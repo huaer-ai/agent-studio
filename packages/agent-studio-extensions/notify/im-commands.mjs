@@ -262,9 +262,13 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
       if (typeof commandHost.askAssistant !== 'function') {
         return { ok: false, status: 503, command: 'assistant', auditOutcome: 'unavailable', reply: reply('Resident Personal Assistant is unavailable.') };
       }
-      const res = await commandHost.askAssistant(principal, { op_id: opId, message: parsed.message, actorUserId });
+      const res = await commandHost.askAssistant(principal, {
+        op_id: opId, message: parsed.message, actorUserId, channel_id: channel.channel_id, chat_id: chatId || '',
+      });
       const msg = res?.queued
-        ? `Queued to Resident Personal Assistant (session ${res.target_session_id || 'assistant'}).`
+        ? (res.reply_pending
+          ? `Queued to Resident Personal Assistant (${res.target_session_id || 'assistant'}). Reply will be posted here when ready.`
+          : `Queued to Resident Personal Assistant (session ${res.target_session_id || 'assistant'}).`)
         : (res?.note || 'Recorded for Resident Personal Assistant (open Desktop to start your resident thread).');
       return { ok: true, status: 200, command: 'assistant', auditOutcome: res?.queued ? 'queued' : 'triage_fallback', op_id: opId, reply: reply(msg) };
     }

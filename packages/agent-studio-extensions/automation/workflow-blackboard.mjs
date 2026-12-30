@@ -99,6 +99,9 @@ export function parseReviewVerdict(rawSummary) {
 export function buildRolePrompt(role, renderedPrompt, { revisionFeedback = null, revisionRound = 0, maxRevisionRounds = 0, declaredOutputs = [] } = {}) {
   const parts = [];
   if (role?.prompt_prefix) parts.push(role.prompt_prefix);
+  if (role?.read_only === true) {
+    parts.push('[Role Read-Only]: Do not modify files, apply patches, or execute mutating shell commands.');
+  }
   if (Array.isArray(role?.allowed_tools) && role.allowed_tools.length > 0) {
     parts.push(`[Role Tool Allowlist (subtractive)]: Limit tool usage strictly to: ${role.allowed_tools.join(', ')}.`);
   }

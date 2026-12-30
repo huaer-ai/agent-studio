@@ -169,7 +169,7 @@ func buildCommandWithSub(setupCtx, runCtx context.Context, p proto.AgentStartPar
 		}
 	}
 	for k, v := range p.Env {
-		if !validEnvKey(k) {
+		if !validEnvKey(k) || isInternalRoleGuardKey(k) {
 			continue
 		}
 		if inContainer && isProtectedContainerEnv(k) {
@@ -209,6 +209,7 @@ func buildCommandWithSub(setupCtx, runCtx context.Context, p proto.AgentStartPar
 				merged["OPENCODE_PERMISSION"] = permJSON
 			}
 		}
+		applyOpencodeRoleToolGuard(merged, p.PermissionMode, p.Env)
 	}
 	boundRoute := resolveEffectiveBoundRoute(managedDir, backend, inContainer, selectedRoute, merged, hostGW)
 	if inContainer {

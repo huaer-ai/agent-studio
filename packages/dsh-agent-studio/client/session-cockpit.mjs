@@ -112,7 +112,7 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
   };
 }
 
-export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, openAgentsTab, openStudioTab, useGlobalEvents, openRunsPanel }) {
+export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, openAgentsTab, openStudioTab, onStartSuperAgent, useGlobalEvents, openRunsPanel }) {
   const h = React.createElement;
   const { useState, useEffect, useRef = init => ({ current: init }) } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
@@ -140,7 +140,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const dshHasTurns = dshTurnOpen || tb?.lastTurnEndSeq != null || (tb?.turnCount ?? 0) > 0;
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
     const cockpitTopicTick = events.topicAt
-      ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.host ?? 0)
+      ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.host ?? 0, events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0)
       : (events.lastEventAt ?? 0);
     const isTurnBusy = Boolean(dshTurnOpen || cockpit?.data?.active_run);
     usePromptQueueAutoDrain({ React, call, sessionId, isBusy: isTurnBusy, sendDshPrompt });
@@ -259,6 +259,19 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       if (!rich?.central_orchestrator) return null;
       const cRuns = Array.isArray(rich.session_runs) ? rich.session_runs : [];
       const fleet = rich.fleet ?? null;
+      if (rich.resident_plain_session && !rich.is_super_agent) {
+        return h('div', {
+          role: 'status', className: 'as-cockpit-dock', 'data-testid': 'super-agent-plain-guard',
+          style: { position: 'relative', boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))', maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: '12px', lineHeight: 1.4, padding: '6px 10px', borderColor: 'rgba(234,179,8,.45)' },
+        },
+          globalThis.document?.head?.querySelector?.('link[data-agent-studio-css]') ? null : h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px 8px', flexWrap: 'wrap', minWidth: 0 } },
+            h('span', { className: 'as-dot', 'data-tone': 'warn', style: { flex: 'none' } }),
+            h('strong', { style: { fontWeight: 550 } }, t.saPlainGuardTitle ?? tr('当前处于个人助手工作区的普通本地会话', 'Plain local session inside Personal Assistant workspace')),
+            h('span', { className: 'as-muted', style: { fontSize: '11.5px', flex: '1 1 220px' } }, t.saPlainGuardHint ?? tr('未启用 Super Agent 总控预设与中央宿主写入隔离。', 'Default local preset active instead of Super Agent.')),
+            onStartSuperAgent ? h(ScButton, { label: t.saPlainSwitchBtn ?? tr('切到个人助手（Super Agent）', 'Switch to Personal Assistant'), small: true, variant: 'primary', testId: 'switch-to-super-agent', onClick: () => void onStartSuperAgent({}) }) : null,
+            onStartSuperAgent ? h(ScButton, { label: t.saPlainNewThreadBtn ?? tr('新建总控对话', 'New Super Agent Thread'), small: true, variant: 'ghost', testId: 'new-super-agent-thread', onClick: () => void onStartSuperAgent({ newThread: true }) }) : null));
+      }
       if (!rich.is_super_agent && cRuns.length === 0) return null;
       const costTone = fleet?.hard_budget_reached ? 'bad' : (fleet?.soft_budget_reached ? 'warn' : undefined);
       const effCost = Number(fleet?.effective_cost_usd ?? fleet?.fleet_cost_usd ?? 0);

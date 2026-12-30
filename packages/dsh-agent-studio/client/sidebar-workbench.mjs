@@ -269,10 +269,13 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       return () => { document.removeEventListener('pointerdown', onPointerDown, true); document.removeEventListener('keydown', onKeyDown, true); };
     }, [moreOpen]);
 
-    // Topic-filtered + 200ms debounced SSE refresh (F-P1-7).
+    // Topic-filtered + 200ms debounced SSE refresh (F-P1-7; also refreshes inbox badge when no active sessionId).
     useEffect(() => {
-      if (!sessionId || !wbTopicTick) return undefined;
-      const timer = setTimeout(() => { void loadStatus(false); }, 200);
+      if (!wbTopicTick) return undefined;
+      const timer = setTimeout(() => {
+        if (sessionId) void loadStatus(false);
+        else void loadInboxBadge();
+      }, 200);
       timer.unref?.();
       return () => clearTimeout(timer);
     }, [sessionId, wbTopicTick, events.pendingApprovals?.length]);

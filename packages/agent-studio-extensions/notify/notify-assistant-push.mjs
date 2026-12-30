@@ -1,8 +1,9 @@
 // Layer 1 Proactive WebPush & IM Delivery + Configurable Daily Morning Digest Scheduler (Q14, Q17, I17).
 // Pure-Node module (N1): zero DSH dependency; strictly I17-redacted minimal payloads, never leaks secrets.
 import { fields, id, now, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { MOBILE_PWA_PREFIX, NotificationChannelState, PushSubscriptionState } from './constants.mjs';
-import { formatAssistantImCardPayload, sanitizeImSummary, sendImCard } from './im-adapters.mjs';
+import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { MOBILE_PWA_PREFIX, NotificationChannelKind, NotificationChannelState, PushSubscriptionState } from './constants.mjs';
+import { formatAssistantImCardPayload, sanitizeImSummary, sendImCard, sendImTextReply } from './im-adapters.mjs';
 
 const DIGEST_SCHEDULE_KV_PREFIX = 'studio_digest_schedule';
 const DEFAULT_SCHEDULE = Object.freeze({
@@ -220,4 +221,59 @@ export function createDigestPushScheduler({
       if (timer) { clearInterval(timer); timer = null; }
     },
   };
+}
+
+const IM_REPLY_TRUNC_SUFFIX = '\n… (truncated; open Studio for full reply)';
+
+/** I17 sanitization for outbound IM assistant replies: strip ANSI/unsafe, collapse raw diffs, redact secrets BEFORE slicing. */
+export function sanitizeImAssistantReply(rawText, { secrets = [], maxChars = 1500 } = {}) {
+  let s = stripUnsafeText(String(rawText ?? ''));
+  // Collapse unified git diffs so sensitive source code hunks are never pushed to external IM channels (I17).
+  s = s.replace(/(?:^|\n)diff --git [^\n]*[\s\S]*?(?=\n(?![ +-@\\]|diff --git|index |---|\+\+\+|new file|deleted file)|\s*$)/g, '\n[diff omitted — view in Studio]\n');
+  s = s.replace(/(?:^|\n)@@ [^\n]+ @@\n(?:[ +-][^\n]*\n?){3,}/g, '\n[diff hunk omitted — view in Studio]\n');
+  s = redactForgeSecrets(s, Array.isArray(secrets) ? secrets : []);
+  s = s.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  const limit = Math.max(120, Math.min(3500, Math.round(Number(maxChars) || 1500)));
+  if (s.length <= limit) return s;
+  const cut = s.slice(0, Math.max(40, limit - IM_REPLY_TRUNC_SUFFIX.length));
+  const nl = cut.lastIndexOf('\n');
+  const sp = cut.lastIndexOf(' ');
+  const boundary = nl > cut.length * 0.65 ? nl : (sp > cut.length * 0.75 ? sp : cut.length);
+  return `${cut.slice(0, boundary).trimEnd()}${IM_REPLY_TRUNC_SUFFIX}`;
+}
+
+/** Deliver an I17-sanitized two-way assistant text reply back to an enabled IM channel. */
+export async function deliverChannelTextReply({
+  store, principal, channelId, rawChannel, resolveSecret, text: rawText, chatId = '', maxChars = 1500, fetchImpl, logger,
+}) {
+  const ch = rawChannel(principal, channelId);
+  if (!ch || ch.state !== NotificationChannelState.enabled) return { ok: false, skipped: 'channel-disabled' };
+  if (ch.config?.reply_via_webhook === false) return { ok: false, skipped: 'reply-disabled' };
+  const [secret, signingSecret] = await Promise.all([
+    resolveSecret(ch.secret_ref),
+    resolveSecret(ch.signing_secret_ref),
+  ]);
+  const hasTransport = ch.kind === NotificationChannelKind.telegram
+    ? Boolean(secret)
+    : Boolean(ch.config?.webhook_url);
+  if (!hasTransport) return { ok: false, skipped: 'transport-unconfigured' };
+  const safeText = sanitizeImAssistantReply(rawText, {
+    secrets: [secret, signingSecret].filter(Boolean),
+    maxChars,
+  });
+  if (!safeText) return { ok: false, skipped: 'empty-reply' };
+  const res = await sendImTextReply({
+    channel: ch,
+    secret: secret ?? '',
+    text: safeText,
+    chatId: String(chatId || ch.config?.chat_id || ''),
+    fetchImpl,
+  });
+  store?.audit?.(principal, 'notify.assistant_reply', ch.channel_id, res?.ok ? 'delivered' : 'failed', {
+    kind: ch.kind,
+    chars: safeText.length,
+    ...(res?.status ? { status: res.status } : {}),
+  });
+  if (!res?.ok) logger?.warn?.('agent-studio: IM assistant reply delivery failed for %s: %s', ch.channel_id, res?.error ?? res?.status);
+  return { ok: Boolean(res?.ok), chars: safeText.length, status: res?.status ?? null };
 }

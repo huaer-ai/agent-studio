@@ -4,6 +4,7 @@ import { ICON_SVG, MANIFEST_JSON, MOBILE_COPY_JS, MOBILE_HTML, SERVICE_WORKER_JS
 import { ICON_PNG_180, ICON_PNG_192, ICON_PNG_512 } from './mobile-pwa-icons.mjs';
 import { MOBILE_REMOTE_JS } from './mobile-pwa-remote.mjs';
 import { MOBILE_ASSISTANT_JS } from './mobile-pwa-assistant.mjs';
+import { MOBILE_WORKFLOWS_JS } from './mobile-pwa-workflows.mjs';
 
 const PNG_ICONS = new Map([
   [`${MOBILE_PWA_PREFIX}/icon-192.png`, ICON_PNG_192],
@@ -146,10 +147,11 @@ async function load() {
         rpc('triage.digest', { max_items: 10 }),
         rpc('checkpoint.list', { state: 'sleeping_awaiting_human', limit: 20 }),
         rpc('triage.list', { state: 'open', limit: 20 }),
+        rpc('workflow.list', { limit: 30 }), rpc('playbook.list', {}),
       ]),
     ]);
     const pick = (i, fb) => settled[i].status === 'fulfilled' ? settled[i].value : fb;
-    const [hosts, workspaces, hist, digestRes, cpRes, triageRes] = [pick(0, []), pick(1, []), pick(2, { runs: [] }), pick(3, null), pick(4, { checkpoints: [] }), pick(5, { items: [] })];
+    const [hosts, workspaces, hist, digestRes, cpRes, triageRes, wfRes, pbRes] = [pick(0, []), pick(1, []), pick(2, { runs: [] }), pick(3, null), pick(4, { checkpoints: [] }), pick(5, { items: [] }), pick(6, { workflows: [] }), pick(7, { playbooks: [] })];
     if (seq !== loadSeq || sseMode === 'unauthorized') return;
     assistantState.digest = digestRes || null;
     assistantState.checkpoints = Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : [];
@@ -215,15 +217,16 @@ async function load() {
     const allRuns = [...mergedMap.values()];
     remoteState.runsCache = mergedMap;
     remoteState.wsNames = wsNames;
-    renderTabs(pending.length, allRuns.filter(r => r.state === 'running').length, assistantAttentionCount());
+    syncWorkflowsPane(wfRes, pbRes, workspaces);
+    renderTabs(pending.length, allRuns.filter(r => r.state === 'running').length, assistantAttentionCount(), workflowAttentionCount());
     renderOverview(hosts, allRuns, wsNames);
     renderAssistantPane();
     renderRunsPane(allRuns, wsNames);
     if (!remoteState.deepLinkApplied) {
-      if (deep.tab === 'assistant' || deep.tab === 'runs') {
+      if (deep.tab === 'assistant' || deep.tab === 'workflows' || deep.tab === 'runs') {
         remoteState.deepLinkApplied = true;
         remoteState.tab = deep.tab;
-        renderTabs(pending.length, allRuns.filter(r => r.state === 'running').length, assistantAttentionCount());
+        renderTabs(pending.length, allRuns.filter(r => r.state === 'running').length, assistantAttentionCount(), workflowAttentionCount());
       } else if (matchedApprovalCard) {
         remoteState.deepLinkApplied = true;
         matchedApprovalCard.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
@@ -297,7 +300,7 @@ refreshBtn.onclick = () => {
 };
 const tabsNav = document.getElementById('mobile-tabs');
 const initTab = readDeepLinkParams().tab;
-if (initTab === 'assistant' || initTab === 'runs') { remoteState.tab = initTab; remoteState.deepLinkApplied = true; }
+if (initTab === 'assistant' || initTab === 'workflows' || initTab === 'runs') { remoteState.tab = initTab; remoteState.deepLinkApplied = true; }
 if (tabsNav) {
   tabsNav.querySelectorAll('[data-tab]').forEach(btn => {
     btn.onclick = () => {
@@ -323,8 +326,8 @@ function markUnauthorized() {
   if (es) { try { es.close(); } catch (err) { console.warn('[agent-studio-pwa] close skipped', err); } es = null; }
   remoteState.selectedRunId = '';
   renderRemoteDrawer();
-  clearAssistantStateDom();
-  renderTabs(0, 0, 0);
+  clearAssistantStateDom(); clearWorkflowsStateDom();
+  renderTabs(0, 0, 0, 0);
   const rl = document.getElementById('runs-list'); if (rl) rl.innerHTML = '';
   listEl.innerHTML = ''; overviewEl.innerHTML = '';
   statusEl.setAttribute('role', 'alert'); statusEl.textContent = tr().authExpired; renderSsePill();
@@ -416,7 +419,7 @@ export function createMobileApprovalHttp({ notifyService, admit, rateLimitMax = 
     const base = { 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' };
     if (pathname === `${MOBILE_PWA_PREFIX}/sw.js`) return sendStatic(req, res, 'text/javascript; charset=utf-8', SERVICE_WORKER_JS, { ...base, 'service-worker-allowed': `${MOBILE_PWA_PREFIX}/` });
     if (pathname === `${MOBILE_PWA_PREFIX}/app.mjs`) {
-      sendStatic(req, res, 'text/javascript; charset=utf-8', `${MOBILE_COPY_JS}\n${MOBILE_REMOTE_JS}\n${MOBILE_ASSISTANT_JS}\n${MOBILE_APP_JS}`, base);
+      sendStatic(req, res, 'text/javascript; charset=utf-8', `${MOBILE_COPY_JS}\n${MOBILE_REMOTE_JS}\n${MOBILE_ASSISTANT_JS}\n${MOBILE_WORKFLOWS_JS}\n${MOBILE_APP_JS}`, base);
       return;
     }
     if (pathname !== MOBILE_PWA_PREFIX && pathname !== `${MOBILE_PWA_PREFIX}/` && pathname !== `${MOBILE_PWA_PREFIX}/index.html`) {
