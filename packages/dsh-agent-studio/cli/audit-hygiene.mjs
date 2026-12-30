@@ -101,9 +101,10 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['memory.put', 'assistant'], ['memory.confirm', 'assistant'], ['memory.propose', 'assistant'], ['memory.compact', 'assistant'], ['memory.archive', 'assistant'], ['memory.remove', 'assistant'],
   ['triage.ingest', 'assistant'], ['triage.resolve', 'assistant'], ['triage.promote', 'assistant'],
   ['triage.config.set', 'assistant'], ['triage.digest.push', 'assistant'],
-  ['assistant.home.bind', 'assistant'], ['assistant.digest_schedule.set', 'assistant'],
+  ['assistant.home.bind', 'assistant'], ['assistant.patrol.set', 'assistant'], ['assistant.digest_schedule.set', 'assistant'],
   ['checkpoint.park', 'assistant'], ['checkpoint.resume', 'assistant'], ['checkpoint.cancel', 'assistant'],
-  ['session.followup', 'assistant'],
+  ['session.followup', 'assistant'], ['session.create_managed', 'assistant'],
+  ['task.create', 'assistant'], ['task.update', 'assistant'], ['task.remove', 'assistant'],
   ['playbook.register', 'workflow'], ['playbook.import', 'workflow'], ['playbook.remove', 'workflow'],
   ['workflow.start', 'workflow'], ['workflow.resume', 'workflow'], ['workflow.cancel', 'workflow'], ['workflow.reconcile', 'workflow'],
 ]));

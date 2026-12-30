@@ -5,7 +5,7 @@
 // - Layer 2 Generic Orchestration Shell: PlaybookRegistry + detached async WorkflowEngine with post-connect reconciliation
 import { ChannelState } from '../store.mjs';
 import {
-  AssistantMemoryService, AssistantTriageService, PlaybookRegistry, WorkflowEngine,
+  AssistantMemoryService, AssistantTaskService, AssistantTriageService, PlaybookRegistry, WorkflowEngine,
 } from './extensions-port.mjs';
 import { ProjectRegistry } from './project-registry.mjs';
 import {
@@ -15,6 +15,7 @@ import {
 import { dispatchProjectRpc, isProjectRpc } from './phase1-rpc.mjs';
 import { createStudioTriageBridge } from './assistant-dsh-bridge.mjs';
 import { installStudioMemoryContext } from './assistant-home.mjs';
+import { installAssistantGoalsContext } from './assistant-tasks-rpc.mjs';
 import { installTurnEndMemoryHook } from './assistant-turn-memory.mjs';
 import { installWorkspaceModelMemory } from './workspace-model-memory.mjs';
 import { dispatchAssistantRpc, isAssistantRpc } from './phase2-assistant-rpc.mjs';
@@ -34,8 +35,12 @@ export function createThreeLayerRuntime({
   };
   const assistantMemory = new AssistantMemoryService({ store });
   const assistantTriage = new AssistantTriageService({ store, budgetGuard: dynamicBudgetPort });
+  const assistantTasks = new AssistantTaskService({ store });
   const memoryPromptHook = installStudioMemoryContext(ctx, {
     assistantMemory, router, workspaces, projects, principal: store.principal, logger,
+  });
+  const goalsPromptHook = installAssistantGoalsContext(ctx, {
+    assistantTasks, store, principal: store.principal, logger,
   });
   let eventHub = null;
   const turnMemoryHook = installTurnEndMemoryHook(ctx, {
@@ -119,6 +124,7 @@ export function createThreeLayerRuntime({
     centralBudgetPort,
     assistantMemory,
     assistantTriage,
+    assistantTasks,
     playbooks,
     workflowEngine,
     mountLlmScope,
@@ -130,6 +136,7 @@ export function createThreeLayerRuntime({
       workflowReconcileReady = false;
       try { unsubWorkspaceConn?.(); } catch (err) { logger?.debug?.('agent-studio: three-layer ws unsub skipped: %s', err?.message ?? err); }
       memoryPromptHook?.dispose?.();
+      goalsPromptHook?.dispose?.();
       turnMemoryHook?.dispose?.();
       modelMemoryHook?.dispose?.();
       workflowEngine.dispose();
@@ -169,9 +176,11 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       budgetLedger: deps.budgetLedger,
       assistantMemory: deps.assistantMemory,
       assistantTriage: deps.assistantTriage,
+      assistantTasks: deps.assistantTasks,
       workflowEngine: deps.workflowEngine,
       coordinator: deps.coordinator,
       runLineage: deps.runLineage,
+      sessionDefaults: deps.sessionDefaults,
       notify: deps.notify,
       prReactions: deps.prReactions,
       dshModelSync: deps.dshModelSync,

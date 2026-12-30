@@ -9,6 +9,7 @@ import { usePromptQueueAutoDrain } from './cockpit-queue-drawer.mjs';
 import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChanged } from './sidebar-workbench.mjs';
 import { createAutoCheckDockPill, createAutoCheckFailureStrip } from './mission-board-ui.mjs';
 import { createSuperAgentPatrolControls } from './patrol-controls.mjs';
+import { createSuperAgentBriefing } from './super-agent-briefing.mjs';
 export { createSidebarSessionBadge } from './sidebar-session-badge.mjs';
 
 const scModalListeners = new Set();
@@ -124,6 +125,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
   const AutoCheckDockPill = createAutoCheckDockPill({ React, call });
   const AutoCheckFailureStrip = createAutoCheckFailureStrip({ React, Button: ScButton });
   const SuperAgentPatrolControls = createSuperAgentPatrolControls({ React, call, isZh, readTimeoutMs, sendDshPrompt });
+  const SuperAgentBriefing = createSuperAgentBriefing({ React, call, isZh, readTimeoutMs, sendDshPrompt });
 
   return function SessionEnvironment({ sessionId, useProjection }) {
     const [snapshot, setSnapshot] = useState(null);
@@ -305,6 +307,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           h(SuperAgentPatrolControls, { sessionId, attentionCount: Number(events.summary?.assistant?.urgent_triage || 0) + Number(events.summary?.assistant?.action_triage || 0) + Number(events.summary?.assistant?.sleeping_checkpoints || 0) + Number(events.summary?.assistant?.stalled || 0), eventTick: cockpitTopicTick }),
           h('button', { type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'), style: { flex: 'none', whiteSpace: 'nowrap' }, title: t.wbOpenSidebarHint ?? tr('在右侧边栏打开', 'Open in right sidebar'), onClick: () => openSection('runs'), 'data-testid': 'cockpit-runs-toggle' }, `${t.wbTabRuns ?? tr('任务', 'Runs')}${cRuns.length > 0 ? ` (${cRuns.length})` : ''} ↗`),
           openStudioTab ? h('button', { type: 'button', className: 'as-cockpit-link', style: { flex: 'none', whiteSpace: 'nowrap' }, onClick: () => openStudioTab('workspaces'), 'data-testid': 'super-agent-fleet-link' }, `${t.cockpitSuperAgentFleetBtn ?? tr('舰队', 'Fleet')} ↗`) : null),
+        h(SuperAgentBriefing, { sessionId, eventTick: events.topicAt ? Math.max(events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0, events.topicAt.run ?? 0) : cockpitTopicTick, onOpenSession: openRunSessionById, onOpenWorkspace: dshWsId => { const uiWs = getUiWorkspace?.(); if (dshWsId && uiWs?.openWorkspace) void uiWs.openWorkspace(dshWsId); }, onOpenAssistantTab: openStudioTab ? () => openStudioTab('notify', { view: 'assistant' }) : null }),
         cRuns.length > 0 ? h(CockpitLiveRunStrip, { key: sessionId, t, activeRun: rich.active_run, sessionRuns: cRuns, onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onInspectRun: runId => openSection('runs', { runId }) }) : null,
         drawer === 'runs' ? h(WorkbenchSectionView, { section: 'runs', t, sessionId, ws: null, rich, sessionRuns: cRuns, onChanged: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null) }) : null);
     }

@@ -16,7 +16,7 @@ const DRAFT_RULES = [
   // Positive preference rules (Chinese & English)
   {
     category: 'preference',
-    re: /(?:^|[\n。！？!?;；,，])\s*(?:(?:请|帮我|我)?(?:记住|记一下)|(?:请)?以后(?:统一|都|一律|默认)?|(?:我)?(?:偏好|喜欢|习惯(?:是)?)|默认(?:使用|用)|一律(?:使用|用)|优先(?:使用|用)|(?:please\s+)?remember(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?|(?:i\s+)?prefer|(?:i\s+)?always\s+use|from\s+now\s+on|going\s+forward|my\s+preference\s+is|our\s+convention\s+is)\s*[:：,，]?\s*([^\n。！？!?;；]{3,220})/gi,
+    re: /(?:^|[\n。！？!?;；,，])\s*(?:(?:请|帮我|我)?(?:记住|记一下)|(?:请)?以后(?:统一|都|一律|默认)?|(?:我)?(?:偏好|喜欢|习惯(?:是)?)|我平时(?:都|一般)?|默认(?:使用|用)|一律(?:使用|用)|优先(?:使用|用)|(?:please\s+)?remember(?:\s+that)?|keep\s+in\s+mind(?:\s+that)?|(?:i\s+)?(?:prefer|usually\s+use)|(?:i\s+)?always\s+use|from\s+now\s+on|going\s+forward|my\s+preference\s+is|our\s+convention\s+is)\s*[:：,，]?\s*([^\n。！？!?;；]{3,220})/gi,
   },
   {
     category: 'decision',
@@ -24,12 +24,16 @@ const DRAFT_RULES = [
   },
   {
     category: 'workflow_note',
-    re: /(?:^|[\n。！？!?;；,，])\s*(?:流程约定|发布前必须|合并前必须|每次部署|workflow\s+rule|release\s+checklist)\s*[:：,，]?\s*([^\n。！？!?;；]{4,220})/gi,
+    re: /(?:^|[\n。！？!?;；,，])\s*(?:流程约定|发布前必须|合并前必须|每次部署|每次(?=(?:先|都要|必须))|提\s*PR\s*前(?=(?:必须|先))|workflow\s+rule|release\s+checklist|always\s+run\s+(?=\S))\s*[:：,，]?\s*([^\n。！？!?;；]{4,220})/gi,
+  },
+  {
+    category: 'fact',
+    re: /(?:^|[\n。！？!?;；,，])\s*(?:我的(?:常用|主力|主要|默认)?(?:环境|机器|仓库|项目|技术栈|语言|时区|风格)(?:是|在)?|i\s+work\s+on|my\s+(?:main|primary|default)\s+(?:stack|repo|machine|timezone)\s+is)\s*[:：,，]?\s*([^\n。！？!?;；.]{3,200})/gi,
   },
 ];
 
 function deriveDraftKey(category, valueText) {
-  const prefix = category === 'decision' ? 'dec' : (category === 'workflow_note' ? 'wf' : 'pref');
+  const prefix = category === 'decision' ? 'dec' : (category === 'workflow_note' ? 'wf' : (category === 'fact' ? 'fact' : 'pref'));
   const slug = String(valueText)
     .toLowerCase()
     .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '_')
