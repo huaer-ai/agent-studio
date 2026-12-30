@@ -87,8 +87,8 @@ export function ewBackgroundAlertForChange(payload, isZh) {
       tone: 'warn',
       title: zh ? '个人助手：收到紧急分诊事件' : 'Personal Assistant: urgent triage alert',
       body: String(detail.source_kind || payload.resource_id || ''),
-      tab: 'notify',
-      intent: { view: 'assistant' },
+      tab: 'assistant',
+      intent: null,
       resourceId: String(detail.triage_id || payload.resource_id || ''),
     };
   }
@@ -98,8 +98,8 @@ export function ewBackgroundAlertForChange(payload, isZh) {
       tone: 'warn',
       title: zh ? '过夜检查点等待人工审阅' : 'Overnight checkpoint awaiting human review',
       body: rid,
-      tab: 'notify',
-      intent: { view: 'assistant' },
+      tab: 'assistant',
+      intent: null,
       resourceId: rid,
     };
   }

@@ -25,7 +25,7 @@ const remembered={
   get:()=>{try {return globalThis.sessionStorage?.getItem(`agent-studio-tab`);} catch(error) {console.warn(error);return null;}},
   set:value=>{try {globalThis.sessionStorage?.setItem(`agent-studio-tab`,value);} catch(error) {console.warn(error);}},
 };
-const openStudioTab=(name,nextIntent=null)=>{remembered.set(name);if(tabRequestListeners.size===0) {pendingTabIntent=nextIntent;} else {pendingTabIntent=null;for(const fn of tabRequestListeners) fn(name,nextIntent);} activeLayout?.selectPanel?.(PANEL_ID);};
+const openStudioTab=(name,nextIntent=null)=>{const r=resolveTabTarget(name,nextIntent);remembered.set(r.tab);if(tabRequestListeners.size===0) {pendingTabIntent=r.intent;} else {pendingTabIntent=null;for(const fn of tabRequestListeners) fn(r.tab,r.intent);} activeLayout?.selectPanel?.(PANEL_ID);};
 const openRunsPanel=()=>openStudioTab(`runs`);
 const startSuperAgentSession=opts=>activePaletteHandlers?.startSuperAgent?activePaletteHandlers.startSuperAgent(opts&&typeof opts===`object`&&!(`nativeEvent` in opts)?opts:{}):(openStudioTab(`runs`),null);
 let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],activeRuns:[],resyncSeq:0,lastEventAt:0,isLeader:false};
@@ -320,7 +320,7 @@ function Panel({useWorkspaces}={}) {
   const badWorkspaces=data.workspaces.filter(workspace=>workspace.state!==`ready`||[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
   const attention=badHosts+badWorkspaces;
   const pendingApprovalsCount=(data.runs??[]).filter(item=>item.state===`running`&&Boolean(item.pending_approval_id)).length;
-  const asAttn=(Number(eventsState.summary?.assistant?.sleeping_checkpoints)||0)+(Number(eventsState.summary?.assistant?.urgent_triage)||0);
+  const asAttn=(Number(eventsState.summary?.assistant?.sleeping_checkpoints)||0)+(Number(eventsState.summary?.assistant?.urgent_triage)||0)+(Number(eventsState.summary?.assistant?.waiting_human)||0)+(Number(eventsState.summary?.assistant?.blocked)||0);
   const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length,autopilot:eventsState.summary?.autopilots?.enabled,assistant:asAttn>0?asAttn:undefined};
   const problem=error??loadError;
   const common={t,data,run,busy,load,go,intent,consumeIntent};
@@ -363,7 +363,7 @@ function Panel({useWorkspaces}={}) {
             :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
             :tab===`workflows`?h(mods.WorkflowsTab,{t,workspaces:data.workspaces,run,busy,eventTick:`${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
             :tab===`autopilot`?h(mods.AutopilotTab,{...common,eventTick:`${eventsState.topicAt?.autopilot??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
-            :tab===`assistant`?h(mods.AssistantTab,{t,run,busy,onOpenAssistant:startSuperAgentSession,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.resyncSeq??0}`})
+            :tab===`assistant`?h(mods.AssistantTab,{t,run,busy,workspaces:data.workspaces,onOpenAssistant:startSuperAgentSession,onOpenWorkflows:()=>go(`workflows`),onOpenWorkspace:dshWsId=>uiWorkspace?.openWorkspace?.(dshWsId),onOpenSession:sid=>uiWorkspace?.openSession?.(sid),eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.resyncSeq??0}`})
             :tab===`notify`?h(mods.NotifyTab,{...common,onOpenAssistant:startSuperAgentSession,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.notify??0}:${eventsState.resyncSeq??0}`})
             :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))))));
 }

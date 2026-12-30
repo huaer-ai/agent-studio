@@ -1,7 +1,6 @@
-// v1.0/v1.1 In-Session Coding Cockpit Bar, T3-Style 3-in-1 Picker, Left Sidebar Badges & Quick Model Setup Modal.
+// v1.0/v1.1 In-Session Coding Cockpit Bar, T3-Style 3-in-1 Picker & Left Sidebar Badges.
 // Inlined into workspaces-tab.mjs via assets.mjs; top-level identifiers use `sc` / `SC_` prefix.
 import { dictionary as scDictionary } from './i18n.mjs';
-import { createQuickSetupCard } from './profiles-tab.mjs';
 import { createCockpitModelPicker } from './cockpit-picker.mjs';
 import { createCockpitLiveRunStrip } from './cockpit-run-strip.mjs';
 import { createCockpitContextMeter } from './cockpit-context-meter.mjs';
@@ -10,20 +9,9 @@ import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChang
 import { createAutoCheckDockPill, createAutoCheckFailureStrip } from './mission-board-ui.mjs';
 import { createSuperAgentPatrolControls } from './patrol-controls.mjs';
 import { createSuperAgentBriefing } from './super-agent-briefing.mjs';
+import { openQuickModelSetup, closeQuickModelSetup, createQuickModelSetupModal } from './cockpit-quick-setup-modal.mjs';
+export { openQuickModelSetup, closeQuickModelSetup, createQuickModelSetupModal };
 export { createSidebarSessionBadge } from './sidebar-session-badge.mjs';
-
-const scModalListeners = new Set();
-let scModalState = null;
-
-export function openQuickModelSetup(opts = {}) {
-  scModalState = { open: true, hostId: opts.hostId ?? '', targetMode: opts.targetMode ?? 'auto', initialProvider: opts.initialProvider ?? null, ts: Date.now() };
-  for (const fn of scModalListeners) { try { fn(scModalState); } catch (err) { console.warn(err); } }
-}
-
-export function closeQuickModelSetup() {
-  scModalState = null;
-  for (const fn of scModalListeners) { try { fn(null); } catch (err) { console.warn(err); } }
-}
 
 function scCreateMiniPrimitives(React) {
   const h = React.createElement;
@@ -35,83 +23,6 @@ function scCreateMiniPrimitives(React) {
     return h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': testId }, error?.message || error?.code || String(error));
   }
   return { ScButton, ScProblem };
-}
-
-export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, onConfigured }) {
-  const h = React.createElement;
-  const { useState, useEffect } = React;
-  const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
-  const QuickSetupCard = createQuickSetupCard({ React, call, Button: ScButton, Problem: ScProblem });
-
-  return function QuickModelSetupModal() {
-    const [modal, setModal] = useState(() => scModalState);
-    const [fleet, setFleet] = useState({ hosts: [], profiles: [] });
-    const closeTimerRef = React.useRef ? React.useRef(null) : { current: null };
-    const dialogRef = React.useRef ? React.useRef(null) : { current: null };
-    const prevFocusRef = React.useRef ? React.useRef(null) : { current: null };
-
-    useEffect(() => {
-      const listener = next => setModal(next);
-      scModalListeners.add(listener);
-      return () => { scModalListeners.delete(listener); clearTimeout(closeTimerRef.current); };
-    }, []);
-
-    useEffect(() => {
-      if (!modal?.open) {
-        clearTimeout(closeTimerRef.current);
-        const prev = prevFocusRef.current; prevFocusRef.current = null;
-        if (prev && typeof prev.focus === 'function') setTimeout(() => { try { prev.focus(); } catch (err) { void err; } }, 0);
-        return;
-      }
-      prevFocusRef.current = globalThis.document?.activeElement ?? null;
-      let active = true;
-      setTimeout(() => {
-        const first = dialogRef.current?.querySelector?.('input,select,textarea,button,[tabindex]:not([tabindex="-1"])');
-        try { first?.focus?.(); } catch (err) { void err; }
-      }, 0);
-      Promise.all([call('host.list', {}, { timeoutMs: readTimeoutMs }), call('profile.list', {}, { timeoutMs: readTimeoutMs })])
-        .then(([hosts, profiles]) => { if (active) setFleet({ hosts: Array.isArray(hosts) ? hosts : [], profiles: Array.isArray(profiles) ? profiles : [] }); })
-        .catch(err => { void err; });
-      const onKey = ev => { if (ev.key === 'Escape') closeQuickModelSetup(); };
-      globalThis.addEventListener?.('keydown', onKey);
-      return () => { active = false; clearTimeout(closeTimerRef.current); globalThis.removeEventListener?.('keydown', onKey); };
-    }, [modal?.open, modal?.ts]);
-
-    if (!modal?.open) return null;
-    const t = scDictionary();
-    const onDialogKeyDown = ev => {
-      if (ev.key !== 'Tab' || !dialogRef.current) return;
-      const items = [...(dialogRef.current.querySelectorAll?.('input,select,textarea,button,[tabindex]:not([tabindex="-1"])') ?? [])].filter(el => !el.disabled && el.offsetParent !== null);
-      if (items.length === 0) return;
-      const active = globalThis.document?.activeElement;
-      if (ev.shiftKey && (active === items[0] || !dialogRef.current.contains(active))) { ev.preventDefault(); items[items.length - 1].focus(); }
-      else if (!ev.shiftKey && active === items[items.length - 1]) { ev.preventDefault(); items[0].focus(); }
-    };
-    return h('div', {
-      className: 'as-palette-backdrop', 'data-testid': 'studio-quick-setup-modal',
-      onClick: ev => { if (ev.target === ev.currentTarget) closeQuickModelSetup(); },
-    },
-      h('div', {
-        ref: dialogRef, className: 'as-palette-dialog', role: 'dialog', 'aria-modal': 'true', onKeyDown: onDialogKeyDown,
-        'aria-label': isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup',
-        style: { maxWidth: '680px', maxHeight: '86vh', padding: '14px', overflowY: 'auto' },
-      },
-        globalThis.document?.head?.querySelector?.('link[data-agent-studio-css]') ? null : h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
-        h('div', { className: 'as-head', style: { marginBottom: '8px' } },
-          h('strong', { className: 'as-title as-grow' }, isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup'),
-          h(ScButton, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: closeQuickModelSetup, testId: 'quick-modal-close' })),
-        h(QuickSetupCard, {
-          key: `${modal.ts}:${modal.initialProvider?.route ?? ''}`,
-          t, hosts: fleet.hosts, profiles: fleet.profiles, defaultHostId: modal.hostId || '',
-          defaultTargetMode: modal.targetMode || 'auto', initialProvider: modal.initialProvider ?? null, compact: true,
-          onDone: async res => {
-            const openedTs = modal.ts;
-            onConfigured?.(res);
-            clearTimeout(closeTimerRef.current);
-            closeTimerRef.current = setTimeout(() => { if (scModalState?.ts === openedTs) closeQuickModelSetup(); }, 650);
-          },
-        })));
-  };
 }
 
 export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, openAgentsTab, openStudioTab, onStartSuperAgent, useGlobalEvents, openRunsPanel }) {
@@ -145,6 +56,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const dshTurnOpen = tb?.openTurnStartSeq !== null && tb?.openTurnStartSeq !== undefined;
     const dshHasTurns = dshTurnOpen || tb?.lastTurnEndSeq != null || (tb?.turnCount ?? 0) > 0;
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
+    const eventsModeRef = useRef(events.mode ?? 'idle');
+    eventsModeRef.current = events.mode ?? 'idle';
     const cockpitTopicTick = events.topicAt
       ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.host ?? 0, events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0)
       : (events.lastEventAt ?? 0);
@@ -168,20 +81,29 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         try {
           const seq = ++cockpitSeqRef.current;
           const cockpitReq = call('session.cockpit.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs })
-            .catch(err => { if (!ctrl.signal.aborted) console.warn('session-cockpit: cockpit status skipped:', err?.message ?? err); return null; });
+            .then(value => ({ ok: true, value }))
+            .catch(err => {
+              if (!ctrl.signal.aborted) console.warn('session-cockpit: cockpit status skipped:', err?.message ?? err);
+              return { ok: false, error: err };
+            });
           const target = await call('session.environment.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs });
           if (ctrl.signal.aborted) return;
           if (!target) {
             setSnapshot({ sessionId, target: null });
-            const orch = await cockpitReq;
-            if (!ctrl.signal.aborted && cockpitSeqRef.current === seq && orch?.central_orchestrator) setCockpit({ sessionId, data: orch });
-            else stopped = true;
+            const orchRes = await cockpitReq;
+            if (ctrl.signal.aborted || cockpitSeqRef.current !== seq) return;
+            if (orchRes.ok) {
+              if (orchRes.value?.central_orchestrator) setCockpit({ sessionId, data: orchRes.value });
+              else stopped = true;
+            } else if (['http-401', 'http-403', 'unauthorized'].includes(orchRes.error?.code)) {
+              stopped = true;
+            }
             return;
           }
           stopped = Boolean(target.removed);
           setSnapshot({ sessionId, target });
           if (!target.removed && target.connected) {
-            void cockpitReq.then(rich => { if (!ctrl.signal.aborted && cockpitSeqRef.current === seq && rich?.workspace) setCockpit({ sessionId, data: rich }); });
+            void cockpitReq.then(richRes => { if (!ctrl.signal.aborted && cockpitSeqRef.current === seq && richRes.ok && richRes.value?.workspace) setCockpit({ sessionId, data: richRes.value }); });
           }
         } catch (error) {
           if (ctrl.signal.aborted) return;
@@ -189,7 +111,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           setSnapshot(prev => (!stopped && prev?.sessionId === sessionId ? { ...prev, unknown: true } : null));
         } finally {
           pending = false;
-          if (!stopped && !ctrl.signal.aborted) timer = setTimeout(refresh, pollMs);
+          const nextDelay = eventsModeRef.current === 'live' ? Math.max(9000, pollMs) : pollMs;
+          if (!stopped && !ctrl.signal.aborted) timer = setTimeout(refresh, nextDelay);
         }
       }
       const onQuickSaved = () => { void refresh(); };
@@ -207,21 +130,22 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       };
     }, [sessionId]);
 
-    // Topic-filtered + 180ms debounced SSE / live agentPreset refresh with seq fence (F-P1-6 & F-P1-7).
+    // Topic-filtered + 180ms debounced SSE / live agentPreset refresh with seq fence & AbortController (F-P1-6 & F-P1-7).
     useEffect(() => {
       const presetChanged = prevPresetRef.current !== dshAgentPreset;
       prevPresetRef.current = dshAgentPreset;
       if (!sessionId || (!cockpitTopicTick && !presetChanged)) return undefined;
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
       let cancelled = false;
       const timer = setTimeout(() => {
         if (cancelled) return;
         const seq = ++cockpitSeqRef.current;
-        call('session.cockpit.status', { session_id: sessionId }, { timeoutMs: readTimeoutMs })
+        call('session.cockpit.status', { session_id: sessionId }, { timeoutMs: readTimeoutMs, signal: ctrl?.signal })
           .then(rich => { if (!cancelled && cockpitAliveRef.current && cockpitSeqRef.current === seq && (rich?.workspace || rich?.central_orchestrator)) setCockpit({ sessionId, data: rich }); })
           .catch(err => { void err; });
       }, 180);
       timer.unref?.();
-      return () => { cancelled = true; clearTimeout(timer); };
+      return () => { cancelled = true; ctrl?.abort(); clearTimeout(timer); };
     }, [sessionId, cockpitTopicTick, events.pendingApprovals?.length, dshAgentPreset]);
 
     // Auto-reclaim Agent Studio's `Runs` workbench tab once when a new collaborative mission starts
@@ -308,10 +232,32 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           costText ? h('span', { className: 'as-chip as-mono', style: { flex: 'none' }, ...(costTone ? { 'data-tone': costTone } : {}), 'data-testid': 'super-agent-budget-chip' }, costText) : null,
           liveMissionLabel ? h('button', { type: 'button', className: 'as-cockpit-link', 'data-testid': 'super-agent-live-mission-pill', style: { flex: 'none', whiteSpace: 'nowrap', color: 'var(--dsw-alias-state-business-primary,#3b82c4)', fontWeight: 600 }, title: activeMissions[0]?.title || '', onClick: () => openSection('runs') }, liveMissionLabel) : null,
           h('span', { style: { flex: '1 1 auto' } }),
-          h(SuperAgentPatrolControls, { sessionId, attentionCount: Number(events.summary?.assistant?.urgent_triage || 0) + Number(events.summary?.assistant?.action_triage || 0) + Number(events.summary?.assistant?.sleeping_checkpoints || 0) + Number(events.summary?.assistant?.stalled || 0), eventTick: cockpitTopicTick }),
+          h(SuperAgentPatrolControls, { sessionId, attentionCount: Number(events.summary?.assistant?.urgent_triage || 0) + Number(events.summary?.assistant?.action_triage || 0) + Number(events.summary?.assistant?.sleeping_checkpoints || 0) + Number(events.summary?.assistant?.waiting_human || 0) + Number(events.summary?.assistant?.blocked || 0), eventTick: cockpitTopicTick }),
           h('button', { type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'), style: { flex: 'none', whiteSpace: 'nowrap' }, title: t.wbOpenSidebarHint ?? tr('在右侧边栏打开', 'Open in right sidebar'), onClick: () => openSection('runs'), 'data-testid': 'cockpit-runs-toggle' }, `${t.wbTabRuns ?? tr('任务', 'Runs')}${cRuns.length > 0 ? ` (${cRuns.length})` : ''} ↗`),
           openStudioTab ? h('button', { type: 'button', className: 'as-cockpit-link', style: { flex: 'none', whiteSpace: 'nowrap' }, onClick: () => openStudioTab('workspaces'), 'data-testid': 'super-agent-fleet-link' }, `${t.cockpitSuperAgentFleetBtn ?? tr('舰队', 'Fleet')} ↗`) : null),
-        h(SuperAgentBriefing, { sessionId, eventTick: events.topicAt ? Math.max(events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0, events.topicAt.run ?? 0) : cockpitTopicTick, onOpenSession: openRunSessionById, onOpenWorkspace: dshWsId => { const uiWs = getUiWorkspace?.(); if (dshWsId && uiWs?.openWorkspace) void uiWs.openWorkspace(dshWsId); }, onOpenAssistantTab: openStudioTab ? () => openStudioTab('notify', { view: 'assistant' }) : null }),
+        h(SuperAgentBriefing, {
+          sessionId,
+          eventTick: events.topicAt ? Math.max(events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0, events.topicAt.run ?? 0) : cockpitTopicTick,
+          onOpenSession: openRunSessionById,
+          onOpenWorkspace: async (dshWsId, workspaceId) => {
+            const uiWs = getUiWorkspace?.();
+            if (workspaceId) {
+              try {
+                const fresh = await call('workspace.get', { workspace_id: workspaceId }, { timeoutMs: readTimeoutMs });
+                if (!fresh || fresh.state !== 'ready' || fresh.connection?.state !== 'connected' || !fresh.dsh_workspace_id) {
+                  openStudioTab?.('workspaces');
+                  return;
+                }
+                if (uiWs?.openWorkspace) { void uiWs.openWorkspace(fresh.dsh_workspace_id); return; }
+              } catch (err) {
+                console.warn('session-cockpit: workspace check skipped:', err?.message ?? err);
+              }
+            }
+            if (dshWsId && uiWs?.openWorkspace) void uiWs.openWorkspace(dshWsId);
+          },
+          onOpenWorkflows: openStudioTab ? () => openStudioTab('workflows') : null,
+          onOpenAssistantTab: openStudioTab ? () => openStudioTab('assistant') : null,
+        }),
         cRuns.length > 0 ? h(CockpitLiveRunStrip, { key: sessionId, t, activeRun: rich.active_run, sessionRuns: cRuns, onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onInspectRun: runId => openSection('runs', { runId }) }) : null,
         drawer === 'runs' ? h(WorkbenchSectionView, { section: 'runs', t, sessionId, ws: null, rich, sessionRuns: cRuns, onChanged: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null) }) : null);
     }

@@ -217,7 +217,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'notify-channel-save' }))));
   }
 
-  return function NotifyTab({ t, run, busy, go, intent, consumeIntent, eventTick = 0, onOpenAssistant }) {
+  return function NotifyTab({ t, data = null, run, busy, go, intent, consumeIntent, eventTick = 0, onOpenAssistant }) {
     const [subView, setSubView] = useState(() => (intent?.view === 'assistant' ? 'assistant' : 'mobile'));
     const [subs, setSubs] = useState([]);
     const [channels, setChannels] = useState([]);
@@ -330,16 +330,12 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
     });
 
     const pwaUrl = ntOriginUrl('/agent-studio-mobile/');
-    const subSwitch = h('div', { className: 'as-seg' },
-      h(Button, { label: `📱 ${t.ntSubMobile ?? t.notify}`, small: true, pressed: subView === 'mobile', onClick: () => setSubView('mobile'), testId: 'nt-sub-mobile' }),
-      h(Button, { label: `🧠 ${t.ntSubAssistant ?? 'Assistant · Digest & Memory'}`, small: true, pressed: subView === 'assistant', onClick: () => setSubView('assistant'), testId: 'nt-sub-assistant' }));
     if (subView === 'assistant') {
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'notify-tab' },
-        subSwitch, h(AssistantPanel, { t, run, busy, eventTick, onOpenAssistant, onOpenWorkflows: () => go?.('autopilot', { view: 'workflows' }) }));
+        h(AssistantPanel, { t, run, busy, eventTick, workspaces: data?.workspaces ?? [], onOpenAssistant, onOpenWorkflows: () => go?.('workflows') }));
     }
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'notify-tab' },
-      subSwitch,
       h(SectionHead, { title: t.notify },
         h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: refresh, testId: 'notify-refresh' })),
       h('div', { className: 'as-muted' }, t.notifyHint),

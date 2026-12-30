@@ -2,6 +2,7 @@
 // Layer 3 Projects & Full-Stack BudgetLedger, Layer 1 Assistant (Memory/Triage/Checkpoints),
 // and Layer 2 Declarative Playbooks & Detached Async Workflows.
 import { UsageError } from './args.mjs';
+import { ASSISTANT_TASK_COMMANDS } from './assistant-task-commands.mjs';
 
 const exact = (args, count, usage) => {
   if (args.positional.length !== count) throw new UsageError(`usage: agent-studio ${usage}`);
@@ -161,13 +162,15 @@ export const THREE_LAYER_COMMANDS = {
     run: (args, io) => { exact(args, 1, 'memory confirm MEMORY_ID'); return io.call('memory.confirm', { memory_id: args.positional[0] }); },
   },
   'memory propose': {
-    usage: 'memory propose --text TEXT [--scope global|project] [--project PROJECT_ID]',
-    spec: { values: ['text', 'scope', 'project'] },
+    usage: 'memory propose (--text TEXT | --value VALUE [--key KEY] [--category CAT]) [--scope global|project] [--project PROJECT_ID]',
+    spec: { values: ['text', 'key', 'value', 'category', 'scope', 'project'] },
     run: (args, io) => {
       exact(args, 0, THREE_LAYER_COMMANDS['memory propose'].usage);
       const o = args.options;
-      if (!o.text) throw new UsageError('--text is required');
-      return io.call('memory.propose', present({ text: o.text, scope: o.scope, project_id: o.project }));
+      if (!o.text && !o.value) throw new UsageError('--text or --value is required');
+      return io.call('memory.propose', present({
+        text: o.text, key: o.key, value: o.value, category: o.category, scope: o.scope, project_id: o.project,
+      }));
     },
   },
   'memory compact': {
@@ -398,4 +401,5 @@ export const THREE_LAYER_COMMANDS = {
     usage: 'workflow reconcile',
     run: (args, io) => { exact(args, 0, 'workflow reconcile'); return io.call('workflow.reconcile', {}); },
   },
+  ...ASSISTANT_TASK_COMMANDS,
 };

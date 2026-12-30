@@ -232,7 +232,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         const res = await call('inbox.summary', {}, { timeoutMs: readTimeoutMs });
         if (!aliveRef.current || inboxSeqRef.current !== seq || !res?.counts) return;
         const failedUnread = (Array.isArray(res.unread) ? res.unread : []).filter(u => u?.state === 'failed' || u?.state === 'interrupted').length;
-        const urgent = (res.counts.approvals ?? 0) + (res.counts.checkpoints ?? 0) + (res.counts.triage_urgent ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
+        const urgent = (res.counts.approvals ?? 0) + (res.counts.checkpoints ?? 0) + (res.counts.tasks ?? 0) + (res.counts.triage_urgent ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
         setInboxCounts({ ...res.counts, failed_unread: failedUnread, urgent, actionable: urgent + failedUnread });
       } catch (err) { void err; }
     };
@@ -320,7 +320,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
 
     const globalApprovals = Array.isArray(events.pendingApprovals) ? events.pendingApprovals.length : 0;
     const inboxUrgent = inboxCounts
-      ? (typeof inboxCounts.urgent === 'number' ? inboxCounts.urgent : (inboxCounts.approvals ?? 0) + (inboxCounts.checkpoints ?? 0) + (inboxCounts.triage_urgent ?? 0) + (inboxCounts.prs ?? 0) + (inboxCounts.autopilot ?? 0))
+      ? (typeof inboxCounts.urgent === 'number' ? inboxCounts.urgent : (inboxCounts.approvals ?? 0) + (inboxCounts.checkpoints ?? 0) + (inboxCounts.tasks ?? 0) + (inboxCounts.triage_urgent ?? 0) + (inboxCounts.prs ?? 0) + (inboxCounts.autopilot ?? 0))
       : globalApprovals;
     const inboxFailedUnread = inboxCounts?.failed_unread ?? 0;
     const inboxTotalUnread = inboxCounts?.unread ?? 0;

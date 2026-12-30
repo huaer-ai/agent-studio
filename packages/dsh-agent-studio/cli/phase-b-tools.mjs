@@ -223,8 +223,18 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
   },
   {
     name: 'studio_memory_propose',
-    description: 'Extract non-secret user preferences, decisions, or workflow notes from text as unconfirmed memory drafts for owner review (Q16).',
-    parameters: { required: ['text'], properties: { text: { type: 'string' }, scope: { type: 'string', enum: ['global', 'project'] }, project_id: { type: 'string' }, max_drafts: { type: 'integer', minimum: 1, maximum: 12 } } },
+    description: 'Propose non-secret user preferences, decisions, or workflow notes as unconfirmed memory drafts for owner review (Q16). Pass structured { key, value, category } directly for reliable capture, or pass raw { text } for deterministic extraction.',
+    parameters: {
+      properties: {
+        text: { type: 'string' },
+        category: { type: 'string', enum: ['preference', 'decision', 'fact', 'contact', 'workflow_note'] },
+        key: { type: 'string' },
+        value: { type: 'string' },
+        scope: { type: 'string', enum: ['global', 'project'] },
+        project_id: { type: 'string' },
+        max_drafts: { type: 'integer', minimum: 1, maximum: 12 },
+      },
+    },
     method: 'memory.propose',
   },
   {
