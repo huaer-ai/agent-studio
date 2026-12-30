@@ -7,6 +7,7 @@ import {
   saveResidentAssistantSession, saveTriageModelOverride,
 } from './assistant-home.mjs';
 import { dispatchCheckpointRpc } from './phase2-checkpoint-rpc.mjs';
+import { buildDigestWithBudget } from './notify-assistant-wire.mjs';
 
 export const ASSISTANT_RPC_METHODS = Object.freeze([
   'assistant.home.open',
@@ -16,6 +17,9 @@ export const ASSISTANT_RPC_METHODS = Object.freeze([
   'memory.list',
   'memory.get',
   'memory.put',
+  'memory.confirm',
+  'memory.propose',
+  'memory.compact',
   'memory.archive',
   'memory.remove',
   'triage.list',
@@ -37,6 +41,7 @@ export const ASSISTANT_RPC_METHODS = Object.freeze([
 export const ASSISTANT_TOOL_NAMES = Object.freeze([
   'studio_memory_list',
   'studio_memory_put',
+  'studio_memory_propose',
   'studio_memory_archive',
   'studio_triage_list',
   'studio_triage_digest',
@@ -65,7 +70,7 @@ function resolveConsistentProjectId(principal, { project_id = null, environment_
 }
 
 export async function dispatchAssistantRpc(method, input, signal, principal, {
-  ctx, router, store, hosts, workspaces, profiles, daemons, git, projects, budgetLedger, assistantMemory, assistantTriage, workflowEngine, coordinator, runLineage, notify, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via = null,
+  ctx, router, store, hosts, workspaces, profiles, daemons, git, projects, budgetLedger, assistantMemory, assistantTriage, workflowEngine, coordinator, runLineage, notify, prReactions, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via = null,
 } = {}) {
   const serverActor = (via === 'orchestrator' || via === 'mcp') ? 'assistant_action' : 'owner';
   const requireOwnerActor = opName => {
@@ -118,6 +123,26 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
       return { entry: assistantMemory.put(principal, input, { actor: serverActor, triageMode: false }) };
     }
+    case 'memory.confirm': {
+      requireOwnerActor('memory.confirm');
+      requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
+      fields(input, ['memory_id'], ['memory_id']);
+      return { entry: assistantMemory.confirm(principal, text(input.memory_id, 'memory_id', 128), { actor: 'owner', triageMode: false }) };
+    }
+    case 'memory.propose': {
+      requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
+      return assistantMemory.proposeFromText(principal, input ?? {}, { actor: serverActor, triageMode: false });
+    }
+    case 'memory.compact': {
+      requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
+      fields(input, ['project_id', 'dry_run']);
+      const dryRun = input.dry_run !== false;
+      if (!dryRun) requireOwnerActor('memory.compact');
+      return assistantMemory.compact(principal, {
+        project_id: input.project_id ? text(input.project_id, 'project_id', 128) : null,
+        dry_run: dryRun,
+      }, { actor: serverActor, triageMode: false });
+    }
     case 'memory.archive': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
       fields(input, ['memory_id'], ['memory_id']);
@@ -168,17 +193,9 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       requireThat(Boolean(notify && typeof notify.notifyAssistantEvent === 'function'), 'notify-unavailable', 'notification service is not mounted');
       fields(input, ['project_id']);
       const projectId = input.project_id ? text(input.project_id, 'project_id', 128) : null;
-      const ledgerSpend = budgetLedger?.getLedgerSpend?.(principal, { project_id: projectId });
-      const remoteSpend = budgetLedger?.getRemoteRunSpend?.(principal, { project_id: projectId });
-      const budgetSummary = (ledgerSpend || remoteSpend)
-        ? { today_usd: Math.round(((ledgerSpend?.today_usd ?? 0) + (remoteSpend?.today_usd ?? 0)) * 1e6) / 1e6 }
-        : null;
-      const digest = assistantTriage.buildMorningDigest(principal, { project_id: projectId, maxItems: 10, budgetSummary });
+      const digest = buildDigestWithBudget(principal, { assistantTriage, budgetLedger, workflowEngine, prReactions, coordinator, project_id: projectId, maxItems: 10 });
       const delivered = await notify.notifyAssistantEvent(principal, {
-        type: 'morning_digest',
-        dedupe_key: `digest-manual:${Date.now()}`,
-        title: 'Studio Morning Digest',
-        summary: digest.headline,
+        type: 'morning_digest', dedupe_key: `digest-manual:${Date.now()}`, title: 'Studio Morning Digest', summary: digest.headline,
       });
       return { digest, ...delivered };
     }
@@ -208,12 +225,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
       fields(input, ['project_id', 'max_items']);
       const projectId = input.project_id ? text(input.project_id, 'project_id', 128) : null;
-      const ledgerSpend = budgetLedger?.getLedgerSpend?.(principal, { project_id: projectId });
-      const remoteSpend = budgetLedger?.getRemoteRunSpend?.(principal, { project_id: projectId });
-      const budgetSummary = (ledgerSpend || remoteSpend)
-        ? { today_usd: Math.round(((ledgerSpend?.today_usd ?? 0) + (remoteSpend?.today_usd ?? 0)) * 1e6) / 1e6 }
-        : null;
-      return assistantTriage.buildMorningDigest(principal, { project_id: projectId, maxItems: input.max_items, budgetSummary });
+      return buildDigestWithBudget(principal, { assistantTriage, budgetLedger, workflowEngine, prReactions, coordinator, project_id: projectId, maxItems: input.max_items });
     }
     case 'checkpoint.park':
     case 'checkpoint.list':

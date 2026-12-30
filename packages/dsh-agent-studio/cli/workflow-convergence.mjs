@@ -129,6 +129,8 @@ export function compilePipelineToPlaybook({ stages, goal = '', maxBudgetUsd = 10
       compiledStages.push({
         id: stageId, name: String(st?.name || stageId).slice(0, 120), kind: StageKind.parallel,
         tasks: pTasks, prompt_template: '{{goal}}', on_failure: StageFailurePolicy.fail, max_retries: 0, timeout_sec: 1800, depends_on: deps,
+        ...(st?.isolation ? { isolation: st.isolation } : {}),
+        ...(st?.merge_strategy ? { merge_strategy: st.merge_strategy } : {}),
       });
       knownStageIds.add(stageId);
       prevStageId = stageId;
@@ -183,6 +185,7 @@ export function compileReviewLoopToPlaybook({ coder, reviewer = {}, maxRounds = 
       id: 'verify', name: 'Read-Only Reviewer/Verifier', kind: StageKind.verifyRo, role: verifierRole,
       prompt_template: `${revBase}\n\nGoal:\n{{goal}}\n\nCoder Summary:\n{{stage.implement.summary}}`.slice(0, 7500),
       on_failure: StageFailurePolicy.parkHuman, max_retries: 0,
+      ...(rounds > 1 ? { on_reject_stage: 'implement', max_revision_rounds: rounds - 1 } : {}),
       timeout_sec: reviewer?.timeout_ms ? Math.max(30, Math.min(7200, Math.round(reviewer.timeout_ms / 1000))) : 900,
       depends_on: ['implement'],
     },

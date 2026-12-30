@@ -8,15 +8,108 @@ import { assertResidentTargetSafeAsync, getResidentAssistantSessionId } from './
 
 const IM_ASSISTANT_WINDOW_MS = 60_000;
 const IM_ASSISTANT_MAX_PER_MIN = 10;
+const STALLED_RUNNING_HOURS = 2;
+const STALLED_WAITING_HOURS = 6;
 
-export function buildDigestWithBudget(principal, { assistantTriage, budgetLedger, project_id = null, maxItems = 10 } = {}) {
+/** Collect cross-day stalled workflows, overnight checkpoints, PR reactions & long-running runs for Layer 1 Morning Digest. */
+export function collectStalledWork(principal, {
+  workflowEngine = null, assistantTriage = null, prReactions = null, coordinator = null,
+  project_id = null, nowMs = Date.now(), runningHours = STALLED_RUNNING_HOURS, waitingHours = STALLED_WAITING_HOURS,
+} = {}) {
+  const out = [];
+  const ageHoursOf = iso => {
+    const t = Date.parse(String(iso || ''));
+    return Number.isFinite(t) ? Math.max(0, (nowMs - t) / 3_600_000) : 0;
+  };
+  try {
+    const wfs = workflowEngine?.listRuns?.(principal, { project_id, limit: 50 }) ?? [];
+    for (const wf of wfs) {
+      const wfStatus = wf.status ?? wf.workflow_status;
+      if (wfStatus === 'running') {
+        const age = ageHoursOf(wf.updated_at || wf.started_at);
+        if (age >= runningHours) {
+          out.push({
+            kind: 'workflow', ref_id: wf.workflow_run_id, project_id: wf.project_id, environment_id: wf.environment_id,
+            age_hours: age, severity: age >= runningHours * 3 ? 'urgent' : 'action',
+            title: `Workflow ${wf.playbook_id} running at stage ${wf.current_stage_id || '-'} (${age.toFixed(1)}h)`,
+            suggested_action: 'Inspect active stage run or cancel if hung.',
+          });
+        }
+      } else if (wfStatus === 'sleeping_awaiting_human') {
+        const age = ageHoursOf(wf.updated_at);
+        if (age >= waitingHours) {
+          out.push({
+            kind: 'workflow_gate', ref_id: wf.workflow_run_id, project_id: wf.project_id, environment_id: wf.environment_id,
+            age_hours: age, severity: age >= 24 ? 'urgent' : 'action',
+            title: `Workflow ${wf.playbook_id} waiting human sign-off (${age.toFixed(1)}h)`,
+            suggested_action: 'Review output & resume or cancel workflow.',
+          });
+        }
+      }
+    }
+  } catch (err) { console.warn('agent-studio: stalled workflow scan skipped:', err?.message ?? err); }
+  try {
+    const cps = assistantTriage?.listCheckpoints?.(principal, { project_id, state: 'sleeping_awaiting_human', limit: 30 }) ?? [];
+    const seenWf = new Set(out.map(x => x.ref_id));
+    for (const cp of cps) {
+      if (cp.workflow_run_id && seenWf.has(cp.workflow_run_id)) continue;
+      const age = ageHoursOf(cp.created_at);
+      if (age >= waitingHours) {
+        out.push({
+          kind: 'checkpoint', ref_id: cp.checkpoint_id, project_id: cp.project_id, environment_id: cp.environment_id,
+          age_hours: age, severity: age >= 24 ? 'urgent' : 'action',
+          title: `Overnight checkpoint waiting: ${cp.title} (${age.toFixed(1)}h)`,
+          suggested_action: 'Review snapshot & resume or cancel checkpoint.',
+        });
+      }
+    }
+  } catch (err) { console.warn('agent-studio: stalled checkpoint scan skipped:', err?.message ?? err); }
+  try {
+    const prs = prReactions?.list?.(principal) ?? [];
+    for (const pr of prs) {
+      if (pr.state !== 'awaiting_human') continue;
+      const age = ageHoursOf(pr.updated_at);
+      if (age >= waitingHours) {
+        out.push({
+          kind: 'pr', ref_id: pr.binding_id, project_id: null, environment_id: pr.environment_id,
+          age_hours: age, severity: 'action',
+          title: `PR #${pr.pr_number} (${pr.repo}) awaiting human (${age.toFixed(1)}h)`,
+          suggested_action: 'Review PR comments or reset auto-fix budget.',
+        });
+      }
+    }
+  } catch (err) { console.warn('agent-studio: stalled PR scan skipped:', err?.message ?? err); }
+  try {
+    const runs = coordinator?.list?.(principal) ?? [];
+    for (const r of runs) {
+      if (r.state !== 'running') continue;
+      const age = ageHoursOf(r.updated_at || r.started_at);
+      if (age >= runningHours) {
+        out.push({
+          kind: 'run', ref_id: r.run_id, project_id: null, environment_id: r.environment_id,
+          age_hours: age, severity: r.pending_approval_id ? 'urgent' : 'action',
+          title: r.pending_approval_id
+            ? `Run ${r.run_id.slice(0, 12)} blocked on approval (${age.toFixed(1)}h)`
+            : `Run ${r.run_id.slice(0, 12)} (${r.backend}) running ${age.toFixed(1)}h`,
+          suggested_action: r.pending_approval_id ? 'Approve or deny pending action.' : 'Inspect live timeline or interrupt.',
+        });
+      }
+    }
+  } catch (err) { console.warn('agent-studio: stalled run scan skipped:', err?.message ?? err); }
+  return out;
+}
+
+export function buildDigestWithBudget(principal, {
+  assistantTriage, budgetLedger, workflowEngine = null, prReactions = null, coordinator = null, project_id = null, maxItems = 10,
+} = {}) {
   if (!assistantTriage) return null;
   const ledgerSpend = budgetLedger?.getLedgerSpend?.(principal, { project_id });
   const remoteSpend = budgetLedger?.getRemoteRunSpend?.(principal, { project_id });
   const budgetSummary = (ledgerSpend || remoteSpend)
     ? { today_usd: Math.round(((ledgerSpend?.today_usd ?? 0) + (remoteSpend?.today_usd ?? 0)) * 1e6) / 1e6 }
     : null;
-  return assistantTriage.buildMorningDigest(principal, { project_id, maxItems, budgetSummary });
+  const stalledWork = collectStalledWork(principal, { workflowEngine, assistantTriage, prReactions, coordinator, project_id });
+  return assistantTriage.buildMorningDigest(principal, { project_id, maxItems, budgetSummary, stalledWork });
 }
 
 export function createNotifyCommandHost({
@@ -94,7 +187,7 @@ export function attachAssistantProactivePush({
     ? createDigestPushScheduler({
       store,
       principal,
-      buildDigest: p => buildDigestWithBudget(p, { assistantTriage, budgetLedger, maxItems: 10 }),
+      buildDigest: p => buildDigestWithBudget(p, { assistantTriage, budgetLedger, workflowEngine, maxItems: 10 }),
       notifyAssistantEvent: (p, ev) => notifyService.notifyAssistantEvent(p, ev),
       logger,
     })

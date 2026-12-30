@@ -7,6 +7,7 @@ import {
 } from './constants.mjs';
 import { formatRuleRow, formatRunRow } from './autopilot-helpers.mjs';
 import { createApprovalWatchdog, runReadOnlyVerifier } from './verifier-runner.mjs';
+import { runAutopilotViaWorkflow } from './autopilot-workflow-bridge.mjs';
 
 async function runCoderTurn({ store, coordinator, dispatchRun = null, principal, apRunId, rule, envId, prompt, signal, budgetGuard = null, isDisposed = () => false, emit }) {
   // CP-01: When dispatchRun (standard agent.dispatch) is mounted, it owns BudgetLedger reservation + RunLineage + allowed_host_tags;
@@ -98,7 +99,7 @@ async function runCoderTurn({ store, coordinator, dispatchRun = null, principal,
 /** Execute a queued AutopilotRun end-to-end (single_sandbox / verifier_only / coder_verifier). */
 export async function executeAutopilotRun({
   store, hosts, workspaces, profiles, daemons, coordinator, budgetGuard = null, dispatchRun = null, assertHostAllowed = null,
-  getCentralOrigin, logger, activeTasks, isDisposed = () => false, pauseRule, emit,
+  workflowEngine = null, getCentralOrigin, logger, activeTasks, isDisposed = () => false, pauseRule, emit,
 }, apRunId, { contextBlock = '' } = {}) {
   const row = store.db.prepare('SELECT * FROM autopilot_runs WHERE ap_run_id=?').get(apRunId);
   if (!row || row.state !== AutopilotRunState.queued) return null;
@@ -199,6 +200,20 @@ export async function executeAutopilotRun({
         }
         throw new StudioError('cancelled', 'autopilot run cancelled');
       }
+    }
+
+    if (rule.template.playbook_id) {
+      store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=? AND state=?').run(AutopilotRunState.coding, apRunId, AutopilotRunState.queued);
+      dispatchedAnyCoder = true;
+      const wfRes = await runAutopilotViaWorkflow({
+        workflowEngine, principal: rule.principal_id, rule, apRunId, envId: coderEnvId, contextBlock, signal: ctrl.signal,
+      });
+      if (wfRes.targetState === AutopilotRunState.awaitingHuman) {
+        // K4 AutopilotRunState FSM requires coding -> verifying -> awaiting_human.
+        store.db.prepare('UPDATE autopilot_runs SET state=? WHERE ap_run_id=? AND state=?').run(AutopilotRunState.verifying, apRunId, AutopilotRunState.coding);
+        return finish(AutopilotRunState.awaitingHuman, { verdict: wfRes.verdict, summary: wfRes.summary, error_code: wfRes.error_code });
+      }
+      return finish(wfRes.targetState, { verdict: wfRes.verdict, summary: wfRes.summary, error_code: wfRes.error_code });
     }
 
     const maxVerifyRounds = rule.template_kind === AutopilotTemplateKind.coderVerifier ? Math.max(1, rule.template.max_verify_rounds ?? 1) : 0;

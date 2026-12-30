@@ -27,11 +27,11 @@ export function createPrReactions(opts = {}) {
 }
 
 export function createAutopilotRuntime(opts = {}) {
-  const { store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetLedger, projects, getCentralOrigin, logger } = opts;
+  const { store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetLedger, projects, workflowEngine, getCentralOrigin, logger } = opts;
   const budgetGuard = budgetLedger ? { checkAndReserve: o => budgetLedger.createExtensionPort(o?.principal ?? store?.principal).checkAndReserve(o), summarizeAndRecordEvents: o => budgetLedger.createExtensionPort(o?.principal ?? store?.principal).summarizeAndRecordEvents(o) } : null;
   const dispatchRun = opts.dispatchRun ?? (coordinator ? makeAgentDispatcher(opts) : null);
   const assertHostAllowed = projects?.assertWorkspaceHostAllowed ? (p, { environment_id } = {}) => { if (environment_id) projects.assertWorkspaceHostAllowed(p, environment_id, { workspaces, hosts }); } : null;
-  const service = new AutopilotService({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetGuard, dispatchRun, assertHostAllowed, getCentralOrigin, logger });
+  const service = new AutopilotService({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, budgetGuard, dispatchRun, assertHostAllowed, workflowEngine, getCentralOrigin, logger });
   const webhook = createWebhookHttpHandler({ autopilotService: service });
   const unsubs = [];
   if (typeof hosts?.onEvent === 'function') {

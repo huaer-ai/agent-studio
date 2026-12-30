@@ -14,16 +14,18 @@ import {
   formatWorkflowRow, renderStageTemplate, safeJsonParse, sanitizeOutputText, validateWorkflowInputs,
 } from './workflow-helpers.mjs';
 import { executeWorkflowStage } from './workflow-stage-runner.mjs';
+import { applyRevisionLoopback, extractStageArtifacts, mergeBlackboardArtifacts } from './workflow-blackboard.mjs';
 
 export { StageStatus, WorkflowStatus };
 const NON_RETRYABLE_STAGE_ERRORS = new Set([
   'budget-limit-exceeded', 'agent-dispatch-unavailable', 'verifier-unavailable',
-  'host-tag-forbidden', 'playbook-host-tag-forbidden', 'playbook-privilege-escalation', 'cancelled',
+  'host-tag-forbidden', 'playbook-host-tag-forbidden', 'playbook-privilege-escalation',
+  'parallel-isolation-unavailable', 'parallel-merge-conflict', 'cancelled',
 ]);
 
 export class WorkflowEngine {
   #store; #playbooks; #dispatchAgent; #waitForRun; #inspectRun; #cancelRun;
-  #runVerifier; #checkpoints; #budgetGuard; #resolveContext;
+  #runVerifier; #checkpoints; #budgetGuard; #resolveContext; #worktreePorts;
   #activeDrivers = new Map();
   #listeners = new Set();
   #ready = false;
@@ -44,11 +46,13 @@ export class WorkflowEngine {
   constructor({
     store, playbooks, dispatchAgent, waitForRun, inspectRun = null, cancelRun = null,
     runVerifier = null, checkpoints = null, budgetGuard = null, resolveContext = null,
+    provisionTaskWorkspace = null, integrateTaskWorkspaces = null, cleanupTaskWorkspace = null,
   } = {}) {
     this.#store = store; this.#playbooks = playbooks; this.#dispatchAgent = dispatchAgent;
     this.#waitForRun = waitForRun; this.#inspectRun = inspectRun; this.#cancelRun = cancelRun;
     this.#runVerifier = runVerifier; this.#checkpoints = checkpoints;
     this.#budgetGuard = budgetGuard; this.#resolveContext = resolveContext;
+    this.#worktreePorts = { provisionTaskWorkspace, integrateTaskWorkspaces, cleanupTaskWorkspace };
     if (store?.db) this.#ensure();
   }
 
@@ -120,7 +124,7 @@ export class WorkflowEngine {
     const resolvedCtx = (await this.#resolveContext?.(principal, { project_id: input.project_id ?? null, environment_id: envId })) ?? {};
     const project = resolvedCtx.project ?? null;
     const projectId = project?.project_id ?? (input.project_id ? text(input.project_id, 'project_id', 128) : null);
-    const policy = intersectPlaybookWithPolicy(playbook, { project, profileBackends: resolvedCtx.profileBackends ?? null });
+    const policy = intersectPlaybookWithPolicy(playbook, { project, profileBackends: resolvedCtx.profileBackends ?? null, profileMcpNames: resolvedCtx.profileMcpNames ?? null });
     assertHostTagsAllowed(policy.allowed_host_tags, resolvedCtx.hostTags);
 
     const startHold = this.#budgetGuard?.checkAndReserve?.({
@@ -196,37 +200,19 @@ export class WorkflowEngine {
     if (row.checkpoint_id && this.#checkpoints?.resume) {
       let casAppliedInTx = false;
       const res = await this.#checkpoints.resume(principal, row.checkpoint_id, {
-        currentHeadSha,
-        currentGitRef,
-        allow_head_drift,
-        budgetGuard: this.#budgetGuard,
+        currentHeadSha, currentGitRef, allow_head_drift, budgetGuard: this.#budgetGuard,
         beforeCommit: ts => { applyWorkflowCas(ts); casAppliedInTx = true; },
-        onExpired: expireWorkflow,
-        onResume: (_cp, ctx) => { ctx?.retainHold?.(); return null; },
+        onExpired: expireWorkflow, onResume: (_cp, ctx) => { ctx?.retainHold?.(); return null; },
       });
       resumeHold = res?.hold ?? null;
       if (!casAppliedInTx) {
-        try {
-          const ts = now();
-          if (typeof this.#store.transaction === 'function') this.#store.transaction(() => applyWorkflowCas(ts));
-          else applyWorkflowCas(ts);
-        } catch (err) {
-          resumeHold?.release?.();
-          throw err;
-        }
+        try { const ts = now(); typeof this.#store.transaction === 'function' ? this.#store.transaction(() => applyWorkflowCas(ts)) : applyWorkflowCas(ts); }
+        catch (err) { resumeHold?.release?.(); throw err; }
       }
     } else {
-      resumeHold = this.#budgetGuard?.checkAndReserve?.({
-        principal, project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_resume', ref_id: row.workflow_run_id,
-      });
-      try {
-        const ts = now();
-        if (typeof this.#store.transaction === 'function') this.#store.transaction(() => applyWorkflowCas(ts));
-        else applyWorkflowCas(ts);
-      } catch (err) {
-        resumeHold?.release?.();
-        throw err;
-      }
+      resumeHold = this.#budgetGuard?.checkAndReserve?.({ principal, project_id: row.project_id, environment_id: row.environment_id, source: 'workflow_resume', ref_id: row.workflow_run_id });
+      try { const ts = now(); typeof this.#store.transaction === 'function' ? this.#store.transaction(() => applyWorkflowCas(ts)) : applyWorkflowCas(ts); }
+      catch (err) { resumeHold?.release?.(); throw err; }
     }
     this.#store.audit?.(principal, 'workflow.resume', row.workflow_run_id, WorkflowStatus.running, { checkpoint_id: row.checkpoint_id });
     this.#launchDriver(principal, row.workflow_run_id, resumeHold);
@@ -307,16 +293,10 @@ export class WorkflowEngine {
 
   #stageRunnerCtx() {
     return {
-      store: this.#store,
-      dispatchAgent: this.#dispatchAgent,
-      waitForRun: this.#waitForRun,
-      inspectRun: this.#inspectRun,
-      cancelRun: this.#cancelRun,
-      runVerifier: this.#runVerifier,
-      budgetGuard: this.#budgetGuard,
-      stagesFor: id => this.#stagesFor(id),
-      isDisposed: () => this.#disposed,
-      isStillRunning: id => this.#isStillRunning(id),
+      store: this.#store, dispatchAgent: this.#dispatchAgent, waitForRun: this.#waitForRun,
+      inspectRun: this.#inspectRun, cancelRun: this.#cancelRun, runVerifier: this.#runVerifier,
+      budgetGuard: this.#budgetGuard, ...this.#worktreePorts,
+      stagesFor: id => this.#stagesFor(id), isDisposed: () => this.#disposed, isStillRunning: id => this.#isStillRunning(id),
     };
   }
 
@@ -379,21 +359,26 @@ export class WorkflowEngine {
         return;
       }
 
+      const inputs = safeJsonParse(row.inputs_json, {});
       const renderedPrompt = renderStageTemplate(spec.prompt_template, {
-        goal: row.goal, projectName: resolvedCtx.project?.name ?? '', stagesById, artifacts,
+        goal: row.goal, projectName: resolvedCtx.project?.name ?? '', inputs, stagesById, artifacts,
       });
       this.#store.db.prepare("UPDATE studio_workflow_runs SET current_stage_id=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'")
         .run(spec.id, now(), workflowRunId);
 
       const outcome = await executeWorkflowStage(this.#stageRunnerCtx(), {
-        principal, row, playbook, spec, stageRow: nextStageRow, renderedPrompt, resolvedCtx, signal, releaseInitialHold,
+        principal, row, playbook, spec, stageRow: nextStageRow, renderedPrompt, resolvedCtx, inputs, artifacts, signal, releaseInitialHold,
       });
       if (this.#disposed || signal.aborted || !this.#isStillRunning(workflowRunId)) return;
 
-      if (outcome.costUsd > 0) {
-        artifacts._spent_usd = Math.round((wfSpent + outcome.costUsd) * 1e6) / 1e6;
+      const stageArts = { ...(outcome.extraArtifacts ?? {}), ...(outcome.status === StageStatus.completed ? extractStageArtifacts(outcome.summary, spec.outputs) : {}) };
+      const nextArts = mergeBlackboardArtifacts(artifacts, {
+        ...stageArts,
+        ...(outcome.costUsd > 0 ? { _spent_usd: Math.round((wfSpent + outcome.costUsd) * 1e6) / 1e6 } : {}),
+      });
+      if (outcome.costUsd > 0 || Object.keys(stageArts).length > 0) {
         this.#store.db.prepare("UPDATE studio_workflow_runs SET artifacts_json=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'")
-          .run(JSON.stringify(artifacts), now(), workflowRunId);
+          .run(JSON.stringify(nextArts), now(), workflowRunId);
       }
       if (outcome.status === StageStatus.sleepingAwaitingHuman) {
         await this.#parkForHuman(principal, row, nextStageRow, outcome.title, outcome.summary, renderedPrompt, resolvedCtx, driverEntry);
@@ -406,6 +391,20 @@ export class WorkflowEngine {
         ).run(sanitizeOutputText(outcome.summary ?? ''), outcome.verdict ?? null, ts, ts, nextStageRow.stage_exec_id);
         this.#emit({ type: 'stage_completed', workflow_run_id: workflowRunId, stage_id: nextStageRow.stage_id });
         continue;
+      }
+
+      const usedRevs = Number(nextArts?._revisions?.[spec.id] || 0);
+      if (spec.on_reject_stage && !NON_RETRYABLE_STAGE_ERRORS.has(outcome.errorCode) && usedRevs < (spec.max_revision_rounds ?? 0)) {
+        const nextRound = usedRevs + 1;
+        const looped = applyRevisionLoopback(this.#store, workflowRunId, {
+          stages, targetStageId: spec.on_reject_stage, currentStageRow: nextStageRow, artifacts: nextArts,
+          feedback: outcome.error || outcome.summary || `Stage "${spec.id}" rejected`, nextRound, maxRounds: spec.max_revision_rounds,
+        });
+        if (looped) {
+          this.#store.audit?.(principal, 'workflow.revision_loop', workflowRunId, WorkflowStatus.running, { from_stage: spec.id, to_stage: spec.on_reject_stage, round: nextRound });
+          this.#emit({ type: 'workflow_revision_loop', workflow_run_id: workflowRunId, from_stage: spec.id, to_stage: spec.on_reject_stage, round: nextRound, max_rounds: spec.max_revision_rounds });
+          continue;
+        }
       }
 
       const ts = now();

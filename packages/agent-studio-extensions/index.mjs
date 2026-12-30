@@ -19,6 +19,9 @@ export {
   DEFAULT_GENERAL_PLAYBOOK,
   DEFAULT_PLAYBOOK_ID,
   PLAYBOOK_SCHEMA_VERSION,
+  PLAYBOOK_BUNDLE_FORMAT,
+  ParallelIsolation,
+  ParallelMergeStrategy,
   StageKind,
   StageFailurePolicy,
   validatePlaybookSpec,
@@ -57,6 +60,11 @@ export {
   containsPlaintextSecret,
   ensureMemoryTable,
 } from './notify/assistant-memory.mjs';
+export {
+  extractMemoryDrafts,
+  planMemoryCompaction,
+  compactStalledWorkItems,
+} from './notify/assistant-memory-ops.mjs';
 export {
   AssistantTriageService,
   TriageSourceKind,

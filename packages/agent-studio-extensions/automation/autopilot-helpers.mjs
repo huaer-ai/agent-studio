@@ -7,11 +7,13 @@ import {
 } from './constants.mjs';
 import { parseCron } from './cron-parser.mjs';
 import { normalizeApprovalPolicy } from './verifier-runner.mjs';
+import { validateWorkflowInputs } from './workflow-helpers.mjs';
 
 const VALID_TRIGGERS = new Set(Object.values(AutopilotTriggerKind));
 const VALID_TEMPLATES = new Set(Object.values(AutopilotTemplateKind));
 const VALID_WEBHOOK_PROVIDERS = new Set(Object.values(WebhookProvider));
 const VALID_BACKENDS = new Set(['dsh', 'claude-code', 'codex', 'agy', 'opencode']);
+const PLAYBOOK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 
 export function normalizeFilter(raw) {
   if (raw === undefined || raw === null) return {};
@@ -55,6 +57,18 @@ export function normalizeTemplate(kind, raw = {}) {
   requireThat(Number.isInteger(maxRounds) && maxRounds >= 0 && maxRounds <= AUTOPILOT_LIMITS.maxVerifyRounds, 'invalid-input', 'template.max_verify_rounds');
   out.max_verify_rounds = maxRounds;
   out.retain_verifier_on_fail = raw.retain_verifier_on_fail === true;
+  if (raw.playbook_id !== undefined && raw.playbook_id !== null && raw.playbook_id !== '') {
+    requireThat(kind !== AutopilotTemplateKind.verifierOnly, 'invalid-input', 'template.playbook_id is not allowed on verifier_only rules');
+    const pid = text(raw.playbook_id, 'template.playbook_id', 64);
+    requireThat(PLAYBOOK_SLUG_RE.test(pid), 'invalid-input', 'template.playbook_id must be a valid playbook slug');
+    out.playbook_id = pid;
+  }
+  if (raw.project_id !== undefined && raw.project_id !== null && raw.project_id !== '') {
+    out.project_id = text(raw.project_id, 'template.project_id', 128);
+  }
+  if (raw.workflow_inputs !== undefined) {
+    out.workflow_inputs = JSON.parse(validateWorkflowInputs(raw.workflow_inputs));
+  }
   if (kind !== AutopilotTemplateKind.verifierOnly && !out.prompt) {
     throw new StudioError('invalid-input', 'template.prompt is required for single_sandbox and coder_verifier');
   }

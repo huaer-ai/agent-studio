@@ -8,6 +8,7 @@ import {
   HumanCheckpointState, cancelHumanCheckpoint, ensureHumanCheckpointsTable, getHumanCheckpoint,
   listHumanCheckpoints, parkHumanCheckpoint, resumeHumanCheckpoint, sanitizeDigestLine,
 } from './assistant-checkpoints.mjs';
+import { compactStalledWorkItems } from './assistant-memory-ops.mjs';
 
 export { HumanCheckpointState };
 
@@ -420,40 +421,34 @@ export class AssistantTriageService {
   }
 
   /** Build an I17-redacted, minimal-payload Morning / Attention Digest with Q16 nonced untrusted envelope. */
-  buildMorningDigest(principal, { project_id = null, maxItems = 10, budgetSummary = null } = {}) {
+  buildMorningDigest(principal, { project_id = null, maxItems = 10, budgetSummary = null, stalledWork = [] } = {}) {
     const cap = Math.max(1, Math.min(25, Math.round(Number(maxItems) || 10)));
     const triage = this.listTriage(principal, { project_id, state: TriageState.open, limit: cap });
     const checkpoints = this.listCheckpoints(principal, { project_id, state: HumanCheckpointState.sleepingAwaitingHuman, limit: cap });
+    const stalled = compactStalledWorkItems(stalledWork, sanitizeDigestLine);
     const counts = { urgent: 0, action: 0, info: 0, noise: 0 };
     if (this.#store?.db && typeof this.#store.db.prepare === 'function') {
       const countSql = project_id
         ? "SELECT priority, COUNT(*) AS cnt FROM studio_triage_items WHERE principal_id=? AND state='open' AND project_id=? GROUP BY priority"
         : "SELECT priority, COUNT(*) AS cnt FROM studio_triage_items WHERE principal_id=? AND state='open' GROUP BY priority";
-      const rows = project_id
-        ? this.#store.db.prepare(countSql).all(principal, project_id)
-        : this.#store.db.prepare(countSql).all(principal);
-      for (const r of rows) {
-        if (Object.hasOwn(counts, r?.priority)) counts[r.priority] = Number(r.cnt) || 0;
-      }
+      const rows = project_id ? this.#store.db.prepare(countSql).all(principal, project_id) : this.#store.db.prepare(countSql).all(principal);
+      for (const r of rows) { if (Object.hasOwn(counts, r?.priority)) counts[r.priority] = Number(r.cnt) || 0; }
     } else {
       for (const item of triage) counts[item.priority] = (counts[item.priority] ?? 0) + 1;
     }
 
     const compactTriage = triage.map(t => ({
       triage_id: t.triage_id, project_id: t.project_id, priority: t.priority, requires_human: t.requires_human,
-      title: sanitizeDigestLine(t.title, 100),
-      summary: sanitizeDigestLine(t.summary, NOTIFY_LIMITS.maxImSummaryChars),
-      suggested_action: sanitizeDigestLine(t.suggested_action, 140),
+      title: sanitizeDigestLine(t.title, 100), summary: sanitizeDigestLine(t.summary, NOTIFY_LIMITS.maxImSummaryChars), suggested_action: sanitizeDigestLine(t.suggested_action, 140),
     }));
     const compactCheckpoints = checkpoints.map(c => ({
       checkpoint_id: c.checkpoint_id, project_id: c.project_id, environment_id: c.environment_id,
       git_ref: c.git_ref, expected_head_sha: c.expected_head_sha ? c.expected_head_sha.slice(0, 12) : null,
-      title: sanitizeDigestLine(c.title, 100),
-      summary: sanitizeDigestLine(c.summary, NOTIFY_LIMITS.maxImSummaryChars),
-      expires_at: c.expires_at,
+      title: sanitizeDigestLine(c.title, 100), summary: sanitizeDigestLine(c.summary, NOTIFY_LIMITS.maxImSummaryChars), expires_at: c.expires_at,
     }));
 
     const parts = [];
+    if (stalled.length > 0) parts.push(`${stalled.length} stalled`);
     if (compactCheckpoints.length > 0) parts.push(`${compactCheckpoints.length} overnight checkpoint(s) awaiting review`);
     if (counts.urgent > 0) parts.push(`${counts.urgent} urgent`);
     if (counts.action > 0) parts.push(`${counts.action} action`);
@@ -461,14 +456,11 @@ export class AssistantTriageService {
     if (budgetSummary && typeof budgetSummary.today_usd === 'number') parts.push(`today $${budgetSummary.today_usd.toFixed(2)}`);
     const wrapped = wrapUntrustedTriageItems(compactTriage, { tag: 'untrusted_triage_digest' });
     return {
-      generated_at: new Date(this.#nowMsFn()).toISOString(),
-      project_id,
+      generated_at: new Date(this.#nowMsFn()).toISOString(), project_id,
       headline: sanitizeDigestLine(parts.length > 0 ? `Studio Digest: ${parts.join(' · ')}` : 'Studio Digest: all clear', 180),
-      counts: { ...counts, sleeping_checkpoints: compactCheckpoints.length },
-      triage: compactTriage,
-      checkpoints: compactCheckpoints,
-      envelope_nonce: wrapped.nonce,
-      untrusted_envelope: wrapped.envelope,
+      counts: { ...counts, sleeping_checkpoints: compactCheckpoints.length, stalled: stalled.length },
+      triage: compactTriage, checkpoints: compactCheckpoints, stalled,
+      envelope_nonce: wrapped.nonce, untrusted_envelope: wrapped.envelope,
     };
   }
 }

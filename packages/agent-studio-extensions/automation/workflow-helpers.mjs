@@ -165,6 +165,7 @@ export function computeEffectiveLivePolicy(playbook, storedPolicy, resolvedCtx, 
   const live = intersectFn(playbook, {
     project: resolvedCtx?.project ?? null,
     profileBackends: resolvedCtx?.profileBackends ?? null,
+    profileMcpNames: resolvedCtx?.profileMcpNames ?? null,
   });
   const storedTags = Array.isArray(storedPolicy?.allowed_host_tags) ? storedPolicy.allowed_host_tags : [];
   const liveTags = Array.isArray(live.allowed_host_tags) ? live.allowed_host_tags : [];
@@ -227,11 +228,17 @@ export function collectCancellableRunIds(stages) {
 }
 
 /** Pure data-only placeholder substitution (zero eval, Object.hasOwn guarded, redacted blackboard values). */
-export function renderStageTemplate(template, { goal = '', projectName = '', stagesById = {}, artifacts = {} } = {}) {
+export function renderStageTemplate(template, { goal = '', projectName = '', inputs = {}, stagesById = {}, artifacts = {} } = {}) {
   return String(template ?? '').replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_m, expr) => {
     const key = String(expr).trim();
     if (key === 'goal') return sanitizeOutputText(goal, 4000);
     if (key === 'project_name') return sanitizeOutputText(projectName || 'default', 120);
+    if (key.startsWith('input.')) {
+      const inKey = key.slice('input.'.length);
+      if (!inputs || typeof inputs !== 'object' || !Object.hasOwn(inputs, inKey)) return '';
+      const val = inputs[inKey];
+      return val === undefined ? '' : sanitizeOutputText(typeof val === 'string' ? val : JSON.stringify(val), 2000);
+    }
     if (key.startsWith('stage.')) {
       const parts = key.split('.');
       if (parts.length !== 3 || !Object.hasOwn(stagesById, parts[1])) return '';
