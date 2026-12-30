@@ -335,8 +335,8 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
     awaiting_human: apRuns.filter(r => r.state === AutopilotRunState.awaitingHuman).length,
   };
 
-  const pendingDrafts = (assistantMemory?.list?.(principal, { include_archived: false, limit: 100 }) ?? []).filter(e => e && !e.confirmed && !e.archived).length;
-  const assistant = { ...(assistantTriage?.getAttentionCounts?.(principal) ?? { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 }), ...(assistantTasks?.getActiveCounts?.(principal) ?? { open_tasks: 0, high_priority: 0, waiting_human: 0, blocked: 0 }), pending_memory_drafts: pendingDrafts };
+  const pendingDrafts = assistantMemory?.list ? (assistantMemory.list(principal, { include_archived: false, limit: 100 }) ?? []).filter(e => e && !e.confirmed && !e.archived).length : null;
+  const assistant = { ...(assistantTriage?.getAttentionCounts?.(principal) ?? { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 }), ...(assistantTasks?.getActiveCounts ? assistantTasks.getActiveCounts(principal) : {}), ...(pendingDrafts !== null ? { pending_memory_drafts: pendingDrafts } : {}) };
 
   return {
     summary: {
