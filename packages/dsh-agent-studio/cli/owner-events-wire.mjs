@@ -352,8 +352,9 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
 }
 
 /** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
-export function wireOwnerEvents({ principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, assistantTriage, projects, workflowEngine, notifyRuntime, hub, logger, isDisposed = () => false }) {
+export function wireOwnerEvents({ ctx, principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, assistantTriage, projects, workflowEngine, notifyRuntime, hub, logger, isDisposed = () => false }) {
   const unsubs = [];
+  if (typeof ctx?.on === 'function') unsubs.push(ctx.on('agent-preset/selected', (sid, preset) => { if (!isDisposed()) hub.publish({ topic: 'assistant', action: 'session_preset_changed', resource_id: sid ?? null, detail: { session_id: sid ?? null, agent_preset: preset ?? null } }); }));
   if (store) sharedMissionTracker.bindStore(store);
   if (workspaces && router && store) unsubs.push(attachDirectTurnAutoCheck({ principal, workspaces, router, store, coordinator, daemons, hub, isDisposed }));
   if (assistantTriage) unsubs.push(attachTriageEventHook({ principal, assistantTriage, projects, workspaces, coordinator, runLineage, prReactions, autopilot, workflowEngine, hub, onUrgentTriage: item => notifyRuntime?.notifyUrgentTriage?.(item), logger, isDisposed }));

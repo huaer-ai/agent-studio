@@ -11,7 +11,7 @@ import { markSessionForkCarry } from './worktree-handoff.mjs';
 import { recordExplicitSessionDefault } from './session-defaults.mjs';
 import { computeSessionContextMeter, isSessionPinned } from './session-search.mjs';
 import { adaptDefaultPolicyForSandbox, assertSandboxBackendInstalled, probeSandboxTools, projectAgentsForSandbox } from './sandbox-tools-probe.mjs';
-import { buildSuperAgentFleetOverview, isResidentWorkspaceDir, isSuperAgentSession } from './super-agent-cockpit.mjs';
+import { buildSuperAgentFleetOverview, isSuperAgentSession, resolveEffectiveSuperAgent } from './super-agent-cockpit.mjs';
 import { deriveProviderFromPolicy, readWorkspaceModelMemory, saveWorkspaceModelMemory } from './workspace-model-memory.mjs';
 
 export const SESSION_PERMISSION_MODES = Object.freeze(['read_only', 'auto_edit', 'full_access']);
@@ -99,8 +99,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   if (!hit) {
     if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };
     const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage, { store });
-    const isSuper = isSuperAgentSession(ctx, sessionId, cwd);
-    const residentPlain = !isSuper && isResidentWorkspaceDir(ctx, store, principal, cwd);
+    const { isSuper, residentPlain } = await resolveEffectiveSuperAgent(ctx, getSessionPersistence?.(), sessionId, cwd, { store, principal });
     if (isSuper || residentPlain || sessionRuns.length > 0) {
       const fleet = buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus, store });
       return {
