@@ -7,8 +7,8 @@ import { resolve } from 'node:path';
 import { now } from '../store.mjs';
 import { isStudioRemoteProvider } from './budget-ledger.mjs';
 import { isSubagentSession } from './assistant-home.mjs';
-import { isSuperAgentExec } from './super-agent.mjs';
-import { isSuperAgentSession } from './super-agent-cockpit.mjs';
+import { isSuperAgentExec, SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
+import { isResidentWorkspaceDir, isSuperAgentSession } from './super-agent-cockpit.mjs';
 
 const WS_MEM_PREFIX = 'ws_model_mem';
 const CWD_MEM_PREFIX = 'cwd_model_mem';
@@ -145,21 +145,36 @@ export function saveCwdModelMemory(store, principal, cwd, rec) {
   });
 }
 
-async function sessionHasExistingChoiceOrTurn(session) {
-  if (!session || typeof session !== 'object') return false;
-  if (Number(session.inheritedEventCount) > 0) return true;
+function sameSelection(left, right) {
+  if (!left || !right) return false;
+  const le = left.reasoningEffort ?? left.reasoning_effort ?? null;
+  const re = right.reasoningEffort ?? right.reasoning_effort ?? null;
+  return left.provider === right.provider && left.model === right.model && le === re;
+}
+
+async function analyzeSessionModelState(session) {
+  if (!session || typeof session !== 'object') return { isBlank: true, lastSelection: null };
+  if (Number(session.inheritedEventCount) > 0) return { isBlank: false, lastSelection: null };
   let evs = null;
   if (typeof session.readEvents === 'function') {
     evs = await session.readEvents();
   } else if (session.events && typeof session.events[Symbol.iterator] === 'function') {
     evs = session.events;
   }
-  if (!evs || typeof evs[Symbol.iterator] !== 'function') return false;
+  if (!evs || typeof evs[Symbol.iterator] !== 'function') return { isBlank: true, lastSelection: null };
+  let lastSelection = null;
   for (const ev of evs) {
     if (!ev || typeof ev !== 'object') continue;
-    if (ev.type === 'model/selection' || ev.type === 'request/header' || ev.type === 'turn/start') return true;
+    if (ev.type === 'request/header' || ev.type === 'turn/start') return { isBlank: false, lastSelection: null };
+    if (ev.type === 'model/selection') {
+      const sel = extractSelectionFromEvent(ev);
+      if (sel) {
+        const ts = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : 0;
+        lastSelection = { ...sel, time: ts };
+      }
+    }
   }
-  return false;
+  return { isBlank: true, lastSelection };
 }
 
 function extractSelectionFromEvent(event) {
@@ -246,9 +261,18 @@ function resolveWorkspaceIdForCwd(cwd, { router, workspaces, principal }) {
   return null;
 }
 
+function isSuperAgentMemoryScope(ctx, store, principal, { agent = null, session = null, sessionId = '', cwd = '' } = {}) {
+  if (agent && isSuperAgentExec(ctx, { agent })) return true;
+  const hdrPreset = session?.header?.agentPreset ?? session?.agentPreset;
+  if (hdrPreset === SUPER_AGENT_PRESET_ID) return true;
+  if (isSuperAgentSession(ctx, sessionId, cwd)) return true;
+  if (cwd && isResidentWorkspaceDir(ctx, store, principal, cwd)) return true;
+  return false;
+}
+
 /**
  * Install zero-fork DSH 0.4 hooks that remember per-workspace & Super Agent `{ provider, model, reasoningEffort }`
- * and restore them automatically on brand-new sessions (`agent/created` with `source === 'startup'`).
+ * and restore them automatically on brand-new or reused blank sessions (`startup` / blank `resume` / live blank sibling).
  */
 export function installWorkspaceModelMemory(ctx, {
   store, router = null, workspaces = null, sessionDefaults = null, principal = 'owner', logger = null,
@@ -256,6 +280,48 @@ export function installWorkspaceModelMemory(ctx, {
   if (!ctx || typeof ctx.on !== 'function' || !store?.db) return { dispose() {} };
   const restoring = new Set();
   const disposers = [];
+
+  function applySelectionToAgent(agent, validated, wsId) {
+    restoring.add(agent.id);
+    try {
+      agent.model.select(validated);
+    } finally {
+      restoring.delete(agent.id);
+    }
+    if (wsId && sessionDefaults) {
+      const derived = deriveBackendFromProvider(validated.provider, validated.model);
+      sessionDefaults.set(agent.id, {
+        backend: derived.backend,
+        ...(derived.dsh_provider ? { dsh_provider: derived.dsh_provider } : {}),
+        model: derived.model,
+        ...(validated.reasoningEffort ? { reasoning_effort: String(validated.reasoningEffort) } : {}),
+        dsh_synced: true,
+      });
+    }
+  }
+
+  async function syncSiblingBlankSessions(scope, rawSelection, sourceSessionId) {
+    const listFn = ctx.agents?.list;
+    if (typeof listFn !== 'function') return;
+    const validated = await validateSelection(ctx, rawSelection);
+    if (!validated) return;
+    for (const agent of listFn.call(ctx.agents) ?? []) {
+      if (!agent?.id || agent.id === sourceSessionId || restoring.has(agent.id)) continue;
+      if (typeof agent.model?.select !== 'function' || isSubagentSession(agent.session)) continue;
+      const cwd = typeof agent.session?.header?.cwd === 'string' ? agent.session.header.cwd : '';
+      const isSa = isSuperAgentMemoryScope(ctx, store, principal, { agent, session: agent.session, sessionId: agent.id, cwd });
+      const wsId = !isSa ? resolveWorkspaceIdForCwd(cwd, { router, workspaces, principal }) : null;
+      const matches = scope.kind === 'super-agent'
+        ? isSa
+        : scope.kind === 'workspace'
+          ? (!isSa && wsId === scope.workspaceId)
+          : (!isSa && !wsId && cwd && resolve(cwd) === scope.normCwd);
+      if (!matches) continue;
+      const st = await analyzeSessionModelState(agent.session);
+      if (!st.isBlank || sameSelection(st.lastSelection, validated)) continue;
+      applySelectionToAgent(agent, validated, wsId);
+    }
+  }
 
   disposers.push(ctx.on('session/event', (sessionOrPayload, maybeEvent) => {
     try {
@@ -270,9 +336,14 @@ export function installWorkspaceModelMemory(ctx, {
       const live = sessionObj ?? ctx.sessions?.get?.(sessionId);
       if (!live || isSubagentSession(live)) return;
       const cwd = typeof live.header?.cwd === 'string' ? live.header.cwd : '';
-      if (isSuperAgentSession(ctx, sessionId, cwd)) {
+      const rawSel = { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) };
+      if (isSuperAgentMemoryScope(ctx, store, principal, { session: live, sessionId, cwd })) {
         if (!isStudioRemoteProvider(provider)) {
           saveSuperAgentModelMemory(store, principal, { provider, model, reasoning_effort: reasoningEffort });
+          if (event.type === 'model/selection') {
+            void syncSiblingBlankSessions({ kind: 'super-agent' }, rawSel, sessionId)
+              .catch(err => logger?.debug?.('agent-studio: blank sibling sync skipped: %s', err?.message ?? err));
+          }
         }
         return;
       }
@@ -280,9 +351,7 @@ export function installWorkspaceModelMemory(ctx, {
       if (wsId) {
         const derived = deriveBackendFromProvider(provider, model);
         saveWorkspaceModelMemory(store, principal, wsId, {
-          provider,
-          model,
-          backend: derived.backend,
+          provider, model, backend: derived.backend,
           ...(derived.dsh_provider ? { dsh_provider: derived.dsh_provider } : {}),
           reasoning_effort: reasoningEffort,
         });
@@ -295,10 +364,18 @@ export function installWorkspaceModelMemory(ctx, {
             dsh_synced: true,
           });
         }
+        if (event.type === 'model/selection') {
+          void syncSiblingBlankSessions({ kind: 'workspace', workspaceId: wsId }, rawSel, sessionId)
+            .catch(err => logger?.debug?.('agent-studio: blank sibling sync skipped: %s', err?.message ?? err));
+        }
         return;
       }
       if (cwd && !isStudioRemoteProvider(provider)) {
         saveCwdModelMemory(store, principal, cwd, { provider, model, reasoning_effort: reasoningEffort });
+        if (event.type === 'model/selection') {
+          void syncSiblingBlankSessions({ kind: 'cwd', normCwd: resolve(cwd) }, rawSel, sessionId)
+            .catch(err => logger?.debug?.('agent-studio: blank sibling sync skipped: %s', err?.message ?? err));
+        }
       }
     } catch (err) {
       logger?.debug?.('agent-studio: workspace model memory capture skipped: %s', err?.message ?? err);
@@ -308,67 +385,38 @@ export function installWorkspaceModelMemory(ctx, {
   disposers.push(ctx.on('agent/created', async payload => {
     const agent = payload?.agent;
     const source = payload?.source;
-    if (source !== 'startup' || !agent?.id || typeof agent.model?.select !== 'function') return;
+    if ((source !== 'startup' && source !== 'resume') || !agent?.id || typeof agent.model?.select !== 'function') return;
     if (isSubagentSession(agent.session)) return;
-    if (await sessionHasExistingChoiceOrTurn(agent.session)) return;
+    const st = await analyzeSessionModelState(agent.session);
+    if (!st.isBlank) return;
+    if (source === 'startup' && st.lastSelection) return;
     const cwd = typeof agent.session?.header?.cwd === 'string' ? agent.session.header.cwd : '';
-    const isSa = isSuperAgentExec(ctx, { agent }) || isSuperAgentSession(ctx, agent.id, cwd);
+    const isSa = isSuperAgentMemoryScope(ctx, store, principal, { agent, session: agent.session, sessionId: agent.id, cwd });
     const wsId = !isSa ? resolveWorkspaceIdForCwd(cwd, { router, workspaces, principal }) : null;
     try {
-      let candidate = null;
-      if (isSa) {
-        const mem = readSuperAgentModelMemory(store, principal);
-        if (mem) {
-          candidate = {
-            provider: mem.provider,
-            model: mem.model,
-            ...(mem.reasoning_effort ? { reasoningEffort: mem.reasoning_effort } : {}),
-          };
-        } else {
-          let def = null;
-          try { def = ctx.get?.('agentDefaultModel')?.currentSelection?.() ?? null; } catch { def = null; }
-          if (def?.provider && isStudioRemoteProvider(def.provider)) {
-            candidate = await findFallbackCentralSelection(ctx, def.reasoningEffort);
-          }
-        }
-      } else if (wsId) {
-        const mem = readWorkspaceModelMemory(store, principal, wsId);
-        if (mem) {
-          candidate = {
-            provider: mem.provider,
-            model: mem.model,
-            ...(mem.reasoning_effort ? { reasoningEffort: mem.reasoning_effort } : {}),
-          };
-        }
-      } else if (cwd) {
-        const mem = readCwdModelMemory(store, principal, cwd);
-        if (mem) {
-          candidate = {
-            provider: mem.provider,
-            model: mem.model,
-            ...(mem.reasoning_effort ? { reasoningEffort: mem.reasoning_effort } : {}),
-          };
+      const mem = isSa
+        ? readSuperAgentModelMemory(store, principal)
+        : wsId
+          ? readWorkspaceModelMemory(store, principal, wsId)
+          : (cwd ? readCwdModelMemory(store, principal, cwd) : null);
+      if (source === 'resume' && st.lastSelection) {
+        const memMs = mem?.updated_at ? Date.parse(mem.updated_at) : NaN;
+        if (!mem || !Number.isFinite(memMs) || (st.lastSelection.time > 0 && memMs <= st.lastSelection.time)) return;
+      }
+      let candidate = mem
+        ? { provider: mem.provider, model: mem.model, ...(mem.reasoning_effort ? { reasoningEffort: mem.reasoning_effort } : {}) }
+        : null;
+      if (!candidate && isSa && source === 'startup') {
+        let def = null;
+        try { def = ctx.get?.('agentDefaultModel')?.currentSelection?.() ?? null; } catch { def = null; }
+        if (def?.provider && isStudioRemoteProvider(def.provider)) {
+          candidate = await findFallbackCentralSelection(ctx, def.reasoningEffort);
         }
       }
       if (!candidate) return;
       const validated = await validateSelection(ctx, candidate);
-      if (!validated) return;
-      restoring.add(agent.id);
-      try {
-        agent.model.select(validated);
-      } finally {
-        restoring.delete(agent.id);
-      }
-      if (wsId && sessionDefaults) {
-        const derived = deriveBackendFromProvider(validated.provider, validated.model);
-        sessionDefaults.set(agent.id, {
-          backend: derived.backend,
-          ...(derived.dsh_provider ? { dsh_provider: derived.dsh_provider } : {}),
-          model: derived.model,
-          ...(validated.reasoningEffort ? { reasoning_effort: String(validated.reasoningEffort) } : {}),
-          dsh_synced: true,
-        });
-      }
+      if (!validated || sameSelection(st.lastSelection, validated)) return;
+      applySelectionToAgent(agent, validated, wsId);
     } catch (err) {
       logger?.debug?.('agent-studio: workspace model memory restore skipped: %s', err?.message ?? err);
     }
@@ -377,7 +425,7 @@ export function installWorkspaceModelMemory(ctx, {
   return {
     dispose() {
       for (let i = disposers.length - 1; i >= 0; i -= 1) {
-        try { disposers[i]?.(); } catch { /* ignore */ }
+        try { disposers[i]?.(); } catch (err) { logger?.debug?.('agent-studio: dispose skipped: %s', err?.message ?? err); }
       }
       disposers.length = 0;
       restoring.clear();
