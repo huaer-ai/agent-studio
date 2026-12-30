@@ -397,7 +397,7 @@ export async function apply(ctx, config = {}) {
     buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, assistantTasks, assistantMemory }),
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
-  const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, projects, workflowEngine, notifyRuntime, hub: ownerEvents, logger: ctx.logger, isDisposed: () => disposed });
+  const unhookEvents = wireOwnerEvents({ ctx, principal: store.principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, projects, workflowEngine, notifyRuntime, hub: ownerEvents, logger: ctx.logger, isDisposed: () => disposed });
   threeLayer.enableWorkflowReconciliation({ hub: ownerEvents });
 
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);

@@ -11,7 +11,8 @@ import { dispatchAssistantRpc } from './phase2-assistant-rpc.mjs';
 import { installAssistantGoalsContext } from './assistant-tasks-rpc.mjs';
 import { attachTriageEventHook } from './triage-event-hook.mjs';
 import { installWorkspaceModelMemory } from './workspace-model-memory.mjs';
-import { isSuperAgentSession } from './super-agent-cockpit.mjs';
+import { installResidentSessionDefaultPreset, isSuperAgentSession, resolveEffectiveSuperAgent } from './super-agent-cockpit.mjs';
+import { wireOwnerEvents } from './owner-events-wire.mjs';
 import { installClientAssets } from '../client/assets.mjs';
 
 describe('Wave E — Muse-class Layer 1 Personal Assistant Core (Desktop)', () => {
@@ -351,6 +352,78 @@ describe('Wave E — Muse-class Layer 1 Personal Assistant Core (Desktop)', () =
       const stripped = src.replace(/^import\s+.*$/gm, '').replace(/^export\s+/gm, '');
       assert.doesNotThrow(() => new Function(stripped));
       disposeAssets();
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('5. Cold stored preset prevents Super Agent flicker, sessionController.create preserves super-agent on blank reuse, and agent-preset/selected emits SSE', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'as-wave-e-live-preset-'));
+    const store = new Store(dir);
+    try {
+      const saDir = join(dir, 'super-agent');
+      const otherDir = join(dir, 'app-repo');
+      let closed = 0;
+      const persistence = {
+        async open(id) {
+          if (id === 's-downgraded') {
+            return {
+              header: { id, cwd: saDir, agentPreset: 'super-agent' },
+              async read() { return { events: [{ type: 'agent-preset/selected', data: { agentPreset: 'standard' } }] }; },
+              async close() { closed += 1; },
+            };
+          }
+          return {
+            header: { id, cwd: saDir, agentPreset: 'super-agent' },
+            async read() { return { events: [] }; },
+            async close() { closed += 1; },
+          };
+        },
+      };
+      const coldCtx = { sessions: { get: () => undefined } };
+      const downgraded = await resolveEffectiveSuperAgent(coldCtx, persistence, 's-downgraded', saDir, { store, principal: 'owner' });
+      assert.deepEqual(downgraded, { isSuper: false, residentPlain: true });
+      const trueSa = await resolveEffectiveSuperAgent(coldCtx, persistence, 's-real-sa', saDir, { store, principal: 'owner' });
+      assert.deepEqual(trueSa, { isSuper: true, residentPlain: false });
+      assert.equal(closed, 2);
+
+      // sessionController.create wrapper defaults unnamed resident workspace requests to super-agent (incl. blank reuse)
+      const calls = [];
+      class FakeSessionController {
+        async create(req) { calls.push(req); return { sessionId: req.sessionId ?? 's-mint', agentPreset: req.agentPreset ?? 'standard' }; }
+      }
+      const sc = new FakeSessionController();
+      const protoCreate = FakeSessionController.prototype.create;
+      const listeners = new Map();
+      const ctx = {
+        workspaceRegistry: {
+          get: id => (id === 'ws-sa' ? { id: 'ws-sa', defaultEnvironmentId: 'env-sa' } : { id: 'ws-app', defaultEnvironmentId: 'env-app' }),
+          environments: { mainDirectory: id => (id === 'env-sa' ? saDir : otherDir) },
+        },
+        get: name => (name === 'sessionController' ? sc : (name === 'agentPresets' ? { defaultId: 'standard' } : null)),
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+          return () => {};
+        },
+      };
+      const wrap = installResidentSessionDefaultPreset(ctx, { store, principal: 'owner' });
+      await sc.create({ workspaceId: 'ws-sa' });
+      await sc.create({ workspaceId: 'ws-sa', sessionId: 's-blank-reuse' });
+      await sc.create({ workspaceId: 'ws-sa', agentPreset: 'standard' });
+      await sc.create({ workspaceId: 'ws-app' });
+      assert.deepEqual(calls.map(c => c.agentPreset), ['super-agent', 'super-agent', 'standard', undefined]);
+      assert.equal(Object.getPrototypeOf(sc).create, protoCreate);
+      wrap.dispose();
+      assert.equal(Object.prototype.hasOwnProperty.call(sc, 'create'), false);
+
+      // wireOwnerEvents forwards DSH agent-preset/selected to SSE assistant topic
+      const published = [];
+      const unwire = wireOwnerEvents({ ctx, principal: 'owner', hub: { publish: ev => published.push(ev) } });
+      for (const fn of listeners.get('agent-preset/selected') ?? []) fn('s-blank-reuse', 'super-agent');
+      assert.ok(published.some(e => e.topic === 'assistant' && e.action === 'session_preset_changed' && e.resource_id === 's-blank-reuse'));
+      unwire();
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });

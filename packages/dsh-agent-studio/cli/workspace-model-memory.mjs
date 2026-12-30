@@ -8,7 +8,7 @@ import { now } from '../store.mjs';
 import { isStudioRemoteProvider } from './budget-ledger.mjs';
 import { isSubagentSession } from './assistant-home.mjs';
 import { isSuperAgentExec, SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
-import { isResidentWorkspaceDir, isSuperAgentSession } from './super-agent-cockpit.mjs';
+import { installResidentSessionDefaultPreset, isResidentWorkspaceDir, isSuperAgentSession } from './super-agent-cockpit.mjs';
 
 const WS_MEM_PREFIX = 'ws_model_mem';
 const CWD_MEM_PREFIX = 'cwd_model_mem';
@@ -279,7 +279,7 @@ export function installWorkspaceModelMemory(ctx, {
 } = {}) {
   if (!ctx || typeof ctx.on !== 'function' || !store?.db) return { dispose() {} };
   const restoring = new Set();
-  const disposers = [];
+  const disposers = [installResidentSessionDefaultPreset(ctx, { store, principal, logger }).dispose];
   let disposed = false;
 
   function applySelectionToAgent(agent, validated, wsId) {

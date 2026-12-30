@@ -140,6 +140,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
     // F-P2-3: Call React hook unconditionally outside try/catch.
     const tb = typeof useProjection === 'function' ? useProjection('turnBoundary') : null;
+    const dshAgentPreset = typeof useProjection === 'function' ? useProjection('agentPreset') : undefined;
+    const prevPresetRef = useRef(dshAgentPreset);
     const dshTurnOpen = tb?.openTurnStartSeq !== null && tb?.openTurnStartSeq !== undefined;
     const dshHasTurns = dshTurnOpen || tb?.lastTurnEndSeq != null || (tb?.turnCount ?? 0) > 0;
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
@@ -205,9 +207,11 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       };
     }, [sessionId]);
 
-    // Topic-filtered + 180ms debounced SSE refresh with seq fence (F-P1-6 & F-P1-7).
+    // Topic-filtered + 180ms debounced SSE / live agentPreset refresh with seq fence (F-P1-6 & F-P1-7).
     useEffect(() => {
-      if (!sessionId || !cockpitTopicTick) return undefined;
+      const presetChanged = prevPresetRef.current !== dshAgentPreset;
+      prevPresetRef.current = dshAgentPreset;
+      if (!sessionId || (!cockpitTopicTick && !presetChanged)) return undefined;
       let cancelled = false;
       const timer = setTimeout(() => {
         if (cancelled) return;
@@ -218,7 +222,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       }, 180);
       timer.unref?.();
       return () => { cancelled = true; clearTimeout(timer); };
-    }, [sessionId, cockpitTopicTick, events.pendingApprovals?.length]);
+    }, [sessionId, cockpitTopicTick, events.pendingApprovals?.length, dshAgentPreset]);
 
     // Auto-reclaim Agent Studio's `Runs` workbench tab once when a new collaborative mission starts
     // (prevents DSH's native subagent manager tab from hiding MissionBoardCard & mid-flight steer).
