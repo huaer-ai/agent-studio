@@ -161,6 +161,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       coordinator: deps.coordinator,
       runLineage: deps.runLineage,
       notify: deps.notify,
+      prReactions: deps.prReactions,
       dshModelSync: deps.dshModelSync,
       ensureFreshSubscription: deps.ensureFreshSubscription,
       getTriageStatus: deps.getTriageStatus,

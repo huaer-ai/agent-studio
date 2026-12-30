@@ -236,13 +236,18 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
             : (t.as1TriageEngineOk ? t.as1TriageEngineOk(triageStatus.route) : `AI Triage · ${triageStatus.route}`)) : null,
           h(Button, { label: t.as1TriageConfigBtn ?? 'Model', small: true, variant: 'ghost', onClick: () => setEditingTriageModel(v => !v), testId: 'as1-triage-config-toggle' }),
           h('span', { className: 'as-grow' }),
+          counts.stalled > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'as1-digest-stalled-chip' }, `${counts.stalled} stalled`) : null,
           counts.urgent > 0 ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, t.as1DigestUrgent ? t.as1DigestUrgent(counts.urgent) : `${counts.urgent} urgent`) : null,
           counts.action > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.as1DigestAction ? t.as1DigestAction(counts.action) : `${counts.action} action`) : null,
           counts.sleeping_checkpoints > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.as1DigestCheckpoints ? t.as1DigestCheckpoints(counts.sleeping_checkpoints) : `${counts.sleeping_checkpoints} checkpoints`) : null),
         h('div', { className: 'as-muted', style: { marginTop: '6px' }, 'data-testid': 'as1-digest-headline' },
-          ((counts.urgent ?? 0) + (counts.action ?? 0) + (counts.info ?? 0) + (counts.sleeping_checkpoints ?? 0)) === 0
+          ((counts.urgent ?? 0) + (counts.action ?? 0) + (counts.info ?? 0) + (counts.sleeping_checkpoints ?? 0) + (counts.stalled ?? 0)) === 0
             ? (t.as1DigestClear ?? 'All clear.')
             : (digest?.headline || (t.as1DigestClear ?? 'All clear.'))),
+        Array.isArray(digest?.stalled) && digest.stalled.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '8px' }, 'data-testid': 'as1-stalled-radar' },
+          ...digest.stalled.map(st => h('div', { key: `${st.kind}:${st.ref_id}`, className: 'as-note', 'data-tone': st.severity === 'urgent' ? 'bad' : 'warn', style: { fontSize: '12px' } },
+            h('strong', null, st.title),
+            st.suggested_action ? h('div', { className: 'as-mono as-muted', style: { fontSize: '11px' } }, `→ ${st.suggested_action}`) : null))) : null,
         triageStatus?.last_runner_error?.message ? h('div', { className: 'as-mono as-muted', style: { marginTop: '4px', fontSize: '11px' }, 'data-testid': 'as1-triage-last-err' },
           `⚠ ${triageStatus.last_runner_error.code || 'triage'}: ${triageStatus.last_runner_error.message}`) : null,
         editingTriageModel ? h('div', { className: 'as-row', style: { marginTop: '8px', gap: '6px' }, 'data-testid': 'as1-triage-model-picker' },
@@ -354,6 +359,16 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
       h(SectionHead, { title: t.as1MemoryTitle ?? 'Long-Term Memory', count: shownMemories.length },
         h(TextInput, { value: memQuery, onChange: setMemQuery, placeholder: t.as1MemorySearch ?? 'Search memory…', testId: 'as1-mem-search' }),
         h(Button, {
+          label: t.as1MemoryCompactBtn ?? 'Compact', small: true, variant: 'ghost', disabled: busy !== null, testId: 'as1-mem-compact',
+          onClick: () => run('mem-compact', async () => {
+            const preview = await call('memory.compact', { dry_run: true });
+            const dupes = preview?.archive_candidates?.length ?? 0;
+            if (dupes === 0) { if (alive.current) setNotice('Memory is already compact (0 duplicates).'); return; }
+            const done = await call('memory.compact', { dry_run: false });
+            if (alive.current) { setNotice(`Compacted memory: archived ${done?.archived_count ?? dupes} duplicate(s).`); await refresh(triageFilter); }
+          }),
+        }),
+        h(Button, {
           label: t.as1MemoryAddBtn ?? 'Add memory', small: true, variant: 'primary', disabled: busy !== null, testId: 'as1-mem-add',
           onClick: () => { setEditingMemId(null); setMemForm(as1EmptyMem()); setAddingMem(v => !v); },
         })),
@@ -387,9 +402,15 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
         return h('div', { key: mem.memory_id, className: 'as-card', 'data-testid': 'as1-mem-row', 'data-memory-id': mem.memory_id },
           h('div', { className: 'as-row' },
             h('code', { className: 'as-mono' }, mem.key),
+            mem.confirmed === false ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': `as1-mem-draft-${mem.memory_id}` }, 'draft') : null,
             h('span', { className: 'as-chip' }, t.as1Categories?.[mem.category] ?? mem.category),
             h('span', { className: 'as-chip' }, mem.scope === 'project' && mem.project_id ? projName(mem.project_id) : (t.as1MemoryScopeGlobal ?? 'Global')),
             h('span', { className: 'as-grow' }),
+            mem.confirmed === false ? h(Button, {
+              label: t.as1ConfirmBtn ?? 'Confirm', small: true, variant: 'primary', disabled: busy !== null,
+              testId: `as1-mem-confirm-${mem.memory_id}`,
+              onClick: () => run(`mem-confirm:${mem.memory_id}`, async () => { await call('memory.confirm', { memory_id: mem.memory_id }); if (alive.current) await refresh(triageFilter); }),
+            }) : null,
             h(Button, {
               label: t.as1EditBtn ?? t.edit ?? 'Edit', small: true, variant: 'ghost', disabled: busy !== null,
               testId: `as1-mem-edit-${mem.memory_id}`,

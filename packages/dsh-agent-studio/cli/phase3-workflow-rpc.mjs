@@ -5,11 +5,14 @@ import { runReadOnlyVerifier } from './extensions-port.mjs';
 import { resolveDispatchHarness } from '../profiles/harness-presets.mjs';
 import { effectiveRunCostUsd } from './budget-ledger.mjs';
 import { resolveReconciledHostIds } from './run-journal-buffer.mjs';
+import { createWorkflowWorktreePorts, extractProfileMcpNames } from './workflow-worktree-port.mjs';
 
 export const WORKFLOW_RPC_METHODS = Object.freeze([
   'playbook.list',
   'playbook.get',
   'playbook.register',
+  'playbook.export',
+  'playbook.import',
   'playbook.remove',
   'workflow.start',
   'workflow.list',
@@ -108,6 +111,7 @@ export function createWorkflowEnginePorts({
     }
 
     let profileBackends = null;
+    let profileMcpNames = null;
     let hostTags = [];
     if (ws?.host_id) {
       if (hosts?.get) {
@@ -118,13 +122,14 @@ export function createWorkflowEnginePorts({
         try {
           const content = profiles.assignedForExecution(principal, ws.host_id)?.content ?? null;
           profileBackends = extractProfileAllowedBackends(content);
+          profileMcpNames = extractProfileMcpNames(content);
         } catch (err) {
           console.warn('agent-studio: workflow profile backends probe skipped:', err?.message ?? err);
         }
       }
     }
     const { gitRef, headSha } = await probeGitContext(principal, environment_id, { workspaces, git: git ?? getGit?.() });
-    return { project, profileBackends, hostTags, gitRef, headSha };
+    return { project, profileBackends, profileMcpNames, hostTags, gitRef, headSha };
   };
 
   const dispatchAgent = async (principal, { op_id, environment_id, backend, model, prompt, label, workflow_run_id, permission_mode, onRunRegistered }) => {
@@ -292,6 +297,7 @@ export function createWorkflowEnginePorts({
   return {
     resolveContext, dispatchAgent, waitForRun, inspectRun, cancelRun, runVerifier, checkpoints,
     budgetGuard: dynamicBudgetGuard,
+    ...createWorkflowWorktreePorts({ workspaces, git, getGit }),
   };
 }
 
@@ -321,6 +327,23 @@ export async function dispatchWorkflowRpc(method, input, signal, principal, {
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, ['spec'], ['spec']);
       return { playbook: playbooks.register(principal, input.spec) };
+    }
+    case 'playbook.export': {
+      requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
+      fields(input, ['playbook_id', 'include_builtin']);
+      return playbooks.exportBundle(principal, {
+        playbook_id: input.playbook_id ? text(input.playbook_id, 'playbook_id', 64) : null,
+        include_builtin: input.include_builtin === true,
+      });
+    }
+    case 'playbook.import': {
+      requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
+      fields(input, ['bundle', 'overwrite', 'dry_run'], ['bundle']);
+      if (input.dry_run !== true) requireOwnerActor('playbook.import');
+      return playbooks.importBundle(principal, input.bundle, {
+        overwrite: input.overwrite === true,
+        dry_run: input.dry_run === true,
+      });
     }
     case 'playbook.remove': {
       requireOwnerActor('playbook.remove');

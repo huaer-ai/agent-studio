@@ -13,7 +13,7 @@ import { runReadOnlyVerifier } from './verifier-runner.mjs';
 import { executeAutopilotRun } from './autopilot-executor.mjs';
 
 export class AutopilotService {
-  #store; #hosts; #workspaces; #profiles; #daemons; #coordinator; #credentials; #getCentralOrigin; #logger; #budgetGuard; #dispatchRun; #assertHostAllowed;
+  #store; #hosts; #workspaces; #profiles; #daemons; #coordinator; #credentials; #getCentralOrigin; #logger; #budgetGuard; #dispatchRun; #assertHostAllowed; #workflowEngine;
   #listeners = new Set();
   #activeTasks = new Map();
   #deniedAuditAt = new Map();
@@ -27,7 +27,7 @@ export class AutopilotService {
   constructor({
     store, hosts, workspaces, profiles, daemons, coordinator, credentials,
     getCentralOrigin = () => '', logger = console, budgetGuard = null,
-    dispatchRun = null, assertHostAllowed = null,
+    dispatchRun = null, assertHostAllowed = null, workflowEngine = null,
     maxGlobalConcurrent = AUTOPILOT_LIMITS.defaultGlobalConcurrent,
     tickMs = 15_000,
   }) {
@@ -43,6 +43,7 @@ export class AutopilotService {
     this.#budgetGuard = budgetGuard;
     this.#dispatchRun = typeof dispatchRun === 'function' ? dispatchRun : null;
     this.#assertHostAllowed = typeof assertHostAllowed === 'function' ? assertHostAllowed : null;
+    this.#workflowEngine = workflowEngine ?? null;
     this.#maxGlobalConcurrent = Math.min(Math.max(1, Number(maxGlobalConcurrent) || AUTOPILOT_LIMITS.defaultGlobalConcurrent), AUTOPILOT_LIMITS.maxGlobalConcurrent);
     this.#tickMs = Math.max(1000, Number(tickMs) || 15_000);
   }
@@ -425,7 +426,7 @@ export class AutopilotService {
       profiles: this.#profiles, daemons: this.#daemons, coordinator: this.#coordinator,
       getCentralOrigin: this.#getCentralOrigin, logger: this.#logger, activeTasks: this.#activeTasks,
       budgetGuard: this.#budgetGuard, dispatchRun: this.#dispatchRun, assertHostAllowed: this.#assertHostAllowed,
-      isDisposed: () => this.#disposed,
+      workflowEngine: this.#workflowEngine, isDisposed: () => this.#disposed,
       pauseRule: (p, idArg, code) => this.pauseRule(p, idArg, code),
       emit: ev => this.#emit(ev),
     }, apRunId, opts);

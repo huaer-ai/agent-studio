@@ -5,9 +5,11 @@ import { StageKind } from './playbook-registry.mjs';
 import {
   StageStatus, deterministicStageOpId, parseTaskState, renderStageTemplate, safeJsonParse,
 } from './workflow-helpers.mjs';
+import { buildRolePrompt, parseReviewVerdict } from './workflow-blackboard.mjs';
+import { ensureTaskWorktree, finalizeParallelWorktrees } from './workflow-parallel-isolation.mjs';
 
 export async function executeWorkflowStage(ctx, {
-  principal, row, playbook, spec, stageRow, renderedPrompt, resolvedCtx, signal, releaseInitialHold,
+  principal, row, playbook, spec, stageRow, renderedPrompt, resolvedCtx, inputs, artifacts, signal, releaseInitialHold,
 }) {
   if (spec.kind === StageKind.humanGate) {
     releaseInitialHold();
@@ -19,9 +21,9 @@ export async function executeWorkflowStage(ctx, {
     return executeVerifyStage(ctx, { principal, row, playbook, spec, stageRow, renderedPrompt, signal });
   }
   if (spec.kind === StageKind.parallel) {
-    return executeParallelStage(ctx, { principal, row, playbook, spec, stageRow, resolvedCtx, signal, releaseInitialHold });
+    return executeParallelStage(ctx, { principal, row, playbook, spec, stageRow, resolvedCtx, inputs, artifacts, signal, releaseInitialHold });
   }
-  return executeAgentStage(ctx, { principal, row, playbook, spec, stageRow, renderedPrompt, signal, releaseInitialHold });
+  return executeAgentStage(ctx, { principal, row, playbook, spec, stageRow, renderedPrompt, artifacts, signal, releaseInitialHold });
 }
 
 async function executeVerifyStage(ctx, { principal, row, playbook, spec, stageRow, renderedPrompt, signal }) {
@@ -37,7 +39,7 @@ async function executeVerifyStage(ctx, { principal, row, playbook, spec, stageRo
       stageRow.attempt = attempt;
     }
     const role = playbook.roles[spec.role];
-    const prompt = role.prompt_prefix ? `${role.prompt_prefix}\n\n${renderedPrompt}` : renderedPrompt;
+    const prompt = buildRolePrompt(role, renderedPrompt, { declaredOutputs: spec.outputs ?? [] });
     const res = await ctx.runVerifier(principal, {
       workflow_run_id: row.workflow_run_id, environment_id: row.environment_id,
       backend: role.backend, model: role.model, prompt, op_id: opId, timeout_ms: spec.timeout_sec * 1000, signal,
@@ -50,7 +52,7 @@ async function executeVerifyStage(ctx, { principal, row, playbook, spec, stageRo
   }
 }
 
-async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow, renderedPrompt, signal, releaseInitialHold }) {
+async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow, renderedPrompt, artifacts, signal, releaseInitialHold }) {
   let hold = null;
   try {
     // Release parent workflow start/resume hold BEFORE reserving stage hold (prevents nested-hold self-deadlock on small headroom).
@@ -67,9 +69,7 @@ async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow
       const inspected = await ctx.inspectRun(principal, runId);
       if (ctx.isDisposed() || signal.aborted) return { status: StageStatus.cancelled, costUsd: 0 };
       if (inspected?.done) {
-        return inspected.ok
-          ? { status: StageStatus.completed, summary: inspected.summary ?? '', verdict: 'pass', costUsd: Number(inspected.costUsd || 0) }
-          : { status: StageStatus.failed, summary: inspected.summary ?? '', error: inspected.error ?? 'remote run failed', costUsd: Number(inspected.costUsd || 0) };
+        return settleAgentOutcome(spec, inspected.ok, inspected.summary ?? '', inspected.error ?? 'remote run failed', Number(inspected.costUsd || 0));
       }
       if (inspected?.missing) { runId = null; evictedMissing = true; }
     }
@@ -89,11 +89,19 @@ async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow
         stageRow.deterministic_op_id = opId;
       }
       const role = playbook.roles[spec.role];
-      const prompt = role.prompt_prefix ? `${role.prompt_prefix}\n\n${renderedPrompt}` : renderedPrompt;
+      const fb = artifacts?._feedback?.[spec.id];
+      const prompt = buildRolePrompt(role, renderedPrompt, {
+        revisionFeedback: fb?.detail ?? null,
+        revisionRound: fb?.round ?? 0,
+        maxRevisionRounds: fb?.max_rounds ?? 0,
+        declaredOutputs: spec.outputs ?? [],
+      });
       const started = await ctx.dispatchAgent(principal, {
         op_id: opId, environment_id: row.environment_id, backend: role.backend, model: role.model, prompt,
         label: spec.id, workflow_run_id: row.workflow_run_id,
         ...(role.read_only === true ? { permission_mode: 'read_only' } : {}),
+        ...(Array.isArray(role.allowed_tools) ? { allowed_tools: role.allowed_tools } : {}),
+        ...(Array.isArray(role.allowed_mcp) ? { allowed_mcp: role.allowed_mcp } : {}),
         onRunRegistered: rid => {
           if (!ctx.isDisposed() && ctx.isStillRunning(row.workflow_run_id)) {
             stageRow.remote_run_id = rid;
@@ -111,9 +119,7 @@ async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow
     }
 
     const done = await ctx.waitForRun(principal, runId, { timeoutMs: spec.timeout_sec * 1000, signal });
-    return done?.ok
-      ? { status: StageStatus.completed, summary: done.summary ?? '', verdict: 'pass', costUsd: Number(done.costUsd || 0) }
-      : { status: StageStatus.failed, summary: done?.summary ?? '', error: done?.error ?? 'agent stage failed', costUsd: Number(done?.costUsd || 0) };
+    return settleAgentOutcome(spec, done?.ok === true, done?.summary ?? '', done?.error ?? 'agent stage failed', Number(done?.costUsd || 0));
   } catch (err) {
     return { status: StageStatus.failed, error: err?.message ?? String(err), errorCode: err instanceof StudioError ? err.code : 'workflow-stage-error', costUsd: 0 };
   } finally {
@@ -122,7 +128,17 @@ async function executeAgentStage(ctx, { principal, row, playbook, spec, stageRow
   }
 }
 
-async function executeParallelStage(ctx, { principal, row, playbook, spec, stageRow, resolvedCtx, signal, releaseInitialHold }) {
+function settleAgentOutcome(spec, ok, summary, error, costUsd) {
+  if (!ok) return { status: StageStatus.failed, summary, error, costUsd };
+  const review = parseReviewVerdict(summary);
+  if (review?.rejected && spec.on_reject_stage) {
+    const detail = [review.summary, ...review.issues].filter(Boolean).join('\n') || summary || 'reviewer requested changes';
+    return { status: StageStatus.failed, summary, verdict: review.verdict, error: detail, errorCode: 'review-rejected', costUsd };
+  }
+  return { status: StageStatus.completed, summary, verdict: review?.verdict ?? 'pass', costUsd };
+}
+
+async function executeParallelStage(ctx, { principal, row, playbook, spec, stageRow, resolvedCtx, inputs, artifacts: passedArtifacts, signal, releaseInitialHold }) {
   const taskHolds = [];
   const activeRunIds = new Set();
   try {
@@ -154,7 +170,8 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
     }
 
     const stagesById = Object.fromEntries(ctx.stagesFor(row.workflow_run_id).map(s => [s.stage_id, s]));
-    const artifacts = safeJsonParse(row.artifacts_json, {});
+    const artifacts = passedArtifacts ?? safeJsonParse(row.artifacts_json, {});
+    const stageFeedback = artifacts?._feedback?.[spec.id];
     let totalCost = 0;
 
     // L2-02: local AbortController cancels in-flight siblings immediately on first task failure.
@@ -178,13 +195,14 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
           return { id: tk.id, ok: true, summary: taskState[tk.id].summary ?? '' };
         }
         const role = playbook.roles[tk.role];
+        const target = await ensureTaskWorktree(ctx, { principal, row, spec, tk, role, attempt, taskState, saveTaskState });
         let recoveries = Number(taskState[tk.id]?.recoveries || 0);
         let opId = taskState[tk.id]?.op_id || deterministicStageOpId(row.workflow_run_id, spec.id, attempt, tk.id);
         let runId = taskState[tk.id]?.remote_run_id ?? null;
         if (runId && typeof ctx.inspectRun === 'function') {
           const insp = await ctx.inspectRun(principal, runId);
           if (insp?.done) {
-            taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: runId, status: insp.ok ? StageStatus.completed : StageStatus.failed, summary: insp.summary ?? '', error: insp.error ?? null };
+            taskState[tk.id] = { ...(taskState[tk.id] ?? {}), op_id: opId, recoveries, remote_run_id: runId, status: insp.ok ? StageStatus.completed : StageStatus.failed, summary: insp.summary ?? '', error: insp.error ?? null };
             saveTaskState();
             totalCost += Number(insp.costUsd || 0);
             if (!insp.ok) cancelSiblings(runId);
@@ -198,17 +216,23 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
         }
         if (!runId) {
           if (stageAbort.signal.aborted) return { id: tk.id, ok: false, summary: 'cancelled' };
-          taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: null, status: StageStatus.running, summary: '', error: null };
+          taskState[tk.id] = { ...(taskState[tk.id] ?? {}), op_id: opId, recoveries, remote_run_id: null, status: StageStatus.running, summary: '', error: null };
           saveTaskState();
-          const body = renderStageTemplate(tk.prompt_template, { goal: row.goal, projectName: resolvedCtx.project?.name ?? '', stagesById, artifacts });
-          const prompt = role.prompt_prefix ? `${role.prompt_prefix}\n\n${body}` : body;
+          const body = renderStageTemplate(tk.prompt_template, { goal: row.goal, projectName: resolvedCtx.project?.name ?? '', inputs, stagesById, artifacts });
+          const prompt = buildRolePrompt(role, body, {
+            revisionFeedback: stageFeedback?.detail ?? null,
+            revisionRound: stageFeedback?.round ?? 0,
+            maxRevisionRounds: stageFeedback?.max_rounds ?? 0,
+          });
           const started = await ctx.dispatchAgent(principal, {
-            op_id: opId, environment_id: row.environment_id, backend: role.backend, model: role.model, prompt,
+            op_id: opId, environment_id: target.envId, backend: role.backend, model: role.model, prompt,
             label: `${spec.id}:${tk.id}`, workflow_run_id: row.workflow_run_id,
             ...(role.read_only === true ? { permission_mode: 'read_only' } : {}),
+            ...(Array.isArray(role.allowed_tools) ? { allowed_tools: role.allowed_tools } : {}),
+            ...(Array.isArray(role.allowed_mcp) ? { allowed_mcp: role.allowed_mcp } : {}),
             onRunRegistered: rid => {
               activeRunIds.add(rid);
-              taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: rid, status: StageStatus.running, summary: '', error: null };
+              taskState[tk.id] = { ...(taskState[tk.id] ?? {}), op_id: opId, recoveries, remote_run_id: rid, status: StageStatus.running, summary: '', error: null };
               saveTaskState();
             },
           });
@@ -219,7 +243,7 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
             if (runId && ctx.cancelRun) await ctx.cancelRun(principal, runId).catch(e => console.warn('workflow parallel post-dispatch cancel skipped:', e?.message ?? e));
             return { id: tk.id, ok: false, summary: 'cancelled' };
           }
-          taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: runId, status: StageStatus.running, summary: '', error: null };
+          taskState[tk.id] = { ...(taskState[tk.id] ?? {}), op_id: opId, recoveries, remote_run_id: runId, status: StageStatus.running, summary: '', error: null };
           saveTaskState();
         } else {
           activeRunIds.add(runId);
@@ -228,7 +252,7 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
         activeRunIds.delete(runId);
         totalCost += Number(done?.costUsd || 0);
         const ok = done?.ok === true;
-        taskState[tk.id] = { op_id: opId, recoveries, remote_run_id: runId, status: ok ? StageStatus.completed : StageStatus.failed, summary: done?.summary ?? '', error: done?.error ?? null };
+        taskState[tk.id] = { ...(taskState[tk.id] ?? {}), op_id: opId, recoveries, remote_run_id: runId, status: ok ? StageStatus.completed : StageStatus.failed, summary: done?.summary ?? '', error: done?.error ?? null };
         saveTaskState();
         if (!ok) cancelSiblings(runId);
         return { id: tk.id, ok, summary: done?.summary ?? done?.error ?? '' };
@@ -239,10 +263,16 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
         : { id: spec.tasks[idx].id, ok: false, summary: s.reason?.message ?? String(s.reason) });
       const failed = results.filter(r => !r.ok);
       if (failed.length > 0) cancelSiblings(null);
-      const summary = results.map(r => `[${r.id}:${r.ok ? 'ok' : 'fail'}] ${r.summary}`).join('\n');
-      return failed.length === 0
-        ? { status: StageStatus.completed, summary, verdict: 'pass', costUsd: totalCost }
-        : { status: StageStatus.failed, summary, verdict: 'fail', error: `${failed.length}/${results.length} parallel task(s) failed`, costUsd: totalCost };
+      const finalized = await finalizeParallelWorktrees(ctx, { principal, row, spec, taskState, allSucceeded: failed.length === 0 });
+      const taskSummary = results.map(r => `[${r.id}:${r.ok ? 'ok' : 'fail'}] ${r.summary}`).join('\n');
+      const fullSummary = finalized.summaryNote ? `${taskSummary}\n${finalized.summaryNote}` : taskSummary;
+      if (failed.length > 0) {
+        return { status: StageStatus.failed, summary: fullSummary, verdict: 'fail', error: `${failed.length}/${results.length} parallel task(s) failed`, extraArtifacts: finalized.artifacts, costUsd: totalCost };
+      }
+      if (!finalized.ok) {
+        return { status: StageStatus.failed, summary: fullSummary, verdict: 'conflict', error: finalized.error, errorCode: finalized.errorCode, extraArtifacts: finalized.artifacts, costUsd: totalCost };
+      }
+      return { status: StageStatus.completed, summary: fullSummary, verdict: 'pass', extraArtifacts: finalized.artifacts, costUsd: totalCost };
     } finally {
       signal?.removeEventListener?.('abort', onParentAbort);
     }

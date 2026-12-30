@@ -3,6 +3,12 @@
 // Pure Node, zero DSH dependency (N1). Never loads or executes third-party JS/code in control plane.
 import { StudioError, fields, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import {
+  PLAYBOOK_BUNDLE_FORMAT, ParallelIsolation, ParallelMergeStrategy, assertRoleMcpIntersection,
+  exportPlaybookBundle, importPlaybookBundle, validateRoleRestrictions, validateStageExtensions,
+} from './playbook-bundle.mjs';
+
+export { PLAYBOOK_BUNDLE_FORMAT, ParallelIsolation, ParallelMergeStrategy };
 
 export const PLAYBOOK_SCHEMA_VERSION = 1;
 export const DEFAULT_PLAYBOOK_ID = 'default-general';
@@ -38,7 +44,7 @@ const FORBIDDEN_EVAL_KEYS = new Set([
 ]);
 
 // Safe whitelisted interpolation placeholders only (no arbitrary JS expressions or prototype keys).
-const SAFE_PLACEHOLDER_RE = /^\{\{\s*(goal|project_name|stage\.[a-z0-9_-]{1,64}\.(?:summary|output|verdict)|artifact\.[a-z0-9_-]{1,64})\s*\}\}$/;
+const SAFE_PLACEHOLDER_RE = /^\{\{\s*(goal|project_name|input\.[a-z0-9_-]{1,64}|stage\.[a-z0-9_-]{1,64}\.(?:summary|output|verdict)|artifact\.[a-z0-9_-]{1,64})\s*\}\}$/;
 const PROTO_SEGMENT_RE = /\b(?:__proto__|constructor|prototype)\b/i;
 const ANY_TEMPLATE_RE = /\{\{[\s\S]*?\}\}/g;
 
@@ -171,21 +177,23 @@ export function validatePlaybookSpec(raw) {
   for (const [roleId, rSpec] of roleEntries) {
     requireThat(SLUG_RE.test(roleId), 'playbook-invalid', `invalid role id "${roleId}"`);
     requireThat(rSpec && typeof rSpec === 'object' && !Array.isArray(rSpec), 'playbook-invalid', `role "${roleId}" must be an object`);
-    fields(rSpec, ['backend', 'model', 'prompt_prefix', 'read_only'], ['backend']);
+    fields(rSpec, ['backend', 'model', 'prompt_prefix', 'read_only', 'allowed_tools', 'allowed_mcp'], ['backend']);
     roles[roleId] = {
       backend: assertValidRemoteBackend(rSpec.backend, `roles.${roleId}.backend`),
       ...(rSpec.model ? { model: text(rSpec.model, `roles.${roleId}.model`, 160) } : {}),
       prompt_prefix: rSpec.prompt_prefix ? stripUnsafeText(String(rSpec.prompt_prefix)).trim().slice(0, 2000) : '',
       read_only: Boolean(rSpec.read_only),
+      ...validateRoleRestrictions(roleId, rSpec),
     };
   }
 
   requireThat(Array.isArray(raw.stages) && raw.stages.length >= 1 && raw.stages.length <= MAX_STAGES, 'playbook-invalid', `stages must have 1..${MAX_STAGES} items`);
   const seenStages = new Set();
+  const priorStagesById = new Map();
   const stages = [];
   for (const s of raw.stages) {
     requireThat(s && typeof s === 'object' && !Array.isArray(s), 'playbook-invalid', 'each stage must be an object');
-    fields(s, ['id', 'name', 'kind', 'role', 'tasks', 'prompt_template', 'on_failure', 'max_retries', 'timeout_sec', 'depends_on'], ['id', 'kind']);
+    fields(s, ['id', 'name', 'kind', 'role', 'tasks', 'prompt_template', 'on_failure', 'max_retries', 'timeout_sec', 'depends_on', 'outputs', 'on_reject_stage', 'max_revision_rounds', 'isolation', 'merge_strategy'], ['id', 'kind']);
     const sid = text(s.id, 'stage.id', 64);
     requireThat(SLUG_RE.test(sid) && !seenStages.has(sid), 'playbook-invalid', `invalid or duplicate stage id "${sid}"`);
     const kind = text(s.kind, 'stage.kind', 32);
@@ -224,13 +232,17 @@ export function validatePlaybookSpec(raw) {
     requireThat(VALID_FAIL_POLICIES.has(onFailure), 'playbook-invalid', `invalid on_failure "${onFailure}"`);
     const maxRetries = s.max_retries !== undefined ? Math.max(0, Math.min(3, Math.round(Number(s.max_retries) || 0))) : 0;
     const timeoutSec = s.timeout_sec !== undefined ? Math.max(30, Math.min(7200, Math.round(Number(s.timeout_sec) || 1800))) : 1800;
+    const stageExt = validateStageExtensions(sid, kind, s, { stageKinds: StageKind, priorStagesById });
 
-    seenStages.add(sid);
-    stages.push({
+    const stageObj = {
       id: sid, name: s.name ? stripUnsafeText(text(s.name, 'stage.name', 120)).trim() : sid,
       kind, ...(role ? { role } : {}), ...(tasks.length > 0 ? { tasks } : {}),
       prompt_template: promptTemplate, on_failure: onFailure, max_retries: maxRetries, timeout_sec: timeoutSec, depends_on: deps,
-    });
+      ...stageExt,
+    };
+    seenStages.add(sid);
+    priorStagesById.set(sid, stageObj);
+    stages.push(stageObj);
   }
 
   const rawC = raw.constraints ?? {};
@@ -288,13 +300,14 @@ export function validatePlaybookSpec(raw) {
  * Compute subtractive-privilege intersection between a Playbook and the owning Project / Profile policy (Q15/Q16).
  * Fails closed if the Playbook requests any backend, host tag, or playbook ID disallowed by the Project.
  */
-export function intersectPlaybookWithPolicy(playbook, { project = null, profileBackends = null } = {}) {
+export function intersectPlaybookWithPolicy(playbook, { project = null, profileBackends = null, profileMcpNames = null } = {}) {
   if (project?.allowed_playbooks?.length > 0 && !project.allowed_playbooks.includes(playbook.playbook_id)) {
     throw new StudioError(
       'playbook-not-allowed-for-project',
       `playbook "${playbook.playbook_id}" is not in project "${project.name}" allowed_playbooks`,
     );
   }
+  assertRoleMcpIntersection(playbook, profileMcpNames);
   let allowedBackends = new Set(playbook.constraints?.allowed_backends ?? BUILTIN_REMOTE_BACKENDS);
   if (Array.isArray(profileBackends)) {
     const profSet = new Set(profileBackends.map(b => (b === 'claude' ? 'claude-code' : b)));
@@ -412,6 +425,16 @@ export class PlaybookRegistry {
       }
     }
     return out;
+  }
+
+  exportBundle(principal, opts = {}) {
+    return exportPlaybookBundle(this, principal, opts);
+  }
+
+  importBundle(principal, rawBundle, { overwrite = false, dry_run = false } = {}) {
+    return importPlaybookBundle(this, principal, rawBundle, {
+      validateSpec: validatePlaybookSpec, defaultPlaybookId: DEFAULT_PLAYBOOK_ID, overwrite, dry_run,
+    });
   }
 
   remove(principal, playbookId) {

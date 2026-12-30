@@ -3,6 +3,7 @@
 // and rejects plaintext secrets before persistence.
 import { StudioError, fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { extractMemoryDrafts, planMemoryCompaction } from './assistant-memory-ops.mjs';
 
 export const MemoryScope = Object.freeze({
   global: 'global',
@@ -247,6 +248,64 @@ export class AssistantMemoryService {
       .run(ts, ts, row.memory_id, principal);
     this.#store.audit?.(principal, 'memory.archive', row.memory_id, 'archived', { actor });
     return this.get(principal, row.memory_id);
+  }
+
+  /** Confirm an unconfirmed memory draft (strictly human `owner` only, Q16). */
+  confirm(principal, memoryId, { actor = 'owner', triageMode = false } = {}) {
+    assertWriteAllowed({ actor, triageMode });
+    const normActor = String(actor || 'owner').trim().toLowerCase();
+    requireThat(normActor === 'owner', 'memory-confirm-owner-only', 'only human owner can confirm long-term memory drafts (Q16)');
+    const row = this.get(principal, memoryId);
+    requireThat(!row.archived, 'invalid-state', `memory ${row.memory_id} is archived`);
+    if (row.confirmed) return row;
+    const ts = now();
+    this.#store.db.prepare('UPDATE studio_memory_entries SET confirmed=1, source_actor=?, updated_at=? WHERE memory_id=? AND principal_id=?')
+      .run('owner', ts, row.memory_id, principal);
+    this.#store.audit?.(principal, 'memory.confirm', row.memory_id, 'confirmed', { scope: row.scope, project_id: row.project_id });
+    return this.get(principal, row.memory_id);
+  }
+
+  /** Extract candidate preferences/decisions from conversation text as unconfirmed drafts for owner review (Q16). */
+  proposeFromText(principal, input = {}, { actor = 'owner', triageMode = false } = {}) {
+    assertWriteAllowed({ actor, triageMode });
+    this.#ensure();
+    fields(input, ['text', 'scope', 'project_id', 'max_drafts'], ['text']);
+    const scope = input.scope ? text(input.scope, 'scope', 32) : (input.project_id ? MemoryScope.project : MemoryScope.global);
+    const drafts = extractMemoryDrafts(input.text, { containsSecretFn: containsPlaintextSecret, maxDrafts: input.max_drafts ?? 6 });
+    const existing = this.list(principal, input.project_id ? { project_id: input.project_id, limit: 200 } : { scope, limit: 200 });
+    const existingVals = new Set(existing.map(e => `${e.scope}:${e.project_id ?? ''}:${e.value.toLowerCase().replace(/\s+/g, ' ').trim()}`));
+    const proposed = [];
+    const skipped = [];
+    for (const d of drafts) {
+      const sig = `${scope}:${scope === MemoryScope.project ? (input.project_id ?? '') : ''}:${d.value.toLowerCase().replace(/\s+/g, ' ').trim()}`;
+      if (existingVals.has(sig)) { skipped.push({ key: d.key, reason: 'already_present' }); continue; }
+      const saved = this.put(principal, {
+        scope, ...(scope === MemoryScope.project ? { project_id: input.project_id } : {}),
+        category: d.category, key: d.key, value: d.value, confirmed: false,
+      }, { actor, triageMode });
+      proposed.push(saved);
+      existingVals.add(sig);
+    }
+    return { proposed, skipped, count: proposed.length };
+  }
+
+  /** Deduplicate and compact redundant active memory entries (dry_run preview or owner-confirmed archive). */
+  compact(principal, { project_id = null, dry_run = true } = {}, { actor = 'owner', triageMode = false } = {}) {
+    assertWriteAllowed({ actor, triageMode });
+    const normActor = String(actor || 'owner').trim().toLowerCase();
+    if (!dry_run) {
+      requireThat(normActor === 'owner', 'memory-compact-owner-only', 'only human owner can execute memory compaction (Q16)');
+    }
+    const entries = this.list(principal, project_id ? { project_id, limit: 200 } : { limit: 200 });
+    const plan = planMemoryCompaction(entries);
+    if (dry_run) return { dry_run: true, ...plan, archived_count: 0 };
+    let archived = 0;
+    for (const cand of plan.archive_candidates) {
+      this.archive(principal, cand.memory_id, { actor: 'owner', triageMode: false });
+      archived += 1;
+    }
+    this.#store.audit?.(principal, 'memory.compact', project_id ?? 'all', 'compacted', { archived_count: archived });
+    return { dry_run: false, ...plan, archived_count: archived };
   }
 
   remove(principal, memoryId, { actor = 'owner', triageMode = false } = {}) {

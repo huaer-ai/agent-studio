@@ -20,46 +20,28 @@ function apBackendOptions(profiles = [], currentValues = []) {
 
 function apEmptyForm() {
   return {
-    rule_id: null,
-    name: '',
-    trigger_kind: 'cron',
-    schedule_expr: '*/30 * * * *',
-    timezone: 'UTC',
-    webhook_provider: 'github',
-    webhook_secret_ref: '',
-    target_env_id: '',
-    template_kind: 'coder_verifier',
-    coder_backend: 'claude-code',
-    coder_prompt: '',
-    verifier_backend: 'codex',
-    verifier_prompt: '',
-    approval_timeout_sec: '300',
-    approval_on_timeout: 'deny',
-    daily_run_cap: '10',
-    max_concurrent_runs: '1',
+    rule_id: null, name: '', trigger_kind: 'cron', schedule_expr: '*/30 * * * *', timezone: 'UTC',
+    webhook_provider: 'github', webhook_secret_ref: '', target_env_id: '', template_kind: 'coder_verifier',
+    playbook_id: '', coder_backend: 'claude-code', coder_prompt: '', verifier_backend: 'codex', verifier_prompt: '',
+    approval_timeout_sec: '300', approval_on_timeout: 'deny', daily_run_cap: '10', max_concurrent_runs: '1',
   };
 }
 
 function apFormFromRule(rule) {
   const tpl = rule.template ?? {};
   return {
-    rule_id: rule.rule_id,
-    name: rule.name ?? '',
-    trigger_kind: rule.trigger_kind ?? 'cron',
-    schedule_expr: rule.schedule_expr ?? '*/30 * * * *',
-    timezone: rule.timezone ?? 'UTC',
-    webhook_provider: rule.webhook_provider ?? 'github',
-    webhook_secret_ref: rule.webhook_secret_ref ?? '',
-    target_env_id: rule.target_env_id ?? '',
-    template_kind: rule.template_kind ?? 'single_sandbox',
+    rule_id: rule.rule_id, name: rule.name ?? '', trigger_kind: rule.trigger_kind ?? 'cron',
+    schedule_expr: rule.schedule_expr ?? '*/30 * * * *', timezone: rule.timezone ?? 'UTC',
+    webhook_provider: rule.webhook_provider ?? 'github', webhook_secret_ref: rule.webhook_secret_ref ?? '',
+    target_env_id: rule.target_env_id ?? '', template_kind: rule.template_kind ?? 'single_sandbox',
+    playbook_id: tpl.playbook_id ?? '',
     coder_backend: tpl.coder_backend ?? tpl.coder?.backend ?? 'claude-code',
     coder_prompt: tpl.prompt ?? tpl.coder?.prompt ?? '',
     verifier_backend: tpl.verifier_backend ?? tpl.verifier?.backend ?? 'codex',
     verifier_prompt: tpl.verifier_prompt ?? tpl.verifier?.prompt ?? '',
     approval_timeout_sec: String(rule.approval_timeout_sec ?? 300),
     approval_on_timeout: rule.approval_on_timeout === 'interrupt' ? 'interrupt' : 'deny',
-    daily_run_cap: String(rule.daily_run_cap ?? 10),
-    max_concurrent_runs: String(rule.max_concurrent_runs ?? 1),
+    daily_run_cap: String(rule.daily_run_cap ?? 10), max_concurrent_runs: String(rule.max_concurrent_runs ?? 1),
   };
 }
 
@@ -68,6 +50,7 @@ function apBuildPayload(form) {
   if (form.template_kind !== 'verifier_only') {
     template.coder_backend = form.coder_backend;
     if (form.coder_prompt.trim()) template.prompt = form.coder_prompt.trim();
+    if (form.playbook_id && form.playbook_id.trim()) template.playbook_id = form.playbook_id.trim();
   }
   if (form.template_kind !== 'single_sandbox') {
     template.verifier_backend = form.verifier_backend;
@@ -212,7 +195,9 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             h('select', { className: 'as-input', value: form.coder_backend, 'data-testid': 'autopilot-coder-backend', onChange: e => set('coder_backend', e.target.value) },
               ...backendChoices.map(b => h('option', { key: b, value: b }, b)))),
           h(Field, { label: t.autopilotCoderPrompt },
-            h(TextInput, { value: form.coder_prompt, onChange: v => set('coder_prompt', v), placeholder: t.apCoderPromptPh ?? 'Run tests and fix regressions', testId: 'autopilot-coder-prompt' }))) : null,
+            h(TextInput, { value: form.coder_prompt, onChange: v => set('coder_prompt', v), placeholder: t.apCoderPromptPh ?? 'Run tests and fix regressions', testId: 'autopilot-coder-prompt' })),
+          h(Field, { label: t.apPlaybookId ?? 'Layer 2 Playbook ID (optional)', wide: true },
+            h(TextInput, { value: form.playbook_id, onChange: v => set('playbook_id', v), placeholder: 'default-general (leave blank for direct Coder->Verifier)', mono: true, testId: 'autopilot-playbook-id' }))) : null,
         form.template_kind !== 'single_sandbox' ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotVerifierBackend },
             h('select', { className: 'as-input', value: form.verifier_backend, 'data-testid': 'autopilot-verifier-backend', onChange: e => set('verifier_backend', e.target.value) },

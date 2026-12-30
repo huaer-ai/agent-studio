@@ -222,6 +222,12 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     method: 'memory.put',
   },
   {
+    name: 'studio_memory_propose',
+    description: 'Extract non-secret user preferences, decisions, or workflow notes from text as unconfirmed memory drafts for owner review (Q16).',
+    parameters: { required: ['text'], properties: { text: { type: 'string' }, scope: { type: 'string', enum: ['global', 'project'] }, project_id: { type: 'string' }, max_drafts: { type: 'integer', minimum: 1, maximum: 12 } } },
+    method: 'memory.propose',
+  },
+  {
     name: 'studio_memory_archive',
     description: 'Archive an outdated long-term memory entry.',
     parameters: { required: ['memory_id'], properties: { memory_id: { type: 'string' } } },

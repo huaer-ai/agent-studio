@@ -156,6 +156,28 @@ export const THREE_LAYER_COMMANDS = {
       }));
     },
   },
+  'memory confirm': {
+    usage: 'memory confirm MEMORY_ID',
+    run: (args, io) => { exact(args, 1, 'memory confirm MEMORY_ID'); return io.call('memory.confirm', { memory_id: args.positional[0] }); },
+  },
+  'memory propose': {
+    usage: 'memory propose --text TEXT [--scope global|project] [--project PROJECT_ID]',
+    spec: { values: ['text', 'scope', 'project'] },
+    run: (args, io) => {
+      exact(args, 0, THREE_LAYER_COMMANDS['memory propose'].usage);
+      const o = args.options;
+      if (!o.text) throw new UsageError('--text is required');
+      return io.call('memory.propose', present({ text: o.text, scope: o.scope, project_id: o.project }));
+    },
+  },
+  'memory compact': {
+    usage: 'memory compact [--project PROJECT_ID] [--apply]',
+    spec: { values: ['project'], flags: ['apply'] },
+    run: (args, io) => {
+      exact(args, 0, 'memory compact [--project PROJECT_ID] [--apply]');
+      return io.call('memory.compact', present({ project_id: args.options.project, dry_run: args.options.apply !== true }));
+    },
+  },
   'memory archive': {
     usage: 'memory archive MEMORY_ID',
     run: (args, io) => { exact(args, 1, 'memory archive MEMORY_ID'); return io.call('memory.archive', { memory_id: args.positional[0] }); },
@@ -303,6 +325,24 @@ export const THREE_LAYER_COMMANDS = {
       return io.call('playbook.register', { spec });
     },
   },
+  'playbook export': {
+    usage: 'playbook export [--id PLAYBOOK_ID] [--include-builtin]',
+    spec: { values: ['id'], flags: ['include-builtin'] },
+    run: (args, io) => {
+      exact(args, 0, 'playbook export [--id PLAYBOOK_ID] [--include-builtin]');
+      return io.call('playbook.export', present({ playbook_id: args.options.id, include_builtin: args.options['include-builtin'] === true ? true : undefined }));
+    },
+  },
+  'playbook import': {
+    usage: 'playbook import --file FILE|- [--overwrite] [--dry-run]',
+    spec: { values: ['file'], flags: ['overwrite', 'dry-run'] },
+    run: async (args, io) => {
+      exact(args, 0, 'playbook import --file FILE|- [--overwrite] [--dry-run]');
+      if (!args.options.file) throw new UsageError('--file is required');
+      const bundle = await readJsonDoc(io, args.options.file, 'the playbook bundle');
+      return io.call('playbook.import', present({ bundle, overwrite: args.options.overwrite === true ? true : undefined, dry_run: args.options['dry-run'] === true ? true : undefined }));
+    },
+  },
   'playbook remove': {
     usage: 'playbook remove PLAYBOOK_ID --yes',
     spec: { flags: ['yes'] },
@@ -327,14 +367,15 @@ export const THREE_LAYER_COMMANDS = {
     run: (args, io) => { exact(args, 1, 'workflow get WORKFLOW_RUN_ID'); return io.call('workflow.get', { workflow_run_id: args.positional[0] }); },
   },
   'workflow start': {
-    usage: 'workflow start --goal TEXT [--playbook ID] [--workspace WORKSPACE_ID] [--project PROJECT_ID] [--op-id ID]',
-    spec: { values: ['goal', 'playbook', 'workspace', 'project', 'op-id'] },
-    run: (args, io) => {
+    usage: 'workflow start --goal TEXT [--playbook ID] [--workspace WORKSPACE_ID] [--project PROJECT_ID] [--op-id ID] [--inputs-file FILE|-]',
+    spec: { values: ['goal', 'playbook', 'workspace', 'project', 'op-id', 'inputs-file'] },
+    run: async (args, io) => {
       exact(args, 0, THREE_LAYER_COMMANDS['workflow start'].usage);
       const o = args.options;
       if (!o.goal) throw new UsageError('--goal is required');
+      const inputs = o['inputs-file'] ? await readJsonDoc(io, o['inputs-file'], 'workflow inputs') : undefined;
       return io.call('workflow.start', present({
-        goal: o.goal, playbook_id: o.playbook, environment_id: o.workspace, project_id: o.project, op_id: o['op-id'],
+        goal: o.goal, playbook_id: o.playbook, environment_id: o.workspace, project_id: o.project, op_id: o['op-id'], inputs,
       }));
     },
   },

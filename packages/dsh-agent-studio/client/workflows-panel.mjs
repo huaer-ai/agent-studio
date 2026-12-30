@@ -6,19 +6,30 @@ const WF_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unveri
 const WF_EXAMPLE_PLAYBOOK = Object.freeze({
   schema_version: 1,
   playbook_id: 'custom-feature-review',
-  name: 'Feature Implement + :ro Verify + Sign-Off',
-  description: 'Pure declarative zero-eval playbook with isolated implement, read-only verifier, and overnight human gate.',
+  name: 'Feature Implement + :ro Verify Loop + Sign-Off',
+  description: 'Declarative zero-eval playbook with structured outputs, bounded :ro revision loop, and overnight human gate.',
   roles: {
     coder: { backend: 'claude-code', prompt_prefix: 'Implement cleanly with unit tests.', read_only: false },
     reviewer: { backend: 'codex', prompt_prefix: 'Verify diff read-only and emit <verifier_verdict>.', read_only: true },
   },
   stages: [
-    { id: 'implement', name: 'Implement', kind: 'agent', role: 'coder', prompt_template: 'Goal: {{goal}}', on_failure: 'retry_stage', max_retries: 1, timeout_sec: 1800, depends_on: [] },
-    { id: 'verify', name: 'Verify :ro', kind: 'verify_ro', role: 'reviewer', prompt_template: 'Verify {{goal}}\nSummary: {{stage.implement.summary}}', on_failure: 'park_human', max_retries: 0, timeout_sec: 900, depends_on: ['implement'] },
+    { id: 'implement', name: 'Implement', kind: 'agent', role: 'coder', outputs: ['change_summary'], prompt_template: 'Goal: {{goal}}\nScope: {{input.scope}}', on_failure: 'retry_stage', max_retries: 1, timeout_sec: 1800, depends_on: [] },
+    { id: 'verify', name: 'Verify :ro', kind: 'verify_ro', role: 'reviewer', prompt_template: 'Verify {{goal}}\nArtifact: {{artifact.change_summary}}', on_reject_stage: 'implement', max_revision_rounds: 2, on_failure: 'park_human', max_retries: 0, timeout_sec: 900, depends_on: ['implement'] },
     { id: 'signoff', name: 'Human Gate', kind: 'human_gate', prompt_template: 'Verdict: {{stage.verify.verdict}}', on_failure: 'park_human', max_retries: 0, timeout_sec: 3600, depends_on: ['verify'] },
   ],
   constraints: { max_budget_usd: 8, allowed_backends: ['claude-code', 'codex'], allowed_host_tags: [], require_ro_verifier: true, allow_auto_push: false },
 });
+
+function wfTriggerDownload(filename, obj) {
+  if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return;
+  const blob = new Blob([JSON.stringify(obj, null, 2) + '\n'], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead }) {
   const h = React.createElement;
@@ -31,7 +42,7 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
     const [statusFilter, setStatusFilter] = useState('all');
     const [registerOpen, setRegisterOpen] = useState(false);
     const [specText, setSpecText] = useState('');
-    const [startForm, setStartForm] = useState({ playbook_id: 'default-general', environment_id: '', project_id: '', goal: '' });
+    const [startForm, setStartForm] = useState({ playbook_id: 'default-general', environment_id: '', project_id: '', goal: '', inputsText: '' });
     const [expandedId, setExpandedId] = useState(null);
     const [confirmPbId, setConfirmPbId] = useState(null);
     const [confirmWfId, setConfirmWfId] = useState(null);
@@ -93,8 +104,14 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
         let parsed;
         try { parsed = JSON.parse(specText); }
         catch (err) { throw Object.assign(new Error(err?.message || 'invalid JSON'), { code: 'invalid-json' }); }
-        await call('playbook.register', { spec: parsed });
-        if (!alive.current) return;
+        if (parsed && Array.isArray(parsed.playbooks)) {
+          const res = await call('playbook.import', { bundle: parsed, overwrite: true });
+          if (!alive.current) return;
+          setNotice(`Imported ${res?.count ?? 0} playbook(s) from bundle.`);
+        } else {
+          await call('playbook.register', { spec: parsed });
+          if (!alive.current) return;
+        }
         setSpecText('');
         setRegisterOpen(false);
         await refresh(statusFilter);
@@ -106,15 +123,21 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
       if (!startForm.goal.trim()) return;
       return run('workflow-start', async () => {
         setLocalError(null);
+        let parsedInputs;
+        if (startForm.inputsText && startForm.inputsText.trim()) {
+          try { parsedInputs = JSON.parse(startForm.inputsText); }
+          catch (err) { throw Object.assign(new Error(`inputs JSON: ${err?.message || 'invalid JSON'}`), { code: 'invalid-json' }); }
+        }
         const res = await call('workflow.start', {
           playbook_id: startForm.playbook_id || 'default-general',
           ...(startForm.environment_id ? { environment_id: startForm.environment_id } : {}),
           ...(startForm.project_id ? { project_id: startForm.project_id } : {}),
+          ...(parsedInputs !== undefined ? { inputs: parsedInputs } : {}),
           goal: startForm.goal.trim(),
         });
         if (!alive.current) return;
         const wfId = res?.workflow?.workflow_run_id ?? '';
-        setStartForm(prev => ({ ...prev, goal: '' }));
+        setStartForm(prev => ({ ...prev, goal: '', inputsText: '' }));
         setNotice(t.wfStartedNotice ? t.wfStartedNotice(wfId) : `Workflow ${wfId} started.`);
         if (wfId) setExpandedId(wfId);
         await refresh(statusFilter);
@@ -182,12 +205,22 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
               ...projects.map(p => h('option', { key: p.project_id, value: p.project_id }, p.name)))) : null,
           h(Field, { label: t.wfGoalLabel ?? 'Goal', wide: true },
             h(TextInput, { value: startForm.goal, onChange: v => setStartForm(prev => ({ ...prev, goal: v })), placeholder: t.wfGoalPh ?? 'Describe workflow goal…', testId: 'wf-start-goal' })),
+          h(Field, { label: t.wfInputsLabel ?? 'Inputs JSON (optional, for {{input.*}})', wide: true },
+            h(TextInput, { value: startForm.inputsText, onChange: v => setStartForm(prev => ({ ...prev, inputsText: v })), placeholder: '{"scope":"backend"}', mono: true, testId: 'wf-start-inputs' })),
           h('div', { className: 'as-actions as-wide' },
             h(Button, { label: t.wfStartBtn ?? 'Start workflow', variant: 'primary', submit: true, disabled: busy !== null || !canStart, testId: 'wf-start-submit' })))),
 
       // 2) Declarative Playbooks Registry
       h(SectionHead, { title: t.wfPlaybooksTitle ?? 'Declarative Playbooks', count: playbooks.length },
-        h(Button, { label: t.wfRegisterBtn ?? 'Register Playbook JSON', small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setRegisterOpen(v => !v), testId: 'wf-pb-register-toggle' })),
+        h(Button, {
+          label: t.wfExportBundleBtn ?? 'Export bundle', small: true, variant: 'ghost', disabled: busy !== null, testId: 'wf-pb-export',
+          onClick: () => run('pb-export', async () => {
+            const bundle = await call('playbook.export', { include_builtin: true });
+            wfTriggerDownload('agent-studio-playbooks.json', bundle);
+            if (alive.current) setNotice(`Exported ${(bundle?.playbooks ?? []).length} playbook(s).`);
+          }),
+        }),
+        h(Button, { label: t.wfRegisterBtn ?? 'Register / Import JSON', small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setRegisterOpen(v => !v), testId: 'wf-pb-register-toggle' })),
       registerOpen ? h('form', { className: 'as-card', 'data-testid': 'wf-pb-form', onSubmit: registerPlaybook },
         h('div', { className: 'as-row', style: { marginBottom: '6px' } },
           h(Button, { label: t.wfLoadExampleBtn ?? 'Load example template', small: true, variant: 'ghost', onClick: () => setSpecText(JSON.stringify(WF_EXAMPLE_PLAYBOOK, null, 2)), testId: 'wf-pb-load-example' }),
@@ -229,7 +262,16 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
                     },
                   }),
                   h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setConfirmPbId(null) }))) : null),
-          pb.description ? h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, pb.description) : null);
+          pb.description ? h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, pb.description) : null,
+          Array.isArray(pb.stages) && pb.stages.length > 0 ? h('div', { className: 'as-row', style: { marginTop: '6px', flexWrap: 'wrap', gap: '4px', fontSize: '11.5px' }, 'data-testid': `wf-pb-graph-${pb.playbook_id}` },
+            ...pb.stages.flatMap((st, idx) => {
+              const badges = [st.kind];
+              if (st.isolation === 'worktree') badges.push('worktree');
+              if (st.on_reject_stage) badges.push(`↺ ${st.on_reject_stage} ×${st.max_revision_rounds ?? 1}`);
+              if (Array.isArray(st.outputs) && st.outputs.length > 0) badges.push(`out:${st.outputs.join(',')}`);
+              const node = h('span', { key: st.id, className: 'as-chip as-mono' }, `${st.id} [${badges.join(' · ')}]`);
+              return idx > 0 ? [h('span', { key: `${st.id}-arr`, className: 'as-muted' }, '→'), node] : [node];
+            })) : null);
       }),
 
       // 3) Detached Workflow Runs List
@@ -285,6 +327,10 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
               }),
               h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setDriftByWf(prev => { const next = { ...prev }; delete next[wf.workflow_run_id]; return next; }) }))) : null,
           expanded ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '8px' }, 'data-testid': `wf-stages-${wf.workflow_run_id}` },
+            ...Object.entries(wf.artifacts ?? {}).filter(([k]) => !k.startsWith('_')).slice(0, 6).map(([k, v]) =>
+              h('div', { key: `art-${k}`, className: 'as-note', style: { fontSize: '11.5px' }, 'data-testid': `wf-art-${wf.workflow_run_id}-${k}` },
+                h('strong', { className: 'as-mono' }, `artifact.${k}: `),
+                h('span', { className: 'as-muted' }, String(v ?? '').slice(0, 240)))),
             ...(wf.stages ?? []).map(st => h('div', { key: st.stage_id, className: 'as-note', style: { fontSize: '12px' }, 'data-testid': `wf-stage-${wf.workflow_run_id}-${st.stage_id}` },
               h('div', { className: 'as-row' },
                 h('strong', null, st.stage_id),
