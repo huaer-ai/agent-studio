@@ -3,21 +3,11 @@
 // and rejects plaintext secrets before persistence.
 import { randomBytes } from 'node:crypto';
 import { StudioError, fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../sanitize.mjs';
 import { deriveDraftKey, extractMemoryDrafts, planMemoryCompaction } from './assistant-memory-ops.mjs';
 
-export const MemoryScope = Object.freeze({
-  global: 'global',
-  project: 'project',
-});
-
-export const MemoryCategory = Object.freeze({
-  preference: 'preference',
-  decision: 'decision',
-  fact: 'fact',
-  contact: 'contact',
-  workflowNote: 'workflow_note',
-});
+import { MemoryCategory, MemoryScope } from '../schema.mjs';
+export { MemoryCategory, MemoryScope };
 
 const VALID_SCOPES = new Set(Object.values(MemoryScope));
 const VALID_CATEGORIES = new Set(Object.values(MemoryCategory));

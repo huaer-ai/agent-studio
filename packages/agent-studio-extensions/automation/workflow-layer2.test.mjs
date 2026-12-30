@@ -10,8 +10,8 @@ import { Store, StudioError } from '../../dsh-agent-studio/ext-sdk.mjs';
 import {
   DEFAULT_PLAYBOOK_ID, PlaybookRegistry, StageFailurePolicy, StageKind,
   intersectPlaybookWithPolicy, validatePlaybookSpec,
-} from './playbook-registry.mjs';
-import { StageStatus, WorkflowEngine, WorkflowStatus } from './workflow-engine.mjs';
+} from '../../agent-studio-assistant/index.mjs';
+import { StageStatus, WorkflowEngine, WorkflowStatus } from '../../agent-studio-assistant/index.mjs';
 
 function makeStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'as-l2-ext-'));

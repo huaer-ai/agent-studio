@@ -2,7 +2,7 @@
 // SQLite Registry (`studio_playbooks`) & Single Out-of-the-Box Default General Playbook (Q15, Q16).
 // Pure Node, zero DSH dependency (N1). Never loads or executes third-party JS/code in control plane.
 import { StudioError, fields, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { stripUnsafeText } from '../sanitize.mjs';
 import {
   PLAYBOOK_BUNDLE_FORMAT, ParallelIsolation, ParallelMergeStrategy, assertRoleMcpIntersection,
   exportPlaybookBundle, importPlaybookBundle, validateRoleRestrictions, validateStageExtensions,
@@ -10,21 +10,8 @@ import {
 
 export { PLAYBOOK_BUNDLE_FORMAT, ParallelIsolation, ParallelMergeStrategy };
 
-export const PLAYBOOK_SCHEMA_VERSION = 1;
-export const DEFAULT_PLAYBOOK_ID = 'default-general';
-
-export const StageKind = Object.freeze({
-  agent: 'agent',
-  parallel: 'parallel',
-  verifyRo: 'verify_ro',
-  humanGate: 'human_gate',
-});
-
-export const StageFailurePolicy = Object.freeze({
-  fail: 'fail',
-  parkHuman: 'park_human',
-  retryStage: 'retry_stage',
-});
+import { DEFAULT_PLAYBOOK_ID, PLAYBOOK_SCHEMA_VERSION, StageFailurePolicy, StageKind } from '../schema.mjs';
+export { DEFAULT_PLAYBOOK_ID, PLAYBOOK_SCHEMA_VERSION, StageFailurePolicy, StageKind };
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const HARNESS_RE = /^harness:[a-z0-9][a-z0-9_-]{0,63}$/;

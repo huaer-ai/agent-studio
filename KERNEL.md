@@ -11,7 +11,8 @@
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `daemon` | 执行端零依赖静态 Go Host Daemon（linux/amd64 & linux/arm64）、容器外 Egress Gateway、--network none Docker 沙箱、机械 :ro Verifier 挂载与反向 preview.sock 隧道 | `daemon/` | runtime | `daemon/proto/` | 40 | 0 | 0 | 3 |
 | `control_plane` | 业务 Layer 3 中央控制面核心与唯一薄 DSH 0.4 适配缝（单库 bindings.sqlite、Project 归属与全栈 BudgetLedger、透明路由 5 后端 + M8 Harness、dsh-schedule/dsh-auxiliary-model/sessionController/llm-stream 桥接、唯一桌面面板与 CLI/MCP 入口） | `packages/dsh-agent-studio/` | owner | `packages/dsh-agent-studio/ext-sdk.mjs`、`packages/dsh-agent-studio/ext-test-sdk.mjs` | 80 | 0 | 0 | 7 |
-| `extensions` | 纯 Node 零 DSH 依赖领域引擎（N1）：业务 Layer 1 薄助手核心（长期记忆、只读分诊策略、注意力压缩）+ 业务 Layer 2 分离异步通用编排壳（确定性 op_id 续跑、零 eval 声明式 Playbook 校验与默认通用编排）+ M4 PR 反应、M5 零打洞预览、M6 触发与 :ro Verifier、M7 PWA/IM 触点 | `packages/agent-studio-extensions/` | owner | `packages/agent-studio-extensions/schema.mjs`、`packages/agent-studio-extensions/index.mjs` | 74 | 0 | 0 | 13 |
+| `extensions` | 纯 Node 零 DSH 依赖交付与执行扩展引擎（N1）：M4 PR 自动反应、M5 零打洞预览代理、M6 Autopilot 熔断与 :ro Verifier、M7 移动 PWA/WebPush 与 IM 审批 | `packages/agent-studio-extensions/` | owner | `packages/agent-studio-extensions/schema.mjs`、`packages/agent-studio-extensions/index.mjs` | 76 | 0 | 0 | 13 |
+| `assistant` | 纯 Node 零 DSH 依赖业务 L1/L2 核心（N1，按 Q13 拆分内核文档、零拆库零拆插件）：业务 Layer 1 常驻个人助手（长期记忆、无工具只读分诊、零进程过夜检查点、跨工作区目标任务）+ 业务 Layer 2 声明式零 eval Playbook 与确定性 op_id 分离异步编排引擎 | `packages/agent-studio-assistant/` | owner | `packages/agent-studio-assistant/schema.mjs`、`packages/agent-studio-assistant/index.mjs` | 52 | 0 | 0 | 9 |
 
 ## 2. 系统之间
 
@@ -22,10 +23,13 @@ flowchart LR
   n0["daemon"]
   n1["control_plane"]
   n2["extensions"]
+  n3["assistant"]
   n1 -->|"daemon_rpc"| n0
   n1 -->|"extensions_api"| n2
+  n1 -->|"assistant_api"| n3
   n2 -->|"daemon_rpc"| n0
   n2 -->|"preview_ws"| n0
+  n2 -->|"assistant_api"| n3
   n1 -.->|"lifecycle_events"| n2
 ```
 
@@ -35,6 +39,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | `daemon` | `daemon_rpc` | rpc | versioned | control_plane（调用）、extensions（调用） |
 | `extensions` | `extensions_api` | lib | additive | control_plane（调用） |
+| `assistant` | `assistant_api` | lib | additive | control_plane（调用）、extensions（调用） |
 | `daemon` | `preview_ws` | rpc | additive | extensions（调用） |
 | `control_plane` | `lifecycle_events` | event | additive | extensions（订阅） |
 
@@ -66,6 +71,7 @@ _（无）_
 | Q16 | Layer 1 接入外部事件与长期记忆后，如何机械守住安全边界与全栈成本上限？ | A：机械切分无工具只读分诊态（外部事件禁写记忆、禁跨项目发指令、禁入主助手历史）与人类驱动态，拆分 owner / assistant_action / assistant_triage / automation 角色边界（收回 orchestrator 越权）；引入 Project 与全栈唯一 BudgetLedger，经 llm/stream 同步抛 LlmError 硬熔断（禁 pre-step reject 吞消息与 finish error 死循环，补保守兜底单价禁 $0 漏计并加并发预扣），收口中控助手/Verifier/Autopilot/交互远端回合 | 彻底封堵外部事件间接注入投毒长期记忆与零审批跨项目横向劫持的致命三元组，修复现有 4 处预算漏口与默认模型 $0 计费盲区 | — | — |
 | Q17 | 离桌与过夜场景下，短期高危审批与长周期人工决策如何解耦？ | A：保持短期高危审批 Nonce 与签名卡片/PWA 校验（I17），将过夜等待实现为零活进程、阶段边界持久化检查点（sleeping_awaiting_human 存 git ref / expected_head_sha / native_session_id 并释放进程与并发槽）；非审批晨间摘要严格走 I17 脱敏与最小载荷，晨醒复核快照与 BudgetLedger 后重新触发并签发新短期 Nonce | 适配非 ACP 后端启动即关 stdin 及 OAuth/看门狗/Egress 驱逐的机械事实，既守住短期防重放与零密文推送底线，又防止晨醒 TOCTOU 错跑 | — | — |
 | Q18 | Round 7 架构治理收口（依赖环、Schema v20、不变量锚点与验收、编排核收敛与 v0.4 遗留清理）如何落地？ | A：① store 零反向导入 extensions 且所有 control_plane->extensions 经单一 cli/extensions-port.mjs 端口收口；② 升至 Schema v20 将 9 张 L1/L2/L3 表纳入正式迁移与 verifyBackup 并扩展 hosts.transport 为 ('ssh','daemon')；③ 19 条 I# 补 ::Symbol 锚点并实测化三套验收套件；④ sandbox_pipeline/sandbox_review_loop 接入 Layer 2 WorkflowEngine 持久化执行；⑤ 清理/归档 v0.4 遗留目录与死测试并从生产 Profile 排除测试夹具 | 彻底消除隐性循环、备份盲区与验收假绿，使定义态内核与运行态代码 100% 咬合 | — | — |
+| Q19 | studio_assistant_tasks 正式入库与 Q13 业务 L1/L2 内核拆分如何落地？ | A：① SQLite 升至 Schema v21 正式迁移 studio_assistant_tasks 及双索引并纳入 verifyBackup 与 COUNTED；② 按 Q13 拆出第四子系统内核 assistant（packages/agent-studio-assistant/，纯 Node 零 DSH 依赖 N1），显式建模 L1（AssistantMemory/TriageItem/HumanCheckpoint/AssistantTask）与 L2（Playbook/WorkflowRun）及 I18–I21 与实测验收 E32–E38；③ 运行时维持单 SQLite bindings.sqlite、单 DSH 插件、单面板与单 control_plane 适配端口 cli/extensions-port.mjs，形成无环 DAG | 消除热备与迁移盲区，同时在不拆库不拆插件前提下解除 control_plane 80/80 与 extensions 74/80 视界上限并实现 L1/L2 100% 内核级契约与不变量守护 | — | — |
 
 ## 6. 变更记录
 
@@ -77,3 +83,4 @@ _（无）_
 | 2026-12-20 | v0.7 扩展 M8 声明式 ACP/CLI Harness 协议与 D6-B 持久化 Run 日志（SQLite Schema 19 run_history/run_events）及 M7.2 双向 IM 轻指令 | 零改代码纳管 Grok Build/Muse/Cursor CLI/Kimi/Pi、跨重启保留父子 Run 树与历史回放，并补齐移动端 IM 轻调度闭环 | daemon, control_plane, extensions |
 | 2026-12-29 | 确立三层业务架构并经双路独立红队实测修订 Q13–Q17（解耦单库单插件部署与内核拆分、精确化 DSH 0.4 复用边界与无工具分诊、锁定零 eval 声明式 Playbook 与分离异步引擎、llm/stream 同步硬熔断、零进程过夜检查点，并清理子系统内核越权与陈旧失实项） | 消除原 Super Agent 职责混同、修正 orchestrator 越权与 4 处陈旧失实，并提前规避 DSH 0.4 源码实测陷阱 | control_plane, extensions |
 | 2026-12-29 | Round 7 全量治理清零（Q1 显式限定 agy 短效只读单容器例外、Q18 锁定 Schema v20/单端口解耦/19 条 I# ::Symbol 锚点与实测验收/编排核收敛/v0.4 归档清理，并加固 ringbuf OOM 上限与 gitguard lfs/alternates） | 清零 Round 7 全仓安全、可靠性与内核一致性审计全部遗留项 | daemon, control_plane, extensions |
+| 2026-12-30 | 锁定 Q19：SQLite 升至 Schema v21 正式纳入 studio_assistant_tasks 与热备校验，并按 Q13 拆分第四纯 Node 子系统内核 assistant（建模 L1/L2 全部对象、状态机、I18–I21 与 E32–E38 实测验收，维持单库单插件单面板无环 DAG） | 消除跨工作区目标表的迁移与热备盲区，并解除 80 元素/24 KB 内核视界上限以实现 L1/L2 完整契约守护 | control_plane, extensions, assistant |

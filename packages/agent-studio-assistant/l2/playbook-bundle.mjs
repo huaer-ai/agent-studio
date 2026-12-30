@@ -1,11 +1,10 @@
 // Declarative Playbook extension validators (roles/stages/loops/isolation) & JSON Bundle Import/Export (Q15, Q16).
 // Pure Node, zero DSH dependency (N1). Strictly zero-eval and subtractive-privilege only.
 import { StudioError, fields, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { stripUnsafeText } from '../sanitize.mjs';
 
-export const PLAYBOOK_BUNDLE_FORMAT = 'agent-studio-playbook-bundle/v1';
-export const ParallelIsolation = Object.freeze({ shared: 'shared', worktree: 'worktree' });
-export const ParallelMergeStrategy = Object.freeze({ none: 'none', diffSummary: 'diff_summary', cherryPick: 'cherry_pick' });
+import { PLAYBOOK_BUNDLE_FORMAT, ParallelIsolation, ParallelMergeStrategy } from '../schema.mjs';
+export { PLAYBOOK_BUNDLE_FORMAT, ParallelIsolation, ParallelMergeStrategy };
 
 const VALID_ISOLATION = new Set(Object.values(ParallelIsolation));
 const VALID_MERGE = new Set(Object.values(ParallelMergeStrategy));

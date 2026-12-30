@@ -10,9 +10,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { PlaybookRegistry } from '../automation/playbook-registry.mjs';
-import { buildRolePrompt } from '../automation/workflow-blackboard.mjs';
-import { extractMemoryDrafts } from './assistant-memory-ops.mjs';
+import { PlaybookRegistry } from '../../agent-studio-assistant/index.mjs';
+import { buildRolePrompt } from '../../agent-studio-assistant/index.mjs';
+import { extractMemoryDrafts } from '../../agent-studio-assistant/index.mjs';
 import { sanitizeImAssistantReply } from './notify-assistant-push.mjs';
 import { MOBILE_HTML } from './mobile-pwa-assets.mjs';
 

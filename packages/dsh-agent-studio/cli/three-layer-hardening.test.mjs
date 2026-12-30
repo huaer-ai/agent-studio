@@ -15,7 +15,7 @@ import { RunLineageStore } from './run-lineage.mjs';
 import { RunJournalBuffer } from './run-journal-buffer.mjs';
 import { startParallelRace } from './parallel-race.mjs';
 import { createSuperAgentGuard } from './super-agent.mjs';
-import { StageKind, WorkflowEngine, WorkflowStatus } from '../../agent-studio-extensions/index.mjs';
+import { StageKind, WorkflowEngine, WorkflowStatus } from './extensions-port.mjs';
 
 function makeStore(t) {
   const root = mkdtempSync(join(tmpdir(), 'as-harden-'));

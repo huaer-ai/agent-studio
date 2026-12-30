@@ -63,9 +63,16 @@ export async function startDsh({root,sdk,modules,env={},backends=false,extraPlug
   rmSync(join(profile,'studio'),{recursive:true,force:true});
   cpSync(join(REPO,'packages/dsh-agent-studio'),join(profile,'studio'),{recursive:true});
   const extSrc=join(REPO,'packages/agent-studio-extensions');
+  const astSrc=join(REPO,'packages/agent-studio-assistant');
   if(existsSync(extSrc)) {
     rmSync(join(profile,'agent-studio-extensions'),{recursive:true,force:true});
     cpSync(extSrc,join(profile,'agent-studio-extensions'),{recursive:true});
+  }
+  if(existsSync(astSrc)) {
+    rmSync(join(profile,'agent-studio-assistant'),{recursive:true,force:true});
+    cpSync(astSrc,join(profile,'agent-studio-assistant'),{recursive:true});
+  }
+  if(existsSync(extSrc) || existsSync(astSrc)) {
     mkdirSync(join(profile,'dsh-agent-studio'),{recursive:true,mode:0o700});
     writeFileSync(join(profile,'dsh-agent-studio','ext-sdk.mjs'),"export * from '../studio/ext-sdk.mjs';\n");
   }

@@ -3,23 +3,11 @@
 // Mechanically blocks mutations from read-only `assistant_triage` contexts and rejects plaintext secrets.
 import { randomBytes } from 'node:crypto';
 import { StudioError, fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { redactForgeSecrets, stripUnsafeText } from '../sanitize.mjs';
 import { containsPlaintextSecret } from './assistant-memory.mjs';
 
-export const TaskStatus = Object.freeze({
-  todo: 'todo',
-  inProgress: 'in_progress',
-  waitingHuman: 'waiting_human',
-  blocked: 'blocked',
-  done: 'done',
-  cancelled: 'cancelled',
-});
-
-export const TaskPriority = Object.freeze({
-  high: 'high',
-  normal: 'normal',
-  low: 'low',
-});
+import { TaskPriority, TaskStatus } from '../schema.mjs';
+export { TaskPriority, TaskStatus };
 
 const VALID_STATUSES = new Set(Object.values(TaskStatus));
 const VALID_PRIORITIES = new Set(Object.values(TaskPriority));
@@ -223,16 +211,17 @@ export class AssistantTaskService {
     return formatTaskRow(row);
   }
 
-  list(principal, { status = null, project_id = null, environment_id = null, include_closed = false, limit = 50 } = {}) {
+  list(principal, { status: statusFilter = null, project_id = null, environment_id = null, include_closed = false, limit = 50 } = {}) {
     this.#ensure();
     const cap = Math.max(1, Math.min(200, Number(limit) || 50));
     const where = ['principal_id=?'];
     const args = [principal];
-    if (status && status !== 'all') {
-      requireThat(VALID_STATUSES.has(status), 'invalid-input', `invalid task status "${status}"`);
+    const showAll = statusFilter === 'all';
+    if (statusFilter && !showAll) {
+      requireThat(VALID_STATUSES.has(statusFilter), 'invalid-input', `invalid task status "${statusFilter}"`);
       where.push('status=?');
-      args.push(status);
-    } else if (!include_closed && status !== 'all') {
+      args.push(statusFilter);
+    } else if (!include_closed && !showAll) {
       where.push("status NOT IN ('done','cancelled')");
     }
     if (project_id) { where.push('project_id=?'); args.push(project_id); }

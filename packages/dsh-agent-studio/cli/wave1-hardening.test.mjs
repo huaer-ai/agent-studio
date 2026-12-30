@@ -22,7 +22,7 @@ import { buildUsageAnalytics, saveUsageBudget } from './usage-analytics.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { createRpcDispatcher } from './rpc-dispatch.mjs';
 import { normalizeModelMetadata } from './dsh-llm-bridge-format.mjs';
-import { runReadOnlyVerifier } from '../../agent-studio-extensions/index.mjs';
+import { runReadOnlyVerifier } from './extensions-port.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -311,7 +311,7 @@ describe('Wave 1.3: #162 global preset guard, via=mcp isolation, Checkpoint<->Wo
     const runtime = createThreeLayerRuntime({ store, workspaces: { list: () => [] } });
     t.after(() => runtime.dispose());
     let ran = false;
-    const { WorkflowEngine } = await import('../../agent-studio-extensions/index.mjs');
+    const { WorkflowEngine } = await import('./extensions-port.mjs');
     const engine = new WorkflowEngine({
       store,
       playbooks: runtime.playbooks,

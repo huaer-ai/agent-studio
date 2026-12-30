@@ -1,7 +1,7 @@
 // Layer 2 Structured Artifact Blackboard, Review Verdict Parser & Bounded Revision Loop-Back (Q15, Q16, I1/I17).
 // Pure Node, zero DSH dependency (N1). Never executes arbitrary expressions or persists plaintext secrets.
 import { now } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
+import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../sanitize.mjs';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ARTIFACT_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;

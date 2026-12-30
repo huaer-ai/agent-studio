@@ -2,15 +2,11 @@
 // Pure-Node SQLite persistence with expected_head_sha TOCTOU guard, morning budget verification,
 // atomic CAS transition, and expiry tracking (zero live processes or held concurrency slots overnight).
 import { StudioError, fields, id, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
-import { NOTIFY_LIMITS } from './constants.mjs';
+import { redactForgeSecrets, stripUnsafeText } from '../sanitize.mjs';
+import { ASSISTANT_LIMITS } from '../schema.mjs';
 
-export const HumanCheckpointState = Object.freeze({
-  sleepingAwaitingHuman: 'sleeping_awaiting_human',
-  resumed: 'resumed',
-  cancelled: 'cancelled',
-  expired: 'expired',
-});
+import { HumanCheckpointState } from '../schema.mjs';
+export { HumanCheckpointState };
 
 export function ensureHumanCheckpointsTable(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
@@ -40,7 +36,7 @@ export function ensureHumanCheckpointsTable(store) {
   return true;
 }
 
-export function sanitizeDigestLine(raw, maxChars = NOTIFY_LIMITS.maxImSummaryChars) {
+export function sanitizeDigestLine(raw, maxChars = ASSISTANT_LIMITS.maxDigestSummaryChars) {
   return redactForgeSecrets(stripUnsafeText(raw)).replace(/\s+/g, ' ').trim().slice(0, maxChars);
 }
 

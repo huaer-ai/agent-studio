@@ -26,7 +26,7 @@ export const MANIFEST_FORMAT=1;
 const DATABASE='bindings.sqlite';
 const DAEMON_TOKENS='daemon-tokens.json';
 // Tables worth counting in the manifest, so a person can see what a backup holds without opening it.
-const COUNTED=['hosts','workspaces','environment_profiles','host_profiles','audit_events','studio_projects','budget_ledger_entries','studio_memory_entries','studio_workflow_runs'];
+const COUNTED=['hosts','workspaces','environment_profiles','host_profiles','audit_events','studio_projects','budget_ledger_entries','studio_memory_entries','studio_assistant_tasks','studio_workflow_runs'];
 
 const sha256=path=>createHash('sha256').update(readFileSync(path)).digest('hex');
 const pluginVersion=()=>JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
@@ -198,6 +198,7 @@ function validateStudioSnapshotSchema(db,version) {
   if(version>=18) required.push('push_subscriptions','notification_channels','approval_nonces');
   if(version>=19) required.push('run_history','run_events');
   if(version>=20) required.push('studio_projects','studio_project_workspaces','budget_ledger_entries','studio_memory_entries','studio_triage_items','studio_human_checkpoints','studio_playbooks','studio_workflow_runs','studio_workflow_stages');
+  if(version>=21) required.push('studio_assistant_tasks');
   const missing=required.filter(name=>!present.has(name));
   if(missing.length>0) fail('backup-corrupt',`the snapshot is missing required Agent Studio tables: ${missing.join(', ')}`);
   let principal;

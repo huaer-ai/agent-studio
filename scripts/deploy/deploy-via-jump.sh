@@ -210,7 +210,7 @@ if [ "$REMOTE_DIR" != '$HOME/agent-studio' ]; then
   REMOTE_DIR_EXPR="$(printf '%q' "$REMOTE_DIR")"
 fi
 ssh -F "$SSH_CFG" studio-deploy-target "mkdir -p ${REMOTE_DIR_EXPR}"
-cat "$BUNDLE_TAR" | ssh -F "$SSH_CFG" studio-deploy-target "tar -xzf - -C ${REMOTE_DIR_EXPR}"
+cat "$BUNDLE_TAR" | ssh -F "$SSH_CFG" studio-deploy-target "cd ${REMOTE_DIR_EXPR} && rm -rf packages/dsh-agent-studio packages/agent-studio-extensions packages/agent-studio-assistant && tar -xzf -"
 
 echo "==> [4/4] Updating Agent Studio DSH profile & restarting :${DSH_PORT} on ${TARGET_SPEC}..."
 ssh -F "$SSH_CFG" studio-deploy-target "DSH_PORT=$(printf '%q' "$DSH_PORT") DSH_BIND=$(printf '%q' "$DSH_BIND") DSH_PROFILE_NAME=$(printf '%q' "$DSH_PROFILE_NAME") REMOTE_DIR_RAW=$(printf '%q' "$REMOTE_DIR") bash -s" <<'REMOTE_SH'
@@ -332,7 +332,7 @@ else
   done
 fi
 
-# 4) Install locked SDK/deps & refresh DSH profile studio/ + agent-studio-extensions/
+# 4) Install locked SDK/deps & refresh DSH profile studio/ + agent-studio-extensions/ + agent-studio-assistant/
 echo "  Installing updated Agent Studio v1.0 profile into $DSH_HOME/profiles/$DSH_PROFILE_NAME (node $(node -v))..."
 if [ -n "$DOCS_DIR" ]; then
   AGENT_STUDIO_DOCUMENTS_DIR="$DOCS_DIR" DSH_HOME="$DSH_HOME" DSH_PROFILE_NAME="$DSH_PROFILE_NAME" \

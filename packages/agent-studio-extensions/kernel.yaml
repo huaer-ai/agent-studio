@@ -3,11 +3,11 @@ metamodel: 2
 
 kernel:
   name: extensions
-  purpose: "纯 Node 零 DSH 依赖引擎（N1）：L1 助手 + L2 声明式 Playbook 编排壳 + M4–M7。"
+  purpose: "纯 Node 零 DSH 扩展（N1）：M4 PR、M5 预览、M6 Autopilot/:ro、M7 PWA/IM。"
   non_goals:
-    - "禁自动合 PR/未验签 Webhook/匿名审批/降级 :ro 与 auto_allow；零原生 App/DSH 依赖/三方 WebPush/三方 JS；分诊禁写记忆"
+    - "禁自动合 PR/未验签 Webhook/匿名审批/降级 :ro 与 auto_allow；零原生 App/DSH/三方 WebPush"
   status: confirmed
-  date: "2026-12-29"
+  date: "2026-12-30"
   acceptance: acceptance/
 
 scenario:
@@ -200,37 +200,37 @@ link:
 
 module:
   ext_schema:
-    def: Schema 16–18 迁移与状态枚举
+    def: Schema 16–18 与枚举
     kind: kernel
     paths: [schema.mjs]
     depends_on: []
     source: human
   forge:
-    def: M4 PR 反应与输入清洗
+    def: M4 PR 反应
     kind: branch
     paths: [forge/]
     depends_on: [ext_schema]
     source: human
   preview:
-    def: M5 零打洞预览代理与 preview-ws
+    def: M5 预览代理
     kind: branch
     paths: [preview/]
     depends_on: [ext_schema]
     source: human
   autopilot:
-    def: M6 调度预算熔断与 :ro Verifier
+    def: M6 Autopilot/:ro Verifier
     kind: branch
     paths: [automation/]
     depends_on: [ext_schema, forge]
     source: human
   notify:
-    def: M7 纯 Node WebPush/PWA 与 IM 适配
+    def: M7 WebPush/PWA 与 IM
     kind: branch
     paths: [notify/]
     depends_on: [ext_schema, forge]
     source: human
   ext_entry:
-    def: 对外装配导出（index.mjs）
+    def: 导出装配
     kind: branch
     paths: [index.mjs]
     depends_on: [ext_schema, forge, preview, autopilot, notify]
@@ -358,12 +358,12 @@ action:
     source: human
   reactToPullRequest:
     term: PR 自动反应
-    def: ETag 轮询、清洗、路径守卫与预算修复
+    def: ETag 轮询清洗与预算修复
     kind: orchestrate
     module: forge
     on: [PrBinding]
     writes: [PrBinding.auto_rounds_used]
-    calls: [code_forge, daemon_rpc]
+    calls: [code_forge, daemon_rpc, assistant_api]
     actors: [owner, orchestrator]
     atomic: false
     idempotent_by: none
@@ -431,7 +431,7 @@ action:
     creates: [AutopilotRun]
     writes: [AutopilotRun.verdict]
     invokes: [runReadOnlyVerifier]
-    calls: [daemon_rpc]
+    calls: [daemon_rpc, assistant_api]
     actors: [owner, orchestrator, automation]
     atomic: true
     idempotent_by: trigger_key
@@ -538,7 +538,7 @@ role:
     source: human
   automation:
     term: 触发器
-    def: 后台 Webhook/Cron 熔断触发与 7B 回调
+    def: Webhook/Cron 触发与 7B 回调
     kind: system
     anchor: automation/autopilot-service.mjs::AutopilotService
     source: human
@@ -581,6 +581,14 @@ failure:
     response: fail
     leaves: PushSubscriptionState.revoked
     user_sees: 401 / 403 / 410
+    source: human
+  F15:
+    def: L2 桥接不可用
+    during: [reactToPullRequest, triggerAutopilot]
+    cause: unavailable
+    dependency: assistant_api
+    response: fail
+    user_sees: unavailable
     source: human
 
 contract:
@@ -660,6 +668,15 @@ dependency:
     assumes: preview.sock
     replaceable: hard
     why: 端口预览
+    source: human
+  assistant_api:
+    def: 清洗与 L2 桥接
+    kind: service
+    provided_by: assistant.assistant_api
+    port: [forge/, automation/]
+    assumes: exports
+    replaceable: easy
+    why: 清洗与 L2 桥接
     source: human
 
 quality:

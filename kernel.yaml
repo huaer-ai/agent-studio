@@ -15,7 +15,7 @@ kernel:
     - "不重造 DSH 0.4 已原生提供的定时巡检（dsh-schedule）、跨会话底座（sessionController）、目标循环（dsh-goal）、共享任务板（dsh-agent-team）与辅助模型（dsh-auxiliary-model）；不把 dsh-schedule（60s 节流/单飞锁）误作高频外部事件总线，也不无 ACL 全局放开 session_send_message"
     - "不为业务三层而拆多 SQLite 库或割裂的多套 DSH 插件与 Web 面板（维持单库 bindings.sqlite 事务一致性与单面板；内核文档可按 24 KB / 80 元素上限独立演进拆分）"
   status: confirmed
-  date: "2026-12-29"
+  date: "2026-12-30"
 
 systems:
   daemon:
@@ -32,12 +32,19 @@ systems:
       - packages/dsh-agent-studio/ext-sdk.mjs
       - packages/dsh-agent-studio/ext-test-sdk.mjs
   extensions:
-    def: "纯 Node 零 DSH 依赖领域引擎（N1）：业务 Layer 1 薄助手核心（长期记忆、只读分诊策略、注意力压缩）+ 业务 Layer 2 分离异步通用编排壳（确定性 op_id 续跑、零 eval 声明式 Playbook 校验与默认通用编排）+ M4 PR 反应、M5 零打洞预览、M6 触发与 :ro Verifier、M7 PWA/IM 触点"
+    def: "纯 Node 零 DSH 依赖交付与执行扩展引擎（N1）：M4 PR 自动反应、M5 零打洞预览代理、M6 Autopilot 熔断与 :ro Verifier、M7 移动 PWA/WebPush 与 IM 审批"
     path: packages/agent-studio-extensions
     owner: owner
     exports:
       - packages/agent-studio-extensions/schema.mjs
       - packages/agent-studio-extensions/index.mjs
+  assistant:
+    def: "纯 Node 零 DSH 依赖业务 L1/L2 核心（N1，按 Q13 拆分内核文档、零拆库零拆插件）：业务 Layer 1 常驻个人助手（长期记忆、无工具只读分诊、零进程过夜检查点、跨工作区目标任务）+ 业务 Layer 2 声明式零 eval Playbook 与确定性 op_id 分离异步编排引擎"
+    path: packages/agent-studio-assistant
+    owner: owner
+    exports:
+      - packages/agent-studio-assistant/schema.mjs
+      - packages/agent-studio-assistant/index.mjs
 
 decision:
   Q1:
@@ -143,6 +150,15 @@ decision:
     chosen: A
     why: "彻底消除隐性循环、备份盲区与验收假绿，使定义态内核与运行态代码 100% 咬合"
     source: human
+  Q19:
+    question: "studio_assistant_tasks 正式入库与 Q13 业务 L1/L2 内核拆分如何落地？"
+    options:
+      A: "① SQLite 升至 Schema v21 正式迁移 studio_assistant_tasks 及双索引并纳入 verifyBackup 与 COUNTED；② 按 Q13 拆出第四子系统内核 assistant（packages/agent-studio-assistant/，纯 Node 零 DSH 依赖 N1），显式建模 L1（AssistantMemory/TriageItem/HumanCheckpoint/AssistantTask）与 L2（Playbook/WorkflowRun）及 I18–I21 与实测验收 E32–E38；③ 运行时维持单 SQLite bindings.sqlite、单 DSH 插件、单面板与单 control_plane 适配端口 cli/extensions-port.mjs，形成无环 DAG"
+      B: "继续停留在 Schema v20 懒建表并将 L1/L2 挤入已达上限的 control_plane/extensions 内核"
+    chosen: A
+    why: "消除热备与迁移盲区，同时在不拆库不拆插件前提下解除 control_plane 80/80 与 extensions 74/80 视界上限并实现 L1/L2 100% 内核级契约与不变量守护"
+    deviates: "仅在内核文档与纯 Node 包层面解耦 L1/L2，运行时维持单库单插件单面板"
+    source: human
 
 log:
   - date: "2026-12-04"
@@ -169,6 +185,10 @@ log:
     change: Round 7 全量治理清零（Q1 显式限定 agy 短效只读单容器例外、Q18 锁定 Schema v20/单端口解耦/19 条 I# ::Symbol 锚点与实测验收/编排核收敛/v0.4 归档清理，并加固 ringbuf OOM 上限与 gitguard lfs/alternates）
     why: 清零 Round 7 全仓安全、可靠性与内核一致性审计全部遗留项
     affected: [daemon, control_plane, extensions]
+  - date: "2026-12-30"
+    change: 锁定 Q19：SQLite 升至 Schema v21 正式纳入 studio_assistant_tasks 与热备校验，并按 Q13 拆分第四纯 Node 子系统内核 assistant（建模 L1/L2 全部对象、状态机、I18–I21 与 E32–E38 实测验收，维持单库单插件单面板无环 DAG）
+    why: 消除跨工作区目标表的迁移与热备盲区，并解除 80 元素/24 KB 内核视界上限以实现 L1/L2 完整契约守护
+    affected: [control_plane, extensions, assistant]
 
 check:
   view: compact

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { EnvironmentState, HostState, Store, StudioError } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
-import { WorkflowEngine, runReadOnlyVerifier } from '../../agent-studio-extensions/index.mjs';
+import { WorkflowEngine, runReadOnlyVerifier } from './extensions-port.mjs';
 import { BudgetLedger } from './budget-ledger.mjs';
 import { createThreeLayerRuntime, dispatchThreeLayerRpc } from './three-layer-runtime.mjs';
 import { buildUsageAnalytics } from './usage-analytics.mjs';

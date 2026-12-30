@@ -2,8 +2,8 @@
 // Pure-Node engine (N1): zero DSH dependency; delegates overnight checkpoints to `assistant-checkpoints.mjs`.
 import { randomBytes } from 'node:crypto';
 import { fields, id, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { sanitizeCommentBody } from '../forge/forge-sanitize.mjs';
-import { NOTIFY_LIMITS } from './constants.mjs';
+import { sanitizeCommentBody } from '../sanitize.mjs';
+import { ASSISTANT_LIMITS } from '../schema.mjs';
 import {
   HumanCheckpointState, cancelHumanCheckpoint, ensureHumanCheckpointsTable, getHumanCheckpoint,
   listHumanCheckpoints, parkHumanCheckpoint, resumeHumanCheckpoint, sanitizeDigestLine,
@@ -14,28 +14,8 @@ import {
 
 export { HumanCheckpointState };
 
-export const TriageSourceKind = Object.freeze({
-  prEvent: 'pr_event',
-  ciEvent: 'ci_event',
-  webhook: 'webhook',
-  runTerminal: 'run_terminal',
-  autopilot: 'autopilot',
-  workflow: 'workflow',
-  manual: 'manual',
-});
-
-export const TriagePriority = Object.freeze({
-  urgent: 'urgent',
-  action: 'action',
-  info: 'info',
-  noise: 'noise',
-});
-
-export const TriageState = Object.freeze({
-  open: 'open',
-  dismissed: 'dismissed',
-  promoted: 'promoted',
-});
+import { TriagePriority, TriageSourceKind, TriageState } from '../schema.mjs';
+export { TriagePriority, TriageSourceKind, TriageState };
 
 const VALID_SOURCES = new Set(Object.values(TriageSourceKind));
 const VALID_PRIORITIES = new Set(Object.values(TriagePriority));
@@ -429,12 +409,12 @@ export class AssistantTriageService {
 
     const compactTriage = triage.map(t => ({
       triage_id: t.triage_id, project_id: t.project_id, priority: t.priority, requires_human: t.requires_human,
-      title: sanitizeDigestLine(t.title, 100), summary: sanitizeDigestLine(t.summary, NOTIFY_LIMITS.maxImSummaryChars), suggested_action: sanitizeDigestLine(t.suggested_action, 140),
+      title: sanitizeDigestLine(t.title, 100), summary: sanitizeDigestLine(t.summary, ASSISTANT_LIMITS.maxDigestSummaryChars), suggested_action: sanitizeDigestLine(t.suggested_action, 140),
     }));
     const compactCheckpoints = checkpoints.map(c => ({
       checkpoint_id: c.checkpoint_id, project_id: c.project_id, environment_id: c.environment_id,
       git_ref: c.git_ref, expected_head_sha: c.expected_head_sha ? c.expected_head_sha.slice(0, 12) : null,
-      title: sanitizeDigestLine(c.title, 100), summary: sanitizeDigestLine(c.summary, NOTIFY_LIMITS.maxImSummaryChars), expires_at: c.expires_at,
+      title: sanitizeDigestLine(c.title, 100), summary: sanitizeDigestLine(c.summary, ASSISTANT_LIMITS.maxDigestSummaryChars), expires_at: c.expires_at,
     }));
 
     const todayUsd = (budgetSummary && typeof budgetSummary.today_usd === 'number' && Number.isFinite(budgetSummary.today_usd))

@@ -1,0 +1,517 @@
+# 子系统内核：assistant（业务 L1 常驻个人助手 + 业务 L2 声明式 Playbook 与分离异步编排壳）
+metamodel: 2
+
+kernel:
+  name: assistant
+  purpose: "纯 Node 零 DSH 依赖（N1）业务 L1/L2 核心：L1 长期记忆、无工具只读分诊、零进程过夜检查点与跨工作区目标任务；L2 零 eval 声明式 Playbook 与确定性 op_id 分离异步编排引擎。"
+  non_goals:
+    - "禁分诊态写记忆/改任务/跨项目发指令（Q16）；禁中控加载第三方 JS/eval Playbook（Q15）；禁明文密钥落记忆/任务/黑板；禁挂起活进程等过夜审批（Q17）；零 DSH 依赖（N1）"
+  status: confirmed
+  date: "2026-12-30"
+  acceptance: acceptance/
+
+dimensions:
+  K10:
+    na: "纯 Node 零外部服务/网络依赖领域引擎（N1），不直连外部网络或第三方 API，仅使用 control_plane.exports 暴露的轻量 Store/StudioError/redact 原语"
+
+scenario:
+  S1:
+    title: L1 · 长期记忆与跨工作区目标
+    def: 维护分层个人记忆与多工作区目标任务
+    actor: owner
+    steps: [manageAssistantMemory, manageAssistantTask]
+    outcome: 拒明文与分诊态写入，确认与删除仅 owner
+    examples: [E32, E33]
+    source: human
+  S2:
+    title: L1 · 无工具只读分诊与零进程检查点
+    def: 清洗归并外部高频事件并在阶段边界停泊过夜检查点
+    actor: assistant_triage
+    steps: [ingestTriageEvent, parkAndResumeCheckpoint]
+    outcome: 数据信封隔离外源输入，唤醒校验 HEAD 防 TOCTOU
+    examples: [E34, E35]
+    source: human
+  S3:
+    title: L2 · 声明式 Playbook 与分离异步编排
+    def: 装载零 eval 声明式编排并以确定性 op_id 分离异步执行与续跑
+    actor: owner
+    steps: [managePlaybook, executeDetachedWorkflow]
+    outcome: 权限只减不增，重启幂等续跑，冲突参数立拒
+    examples: [E36, E37, E38]
+    source: human
+
+value:
+  MemoryScope:
+    def: 记忆作用域
+    base: enum
+    values: [global, project]
+    anchor: schema.mjs::MemoryScope
+    source: human
+  MemoryCategory:
+    def: 记忆类别
+    base: enum
+    values: [preference, decision, fact, contact, workflow_note]
+    anchor: schema.mjs::MemoryCategory
+    source: human
+  TriagePriority:
+    def: 分诊优先级
+    base: enum
+    values: [urgent, action, info, noise]
+    anchor: schema.mjs::TriagePriority
+    source: human
+  TaskPriority:
+    def: 目标任务优先级
+    base: enum
+    values: [high, normal, low]
+    anchor: schema.mjs::TaskPriority
+    source: human
+  StageKind:
+    def: 编排阶段类型
+    base: enum
+    values: [agent, verify_ro, human_gate, parallel]
+    anchor: schema.mjs::StageKind
+    source: human
+  ParallelIsolation:
+    def: 并行任务隔离模式
+    base: enum
+    values: [shared, worktree]
+    anchor: schema.mjs::ParallelIsolation
+    source: human
+
+object:
+  AssistantMemory:
+    term: 长期记忆条目
+    def: 分层个人偏好、决策与工作区事实（草稿待 owner 确认）
+    module: assistant_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      scope: MemoryScope
+      category: MemoryCategory
+      mem_key: { type: string }
+      confirmed: { type: bool }
+    persisted: true
+    lifecycle: { retain: 归档或 owner 显式删除前保留, delete: soft }
+    owner: principal_id
+    readers: [owner, assistant_action]
+    anchor: schema.mjs::studio_memory_entries
+    source: human
+  TriageItem:
+    term: 分诊建议项
+    def: 无工具只读分诊落库的结构化注意力条目（不进主助手历史）
+    module: assistant_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      source_kind: { type: string, immutable: true }
+      priority: TriagePriority
+      state: TriageState
+    persisted: true
+    lifecycle: { retain: 解决或清理前保留, delete: soft }
+    owner: principal_id
+    readers: [owner, assistant_action, assistant_triage]
+    anchor: schema.mjs::studio_triage_items
+    source: human
+  HumanCheckpoint:
+    term: 零进程过夜检查点
+    def: 阶段边界持久化检查点（存 git_ref/expected_head_sha 释放活进程）
+    module: assistant_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      workflow_run_id: { type: string? }
+      expected_head_sha: { type: string? }
+      state: HumanCheckpointState
+    persisted: true
+    lifecycle: { retain: 唤醒、取消或过期前持久保留, delete: soft }
+    owner: principal_id
+    readers: [owner, assistant_action]
+    anchor: schema.mjs::studio_human_checkpoints
+    source: human
+  AssistantTask:
+    term: 跨工作区目标任务
+    def: 常驻个人助手跟踪的跨环境/会话/编排目标与下一步（Schema v21）
+    module: assistant_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      title: { type: string }
+      priority: TaskPriority
+      status: TaskStatus
+    persisted: true
+    lifecycle: { retain: 完成或 owner 删除前保留, delete: hard }
+    owner: principal_id
+    readers: [owner, assistant_action]
+    anchor: schema.mjs::studio_assistant_tasks
+    source: human
+  Playbook:
+    term: 声明式编排模板
+    def: 纯声明式、零 eval、权限只减不增的外部或默认编排配置包
+    module: assistant_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      name: { type: string }
+      stage_kinds: "[StageKind]"
+      parallel_isolation: ParallelIsolation
+      stages_count: { type: int }
+    persisted: true
+    lifecycle: { retain: 删除前保留，内置默认不可删, delete: hard }
+    owner: principal_id
+    readers: [owner, assistant_action]
+    anchor: schema.mjs::studio_playbooks
+    source: human
+  WorkflowRun:
+    term: 分离异步编排运行
+    def: 持久化多阶段编排实例（op_id 幂等、黑板产物与重启续跑）
+    module: assistant_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      op_id: { type: string, immutable: true }
+      playbook_id: { type: string, immutable: true }
+      workflow_status: WorkflowStatus
+      current_stage_id: { type: string? }
+    persisted: true
+    lifecycle: { retain: 终态持久化留档, delete: hard }
+    owner: principal_id
+    readers: [owner, assistant_action]
+    anchor: schema.mjs::studio_workflow_runs
+    source: human
+
+link:
+  workflow_playbook:
+    from: WorkflowRun
+    to: Playbook
+    card: "n:1"
+    via: playbook_id
+    def: 编排运行固化快照来源 Playbook
+    source: human
+  checkpoint_workflow:
+    from: HumanCheckpoint
+    to: WorkflowRun
+    card: "n:1"
+    via: workflow_run_id
+    def: 过夜检查点可关联暂停中的编排运行
+    source: human
+
+module:
+  assistant_schema:
+    def: L1/L2 状态枚举、常量与表符号（零依赖内核）
+    kind: kernel
+    paths: [schema.mjs]
+    depends_on: []
+    source: human
+  sanitize:
+    def: 跨系统复用的外源文本清洗与明文密文检测擦除
+    kind: kernel
+    paths: [sanitize.mjs]
+    depends_on: []
+    source: human
+  personal_assistant:
+    def: L1 长期记忆、无工具分诊、过夜检查点与跨工作区目标任务
+    kind: branch
+    paths: [l1/]
+    depends_on: [assistant_schema, sanitize]
+    source: human
+  workflow_shell:
+    def: L2 声明式 Playbook 校验与分离异步编排引擎
+    kind: branch
+    paths: [l2/]
+    depends_on: [assistant_schema, sanitize]
+    source: human
+  assistant_entry:
+    def: 对外装配导出（index.mjs）
+    kind: branch
+    paths: [index.mjs]
+    depends_on: [assistant_schema, sanitize, personal_assistant, workflow_shell]
+    source: human
+
+machine:
+  TriageState:
+    object: TriageItem
+    field: state
+    states: { open: 待处理, dismissed: 已忽略, promoted: 已升级处理 }
+    initial: open
+    terminal: [dismissed, promoted]
+    transitions:
+      - { from: open, to: dismissed, by: ingestTriageEvent }
+      - { from: open, to: promoted, by: ingestTriageEvent }
+    writes_in: [l1/assistant-triage.mjs]
+    scope: [l1/assistant-triage.mjs]
+    anchor: schema.mjs::TriageState
+    source: human
+  HumanCheckpointState:
+    object: HumanCheckpoint
+    field: state
+    states: { sleeping_awaiting_human: 停泊待人工, resumed: 已唤醒, cancelled: 已取消, expired: 已过期 }
+    initial: sleeping_awaiting_human
+    terminal: [resumed, cancelled, expired]
+    transitions:
+      - { from: sleeping_awaiting_human, to: resumed, by: parkAndResumeCheckpoint }
+      - { from: sleeping_awaiting_human, to: cancelled, by: parkAndResumeCheckpoint }
+      - { from: sleeping_awaiting_human, to: expired, by: parkAndResumeCheckpoint }
+    writes_in: [l1/assistant-checkpoints.mjs]
+    scope: [l1/assistant-checkpoints.mjs]
+    anchor: schema.mjs::HumanCheckpointState
+    source: human
+  TaskStatus:
+    object: AssistantTask
+    field: status
+    states: { todo: 待开始, in_progress: 进行中, waiting_human: 待人工, blocked: 受阻, done: 已完成, cancelled: 已取消 }
+    initial: todo
+    terminal: [done, cancelled]
+    transitions:
+      - { from: todo, to: in_progress, by: manageAssistantTask }
+      - { from: todo, to: waiting_human, by: manageAssistantTask }
+      - { from: todo, to: blocked, by: manageAssistantTask }
+      - { from: todo, to: done, by: manageAssistantTask }
+      - { from: todo, to: cancelled, by: manageAssistantTask }
+      - { from: in_progress, to: waiting_human, by: manageAssistantTask }
+      - { from: in_progress, to: blocked, by: manageAssistantTask }
+      - { from: in_progress, to: done, by: manageAssistantTask }
+      - { from: in_progress, to: cancelled, by: manageAssistantTask }
+      - { from: waiting_human, to: in_progress, by: manageAssistantTask }
+      - { from: waiting_human, to: blocked, by: manageAssistantTask }
+      - { from: waiting_human, to: done, by: manageAssistantTask }
+      - { from: waiting_human, to: cancelled, by: manageAssistantTask }
+      - { from: blocked, to: in_progress, by: manageAssistantTask }
+      - { from: blocked, to: waiting_human, by: manageAssistantTask }
+      - { from: blocked, to: done, by: manageAssistantTask }
+      - { from: blocked, to: cancelled, by: manageAssistantTask }
+    writes_in: [l1/assistant-tasks.mjs]
+    scope: [l1/assistant-tasks.mjs]
+    anchor: schema.mjs::TaskStatus
+    source: human
+  WorkflowStatus:
+    object: WorkflowRun
+    field: workflow_status
+    states: { queued: 排队, running: 运行中, sleeping_awaiting_human: 停泊待人工, completed: 完成, failed: 失败, cancelled: 已取消 }
+    initial: queued
+    terminal: [completed, failed, cancelled]
+    transitions:
+      - { from: queued, to: running, by: executeDetachedWorkflow }
+      - { from: running, to: sleeping_awaiting_human, by: executeDetachedWorkflow }
+      - { from: sleeping_awaiting_human, to: running, by: executeDetachedWorkflow }
+      - { from: running, to: completed, by: executeDetachedWorkflow }
+      - { from: running, to: failed, by: executeDetachedWorkflow }
+      - { from: queued, to: cancelled, by: executeDetachedWorkflow }
+      - { from: running, to: cancelled, by: executeDetachedWorkflow }
+      - { from: sleeping_awaiting_human, to: cancelled, by: executeDetachedWorkflow }
+      - { from: sleeping_awaiting_human, to: failed, by: executeDetachedWorkflow }
+    writes_in: [l2/workflow-engine.mjs, l2/workflow-helpers.mjs]
+    scope: [l2/workflow-engine.mjs, l2/workflow-helpers.mjs]
+    anchor: schema.mjs::WorkflowStatus
+    source: human
+
+action:
+  manageAssistantMemory:
+    term: 管理长期记忆
+    def: 写入、提议草稿、确认、归档、压缩与删除分层记忆，拒明文密钥与分诊态写入
+    module: personal_assistant
+    on: [AssistantMemory]
+    creates: [AssistantMemory]
+    writes: [AssistantMemory.confirmed, AssistantMemory.mem_key]
+    actors: [owner, assistant_action]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: l1/assistant-memory.mjs::AssistantMemoryService
+    source: human
+  manageAssistantTask:
+    term: 管理跨工作区目标任务
+    def: 创建、推进、关联环境/会话/编排与删除目标任务，禁分诊态写与明文密钥
+    module: personal_assistant
+    on: [AssistantTask]
+    creates: [AssistantTask]
+    writes: [AssistantTask.title, AssistantTask.priority]
+    actors: [owner, assistant_action]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: l1/assistant-tasks.mjs::AssistantTaskService
+    source: human
+  ingestTriageEvent:
+    term: 只读分诊外部事件
+    def: 清洗归并外部高频事件、落库分诊建议并按 owner 指令解决或升级
+    module: personal_assistant
+    on: [TriageItem]
+    creates: [TriageItem]
+    writes: [TriageItem.priority]
+    actors: [assistant_triage, owner]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: l1/assistant-triage.mjs::AssistantTriageService
+    source: human
+  parkAndResumeCheckpoint:
+    term: 停泊与唤醒过夜检查点
+    def: 在阶段边界零进程停泊并持久化 git_ref/expected_head_sha，唤醒强核验 HEAD 防 TOCTOU
+    module: personal_assistant
+    on: [HumanCheckpoint]
+    creates: [HumanCheckpoint]
+    writes: [HumanCheckpoint.expected_head_sha]
+    actors: [owner, assistant_action]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: l1/assistant-checkpoints.mjs::parkHumanCheckpoint
+    source: human
+  managePlaybook:
+    term: 管理声明式 Playbook
+    def: 校验零 eval 声明式编排配置包、导入导出并与 Project 策略交集裁剪
+    module: workflow_shell
+    on: [Playbook]
+    creates: [Playbook]
+    writes: [Playbook.name, Playbook.stages_count]
+    actors: [owner]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: l2/playbook-registry.mjs::PlaybookRegistry
+    source: human
+  executeDetachedWorkflow:
+    term: 执行分离异步编排
+    def: 以 op_id 幂等启动多阶段编排、支持重启续跑、并行 worktree 隔离与过夜停泊恢复
+    kind: orchestrate
+    module: workflow_shell
+    on: [Playbook, WorkflowRun]
+    params: { op_id: string }
+    creates: [WorkflowRun]
+    writes: [WorkflowRun.current_stage_id]
+    actors: [owner, assistant_action]
+    atomic: true
+    idempotent_by: op_id
+    concurrency: none
+    anchor: l2/workflow-engine.mjs::WorkflowEngine
+    source: human
+
+rule:
+  I18:
+    def: 记忆与任务安全边界：分诊态禁写记忆/任务，明文密钥立拒，草稿确认与硬删除仅 owner
+    kind: invariant
+    on: [AssistantMemory.confirmed, AssistantTask.title]
+    enforced_by: [l1/assistant-memory.mjs::containsPlaintextSecret, l1/assistant-memory.mjs::AssistantMemoryService, l1/assistant-tasks.mjs::AssistantTaskService]
+    why: 阻断外源注入投毒长期记忆与任务表（Q16）
+    source: human
+  I19:
+    def: 无工具只读分诊与零进程检查点：外源建议数据信封隔离，过夜唤醒校验 HEAD 防 TOCTOU
+    kind: invariant
+    on: [TriageItem.priority, HumanCheckpoint.expected_head_sha]
+    enforced_by: [l1/assistant-triage.mjs::wrapUntrustedTriageItems, l1/assistant-checkpoints.mjs::parkHumanCheckpoint, l1/assistant-checkpoints.mjs::resumeHumanCheckpoint]
+    why: 防止外源提示注入劫持主助手及晨醒代码漂移错跑（Q14/Q17）
+    source: human
+  I20:
+    def: 纯声明式零 eval Playbook 与权限只减不增：禁代码键与越权字段，按 Project 策略交集裁剪
+    kind: invariant
+    on: [Playbook.name]
+    enforced_by: [l2/playbook-registry.mjs::validatePlaybookSpec, l2/playbook-registry.mjs::intersectPlaybookWithPolicy]
+    why: 杜绝第三方可执行代码进入中控并守住最小权限（Q15）
+    source: human
+  I21:
+    def: 分离异步编排幂等续跑：op_id 幂等且重放核验参数一致，阶段级确定性 op_id 跨重启续接
+    kind: invariant
+    on: [WorkflowRun.op_id, WorkflowRun.current_stage_id]
+    enforced_by: [l2/workflow-helpers.mjs::deterministicStageOpId, l2/workflow-engine.mjs::WorkflowEngine]
+    why: 消除同步重启即死与重复派发风险（Q15）
+    source: human
+
+role:
+  owner:
+    term: 所有者
+    def: 唯一人类所有者（记忆确认、任务删除、Playbook 治理与过夜唤醒最终授权者）
+    kind: human
+    anchor: index.mjs::AssistantMemoryService
+    source: human
+  assistant_action:
+    term: 人类驱动助手
+    def: 受人类驱动的个人助手行动角色（禁自批、禁确认草稿、禁删记忆/任务、禁改 Playbook）
+    kind: system
+    anchor: index.mjs::AssistantTaskService
+    source: human
+  assistant_triage:
+    term: 只读分诊角色
+    def: 外部高频事件无工具只读分诊角色（仅写分诊建议，禁写记忆/任务与跨项目指令）
+    kind: system
+    anchor: index.mjs::AssistantTriageService
+    source: human
+
+failure:
+  F15:
+    def: 明文密钥、分诊态非法写入或非 owner 治理越权
+    during: [manageAssistantMemory, manageAssistantTask]
+    cause: rejected
+    rule: I18
+    response: fail
+    user_sees: memory-secret-forbidden / task-secret-rejected / triage-memory-write-forbidden / owner-only-governance
+    source: human
+  F16:
+    def: 过夜检查点 HEAD 漂移或已过期
+    during: [ingestTriageEvent, parkAndResumeCheckpoint]
+    cause: conflict
+    rule: I19
+    response: fail
+    leaves: HumanCheckpointState.expired
+    user_sees: checkpoint-head-drift / checkpoint-expired
+    source: human
+  F17:
+    def: Playbook 含 eval/代码键或超出 Project 白名单策略
+    during: [managePlaybook]
+    cause: rejected
+    rule: I20
+    response: fail
+    user_sees: playbook-eval-forbidden / playbook-policy-denied
+    source: human
+  F18:
+    def: 编排 op_id 参数冲突、策略拒绝或阶段执行失败
+    during: [executeDetachedWorkflow]
+    cause: conflict
+    rule: I21
+    response: fail
+    leaves: WorkflowStatus.failed
+    user_sees: op-id-conflict / workflow-policy-denied
+    source: human
+
+contract:
+  assistant_api:
+    def: 业务 L1/L2 与共享清洗原语导出装配（index.mjs）
+    kind: lib
+    exposes: [manageAssistantMemory, manageAssistantTask, ingestTriageEvent, parkAndResumeCheckpoint, managePlaybook, executeDetachedWorkflow]
+    spec: index.mjs
+    compat: additive
+    consumers: [control_plane, extensions]
+    source: human
+
+quality:
+  N1:
+    def: 纯 Node 零 DSH 依赖且单文件 <=450 行
+    metric: 依赖与行数
+    threshold: "0 DSH 依赖 / <=450 行"
+    measured_by: [acceptance/assistant-acceptance.test.mjs]
+    source: human
+
+example:
+  E32: { given: 记忆写入与分诊态拦截, when: manageAssistantMemory, then: 拒明文/拒分诊写/草稿需 owner 确认（I18）, verifies: [I18], source: human }
+  E33: { given: 跨工作区目标创建与推进, when: manageAssistantTask, then: 拒分诊写/拒明文/删除仅 owner（I18）, ends_in: TaskStatus.done, verifies: [I18], source: human }
+  E34: { given: 外部高频事件入队, when: ingestTriageEvent, then: 去重清洗并用随机 nonce 信封包裹（I19）, ends_in: TriageState.promoted, verifies: [I19], source: human }
+  E35: { given: 过夜零进程检查点唤醒, when: parkAndResumeCheckpoint, then: HEAD 漂移 fail-closed 拒恢复（I19）, ends_in: HumanCheckpointState.resumed, verifies: [I19], source: human }
+  E36: { given: 含代码字段的外部 Playbook, when: managePlaybook, then: 立拒 eval 并按 Project 策略交集裁剪（I20）, verifies: [I20], source: human }
+  E37: { given: 分离异步编排与重启续跑, when: executeDetachedWorkflow, then: start 即返且确定性 op_id 幂等续跑（I21）, ends_in: WorkflowStatus.running, verifies: [I21], source: human }
+  E38: { given: 同 op_id 篡改参数重放, when: executeDetachedWorkflow, then: 冲突立拒不静默复用（I21）, verifies: [I21], source: human }
+
+check:
+  view: compact
+  limits:
+    max_file_lines: 450
+  guards:
+    forbid: [弱化类型, 吞掉异常, 跳过测试]
+  acceptance_cmd:
+    name: assistant-acceptance
+    run: node --test acceptance/assistant-acceptance.test.mjs
+    when: stop

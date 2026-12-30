@@ -15,7 +15,7 @@ import { EnvironmentState, Store, StudioError } from '../store.mjs';
 import {
   NotifyService, createDigestPushScheduler, createMobileApprovalHttp,
   executeImCommand, parseImCommand, saveDigestSchedule,
-} from '../../agent-studio-extensions/index.mjs';
+} from './extensions-port.mjs';
 import { createStudioTriageBridge, deliverSessionFollowup } from './assistant-dsh-bridge.mjs';
 import { installStudioMemoryContext } from './assistant-home.mjs';
 import { buildAttentionInbox, settleInboxItems } from './attention-inbox.mjs';

@@ -150,6 +150,9 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
   const extSrc = join(repo, 'packages/agent-studio-extensions');
   const hasExt = existsSync(extSrc);
   const extDst = join(dir, 'agent-studio-extensions');
+  const astSrc = join(repo, 'packages/agent-studio-assistant');
+  const hasAst = existsSync(astSrc);
+  const astDst = join(dir, 'agent-studio-assistant');
   const sdkShimDir = join(dir, 'dsh-agent-studio');
   const sdkShimFile = join(sdkShimDir, 'ext-sdk.mjs');
   if (hasExt) {
@@ -159,7 +162,14 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
       throw new Error(`Missing Agent Studio extensions in ${extSrc}`);
     }
   }
-  for (const path of [dshHome, profiles, dir, deps, studio, bin, pkg, patch, extDst, sdkShimDir, sdkShimFile]) {
+  if (hasAst) {
+    if (realpathSync(astSrc) !== astSrc) throw new Error(`Refusing redirected assistant source: ${astSrc}`);
+    if (dir.startsWith(`${astSrc}/`)) throw new Error('DSH_HOME must not place a profile inside assistant source');
+    if (manifest(astSrc).name !== 'agent-studio-assistant' || !stat(join(astSrc, 'index.mjs'))?.isFile()) {
+      throw new Error(`Missing Agent Studio assistant in ${astSrc}`);
+    }
+  }
+  for (const path of [dshHome, profiles, dir, deps, studio, bin, pkg, patch, extDst, astDst, sdkShimDir, sdkShimFile]) {
     if (stat(path)?.isSymbolicLink()) throw new Error(`Refusing profile symlink: ${path}`);
   }
   if (stat(dir) && (!stat(pkg) || manifest(dir).name !== profile.name)) throw new Error(`Unmanaged profile: ${dir}`);
@@ -167,6 +177,8 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
       repo === studio || repo.startsWith(`${studio}/`))) throw new Error(`Unsafe plugin directory: ${studio}`);
   if (hasExt && stat(extDst) && (realpathSync(extDst) !== extDst || manifest(extDst).name !== 'agent-studio-extensions' ||
       repo === extDst || repo.startsWith(`${extDst}/`))) throw new Error(`Unsafe extensions directory: ${extDst}`);
+  if (hasAst && stat(astDst) && (realpathSync(astDst) !== astDst || manifest(astDst).name !== 'agent-studio-assistant' ||
+      repo === astDst || repo.startsWith(`${astDst}/`))) throw new Error(`Unsafe assistant directory: ${astDst}`);
   const cli = join(bin, 'agent-studio'), entry = '../studio/cli/agent-studio.mjs';
   if (stat(cli) && (!stat(cli).isSymbolicLink() || readlinkSync(cli) !== entry)) throw new Error(`Unmanaged CLI: ${cli}`);
   accessSync(join(source, 'cli/agent-studio.mjs'), constants.X_OK);
@@ -215,8 +227,9 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
     }
   };
   swapDirAtomic(source, studio);
-  if (hasExt) {
-    swapDirAtomic(extSrc, extDst);
+  if (hasExt) swapDirAtomic(extSrc, extDst);
+  if (hasAst) swapDirAtomic(astSrc, astDst);
+  if (hasExt || hasAst) {
     mkdirSync(sdkShimDir, { recursive: true, mode: 0o700 });
     writeFileSync(sdkShimFile, "export * from '../studio/ext-sdk.mjs';\n");
   }

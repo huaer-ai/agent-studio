@@ -5,12 +5,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store, StudioError } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { AssistantMemoryService, MemoryCategory, MemoryScope } from './assistant-memory.mjs';
+import { AssistantMemoryService, MemoryCategory, MemoryScope } from '../../agent-studio-assistant/index.mjs';
 import {
   AssistantTriageService, HumanCheckpointState, TriagePriority, TriageSourceKind, wrapUntrustedTriageItems,
-} from './assistant-triage.mjs';
-import { PlaybookRegistry } from '../automation/playbook-registry.mjs';
-import { WorkflowEngine, WorkflowStatus } from '../automation/workflow-engine.mjs';
+} from '../../agent-studio-assistant/index.mjs';
+import { PlaybookRegistry } from '../../agent-studio-assistant/index.mjs';
+import { WorkflowEngine, WorkflowStatus } from '../../agent-studio-assistant/index.mjs';
 import { redactForgeSecrets } from '../forge/forge-sanitize.mjs';
 
 function makeStore(t) {

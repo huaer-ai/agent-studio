@@ -7,8 +7,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store, StudioError } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { AssistantMemoryService, MemoryCategory, MemoryScope } from './assistant-memory.mjs';
-import { AssistantTriageService, HumanCheckpointState, TriagePriority, TriageSourceKind, TriageState } from './assistant-triage.mjs';
+import { AssistantMemoryService, MemoryCategory, MemoryScope } from '../../agent-studio-assistant/index.mjs';
+import { AssistantTriageService, HumanCheckpointState, TriagePriority, TriageSourceKind, TriageState } from '../../agent-studio-assistant/index.mjs';
 
 function makeStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'as-l1-ext-'));
