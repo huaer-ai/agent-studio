@@ -6,7 +6,7 @@
 const DEFAULT_MAX_IN_FLIGHT = 4;
 
 export function attachTriageEventHook({
-  principal, assistantTriage, projects, workspaces, coordinator, prReactions, autopilot, workflowEngine,
+  principal, assistantTriage, projects, workspaces, coordinator, runLineage = null, prReactions, autopilot, workflowEngine,
   hub = null, onUrgentTriage = null, logger = null, maxInFlight = DEFAULT_MAX_IN_FLIGHT, isDisposed = () => false,
 } = {}) {
   if (!assistantTriage || typeof assistantTriage.ingestEvent !== 'function') return () => {};
@@ -103,7 +103,10 @@ export function attachTriageEventHook({
   if (typeof coordinator?.subscribeAll === 'function') {
     unsubs.push(coordinator.subscribeAll((change, view) => {
       if (closed || isDisposed() || !change || change.kind !== 'exited') return;
-      const run = view ?? change.run ?? {};
+      const rawRun = view ?? change.run ?? {};
+      const run = typeof runLineage?.decorateRun === 'function'
+        ? (runLineage.decorateRun(rawRun, { includeJournal: false }) ?? rawRun)
+        : rawRun;
       const runId = run.run_id ?? change.run_id ?? null;
       if (!runId) return;
       if (String(run.session_id ?? '').startsWith('wf-')) return;
@@ -111,20 +114,43 @@ export function attachTriageEventHook({
       const exitCode = change.data?.exit_code ?? run.exit_code;
       const failed = run.state === 'failed' || change.data?.state === 'failed'
         || (typeof exitCode === 'number' && exitCode !== 0);
-      if (!failed) return;
       const envId = run.environment_id ?? change.environment_id ?? null;
       const label = run.label || run.backend || runId;
+      if (failed) {
+        enqueue({
+          source_kind: 'run_terminal',
+          ...(envId ? { environment_id: envId } : {}),
+          dedupe_key: `run_fail:${runId}`,
+          title: `Run failed: ${String(label).slice(0, 120)}`,
+          payload: compactPayload({
+            run_id: runId,
+            backend: run.backend,
+            model: run.model,
+            exit_code: exitCode,
+            error: run.error ?? change.data?.error,
+          }),
+        });
+        return;
+      }
+      const completed = run.state === 'completed' || change.data?.state === 'completed' || exitCode === 0;
+      if (!completed) return;
+      const startedMs = Date.parse(run.started_at || run.created_at || '');
+      const finishedMs = Date.parse(run.finished_at || run.updated_at || '') || Date.now();
+      const durationSec = Number.isFinite(startedMs) ? Math.max(0, Math.round((finishedMs - startedMs) / 1000)) : 0;
+      const isDelegatedOrLong = Boolean(run.parent_session_id || run.parent_run_id || durationSec >= 20);
+      if (!isDelegatedOrLong) return;
       enqueue({
         source_kind: 'run_terminal',
         ...(envId ? { environment_id: envId } : {}),
-        dedupe_key: `run_fail:${runId}`,
-        title: `Run failed: ${String(label).slice(0, 120)}`,
+        dedupe_key: `run_done:${runId}`,
+        title: `Run completed: ${String(label).slice(0, 120)}`,
         payload: compactPayload({
           run_id: runId,
+          session_id: run.session_id,
           backend: run.backend,
           model: run.model,
-          exit_code: exitCode,
-          error: run.error ?? change.data?.error,
+          duration_s: durationSec > 0 ? durationSec : undefined,
+          cost_usd: run.usage_summary?.cost_usd,
         }),
       });
     }));
@@ -239,6 +265,21 @@ export function attachTriageEventHook({
         });
         if (ev.type === 'workflow_cancelled' || ev.type === 'workflow_completed') {
           autoResolve(`wf:workflow_failed:${wfId}:`, { state: 'dismissed' });
+        }
+        if (ev.type === 'workflow_completed') {
+          enqueue({
+            source_kind: 'workflow',
+            ...(ev.project_id ? { project_id: ev.project_id } : {}),
+            ...(ev.environment_id ? { environment_id: ev.environment_id } : {}),
+            dedupe_key: `wf:workflow_completed:${wfId}`.slice(0, 200),
+            title: `Workflow completed: ${ev.title || ev.playbook_id || wfId}`,
+            payload: compactPayload({
+              workflow_run_id: wfId,
+              playbook_id: ev.playbook_id,
+              status: 'completed',
+              summary: ev.summary,
+            }),
+          });
         }
       }
     }));

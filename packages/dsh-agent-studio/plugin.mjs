@@ -215,7 +215,7 @@ export async function apply(ctx, config = {}) {
   const effectiveProfiles = withDshModelSyncProfiles(profiles, dshModelSync);
   const sessionDefaults = new Map();
   const threeLayer = createThreeLayerRuntime({ ctx, router, store, workspaces, hosts, profiles: effectiveProfiles, daemons, runLineage, coordinator, sessionDefaults, getGit: () => git, dshModelSync, codeAgents, ensureFreshSubscription, deferWorkflowReconcile: true, logger: ctx.logger });
-  const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, playbooks, workflowEngine } = threeLayer;
+  const { projects, budgetLedger, centralBudgetPort, assistantMemory, assistantTriage, assistantTasks, playbooks, workflowEngine } = threeLayer;
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
   const spawning = routeHostSubprocess(ctx.subprocess, router);
@@ -387,14 +387,14 @@ export async function apply(ctx, config = {}) {
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, getTriageStatus: threeLayer.getTriageStatus,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, playbooks, workflowEngine, getTriageStatus: threeLayer.getTriageStatus,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
     getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents, ensureFreshSubscription,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,
   });
 
   ownerEvents = new OwnerEventHub({
-    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage }),
+    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, assistantTasks, assistantMemory }),
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
   const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, assistantTriage, projects, workflowEngine, notifyRuntime, hub: ownerEvents, logger: ctx.logger, isDisposed: () => disposed });

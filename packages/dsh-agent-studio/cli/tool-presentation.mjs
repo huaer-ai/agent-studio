@@ -27,10 +27,15 @@ const LABELS = Object.freeze({
   studio_super_agent_status: ['Super Agent status', 'Super Agent 状态'], studio_super_agent_resume: ['Resume Super Agent', '恢复 Super Agent'],
   studio_sandbox_delegate: ['Delegate task', '委派任务'], studio_sandbox_batch: ['Delegate batch', '批量委派'],
   studio_sandbox_pipeline: ['Delegate pipeline', '流水线委派'], studio_sandbox_review_loop: ['Coder ↔ Reviewer loop', '编码-审阅闭环'],
+  studio_session_create: ['Create workspace session', '新建工作区会话'], studio_session_followup: ['Queue session follow-up', '推进会话'],
+  studio_task_create: ['Create goal/task', '新建目标任务'], studio_task_list: ['List goals/tasks', '列出目标任务'], studio_task_update: ['Update goal/task', '更新目标任务'],
+  studio_memory_list: ['List memory', '读取长期记忆'], studio_memory_put: ['Save memory', '写入长期记忆'], studio_memory_propose: ['Propose memory draft', '提议偏好草稿'],
+  studio_triage_digest: ['Assistant digest', '读取分诊简报'], studio_triage_list: ['List triage', '查看分诊队列'],
 });
 const KIND = Object.freeze({
   studio_host_list: 'search', studio_session_list: 'search', studio_session_inspect: 'read', studio_workspace_list: 'search', studio_profile_list: 'search', studio_agent_list: 'search',
   studio_agent_history: 'search', studio_preview_list: 'search', studio_autopilot_list: 'search', studio_harness_list: 'search',
+  studio_task_list: 'search', studio_memory_list: 'search', studio_triage_list: 'search', studio_triage_digest: 'read',
   studio_profile_get: 'read', studio_agent_replay: 'read', studio_agent_diff: 'read', studio_agent_usage: 'read', studio_pr_status: 'read',
   studio_workspace_remove: 'delete', studio_worktree_batch_remove: 'delete', studio_preview_close: 'delete',
 });

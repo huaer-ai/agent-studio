@@ -20,7 +20,7 @@ const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source'
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
-  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, previews, autopilot, notify, syncBoundHosts, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, loadPreStepModules, diagnosticSessions, diagnosticWatches, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, getTriageStatus,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, previews, autopilot, notify, syncBoundHosts, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, loadPreStepModules, diagnosticSessions, diagnosticWatches, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, playbooks, workflowEngine, getTriageStatus,
 }) {
   const runLineage = providedLineage ?? new RunLineageStore({
     coordinator, workspaces, store,
@@ -65,7 +65,7 @@ export function createRpcDispatcher({
 
   return async function dispatch(method, input, signal, principal, via = null) {
     assertOwnerGovernanceAllowed(method, via, { store, principal });
-    if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, profiles, daemons, git, coordinator, runLineage, notify, prReactions, projects, budgetLedger, assistantMemory, assistantTriage, playbooks, workflowEngine, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via });
+    if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, profiles, daemons, git, coordinator, runLineage, sessionDefaults, notify, prReactions, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, playbooks, workflowEngine, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via });
     if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, autopilot, assistantTriage, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger });
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync });
     switch (method) {

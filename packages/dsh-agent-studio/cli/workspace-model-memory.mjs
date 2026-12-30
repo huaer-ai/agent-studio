@@ -280,6 +280,7 @@ export function installWorkspaceModelMemory(ctx, {
   if (!ctx || typeof ctx.on !== 'function' || !store?.db) return { dispose() {} };
   const restoring = new Set();
   const disposers = [];
+  let disposed = false;
 
   function applySelectionToAgent(agent, validated, wsId) {
     restoring.add(agent.id);
@@ -389,9 +390,30 @@ export function installWorkspaceModelMemory(ctx, {
     if (isSubagentSession(agent.session)) return;
     const st = await analyzeSessionModelState(agent.session);
     if (!st.isBlank) return;
-    if (source === 'startup' && st.lastSelection) return;
     const cwd = typeof agent.session?.header?.cwd === 'string' ? agent.session.header.cwd : '';
-    const isSa = isSuperAgentMemoryScope(ctx, store, principal, { agent, session: agent.session, sessionId: agent.id, cwd });
+    const isResidentDir = Boolean(cwd && isResidentWorkspaceDir(ctx, store, principal, cwd));
+    if (isResidentDir) {
+      // Defer outside serial `agent/created` so `AgentPresetRegistry.select()` never deadlocks on `loader.await()`,
+      // and only upgrade uncustomized default/`standard` blank sessions (never clobber explicit custom presets).
+      queueMicrotask(() => {
+        if (disposed) return;
+        const presets = typeof ctx?.get === 'function' ? ctx.get('agentPresets') : ctx?.agentPresets;
+        if (!presets || typeof presets.select !== 'function') return;
+        const liveAgent = typeof ctx?.agents?.get === 'function' ? (ctx.agents.get(agent.id) ?? agent) : agent;
+        const curPreset = typeof presets.presetForSession === 'function' ? presets.presetForSession(liveAgent.session) : null;
+        const defaultPreset = presets.defaultId ?? 'standard';
+        if (curPreset && curPreset !== 'standard' && curPreset !== defaultPreset) return;
+        if (curPreset === SUPER_AGENT_PRESET_ID) return;
+        void analyzeSessionModelState(liveAgent.session).then(latest => {
+          if (disposed || !latest.isBlank) return;
+          return presets.select(liveAgent, SUPER_AGENT_PRESET_ID);
+        }).catch(err => {
+          logger?.debug?.('agent-studio: resident default super-agent preset auto-select skipped: %s', err?.message ?? err);
+        });
+      });
+    }
+    if (source === 'startup' && st.lastSelection) return;
+    const isSa = isResidentDir || isSuperAgentMemoryScope(ctx, store, principal, { agent, session: agent.session, sessionId: agent.id, cwd });
     const wsId = !isSa ? resolveWorkspaceIdForCwd(cwd, { router, workspaces, principal }) : null;
     try {
       const mem = isSa
@@ -424,6 +446,7 @@ export function installWorkspaceModelMemory(ctx, {
 
   return {
     dispose() {
+      disposed = true;
       for (let i = disposers.length - 1; i >= 0; i -= 1) {
         try { disposers[i]?.(); } catch (err) { logger?.debug?.('agent-studio: dispose skipped: %s', err?.message ?? err); }
       }

@@ -14,15 +14,16 @@ const SUPER_AGENT_CWD_RE = /(?:^|[\\/])super-agent[\\/]?$/;
 export function isSuperAgentSession(ctx, sessionId, cwd = '') {
   const liveSess = ctx?.sessions?.get?.(sessionId);
   if (liveSess) {
-    const preset = liveSess?.header?.agentPreset ?? liveSess?.agentPreset;
-    const agent = liveSess?.header?.agent ?? liveSess?.agent;
-    if (preset === SUPER_AGENT_PRESET_ID || agent === 'agent-studio-super-agent') return true;
     try {
       const presets = typeof ctx?.get === 'function' ? ctx.get('agentPresets') : ctx?.agentPresets;
-      if (presets?.presetForSession?.(liveSess) === SUPER_AGENT_PRESET_ID) return true;
+      const livePreset = presets?.presetForSession?.(liveSess);
+      if (livePreset) return livePreset === SUPER_AGENT_PRESET_ID;
     } catch (err) {
       ctx?.logger?.debug?.('agent-studio: presetForSession lookup skipped: %s', err?.message ?? err);
     }
+    const preset = liveSess?.header?.agentPreset ?? liveSess?.agentPreset;
+    const agent = liveSess?.header?.agent ?? liveSess?.agent;
+    if (preset === SUPER_AGENT_PRESET_ID || agent === 'agent-studio-super-agent') return true;
     // Live session explicitly running with a non-Super-Agent preset MUST NOT be misclassified via cwd (Wave C1).
     return false;
   }

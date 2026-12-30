@@ -9,6 +9,7 @@ import {
 import { configureAssistantPatrol, readAssistantPatrolStatus } from './assistant-patrol.mjs';
 import { readSuperAgentModelMemory } from './workspace-model-memory.mjs';
 import { dispatchCheckpointRpc } from './phase2-checkpoint-rpc.mjs';
+import { ASSISTANT_TASK_RPC_METHODS, dispatchAssistantTaskRpc } from './assistant-tasks-rpc.mjs';
 import { buildDigestWithBudget } from './notify-assistant-wire.mjs';
 
 export const ASSISTANT_RPC_METHODS = Object.freeze([
@@ -40,6 +41,7 @@ export const ASSISTANT_RPC_METHODS = Object.freeze([
   'checkpoint.resume',
   'checkpoint.cancel',
   'session.followup',
+  ...ASSISTANT_TASK_RPC_METHODS,
 ]);
 
 export const ASSISTANT_TOOL_NAMES = Object.freeze([
@@ -53,6 +55,10 @@ export const ASSISTANT_TOOL_NAMES = Object.freeze([
   'studio_checkpoint_park',
   'studio_checkpoint_list',
   'studio_session_followup',
+  'studio_session_create',
+  'studio_task_create',
+  'studio_task_list',
+  'studio_task_update',
 ]);
 
 const ASSISTANT_METHOD_SET = new Set(ASSISTANT_RPC_METHODS);
@@ -74,7 +80,7 @@ function resolveConsistentProjectId(principal, { project_id = null, environment_
 }
 
 export async function dispatchAssistantRpc(method, input, signal, principal, {
-  ctx, router, store, hosts, workspaces, profiles, daemons, git, projects, budgetLedger, assistantMemory, assistantTriage, workflowEngine, coordinator, runLineage, notify, prReactions, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via = null,
+  ctx, router, store, hosts, workspaces, profiles, daemons, git, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, workflowEngine, coordinator, runLineage, sessionDefaults, notify, prReactions, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via = null,
 } = {}) {
   const serverActor = (via === 'orchestrator' || via === 'mcp') ? 'assistant_action' : 'owner';
   const requireOwnerActor = opName => {
@@ -269,6 +275,24 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
         message: input.message,
         actor: serverActor,
         signal,
+      });
+    }
+    case 'task.list':
+    case 'task.get':
+    case 'task.create':
+    case 'task.update':
+    case 'task.remove':
+    case 'assistant.briefing.get':
+    case 'session.create_managed': {
+      const callerSid = input?.caller_session_id ? text(input.caller_session_id, 'caller_session_id', 160) : null;
+      const isResident = serverActor !== 'owner'
+        && via !== 'mcp'
+        && isVerifiedResidentAssistantCaller({ ctx, store, principal, callerSessionId: callerSid });
+      return dispatchAssistantTaskRpc(method, input, signal, principal, {
+        ctx, router, store, hosts, workspaces, projects, assistantMemory, assistantTriage, assistantTasks,
+        workflowEngine, coordinator, prReactions, sessionDefaults, getSessionPersistence,
+        serverActor, requireOwnerActor, resolveConsistentProjectId: (p, inp) => resolveConsistentProjectId(p, inp, { projects, workspaces }),
+        isResidentCaller: isResident, callerSessionId: callerSid,
       });
     }
     default:

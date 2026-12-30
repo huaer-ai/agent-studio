@@ -74,3 +74,9 @@ export {
   ensureAssistantTriageTables,
   wrapUntrustedTriageItems,
 } from './notify/assistant-triage.mjs';
+export {
+  AssistantTaskService,
+  TaskStatus,
+  TaskPriority,
+  ensureAssistantTasksTable,
+} from './notify/assistant-tasks.mjs';
