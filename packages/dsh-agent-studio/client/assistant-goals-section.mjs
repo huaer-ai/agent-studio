@@ -62,8 +62,9 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
     const shown = filter === 'needs_human' ? humanTasks : (filter === 'closed' ? closedTasks : activeTasks);
 
     const openCreate = () => {
+      const wasEditing = Boolean(form.task_id);
       setForm(agEmptyForm());
-      setFormOpen(v => !v);
+      setFormOpen(v => (wasEditing ? true : !v));
     };
     const openEdit = task => {
       setForm({
@@ -137,7 +138,10 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
           h(Button, { label: `${tr('已完成', 'Done')} (${closedTasks.length})`, small: true, pressed: filter === 'closed', onClick: () => setFilter('closed'), testId: 'ag-filter-closed' })),
         h(Button, { label: tr('+ 新建目标', '+ Add goal'), small: true, variant: 'primary', disabled: busy !== null, onClick: openCreate, testId: 'ag-task-add' })),
 
-      formOpen ? h('form', { className: 'as-card', 'data-testid': 'ag-task-form', onSubmit: saveTask },
+      formOpen ? h('form', {
+        className: 'as-card', 'data-testid': 'ag-task-form', onSubmit: saveTask,
+        onKeyDown: e => { if (e.key === 'Escape') { e.stopPropagation(); setForm(agEmptyForm()); setFormOpen(false); } },
+      },
         h(Field, { label: tr('目标标题', 'Goal title'), wide: true },
           h(TextInput, { value: form.title, onChange: v => setForm(prev => ({ ...prev, title: v })), placeholder: tr('例如：完成登录重构并验证 CI 变绿', 'e.g. Ship auth refactor and verify green CI'), testId: 'ag-form-title' })),
         h('div', { className: 'as-grid-2' },

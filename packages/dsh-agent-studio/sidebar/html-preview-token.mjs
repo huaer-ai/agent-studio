@@ -23,9 +23,10 @@ function isPathInsideDir(targetPath, dirPrefix) {
   return norm.startsWith(dirPrefix) && norm.length > dirPrefix.length;
 }
 
-export function encodeHtmlLocation(token, sessionId, absolutePath) {
+export function encodeHtmlLocation(token, sessionId, absolutePath, search = '') {
   const segs = String(absolutePath).split('/').filter(s => s.length > 0).map(s => encodeURIComponent(s));
-  return `/sidebar/html/~${encodeURIComponent(token)}/${encodeURIComponent(sessionId)}/${segs.join('/')}`;
+  const qs = typeof search === 'string' && search.startsWith('?') ? search : '';
+  return `/sidebar/html/~${encodeURIComponent(token)}/${encodeURIComponent(sessionId)}/${segs.join('/')}${qs}`;
 }
 
 export function createHtmlPreviewTokens({ ttlMs = DEFAULT_TTL_MS, maxEntries = MAX_TOKENS, now = () => Date.now() } = {}) {

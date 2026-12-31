@@ -102,6 +102,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const policy = {
       ...rawPolicy,
       backend: (dshBackend || rawPolicy.backend) || 'dsh',
+      ...(dshBackend === 'dsh' && dshProvider ? { dsh_provider: dshProvider } : {}),
       model: (dshDecodedModel || rawPolicy.model) || '',
       reasoning_effort: ((typeof dshSelection?.reasoningEffort === 'string' && dshSelection.reasoningEffort)
         ? dshSelection.reasoningEffort : rawPolicy.reasoning_effort) || '',

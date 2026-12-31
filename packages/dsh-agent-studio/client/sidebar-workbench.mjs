@@ -21,7 +21,15 @@ let wbActiveSidebar = null;
 // With Better Sidebar installed its bottom workbench already offers a terminal (routed to the same host/sandbox),
 // so ours moves under 'More' instead of sitting next to Git/PR/Preview. It stays reachable (Scripts/Preview jump to it).
 let wbTerminalDemoted = false;
-export const wbSetTerminalDemoted = value => { wbTerminalDemoted = Boolean(value); };
+const wbTerminalDemotedListeners = new Set();
+export const wbIsTerminalDemoted = () => wbTerminalDemoted;
+export const wbSubscribeTerminalDemoted = fn => { wbTerminalDemotedListeners.add(fn); return () => wbTerminalDemotedListeners.delete(fn); };
+export const wbSetTerminalDemoted = value => {
+  const next = Boolean(value);
+  if (next === wbTerminalDemoted) return;
+  wbTerminalDemoted = next;
+  for (const fn of wbTerminalDemotedListeners) { try { fn(next); } catch { /* ignore */ } }
+};
 let wbPendingJump = null;
 const wbSectionBySession = new Map();
 const wbSectionListeners = new Set();
@@ -86,20 +94,10 @@ function wbCreateMiniPrimitives(React) {
   return { WbButton, WbProblem };
 }
 
+const WB_SECTION_TITLE_KEYS = { inbox: ['wbTabInbox', 'Inbox'], diff: ['wbTabGit', 'Git'], pr: ['wbTabPr', 'PR'], terminal: ['wbTabShell', 'Shell'], scripts: ['wbTabScripts', 'Scripts'], preview: ['wbTabPreview', 'Preview'], runs: ['wbTabRuns', 'Runs'], race: ['wbTabRace', 'Race'], worktree: ['wbTabWorktree', 'Worktree'], verify: ['wbTabVerify', 'Verify :ro'] };
 function wbSectionTitle(t, section) {
-  switch (section) {
-    case 'inbox': return t.wbTabInbox ?? 'Inbox';
-    case 'diff': return t.wbTabGit ?? 'Git';
-    case 'pr': return t.wbTabPr ?? 'PR';
-    case 'terminal': return t.wbTabShell ?? 'Shell';
-    case 'scripts': return t.wbTabScripts ?? 'Scripts';
-    case 'preview': return t.wbTabPreview ?? 'Preview';
-    case 'runs': return t.wbTabRuns ?? 'Runs';
-    case 'race': return t.wbTabRace ?? 'Race';
-    case 'worktree': return t.wbTabWorktree ?? 'Worktree';
-    case 'verify': return t.wbTabVerify ?? 'Verify :ro';
-    default: return t.wbTitle ?? 'Studio';
-  }
+  const hit = WB_SECTION_TITLE_KEYS[section];
+  return hit ? (t[hit[0]] ?? hit[1]) : (t.wbTitle ?? 'Studio');
 }
 
 export function createWorkbenchSectionView({ React, call, Button, Problem }) {
@@ -269,9 +267,14 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       return () => { document.removeEventListener('pointerdown', onPointerDown, true); document.removeEventListener('keydown', onKeyDown, true); };
     }, [moreOpen]);
 
-    // Topic-filtered + 200ms debounced SSE refresh (F-P1-7; also refreshes inbox badge when no active sessionId).
+    const [terminalDemoted, setTerminalDemoted] = useState(wbIsTerminalDemoted);
+    const lastWbTickRef = useRef(wbTopicTick);
+    useEffect(() => wbSubscribeTerminalDemoted(setTerminalDemoted), []);
+    // Topic-filtered + 200ms debounced SSE refresh (F-P1-7; guards session-switch double fetch UX-06).
     useEffect(() => {
-      if (!wbTopicTick) return undefined;
+      const tickChanged = wbTopicTick !== lastWbTickRef.current;
+      lastWbTickRef.current = wbTopicTick;
+      if (!wbTopicTick || !tickChanged) return undefined;
       const timer = setTimeout(() => {
         if (sessionId) void loadStatus(false);
         else void loadInboxBadge();
@@ -345,12 +348,12 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
             inboxTab,
             { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
             { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' || prBinding?.ci_state === 'failing' },
-            ...(wbTerminalDemoted ? [] : [terminalTab]),
+            ...(terminalDemoted ? [] : [terminalTab]),
             { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
             { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
           ];
     const secondaryTabs = !ws || isOrchOnly ? [] : [
-      ...(wbTerminalDemoted ? [terminalTab] : []),
+      ...(terminalDemoted ? [terminalTab] : []),
       { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
       { id: 'race', label: `🏁 ${t.wbTabRace ?? 'Race'}` },
       { id: 'worktree', label: `🌿 ${ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree')}` },

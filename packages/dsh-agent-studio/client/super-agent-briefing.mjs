@@ -146,7 +146,7 @@ export function createSuperAgentBriefing({ React, call, isZh, readTimeoutMs, sen
 
     const undoComplete = () => {
       const u = toast?.undoTask;
-      if (!u) return;
+      if (!u || busyId) return;
       clearTimeout(toastTimerRef.current);
       setToast(null);
       void runAction(`undo:${u.task_id}`, async () => {
@@ -260,7 +260,7 @@ export function createSuperAgentBriefing({ React, call, isZh, readTimeoutMs, sen
       },
         h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, toast.text),
         toast.undoTask ? h('button', {
-          type: 'button', className: 'as-cockpit-link', 'data-testid': 'sab-undo-btn',
+          type: 'button', className: 'as-cockpit-link', 'data-testid': 'sab-undo-btn', disabled: Boolean(busyId),
           style: { flex: 'none', fontWeight: 600, color: 'var(--dsw-alias-state-business-primary,#3b82c4)' },
           onClick: undoComplete,
         }, tr('撤销', 'Undo')) : null,

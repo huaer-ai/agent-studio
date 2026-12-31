@@ -182,7 +182,8 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
     const hasRunning = races.some(r => r.status === 'running');
     useEffect(() => {
       if (!hasRunning) return undefined;
-      const timer = setInterval(() => { void loadRaces(true); }, PRACE_POLL_MS);
+      const timer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) void loadRaces(true); }, PRACE_POLL_MS);
+      timer.unref?.();
       return () => clearInterval(timer);
     }, [hasRunning, workspace?.workspace_id]);
 

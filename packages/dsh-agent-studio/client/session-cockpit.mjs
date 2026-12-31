@@ -5,7 +5,7 @@ import { createCockpitModelPicker } from './cockpit-picker.mjs';
 import { createCockpitLiveRunStrip } from './cockpit-run-strip.mjs';
 import { createCockpitContextMeter } from './cockpit-context-meter.mjs';
 import { usePromptQueueAutoDrain } from './cockpit-queue-drawer.mjs';
-import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChanged } from './sidebar-workbench.mjs';
+import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChanged, wbIsTerminalDemoted, wbSubscribeTerminalDemoted } from './sidebar-workbench.mjs';
 import { createAutoCheckDockPill, createAutoCheckFailureStrip } from './mission-board-ui.mjs';
 import { createSuperAgentPatrolControls } from './patrol-controls.mjs';
 import { createSuperAgentBriefing } from './super-agent-briefing.mjs';
@@ -130,11 +130,16 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       };
     }, [sessionId]);
 
-    // Topic-filtered + 180ms debounced SSE / live agentPreset refresh with seq fence & AbortController (F-P1-6 & F-P1-7).
+    const lastTickRef = useRef(cockpitTopicTick);
+    const [terminalDemoted, setTerminalDemoted] = useState(() => wbIsTerminalDemoted());
+    useEffect(() => wbSubscribeTerminalDemoted(setTerminalDemoted), []);
+    // Topic-filtered + 180ms debounced SSE / live agentPreset refresh (guards session-switch double fetch UX-06).
     useEffect(() => {
       const presetChanged = prevPresetRef.current !== dshAgentPreset;
       prevPresetRef.current = dshAgentPreset;
-      if (!sessionId || (!cockpitTopicTick && !presetChanged)) return undefined;
+      const tickChanged = cockpitTopicTick !== lastTickRef.current;
+      lastTickRef.current = cockpitTopicTick;
+      if (!sessionId || ((!cockpitTopicTick || !tickChanged) && !presetChanged)) return undefined;
       const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
       let cancelled = false;
       const timer = setTimeout(() => {
@@ -232,7 +237,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           costText ? h('span', { className: 'as-chip as-mono', style: { flex: 'none' }, ...(costTone ? { 'data-tone': costTone } : {}), 'data-testid': 'super-agent-budget-chip' }, costText) : null,
           liveMissionLabel ? h('button', { type: 'button', className: 'as-cockpit-link', 'data-testid': 'super-agent-live-mission-pill', style: { flex: 'none', whiteSpace: 'nowrap', color: 'var(--dsw-alias-state-business-primary,#3b82c4)', fontWeight: 600 }, title: activeMissions[0]?.title || '', onClick: () => openSection('runs') }, liveMissionLabel) : null,
           h('span', { style: { flex: '1 1 auto' } }),
-          h(SuperAgentPatrolControls, { sessionId, attentionCount: Number(events.summary?.assistant?.urgent_triage || 0) + Number(events.summary?.assistant?.action_triage || 0) + Number(events.summary?.assistant?.sleeping_checkpoints || 0) + Number(events.summary?.assistant?.waiting_human || 0) + Number(events.summary?.assistant?.blocked || 0), eventTick: cockpitTopicTick }),
+          h(SuperAgentPatrolControls, { sessionId, attentionCount: Number(events.summary?.assistant?.urgent_triage || 0) + Number(events.summary?.assistant?.action_triage || 0) + Number(events.summary?.assistant?.sleeping_checkpoints || 0) + Number(events.summary?.assistant?.waiting_human || 0) + Number(events.summary?.assistant?.blocked || 0), eventTick: events.topicAt?.assistant ?? 0 }),
           h('button', { type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'), style: { flex: 'none', whiteSpace: 'nowrap' }, title: t.wbOpenSidebarHint ?? tr('在右侧边栏打开', 'Open in right sidebar'), onClick: () => openSection('runs'), 'data-testid': 'cockpit-runs-toggle' }, `${t.wbTabRuns ?? tr('任务', 'Runs')}${cRuns.length > 0 ? ` (${cRuns.length})` : ''} ↗`),
           openStudioTab ? h('button', { type: 'button', className: 'as-cockpit-link', style: { flex: 'none', whiteSpace: 'nowrap' }, onClick: () => openStudioTab('workspaces'), 'data-testid': 'super-agent-fleet-link' }, `${t.cockpitSuperAgentFleetBtn ?? tr('舰队', 'Fleet')} ↗`) : null),
         h(SuperAgentBriefing, {
@@ -250,7 +255,9 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
                 }
                 if (uiWs?.openWorkspace) { void uiWs.openWorkspace(fresh.dsh_workspace_id); return; }
               } catch (err) {
-                console.warn('session-cockpit: workspace check skipped:', err?.message ?? err);
+                console.warn('session-cockpit: workspace check failed (fail-closed UX-08):', err?.message ?? err);
+                openStudioTab?.('workspaces');
+                return;
               }
             }
             if (dshWsId && uiWs?.openWorkspace) void uiWs.openWorkspace(dshWsId);
@@ -346,10 +353,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'preview'),
               title: sbTip(t.wbTabPreview ?? 'Preview'), onClick: () => openSection('preview'), 'data-testid': 'cockpit-preview-toggle',
             }, `${t.wbTabPreview ?? tr('预览', 'Preview')}${rich?.previews?.length ? `(${rich.previews.length})` : ''}`),
-            h('button', {
+            !terminalDemoted ? h('button', {
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'terminal'),
               title: sbTip(t.wbTabShell ?? 'Shell'), onClick: () => openSection('terminal'), 'data-testid': 'cockpit-terminal-toggle',
-            }, t.wbTabShell ?? 'Shell'),
+            }, t.wbTabShell ?? 'Shell') : null,
             h('button', {
               type: 'button', className: 'as-cockpit-link as-cockpit-secondary', 'data-active': String(drawer === 'worktree'),
               title: sbTip(t.wbTabWorktree ?? 'Worktree'), onClick: () => openSection('worktree'), 'data-testid': 'cockpit-worktree-toggle',

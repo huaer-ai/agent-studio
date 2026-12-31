@@ -307,28 +307,36 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       if (!currentSessionId) { setQueueCount(0); return undefined; }
-      let alive = true;
-      call('queue.list', { session_id: currentSessionId })
-        .then(res => { if (alive && Array.isArray(res?.items)) setQueueCount(res.items.length); })
-        .catch(err => { if (err?.code !== 'unknown-method') console.warn('agent-studio: queue.list badge skipped:', err?.message ?? err); });
-      return () => { alive = false; };
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      let alive = true, timer = null;
+      const fire = () => {
+        call('queue.list', { session_id: currentSessionId }, { signal: ctrl?.signal })
+          .then(res => { if (alive && Array.isArray(res?.items)) setQueueCount(res.items.length); })
+          .catch(err => { if (!ctrl?.signal?.aborted && err?.code !== 'unknown-method') console.warn('agent-studio: queue.list badge skipped:', err?.message ?? err); });
+      };
+      if (eventTick) { timer = setTimeout(fire, 250); timer.unref?.(); } else fire();
+      return () => { alive = false; if (timer !== null) clearTimeout(timer); ctrl?.abort(); };
     }, [currentSessionId, eventTick]);
 
-    const loadFleetResume = async (isAlive = () => true) => {
+    const loadFleetResume = async (isAlive = () => true, signal = null) => {
       if (!fleet) return;
       try {
-        const res = await call('super_agent.resume', { limit: 30 });
+        const res = await call('super_agent.resume', { limit: 30 }, { signal });
         if (res && isAlive()) setFleetResume(res);
       } catch (err) {
-        console.warn('agent-studio: super_agent.resume load skipped:', err?.message ?? err);
+        if (!signal?.aborted) console.warn('agent-studio: super_agent.resume load skipped:', err?.message ?? err);
       }
     };
 
     useEffect(() => {
-      let alive = true;
-      if (fleet) void loadFleetResume(() => alive);
-      else call('mission.list', { include_finished: false, limit: 4 }).then(res => { if (alive && Array.isArray(res?.missions)) setMissions(res.missions); }).catch(err => console.warn('agent-studio: mission.list skipped:', err?.message ?? err));
-      return () => { alive = false; };
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      let alive = true, timer = null;
+      const fire = () => {
+        if (fleet) void loadFleetResume(() => alive, ctrl?.signal);
+        else call('mission.list', { include_finished: false, limit: 4 }, { signal: ctrl?.signal }).then(res => { if (alive && Array.isArray(res?.missions)) setMissions(res.missions); }).catch(err => { if (!ctrl?.signal?.aborted) console.warn('agent-studio: mission.list skipped:', err?.message ?? err); });
+      };
+      if (eventTick) { timer = setTimeout(fire, 250); timer.unref?.(); } else fire();
+      return () => { alive = false; if (timer !== null) clearTimeout(timer); ctrl?.abort(); };
     }, [Boolean(fleet), runScope, eventTick]);
 
     const rawSessionRuns = Array.isArray(sessionRuns) ? sessionRuns : [];

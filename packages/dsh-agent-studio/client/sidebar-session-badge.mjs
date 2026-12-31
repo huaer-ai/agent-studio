@@ -30,13 +30,19 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
   const h = React.createElement;
   const { useState, useEffect } = React;
   let sharedSnap = { hosts: [], workspaces: [], runs: [], historyRuns: [], sessionsById: new Map(), fetchedAt: 0, lastResyncSeq: 0, inflight: null };
+  let pendingSync = null;
   const snapSubs = new Set();
 
   function fetchSharedFleet({ topicTick = 0, resyncSeq = 0, force = false } = {}) {
-    const now = Date.now();
-    if (sharedSnap.inflight) return sharedSnap.inflight;
+    const startedAt = Date.now();
+    if (sharedSnap.inflight) {
+      if (force || topicTick > (pendingSync?.topicTick ?? 0) || resyncSeq > (pendingSync?.resyncSeq ?? 0)) {
+        pendingSync = { topicTick: Math.max(topicTick, pendingSync?.topicTick ?? 0), resyncSeq: Math.max(resyncSeq, pendingSync?.resyncSeq ?? 0), force: force || Boolean(pendingSync?.force) };
+      }
+      return sharedSnap.inflight;
+    }
     const needsSync = force || sharedSnap.fetchedAt === 0 || topicTick > sharedSnap.fetchedAt || resyncSeq > sharedSnap.lastResyncSeq;
-    if (!needsSync && now - sharedSnap.fetchedAt < 4000) return Promise.resolve(sharedSnap);
+    if (!needsSync && startedAt - sharedSnap.fetchedAt < 4000) return Promise.resolve(sharedSnap);
     if (!needsSync && sharedSnap.fetchedAt > 0) return Promise.resolve(sharedSnap);
     const targetResync = Math.max(sharedSnap.lastResyncSeq, resyncSeq);
     sharedSnap.inflight = Promise.all([
@@ -55,12 +61,17 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
         runs: Array.isArray(runs) ? runs : [],
         historyRuns: Array.isArray(historyRuns) ? historyRuns : [],
         sessionsById,
-        fetchedAt: Date.now(),
+        fetchedAt: startedAt,
         lastResyncSeq: targetResync,
         inflight: null,
       };
       for (const fn of snapSubs) {
         try { fn(sharedSnap); } catch (err) { console.warn(err); }
+      }
+      const nextPending = pendingSync;
+      pendingSync = null;
+      if (nextPending && (nextPending.force || nextPending.topicTick > startedAt || nextPending.resyncSeq > targetResync)) {
+        void fetchSharedFleet(nextPending);
       }
       return sharedSnap;
     });
@@ -88,6 +99,7 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
       if (events.mode === 'unauthorized') return undefined;
       const onNext = next => setFleet(next);
       snapSubs.add(onNext);
+      if (sharedSnap.fetchedAt > 0) setFleet(sharedSnap);
       const needs = sharedSnap.fetchedAt === 0 || topicTick > sharedSnap.fetchedAt || resyncSeq > sharedSnap.lastResyncSeq;
       if (!needs) {
         return () => { snapSubs.delete(onNext); };

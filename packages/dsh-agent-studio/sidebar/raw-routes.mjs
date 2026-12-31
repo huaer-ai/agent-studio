@@ -352,7 +352,7 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
   // The page the HTML viewer shows, and what that page loads next to it (`/sidebar/html/<session>/<absolute path>`): the same bytes
   // under the Sidebar's own headers, which keep a page from a host away from the application's origin.
   const previewTokens=createHtmlPreviewTokens();
-  const html=async(req,res,signal,{session:current,path,previewToken})=>{
+  const html=async(req,res,signal,{session:current,path,previewToken,search=''})=>{
     const transfer=requireTransfer(current);
     if(path===undefined) throw new WireError('bad-request','invalid html path');
     const rel=clientRelative(current,path);
@@ -362,16 +362,17 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
     if(!previewToken && type==='text/html; charset=utf-8' && String(req.headers?.accept ?? '').toLowerCase().includes('text/html')) {
       const tok=previewTokens.mint(current.sessionId,path);
       if(tok) {
-        res.writeHead(302,{location:encodeHtmlLocation(tok,current.sessionId,path),'cache-control':'no-store','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
+        res.writeHead(302,{location:encodeHtmlLocation(tok,current.sessionId,path,search),'cache-control':'no-store','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
         res.end();return;
       }
     }
     await streamFile(res,signal,transfer,rel,info,{'content-type':type,'cache-control':previewToken?'no-store':'no-cache',...(previewToken?{'access-control-allow-origin':'*'}:{}),'x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
   };
   const wrapHtml=original=>async(req,res)=>{
-    const target=parseHtmlRoute(new URL(req.url ?? '/','http://dsh.internal').pathname);
+    const reqUrl=new URL(req.url ?? '/','http://dsh.internal'),target=parseHtmlRoute(reqUrl.pathname);
     const tokenOk=Boolean(req.method==='GET' && target?.previewToken && target.sessionId && target.path && previewTokens.verify(target.previewToken,target.sessionId,target.path));
-    if(target?.previewToken?!tokenOk:!admit(req)) return fail(res,403,'forbidden','forbidden');
+    const canRemint=Boolean(req.method==='GET' && target?.previewToken && !tokenOk && target.sessionId && target.path && mediaTypeOf(target.path)==='text/html; charset=utf-8' && String(req.headers?.accept ?? '').toLowerCase().includes('text/html') && admit(req));
+    if(target?.previewToken?!tokenOk && !canRemint:!admit(req)) return fail(res,403,'forbidden','forbidden');
     const current=target?.sessionId===undefined?undefined:await session(target.sessionId);
     if(current===undefined) {
       if(target?.previewToken) return fail(res,403,'forbidden','forbidden');
@@ -380,7 +381,7 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
       }
       return original(req,res);
     }
-    return guarded('GET',(request,response,signal)=>html(request,response,signal,{session:current,path:target.path,previewToken:target.previewToken}))(req,res);
+    return guarded('GET',(request,response,signal)=>html(request,response,signal,{session:current,path:target.path,previewToken:canRemint?undefined:target.previewToken,search:reqUrl.search}))(req,res);
   };
 
   // The tree's live refresh: a WebSocket the client opens per session and tells which folders it has expanded.

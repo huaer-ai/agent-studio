@@ -64,7 +64,8 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
     const hasRunning = runs.some(r => r.state === 'running');
     useEffect(() => {
       if (!hasRunning) return undefined;
-      const timer = setInterval(() => { void loadAll(true); }, 1200);
+      const timer = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) void loadAll(true); }, 1200);
+      timer.unref?.();
       return () => clearInterval(timer);
     }, [hasRunning, workspace?.workspace_id]);
 

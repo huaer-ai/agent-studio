@@ -12,7 +12,7 @@ const STUDIO_PROVIDER_BADGE = Object.freeze({
 
 export function installDshNativeSlots(slots, { React, call, isZh, openStudioTab }) {
   const h = React.createElement;
-  const { useState, useEffect } = React;
+  const { useState, useEffect, useRef } = React;
   const disposers = [];
 
   // 1. `settings.models.footer`: Live remote-host sync control directly inside DSH Settings -> Models!
@@ -20,27 +20,41 @@ export function installDshNativeSlots(slots, { React, call, isZh, openStudioTab 
     const [snap, setSnap] = useState(null);
     const [busy, setBusy] = useState(false);
     const [statusMsg, setStatusMsg] = useState('');
+    const [loadErr, setLoadErr] = useState('');
+    const aliveRef = useRef(true);
 
     const refresh = () => {
-      void call('dsh.models.list', { refresh: true }).then(res => setSnap(res)).catch(err => { void err; });
+      setLoadErr('');
+      void call('dsh.models.list', { refresh: true }).then(
+        res => { if (aliveRef.current) setSnap(res); },
+        err => { if (aliveRef.current) setLoadErr(err?.message || String(err)); },
+      );
     };
-    useEffect(() => { refresh(); }, []);
+    useEffect(() => { aliveRef.current = true; refresh(); return () => { aliveRef.current = false; }; }, []);
 
     const toggle = async nextAuto => {
       setBusy(true); setStatusMsg('');
       try {
         const res = await call('dsh.models.sync_toggle', { auto_sync: nextAuto, sync_now: true });
+        if (!aliveRef.current) return;
         setSnap(prev => ({ ...(prev ?? {}), ...res }));
         const n = res?.host_sync?.synced?.length ?? 0;
         setStatusMsg(isZh() ? `已同步到 ${n} 台在线执行主机` : `Synced to ${n} online host(s)`);
       } catch (err) {
-        setStatusMsg(err?.message || String(err));
+        if (aliveRef.current) setStatusMsg(err?.message || String(err));
       } finally {
-        setBusy(false);
+        if (aliveRef.current) setBusy(false);
       }
     };
 
-    if (!snap) return null;
+    if (!snap) {
+      if (!loadErr) return null;
+      const zh = isZh();
+      return h('div', { className: 'as-slot-box', 'data-testid': 'studio-dsh-models-footer-err' },
+        h('div', { className: 'as-row' },
+          h('span', { className: 'as-muted as-grow' }, `${zh ? 'Agent Studio 模型同步状态加载失败：' : 'Agent Studio sync status unavailable: '}${loadErr}`),
+          h('button', { type: 'button', className: 'as-btn as-btn-small', onClick: refresh }, zh ? '重试' : 'Retry')));
+    }
     const syncedCount = (snap.providers ?? []).filter(p => p.sync_enabled).length;
     const zh = isZh();
     return h('div', { className: 'as-slot-box', 'data-testid': 'studio-dsh-models-footer' },

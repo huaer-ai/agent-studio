@@ -58,6 +58,7 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
     const [notice, setNotice] = useState(null);
     const alive = useRef(true);
     const seqRef = useRef(0);
+    const detailSeqRef = useRef(0);
     const ctrlRef = useRef(null);
     const fileInputRef = useRef(null);
     const lastTickRef = useRef(eventTick);
@@ -169,17 +170,19 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
     });
 
     const toggleStageDetail = async (key, runId, kind) => {
-      if (stageDetailKey === key) { setStageDetailKey(null); return; }
+      if (stageDetailKey === key) { detailSeqRef.current += 1; setStageDetailKey(null); return; }
+      const dSeq = ++detailSeqRef.current;
       setStageDetailKey(key);
       if (!runId) return;
       setStageDetailMap(prev => ({ ...prev, [key]: { loading: true, text: '' } }));
       try {
         if (kind === 'diff') {
           const res = await call('agent.diff', { run_id: runId });
-          const files = Array.isArray(res?.files) ? res.files : [];
-          const header = `${res?.branch ? `⎇ ${res.branch} · ` : ''}${files.length} file(s) (+${res?.additions ?? 0}/-${res?.deletions ?? 0})`;
-          const body = files.slice(0, 30).map(f => `${f.status || 'M'} ${f.path} (+${f.additions ?? 0}/-${f.deletions ?? 0})`).join('\n');
-          if (alive.current) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: body ? `${header}\n${body}` : (res?.diff || header) } }));
+          const ds = res?.diff_summary ?? res;
+          const files = Array.isArray(ds?.files) ? ds.files : [];
+          const header = `${ds?.branch ? `⎇ ${ds.branch} · ` : ''}${files.length} file(s) (+${ds?.additions ?? 0}/-${ds?.deletions ?? 0})`;
+          const body = files.slice(0, 30).map(f => `${f.kind || f.status || 'M'} ${f.path} (+${f.additions ?? 0}/-${f.deletions ?? 0})`).join('\n');
+          if (alive.current && detailSeqRef.current === dSeq) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: body ? `${header}\n${body}` : (ds?.diff || header) } }));
         } else {
           const res = await call('agent.replay', { run_id: runId, after_seq: 0, limit: 80 });
           const lines = (Array.isArray(res?.events) ? res.events : []).map(e => {
@@ -187,10 +190,10 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
             const txt = d.text ?? d.delta ?? d.error ?? d.message ?? d.command ?? d.summary ?? (e.kind === 'exited' ? `exit=${d.exit_code ?? 0}` : '');
             return txt ? `[${e.kind}] ${String(txt).slice(0, 260)}` : '';
           }).filter(Boolean).join('\n');
-          if (alive.current) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: lines || (t.apLogNoEvents ?? '(no events)') } }));
+          if (alive.current && detailSeqRef.current === dSeq) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: lines || (t.apLogNoEvents ?? '(no events)') } }));
         }
       } catch (err) {
-        if (alive.current) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: err?.message || String(err) } }));
+        if (alive.current && detailSeqRef.current === dSeq) setStageDetailMap(prev => ({ ...prev, [key]: { loading: false, text: err?.message || String(err) } }));
       }
     };
 

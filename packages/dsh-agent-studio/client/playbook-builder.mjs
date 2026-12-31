@@ -107,7 +107,10 @@ export function createPlaybookBuilder({ React, Button, Field, TextInput }) {
   function PlaybookBuilder({ t, specText, onChangeSpec, mode, onChangeMode, disabled = false }) {
     const [newRoleId, setNewRoleId] = useState('');
     const [extraBackend, setExtraBackend] = useState('');
+    const [drafts, setDrafts] = useState({});
     const parsed = pbbSafeParse(specText);
+    const clearDraft = k => setDrafts(prev => { if (!(k in prev)) return prev; const next = { ...prev }; delete next[k]; return next; });
+    const draftVal = (k, fallback) => (Object.hasOwn(drafts, k) ? drafts[k] : fallback);
 
     if (mode === 'json') {
       return h('textarea', {
@@ -223,7 +226,23 @@ export function createPlaybookBuilder({ React, Button, Field, TextInput }) {
           h(TextInput, { value: doc.description || '', onChange: v => updateTop({ description: v || undefined }), placeholder: 'Optional description…', disabled, testId: 'pbb-desc' })),
         h('div', { className: 'as-grid-2' },
           h(Field, { label: t.pbbMaxBudgetLabel ?? 'Max budget USD (0 = unlimited)' },
-            h(TextInput, { value: String(doc.constraints.max_budget_usd ?? 0), onChange: v => updateConstraints({ max_budget_usd: Math.max(0, Number(v) || 0) }), mono: true, disabled, testId: 'pbb-max-budget' })),
+            h('input', {
+              className: 'as-input as-mono', type: 'text', inputMode: 'decimal', disabled, 'data-testid': 'pbb-max-budget',
+              value: draftVal('max_budget', String(doc.constraints.max_budget_usd ?? 0)),
+              onChange: e => {
+                const raw = e.target.value;
+                setDrafts(prev => ({ ...prev, max_budget: raw }));
+                if (raw.trim() === '' || /^\d*\.?\d*$/.test(raw.trim())) {
+                  const n = Number(raw);
+                  if (Number.isFinite(n) && n >= 0 && !raw.trim().endsWith('.')) updateConstraints({ max_budget_usd: n });
+                }
+              },
+              onBlur: e => {
+                const n = Number(e.target.value);
+                updateConstraints({ max_budget_usd: Number.isFinite(n) && n >= 0 ? n : 0 });
+                clearDraft('max_budget');
+              },
+            })),
           h('label', { className: 'as-row', style: { fontSize: '12px', alignSelf: 'end', paddingBottom: '6px', cursor: 'pointer' } },
             h('input', { type: 'checkbox', checked: Boolean(doc.constraints.require_ro_verifier), disabled, 'data-testid': 'pbb-require-ro', onChange: e => updateConstraints({ require_ro_verifier: e.target.checked }) }),
             h('span', null, t.pbbRequireRoLabel ?? 'Require :ro verifier stage'))),
@@ -273,8 +292,18 @@ export function createPlaybookBuilder({ React, Button, Field, TextInput }) {
               h('span', { className: 'as-grow' }),
               h(Button, { label: t.pbbRemoveShort ?? 'Remove', small: true, variant: 'ghost', disabled, onClick: () => removeRole(rid) })),
             h('div', { className: 'as-grid-2' },
-              h('input', { className: 'as-input as-mono', style: { fontSize: '11.5px' }, value: pbbArrToCsv(r.allowed_tools), placeholder: t.pbbAllowedToolsPh ?? 'allowed_tools (CSV)', disabled, onChange: e => updateRole(rid, { allowed_tools: pbbCsvToArr(e.target.value) }) }),
-              h('input', { className: 'as-input as-mono', style: { fontSize: '11.5px' }, value: pbbArrToCsv(r.allowed_mcp), placeholder: t.pbbAllowedMcpPh ?? 'allowed_mcp (CSV)', disabled, onChange: e => updateRole(rid, { allowed_mcp: pbbCsvToArr(e.target.value) }) })),
+              h('input', {
+                className: 'as-input as-mono', style: { fontSize: '11.5px' }, placeholder: t.pbbAllowedToolsPh ?? 'allowed_tools (CSV)', disabled,
+                value: draftVal(`role:${rid}:tools`, pbbArrToCsv(r.allowed_tools)),
+                onChange: e => { const v = e.target.value; setDrafts(prev => ({ ...prev, [`role:${rid}:tools`]: v })); updateRole(rid, { allowed_tools: pbbCsvToArr(v) }); },
+                onBlur: () => clearDraft(`role:${rid}:tools`),
+              }),
+              h('input', {
+                className: 'as-input as-mono', style: { fontSize: '11.5px' }, placeholder: t.pbbAllowedMcpPh ?? 'allowed_mcp (CSV)', disabled,
+                value: draftVal(`role:${rid}:mcp`, pbbArrToCsv(r.allowed_mcp)),
+                onChange: e => { const v = e.target.value; setDrafts(prev => ({ ...prev, [`role:${rid}:mcp`]: v })); updateRole(rid, { allowed_mcp: pbbCsvToArr(v) }); },
+                onBlur: () => clearDraft(`role:${rid}:mcp`),
+              })),
             h('input', { className: 'as-input', style: { fontSize: '12px' }, value: r.prompt_prefix || '', placeholder: t.pbbPromptPrefixPh ?? 'Role prompt prefix (optional)…', disabled, onChange: e => updateRole(rid, { prompt_prefix: e.target.value }) }));
         })),
 
@@ -288,7 +317,7 @@ export function createPlaybookBuilder({ React, Button, Field, TextInput }) {
           const earlier = doc.stages.slice(0, idx);
           const earlierWork = earlier.filter(e => e.kind === 'agent' || e.kind === 'parallel');
           const deps = Array.isArray(st.depends_on) ? st.depends_on : [];
-          return h('div', { key: `${st.id}-${idx}`, style: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '6px', background: 'var(--as-surface-2, rgba(128,128,128,.06))' }, 'data-testid': `pbb-stage-${idx}` },
+          return h('div', { key: `stage-${idx}`, style: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '6px', background: 'var(--as-surface-2, rgba(128,128,128,.06))' }, 'data-testid': `pbb-stage-${idx}` },
             h('div', { className: 'as-row', style: { flexWrap: 'wrap', gap: '6px' } },
               h('span', { className: 'as-chip as-mono' }, `#${idx + 1}`),
               h('input', { className: 'as-input as-mono', style: { width: '110px', fontSize: '12px' }, value: st.id || '', placeholder: t.pbbStageIdPh ?? 'stage-id', disabled, onChange: e => updateStage(idx, { id: e.target.value.trim() }) }),
@@ -335,7 +364,7 @@ export function createPlaybookBuilder({ React, Button, Field, TextInput }) {
                     updateStage(idx, { tasks: [...curTasks, { id: tid, role: roleIds[0] || 'coder', prompt_template: '{{goal}}' }] });
                   },
                 })),
-              ...(Array.isArray(st.tasks) ? st.tasks : []).map((tk, ti) => h('div', { key: `${tk.id}-${ti}`, className: 'as-row', style: { gap: '6px', flexWrap: 'wrap' } },
+              ...(Array.isArray(st.tasks) ? st.tasks : []).map((tk, ti) => h('div', { key: `task-${ti}`, className: 'as-row', style: { gap: '6px', flexWrap: 'wrap' } },
                 h('input', { className: 'as-input as-mono', style: { width: '90px', fontSize: '11.5px' }, value: tk.id || '', disabled, onChange: e => updateStage(idx, { tasks: st.tasks.map((x, j) => j === ti ? { ...x, id: e.target.value.trim() } : x) }) }),
                 h('select', { className: 'as-input', style: { width: '110px', fontSize: '11.5px' }, value: tk.role || '', disabled, onChange: e => updateStage(idx, { tasks: st.tasks.map((x, j) => j === ti ? { ...x, role: e.target.value } : x) }) },
                   ...roleIds.map(rid => h('option', { key: rid, value: rid }, rid))),
