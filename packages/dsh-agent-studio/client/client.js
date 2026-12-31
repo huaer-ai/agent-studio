@@ -156,7 +156,7 @@ function Panel({useWorkspaces}={}) {
   const eventsModeRef=useRef(eventStreamSnapshot.mode);
   const unmountCtrl=useRef(null);
   const openSessionSeq=useRef(0);
-  const activeOps=useRef(new Set()),tabRefs=useRef({}),hasLoaded=useRef(false),bgTimeoutStreak=useRef(0);
+  const activeOps=useRef(new Set()),tabRefs=useRef({});
   const tabId=React.useId?.()??PANEL_ID;
 
   useEffect(()=>{
@@ -166,16 +166,10 @@ function Panel({useWorkspaces}={}) {
     return ()=>{active=false;};
   },[modAttempt]);
 
-  const load=useCallback(async(opts={})=>{
-    const isBg=Boolean(opts?.background),seq=++loadSeq.current;
+  const load=useCallback(async()=>{
+    const seq=++loadSeq.current;
     inFlight.current+=1; lastLoadAt.current=Date.now();
     const readOpts={timeoutMs:READ_TIMEOUT_MS,signal:unmountCtrl.current?.signal??null};
-    const reportErr=err=>{
-      if(!err) { bgTimeoutStreak.current=0; hasLoadError.current=false; setLoadError(null); return; }
-      hasLoadError.current=true;
-      if(isBg&&hasLoaded.current&&err?.code===`timeout`&&bgTimeoutStreak.current<1) { bgTimeoutStreak.current+=1; return; }
-      bgTimeoutStreak.current=0; setLoadError(err);
-    };
     try {
       const [hosts,workspaces,profiles,runsOutcome]=await Promise.all([
         call(`host.list`,{},readOpts), call(`workspace.list`,{include_failed:true},readOpts), call(`profile.list`,{},readOpts),
@@ -193,7 +187,7 @@ function Panel({useWorkspaces}={}) {
       for(const item of egressOutcomes) if(!item.ok&&!partialError) partialError=item.error;
       for(const item of checkOutcomes) if(!item.ok&&!partialError) partialError=item.error;
       if(alive.current&&seq>appliedSeq.current) {
-        appliedSeq.current=seq; hasLoaded.current=true;
+        appliedSeq.current=seq;
         setData(prev=>{
           const merge=(outcomes,prevMap)=>{
             const next={},stale={};
@@ -210,10 +204,11 @@ function Panel({useWorkspaces}={}) {
             egress:nextEgress,checks:nextChecks,stale:{runs:!runsOutcome.ok,egress:staleEgress,checks:staleChecks},loaded:true,
           };
         });
-        reportErr(partialError);
+        hasLoadError.current=Boolean(partialError);
+        setLoadError(partialError);
       }
     } catch(failure) {
-      if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; reportErr(failure); }
+      if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; hasLoadError.current=true; setLoadError(failure); }
     } finally { inFlight.current=Math.max(0,inFlight.current-1); }
   },[]);
 
@@ -227,7 +222,7 @@ function Panel({useWorkspaces}={}) {
       const mode=eventsModeRef.current;
       if(mode===`unauthorized`) return;
       if(mode===`live`&&!hasLoadError.current&&Date.now()-lastLoadAt.current<LIVE_SAFETY_POLL_MS) return;
-      load({background:true});
+      load();
     },POLL_MS);
     return ()=>{alive.current=false;clearInterval(timer);unmountCtrl.current?.abort();};
   },[load]);
