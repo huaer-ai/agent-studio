@@ -28,8 +28,8 @@ export function watchEditorGeneration({sidebar, seat, call, isZh, page=globalThi
       run:tab=>{
         if (!stale.has(tab.sessionId)) return;
         tab.fail(isZh()
-          ? '工作区已变更，旧会话不能再保存到此沙箱。请先在编辑器中选中并复制草稿，不要刷新。然后在「主机 → 工作区」打开可用沙箱，在新会话中粘贴。'
-          : 'The workspace has changed. This session can no longer save to this sandbox. Select and copy the draft in the editor before refreshing. Open a ready sandbox in Hosts → Workspaces and paste into a new session.');
+          ? '工作区已变更，旧会话不能再保存到此沙箱。请先在编辑器中选中并复制草稿，不要刷新。然后在「工作台 → 工作区」打开可用沙箱，在新会话中粘贴。'
+          : 'The workspace has changed. This session can no longer save to this sandbox. Select and copy the draft in the editor before refreshing. Open a ready sandbox in Studio → Workspaces and paste into a new session.');
       },
     });
   }

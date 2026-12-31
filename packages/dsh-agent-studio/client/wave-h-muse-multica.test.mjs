@@ -361,3 +361,55 @@ test('Wave H: Multica WorkHubTab scopes by Project, opens Task Detail, updates r
   assert.ok(calls.some(([m, p]) => m === 'workflow.start' && p.environment_id === 'ws-1' && p.project_id === 'prj-auto'));
   assert.ok(calls.some(([m, p]) => m === 'task.update' && p.workflow_run_id === 'wfr-2'));
 });
+
+test('Wave H3: Multica Kanban Board switches List/Board, groups 4 columns, supports quick-move, DnD drop & inline column create', async () => {
+  const calls = [];
+  const tasks = [
+    { task_id: 't-todo', title: 'Draft onboarding copy', status: 'todo', priority: 'normal', project_id: 'prj-app', updated_at: '2026-12-31T01:00:00Z' },
+    { task_id: 't-prog', title: 'Ship Kanban drag-drop', status: 'in_progress', priority: 'high', project_id: 'prj-app', progress_note: 'Column UI ready', updated_at: '2026-12-31T02:00:00Z' },
+    { task_id: 't-blk', title: 'Approve iOS cert', status: 'blocked', priority: 'high', project_id: 'prj-app', updated_at: '2026-12-31T03:00:00Z' },
+    { task_id: 't-done', title: 'Rename menu to Studio', status: 'done', priority: 'normal', project_id: 'prj-app', updated_at: '2026-12-31T04:00:00Z' },
+  ];
+  const call = async (method, payload) => {
+    calls.push([method, payload]);
+    if (method === 'task.list') return { tasks };
+    if (method === 'task.update') { const hit = tasks.find(x => x.task_id === payload.task_id); if (hit) Object.assign(hit, payload); return { task: hit }; }
+    if (method === 'task.create') { const nt = { task_id: 't-new', ...payload, updated_at: '2026-12-31T05:00:00Z' }; tasks.push(nt); return { task: nt }; }
+    return { workflows: [], playbooks: [], items: [], checkpoints: [], approvals: [], unread: [] };
+  };
+  const h = makeHarness();
+  const WorkHub = createWorkHubTab(h.deps(call));
+  const props = {
+    t: TEXT.zh, view: 'project', projectId: 'prj-app',
+    projects: [{ project_id: 'prj-app', name: 'App 研发', state: 'active', workspace_ids: [] }],
+    data: { workspaces: [], runs: [] }, run: async (_n, fn) => fn(), busy: null, go: () => {},
+  };
+
+  let tree = h.render(h.React.createElement(WorkHub, props));
+  await flush();
+  tree = h.render(h.React.createElement(WorkHub, props));
+  assert.ok(byId(tree, 'mc-view-board'), 'Board view toggle must exist');
+
+  // Switch to Board view -> all 4 columns including Done appear
+  byId(tree, 'mc-view-board').props.onClick();
+  tree = h.render(h.React.createElement(WorkHub, props));
+  assert.ok(byId(tree, 'mc-kanban-board'));
+  assert.ok(byId(tree, 'kb-col-todo') && byId(tree, 'kb-col-in_progress') && byId(tree, 'kb-col-needs_you') && byId(tree, 'kb-col-done'));
+  assert.ok(byId(tree, 'kb-card-t-done'), 'Done column must render completed tasks in Board view');
+
+  // Quick-move arrow advances t-todo -> in_progress
+  await byId(tree, 'kb-move-next-t-todo').props.onClick();
+  assert.ok(calls.some(([m, p]) => m === 'task.update' && p.task_id === 't-todo' && p.status === 'in_progress'));
+
+  // HTML5 DnD drop moves t-prog -> done
+  await byId(tree, 'kb-col-done').props.onDrop({ preventDefault() {}, dataTransfer: { getData: () => 't-prog' } });
+  assert.ok(calls.some(([m, p]) => m === 'task.update' && p.task_id === 't-prog' && p.status === 'done'));
+
+  // Inline column '+' quick-create scopes to active project & target column status
+  byId(tree, 'kb-add-needs_you').props.onClick();
+  tree = h.render(h.React.createElement(WorkHub, props));
+  byId(tree, 'kb-quick-input-needs_you').props.onChange({ target: { value: '确认线上发布窗口' } });
+  tree = h.render(h.React.createElement(WorkHub, props));
+  await byId(tree, 'kb-quick-form-needs_you').props.onSubmit({ preventDefault() {} });
+  assert.ok(calls.some(([m, p]) => m === 'task.create' && p.title === '确认线上发布窗口' && p.status === 'waiting_human' && p.project_id === 'prj-app'));
+});

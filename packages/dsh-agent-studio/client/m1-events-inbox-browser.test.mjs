@@ -24,7 +24,7 @@ function parseSseFrames(raw) {
   return frames;
 }
 
-async function waitReady(page, hostsLabel = '主机', contLabel = '继续') {
+async function waitReady(page, hostsLabel = '工作台', contLabel = '继续') {
   await page.goto(page._studioOrigin, { waitUntil: 'networkidle' });
   const online = await page.evaluate(() => navigator.onLine);
   await page.getByRole('button', { name: contLabel, exact: true }).click({ timeout: online ? 15000 : 500 }).catch(err => {
@@ -166,7 +166,7 @@ test('M1 UI: global sidebar badge + conversation dock alert jump to attention-gr
   });
 
   page._studioOrigin = dsh.origin;
-  await waitReady(page, 'Hosts', 'Continue');
+  await waitReady(page, 'Studio', 'Continue');
 
   // Global sidebar badge appears immediately without opening Hosts panel or any conversation
   const badge = page.getByTestId('studio-sidebar-approvals-badge');

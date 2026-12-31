@@ -1,6 +1,7 @@
 // Multica-style Work, Project, Session & Task Hub (Wave H).
 // Inlined into /agent-studio-assets/hosts-tab.mjs; top-level identifiers use `mw` / `MW_` prefix.
 import { createMulticaTaskDetail } from './multica-task-detail.mjs';
+import { createMulticaKanban } from './multica-kanban.mjs';
 
 const MW_OPEN_SET = new Set(['todo', 'in_progress', 'waiting_human', 'blocked']);
 const MW_WAIT_SET = new Set(['waiting_human', 'blocked']);
@@ -44,6 +45,11 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const MulticaTaskDetail = createMulticaTaskDetail({ React, call, Badge, Button });
+  const MulticaKanban = createMulticaKanban({ React });
+  const readDisplayMode = () => {
+    try { return globalThis.sessionStorage?.getItem?.('agent-studio-work-display') === 'board' ? 'board' : 'list'; }
+    catch (err) { void err; return 'list'; }
+  };
 
   return function WorkHubTab({
     t, data, run, busy, go, view = 'all', projectId = null, eventTick = 0,
@@ -57,6 +63,7 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
     const [checkpoints, setCheckpoints] = useState([]);
     const [budget, setBudget] = useState(null);
     const [statusFilter, setStatusFilter] = useState('active'); // 'all' | 'active' | 'waiting' | 'done'
+    const [displayMode, setDisplayMode] = useState(readDisplayMode); // 'list' | 'board'
     const [search, setSearch] = useState('');
     const [selectedTaskId, setSelectedTaskId] = useState(null);
     const [adding, setAdding] = useState(false);
@@ -164,6 +171,20 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
       });
     };
 
+    const setDisplay = next => {
+      setDisplayMode(next);
+      try { globalThis.sessionStorage?.setItem?.('agent-studio-work-display', next); }
+      catch (err) { void err; }
+    };
+
+    const quickCreateInColumn = (status, title) => run(`mc-kb-add:${status}`, async () => {
+      await call('task.create', {
+        title, priority: 'normal', status,
+        ...(activeProject ? { project_id: activeProject.project_id } : {}),
+      });
+      await refresh();
+    });
+
     const bindWorkspaceToProject = () => {
       if (!activeProject || !bindWsId) return;
       return run(`mc-bind-ws:${bindWsId}`, async () => {
@@ -198,23 +219,28 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
         }));
     }
 
-    // Filter tasks for current view
+    // Filter tasks for current view (Board view always spans all non-cancelled statuses across columns)
     const needle = search.trim().toLowerCase();
-    const scopedTasks = tasks.filter(task => {
+    const isBoard = view !== 'running' && view !== 'inbox' && displayMode === 'board';
+    const baseScopedTasks = tasks.filter(task => {
       if (view === 'project') {
         if (projectId === '__none__' && task.project_id) return false;
         if (projectId && projectId !== '__none__' && task.project_id !== projectId) return false;
       } else if (view === 'running') {
         if (task.status !== 'in_progress' && task.live_run_state !== 'running' && task.live_workflow_status !== 'running') return false;
       }
-      if (view !== 'running') {
-        if (statusFilter === 'active' && !MW_OPEN_SET.has(task.status)) return false;
-        if (statusFilter === 'waiting' && !MW_WAIT_SET.has(task.status)) return false;
-        if (statusFilter === 'done' && !MW_DONE_SET.has(task.status)) return false;
-      }
       if (needle && !`${task.title} ${task.notes || ''} ${task.workspace_name || ''} ${task.progress_note || ''}`.toLowerCase().includes(needle)) return false;
       return true;
     });
+    const scopedTasks = isBoard
+      ? baseScopedTasks.filter(task => task.status !== 'cancelled')
+      : baseScopedTasks.filter(task => {
+          if (view === 'running') return true;
+          if (statusFilter === 'active') return MW_OPEN_SET.has(task.status);
+          if (statusFilter === 'waiting') return MW_WAIT_SET.has(task.status);
+          if (statusFilter === 'done') return MW_DONE_SET.has(task.status);
+          return true;
+        });
 
     const runningRuns = runs.filter(r => r && r.state === 'running');
     const activeWfs = workflows.filter(w => {
@@ -351,20 +377,40 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
           h(Button, { label: t.save ?? 'Save', small: true, variant: 'primary', submit: true, disabled: busy !== null || !form.title.trim(), testId: 'mc-task-create-submit' }),
           h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setAdding(false) }))) : null,
 
-      // Task List toolbar & clean Multica task rows (for 'all', 'project', and 'running')
+      // Task List / Kanban Board toolbar & view (for 'all', 'project', and 'running')
       view !== 'inbox' ? h(React.Fragment, null,
         view !== 'running' ? h('div', { className: 'as-row' },
-          h('div', { className: 'as-seg' },
+          h('div', { className: 'as-kb-view-seg', role: 'group', 'aria-label': zh ? '视图模式' : 'View mode' },
+            h('button', {
+              type: 'button', className: 'as-kb-view-btn', 'aria-pressed': String(!isBoard),
+              'data-active': String(!isBoard), 'data-testid': 'mc-view-list', onClick: () => setDisplay('list'),
+            },
+              h('svg', { width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', 'aria-hidden': true }, h('path', { d: 'M3 4.5h10M3 8h10M3 11.5h10' })),
+              h('span', null, t.whBoardList ?? 'List')),
+            h('button', {
+              type: 'button', className: 'as-kb-view-btn', 'aria-pressed': String(isBoard),
+              'data-active': String(isBoard), 'data-testid': 'mc-view-board', onClick: () => setDisplay('board'),
+            },
+              h('svg', { width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: 'M2.5 3h3v10h-3V3zm4 0h3v6.5h-3V3zm4 0h3v8.5h-3V3z' })),
+              h('span', null, t.whBoardKanban ?? 'Board'))),
+          !isBoard ? h('div', { className: 'as-seg' },
             h(Button, { label: t.whHubFilterActive ?? 'Active', small: true, pressed: statusFilter === 'active', onClick: () => setStatusFilter('active'), testId: 'mc-filter-active' }),
             h(Button, { label: t.whHubFilterWaiting ?? 'Needs you', small: true, pressed: statusFilter === 'waiting', onClick: () => setStatusFilter('waiting'), testId: 'mc-filter-waiting' }),
             h(Button, { label: t.whHubFilterDone ?? 'Done', small: true, pressed: statusFilter === 'done', onClick: () => setStatusFilter('done'), testId: 'mc-filter-done' }),
-            h(Button, { label: t.whHubFilterAll ?? 'All', small: true, pressed: statusFilter === 'all', onClick: () => setStatusFilter('all'), testId: 'mc-filter-all' })),
+            h(Button, { label: t.whHubFilterAll ?? 'All', small: true, pressed: statusFilter === 'all', onClick: () => setStatusFilter('all'), testId: 'mc-filter-all' })) : null,
+          h('span', { className: 'as-grow' }),
           h('input', {
-            className: 'as-input as-grow', style: { maxWidth: '280px' }, value: search,
+            className: 'as-input', style: { maxWidth: '240px' }, value: search,
             placeholder: t.whHubSearchPlaceholder ?? 'Search tasks…', 'data-testid': 'mc-search-input',
             onChange: e => setSearch(e.target.value),
           })) : null,
-        loaded && scopedTasks.length === 0 && view !== 'running'
+        isBoard ? h(MulticaKanban, {
+          t, tasks: scopedTasks, showProject: view !== 'project', projName, busy: busy !== null, zh,
+          onSelectTask: setSelectedTaskId,
+          onMoveTask: (taskId, status) => updateTask(taskId, { status }),
+          onQuickCreate: quickCreateInColumn,
+        })
+          : loaded && scopedTasks.length === 0 && view !== 'running'
           ? h(Empty, { text: t.whHubTasksEmpty ?? 'No tasks match this view.' })
           : scopedTasks.length > 0 ? h('div', { className: 'as-mc-task-list', 'data-testid': 'mc-task-list' },
               ...scopedTasks.map(task => h('div', {

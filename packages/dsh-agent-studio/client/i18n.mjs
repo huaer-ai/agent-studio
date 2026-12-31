@@ -17,7 +17,7 @@ const refreshStatus = { en: 'Refresh status', zh: '刷新并恢复' };
 export const TEXT = {
   en: {
     ...ONBOARDING.en,
-    panel: 'Hosts', title: 'Agent Studio · Hosts and workspaces', hosts: 'Hosts', workspaces: 'Workspaces',
+    panel: 'Studio', title: 'Agent Studio · Workspace', hosts: 'Hosts', workspaces: 'Workspaces',
     noHosts: 'No hosts yet. Register a Linux machine with a Bash command (no SSH required) or use SSH deployment.', noWorkspaces: 'No workspaces yet. Open a directory on a ready host.',
     registerHost: 'Register a host', name: 'Name', alias: 'SSH alias', tags: 'Tags (comma separated)', advanced: 'Advanced',
     nodePath: 'Node path on the host', claudePath: 'Claude Code path on the host (optional)', codexPath: 'Codex path on the host (optional)',
@@ -230,7 +230,7 @@ export const TEXT = {
   },
   zh: {
     ...ONBOARDING.zh,
-    panel: '主机', title: 'Agent Studio · 主机与工作区', hosts: '主机', workspaces: '工作区',
+    panel: '工作台', title: 'Agent Studio · 工作台', hosts: '主机', workspaces: '工作区',
     noHosts: '还没有主机。可在 Linux 主机上运行 Bash 命令接入，无需 SSH；也可通过 SSH 部署。', noWorkspaces: '还没有工作区。把就绪主机上的一个目录打开为工作区。',
     registerHost: '注册主机', name: '名称', alias: 'SSH 别名', tags: '标签（逗号分隔）', advanced: '高级',
     nodePath: '主机上的 Node 路径', claudePath: '主机上的 Claude Code 路径（可选）', codexPath: '主机上的 Codex 路径（可选）',
@@ -363,7 +363,7 @@ export const TEXT = {
       'container-destroyed-externally': 'Docker 沙箱容器在外部被销毁。请移除后重建沙箱。',
       'sandbox-image-required': '请显式指定沙箱镜像（在表单或档案 sandbox_spec.image 中配置；已禁用未发布的可变 :latest 默认镜像）。',
       'host-online-cannot-retire': '该主机当前在线或仍有活跃工作区，请按正常流程移除工作区后再移除主机，不能执行离线退役。',
-      'sandbox-cli-not-installed': '当前沙箱镜像未安装所选 Code Agent CLI。请切换到容器内已安装的智能体（如 OpenCode / DSH 原生），或在「主机 → 工作区」重建为包含该 CLI 的镜像。',
+      'sandbox-cli-not-installed': '当前沙箱镜像未安装所选 Code Agent CLI。请切换到容器内已安装的智能体（如 OpenCode / DSH 原生），或在「工作台 → 工作区」重建为包含该 CLI 的镜像。',
       'egress-ssrf-blocked': '已触发 Egress Gateway SSRF 拦截。访问私网端点须使用 IP 字面量并在 egress_rules 中显式放行对应 CIDR（私网域名默认 fail-closed 拦截）。',
       'approval-not-allowed': '通过 MCP 执行审批裁决需要在启动服务器时显式传入 --allow-approve。',
       'incompatible-backend-protocol': '所选模型的 Provider 协议与目标 Agent 后端不兼容。',
