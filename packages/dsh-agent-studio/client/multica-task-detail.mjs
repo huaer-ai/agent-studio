@@ -59,9 +59,42 @@ function mdRunTone(state) {
   return undefined;
 }
 
+function mdRunCost(r) {
+  return Number(r?.usage_summary?.cost_usd ?? r?.usage?.cost_usd ?? 0) || 0;
+}
+
+function mdRunLabel(r) {
+  return r?.label || r?.error || r?.summary || `${r?.backend || 'agent'} · ${String(r?.run_id || '').slice(0, 8)}`;
+}
+
+function mdFormatTraceLine(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  const d = ev.data;
+  const body = typeof d === 'string'
+    ? d
+    : (d?.text ?? d?.delta ?? d?.error ?? d?.message ?? d?.tool_name ?? d?.summary ?? ev.text ?? ev.summary ?? '');
+  const txt = String(body || '').replace(/\s+/g, ' ').trim();
+  return txt ? `[${ev.kind || 'ev'}] ${txt.slice(0, 220)}` : '';
+}
+
+function mdCollectWorkflowRunIds(wf) {
+  const ids = new Set();
+  for (const st of (Array.isArray(wf?.stages) ? wf.stages : [])) {
+    if (st?.remote_run_id) ids.add(st.remote_run_id);
+    if (st?.run_id) ids.add(st.run_id);
+    if (st?.tasks && typeof st.tasks === 'object') {
+      for (const tk of Object.values(st.tasks)) {
+        if (tk?.remote_run_id) ids.add(tk.remote_run_id);
+        if (tk?.run_id) ids.add(tk.run_id);
+      }
+    }
+  }
+  return ids;
+}
+
 export function createMulticaTaskDetail({ React, call, Badge, Button }) {
   const h = React.createElement;
-  const { useState, useRef = init => ({ current: init }) } = React;
+  const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
 
   return function MulticaTaskDetail({
     t, task, projects = [], workspaces = [], runs = [], workflows = [], playbooks = [],
@@ -76,11 +109,30 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
     const [wfFormOpen, setWfFormOpen] = useState(false);
     const [wfPlaybookId, setWfPlaybookId] = useState(playbooks[0]?.playbook_id || 'default-general');
     const [expandedRunId, setExpandedRunId] = useState(null);
+    const [expandedArtifactId, setExpandedArtifactId] = useState(null);
     const [runTraces, setRunTraces] = useState({});
+    const [historyRuns, setHistoryRuns] = useState([]);
     const [confirmDel, setConfirmDel] = useState(false);
     const [localBusy, setLocalBusy] = useState(false);
     const [localErr, setLocalErr] = useState('');
     const busyRef = useRef(false);
+
+    useEffect(() => {
+      let alive = true;
+      const queries = [];
+      if (task.session_id) queries.push(call('agent.history', { session_id: task.session_id, limit: 25 }));
+      if (task.workflow_run_id) queries.push(call('agent.history', { session_id: `wf-${task.workflow_run_id}`, limit: 25 }));
+      if (queries.length === 0) { setHistoryRuns([]); return undefined; }
+      Promise.allSettled(queries).then(settled => {
+        if (!alive) return;
+        const merged = [];
+        for (const s of settled) {
+          if (s.status === 'fulfilled' && Array.isArray(s.value?.runs)) merged.push(...s.value.runs);
+        }
+        setHistoryRuns(merged);
+      });
+      return () => { alive = false; };
+    }, [task.task_id, task.session_id, task.workflow_run_id]);
 
     const zh = mdIsZh(t);
     const statusLabel = s => (zh ? MD_STATUS_ZH[s] : MD_STATUS_EN[s]) || s;
@@ -89,46 +141,68 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
     const ws = workspaces.find(w => w.workspace_id === task.environment_id) ?? null;
     const readyWs = workspaces.filter(w => w && w.state !== 'removed');
     const linkedWf = workflows.find(w => w.workflow_run_id === task.workflow_run_id) ?? null;
+    const wfRunIds = mdCollectWorkflowRunIds(linkedWf);
+    const wfSessionId = task.workflow_run_id ? `wf-${task.workflow_run_id}` : '';
 
-    // Collect runs linked directly by run_id / session_id, or belonging to the bound workspace if explicitly referenced
-    const linkedRuns = (Array.isArray(runs) ? runs : []).filter(r => {
+    // Merge live runs + persisted journal history runs, strictly matching explicit task/session/workflow linkage.
+    const allRunsById = new Map();
+    for (const r of historyRuns) { if (r?.run_id) allRunsById.set(r.run_id, r); }
+    for (const r of (Array.isArray(runs) ? runs : [])) { if (r?.run_id) allRunsById.set(r.run_id, { ...allRunsById.get(r.run_id), ...r }); }
+    const linkedRuns = [...allRunsById.values()].filter(r => {
       if (!r) return false;
       if (task.run_id && r.run_id === task.run_id) return true;
       if (task.session_id && r.session_id === task.session_id) return true;
-      if (task.workflow_run_id && Array.isArray(linkedWf?.stages) && linkedWf.stages.some(st => st.run_id && st.run_id === r.run_id)) return true;
-      if (task.environment_id && !task.run_id && !task.session_id && r.environment_id === task.environment_id) return true;
+      if (wfSessionId && r.session_id === wfSessionId) return true;
+      if (wfRunIds.size > 0 && wfRunIds.has(r.run_id)) return true;
       return false;
-    }).slice(0, 30);
+    }).sort((a, b) => String(b.started_at || b.created_at || '').localeCompare(String(a.started_at || a.created_at || ''))).slice(0, 30);
 
-    const totalCostUsd = linkedRuns.reduce((sum, r) => sum + (Number(r?.usage?.cost_usd) || 0), 0);
+    const wfRunsCost = linkedRuns.filter(r => (wfSessionId && r.session_id === wfSessionId) || wfRunIds.has(r.run_id)).reduce((s, r) => s + mdRunCost(r), 0);
+    const otherRunsCost = linkedRuns.filter(r => !((wfSessionId && r.session_id === wfSessionId) || wfRunIds.has(r.run_id))).reduce((s, r) => s + mdRunCost(r), 0);
+    const wfArtifactSpend = Number(linkedWf?.artifacts?._spent_usd || 0) || 0;
+    const totalCostUsd = otherRunsCost + Math.max(wfRunsCost, wfArtifactSpend);
     const wfStages = Array.isArray(linkedWf?.stages) ? linkedWf.stages : [];
-    const artifacts = wfStages.filter(st => st.output_summary).map(st => ({ id: st.stage_id, label: `${st.stage_id}.summary`, text: st.output_summary }));
+    const wfArtifacts = linkedWf?.artifacts && typeof linkedWf.artifacts === 'object'
+      ? Object.entries(linkedWf.artifacts)
+          .filter(([k, v]) => !k.startsWith('_') && v !== null && v !== undefined && String(v).trim() !== '')
+          .map(([k, v]) => ({ id: `art:${k}`, label: k, text: typeof v === 'string' ? v : JSON.stringify(v, null, 2) }))
+      : [];
+    const stageArtifacts = wfStages.filter(st => st.output_summary).map(st => ({ id: `st:${st.stage_id}`, label: `${st.stage_id}.summary`, text: st.output_summary }));
+    const artifacts = [...wfArtifacts, ...stageArtifacts];
     const wsConnected = Boolean(ws && ws.state === 'ready' && ws.connection?.state === 'connected');
     const isBusy = busy || localBusy;
 
     const runAction = async fn => {
-      if (busy || busyRef.current) return;
+      if (busy || busyRef.current) return false;
       busyRef.current = true;
       setLocalBusy(true); setLocalErr('');
-      try { await fn(); }
-      catch (err) { setLocalErr(err?.message || err?.code || String(err)); }
-      finally { busyRef.current = false; setLocalBusy(false); }
+      try {
+        const res = await fn();
+        if (res && typeof res === 'object' && res.ok === false) {
+          setLocalErr(res.error?.message || res.error?.code || res.reason || 'Action failed');
+          return false;
+        }
+        return true;
+      } catch (err) {
+        setLocalErr(err?.message || err?.code || String(err));
+        return false;
+      } finally {
+        busyRef.current = false; setLocalBusy(false);
+      }
     };
 
     const toggleRunTrace = async r => {
       if (expandedRunId === r.run_id) { setExpandedRunId(null); return; }
       setExpandedRunId(r.run_id);
-      if (runTraces[r.run_id]) return;
+      const cached = runTraces[r.run_id];
+      if (cached && !cached.error && r.state !== 'running') return;
       try {
-        const res = await call('agent.events', { run_id: r.run_id, limit: 25 });
+        const res = await call('agent.replay', { run_id: r.run_id, after_seq: 0, limit: 50 });
         const evs = Array.isArray(res?.events) ? res.events : [];
-        const lines = evs.map(e => {
-          const text = e?.text || e?.summary || e?.message || e?.tool_name || e?.kind || '';
-          return text ? `[${e.kind || 'ev'}] ${String(text).slice(0, 220)}` : '';
-        }).filter(Boolean);
-        setRunTraces(prev => ({ ...prev, [r.run_id]: lines.length > 0 ? lines.join('\n') : (r.summary || r.error_message || '—') }));
-      } catch {
-        setRunTraces(prev => ({ ...prev, [r.run_id]: r.summary || r.error_message || '—' }));
+        const lines = evs.map(mdFormatTraceLine).filter(Boolean);
+        setRunTraces(prev => ({ ...prev, [r.run_id]: { text: lines.length > 0 ? lines.join('\n') : (r.error || r.label || '—'), error: false } }));
+      } catch (err) {
+        setRunTraces(prev => ({ ...prev, [r.run_id]: { text: r.error || r.label || err?.message || '—', error: true } }));
       }
     };
 
@@ -136,12 +210,14 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
       ev.preventDefault();
       if (!specForm.title.trim()) return undefined;
       return runAction(async () => {
-        await onUpdate(task.task_id, {
+        const res = await onUpdate(task.task_id, {
           title: specForm.title.trim(),
           notes: specForm.notes.trim() || null,
           next_step: specForm.next_step.trim() || null,
         });
+        if (res && res.ok === false) return res;
         setEditingSpec(false);
+        return res;
       });
     };
 
@@ -151,8 +227,10 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
       const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       const merged = task.progress_note ? `${task.progress_note} · [${stamp}] ${msg}` : `[${stamp}] ${msg}`;
       return runAction(async () => {
-        await onUpdate(task.task_id, { progress_note: merged.slice(-900) });
+        const res = await onUpdate(task.task_id, { progress_note: merged.slice(-1150) });
+        if (res && res.ok === false) return res;
         setReplyText('');
+        return res;
       });
     };
 
@@ -160,9 +238,11 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
       const msg = replyText.trim();
       if (!msg || !task.session_id || !onSendPrompt) return undefined;
       return runAction(async () => {
-        await onSendPrompt(task.session_id, msg, 'queue');
+        const res = await onSendPrompt(task.session_id, msg, 'queue');
+        if (res && res.ok === false) return res;
         setReplyText('');
         onNotice?.(zh ? '已发送消息到关联会话。' : 'Sent message to linked session.');
+        return res;
       });
     };
 
@@ -191,11 +271,11 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
         const res = await call('workflow.start', {
           playbook_id: wfPlaybookId || 'default-general',
           environment_id: task.environment_id,
+          task_id: task.task_id,
           ...(task.project_id ? { project_id: task.project_id } : {}),
           goal: `${task.title}${task.notes ? `\n\n${task.notes}` : ''}`.slice(0, 1500),
         });
         const wfid = res?.workflow?.workflow_run_id;
-        if (wfid) await onUpdate(task.task_id, { workflow_run_id: wfid, status: 'in_progress' });
         setWfFormOpen(false);
         await onRefresh?.();
         onNotice?.(t.whHubWorkflowStarted ? t.whHubWorkflowStarted(wfid || '') : `Workflow started.`);
@@ -290,7 +370,8 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
           actFilter !== 'notes' ? linkedRuns.map(r => {
             const expanded = expandedRunId === r.run_id;
             const dur = mdFmtDuration(r.started_at || r.created_at, r.finished_at || r.updated_at);
-            const cost = mdFmtCost(r.usage?.cost_usd);
+            const cost = mdFmtCost(mdRunCost(r));
+            const subtitle = r.label || r.error || r.summary || '';
             return h('div', { key: r.run_id, className: 'as-mc-run-card', 'data-tone': mdRunTone(r.state), 'data-testid': 'mc-run-card' },
               h('div', { className: 'as-row' },
                 h('strong', null, r.backend || 'agent'),
@@ -306,8 +387,8 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
                   onClick: () => runAction(async () => { await call('agent.retry', { run_id: r.run_id }); await onRefresh?.(); }),
                   testId: `mc-run-retry-${r.run_id}`,
                 }) : null),
-              r.summary ? h('div', { className: 'as-muted', style: { fontSize: '12px' } }, r.summary) : null,
-              expanded ? h('pre', { className: 'as-mc-trace-pre', 'data-testid': `mc-run-trace-body-${r.run_id}` }, runTraces[r.run_id] || (t.loading ?? 'Loading…')) : null);
+              subtitle ? h('div', { className: 'as-muted', style: { fontSize: '12px' } }, subtitle) : null,
+              expanded ? h('pre', { className: 'as-mc-trace-pre', 'data-testid': `mc-run-trace-body-${r.run_id}` }, runTraces[r.run_id]?.text || (t.loading ?? 'Loading…')) : null);
           }) : null,
 
           // Reply / Note box
@@ -362,7 +443,13 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
             : h('div', { className: 'as-mc-rail-list' },
                 ws?.dsh_workspace_id && onOpenWorkspace ? h('button', { type: 'button', className: 'as-mc-artifact-row', onClick: () => onOpenWorkspace(ws.dsh_workspace_id) }, h('span', { className: 'as-dot', 'data-tone': wsConnected ? 'ok' : undefined }), h('span', null, ws.name)) : null,
                 task.live_pr_state ? h('div', { className: 'as-mc-artifact-row' }, h('span', { className: 'as-muted' }, 'PR'), h('span', null, `${task.live_pr_state}${task.live_pr_ci ? ` · ${task.live_pr_ci}` : ''}`)) : null,
-                ...artifacts.map(a => h('div', { key: a.id, className: 'as-mc-artifact-row', title: a.text }, h('span', { className: 'as-mono' }, a.label))))),
+                ...artifacts.map(a => h('div', { key: a.id },
+                  h('button', {
+                    type: 'button', className: 'as-mc-artifact-row', title: a.text,
+                    'data-testid': `mc-artifact-${a.id}`,
+                    onClick: () => setExpandedArtifactId(cur => (cur === a.id ? null : a.id)),
+                  }, h('span', { className: 'as-mono as-grow' }, a.label), h('span', { className: 'as-muted' }, expandedArtifactId === a.id ? '▾' : '›')),
+                  expandedArtifactId === a.id ? h('pre', { className: 'as-mc-trace-pre', style: { marginTop: '4px' } }, a.text) : null)))),
 
         h('div', { className: 'as-mc-rail-sec', 'data-testid': 'mc-exec-logs' },
           h('div', { className: 'as-mc-rail-head' },
@@ -371,12 +458,15 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
           linkedRuns.length === 0
             ? h('div', { className: 'as-muted', style: { fontSize: '12px' } }, t.whHubExecLogsEmpty)
             : h('div', { className: 'as-mc-rail-list' },
-                ...linkedRuns.slice(0, 12).map(r => h('button', {
-                  key: r.run_id, type: 'button', className: 'as-mc-log-row',
-                  onClick: () => { setActFilter('runs'); void toggleRunTrace(r); },
-                },
-                  h('span', { className: 'as-dot', 'data-tone': mdRunTone(r.state) }),
-                  h('span', { className: 'as-mc-log-text' }, r.summary || r.prompt || `${r.backend || 'agent'} · ${r.run_id.slice(0, 8)}`),
-                  r.usage?.cost_usd > 0 ? h('span', { className: 'as-mono as-muted' }, mdFmtCost(r.usage.cost_usd)) : null))))));
+                ...linkedRuns.slice(0, 12).map(r => {
+                  const rCost = mdRunCost(r);
+                  return h('button', {
+                    key: r.run_id, type: 'button', className: 'as-mc-log-row',
+                    onClick: () => { setActFilter('runs'); void toggleRunTrace(r); },
+                  },
+                    h('span', { className: 'as-dot', 'data-tone': mdRunTone(r.state) }),
+                    h('span', { className: 'as-mc-log-text' }, mdRunLabel(r)),
+                    rCost > 0 ? h('span', { className: 'as-mono as-muted' }, mdFmtCost(rCost)) : null);
+                })))));
   };
 }

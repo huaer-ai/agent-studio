@@ -3,15 +3,31 @@
 // inside the single `bindings.sqlite` database (N2 VACUUM INTO + foreign-key safe).
 import { StudioError, fields, id, now, requireThat, text } from '../store.mjs';
 import { PROJECT_TABLES_DDL } from '../store-migrations.mjs';
+import { containsPlaintextSecret, stripUnsafeText } from './extensions-port.mjs';
 
 export const ProjectState = Object.freeze({
   active: 'active',
   archived: 'archived',
 });
 
+const MAX_PROJECTS = 200;
 const MAX_LIST_ITEMS = 64;
 const MAX_TAG_LEN = 64;
 const MAX_PLAYBOOK_LEN = 128;
+
+function cleanProjectText(raw, fieldName, maxLen, { allowEmpty = false } = {}) {
+  requireThat(typeof raw === 'string', 'invalid-input', `${fieldName} must be a string`);
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    requireThat(allowEmpty, 'invalid-input', `${fieldName} must be non-empty`);
+    return '';
+  }
+  requireThat(trimmed.length <= maxLen && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(trimmed), 'invalid-input', `${fieldName}`);
+  const cleaned = stripUnsafeText(trimmed).trim();
+  requireThat(allowEmpty || cleaned.length > 0, 'invalid-input', `${fieldName} must be non-empty`);
+  requireThat(!containsPlaintextSecret(trimmed) && !containsPlaintextSecret(cleaned), 'project-secret-rejected', `plaintext secrets cannot be stored in project ${fieldName} (I1/I17)`);
+  return cleaned;
+}
 
 function roundUsd(n) {
   return Math.round((Number(n) || 0) * 1e6) / 1e6;
@@ -33,7 +49,7 @@ function normalizeStringList(raw, fieldName, maxLen) {
   const seen = new Set();
   const out = [];
   for (const item of raw) {
-    const val = text(item, fieldName, maxLen);
+    const val = cleanProjectText(text(item, fieldName, maxLen), fieldName, maxLen);
     if (!seen.has(val)) { seen.add(val); out.push(val); }
   }
   return out;
@@ -139,12 +155,16 @@ export class ProjectRegistry {
   create(principal, input = {}) {
     this.#ensure();
     fields(input, ['name', 'description', 'default_profile_id', 'allowed_host_tags', 'allowed_playbooks', 'budget', 'workspace_ids'], ['name']);
-    const name = text(input.name, 'name', 120);
+    const name = cleanProjectText(text(input.name, 'name', 120), 'name', 120);
+    const activeCnt = Number(this.#store.db.prepare('SELECT COUNT(*) AS cnt FROM studio_projects WHERE principal_id=? AND state=?').get(principal, ProjectState.active)?.cnt ?? 0);
+    requireThat(activeCnt < MAX_PROJECTS, 'project-limit-reached', `active project cap (${MAX_PROJECTS}) reached`);
     const dup = this.#store.db
       .prepare('SELECT project_id FROM studio_projects WHERE principal_id=? AND lower(name)=lower(?) AND state=?')
       .get(principal, name, ProjectState.active);
     requireThat(!dup, 'duplicate-project-name', `active project "${name}" already exists`);
-    const description = input.description !== undefined ? String(input.description ?? '').trim().slice(0, 1000) : '';
+    const description = input.description !== undefined && input.description !== null
+      ? cleanProjectText(input.description, 'description', 1000, { allowEmpty: true })
+      : '';
     const defaultProfileId = input.default_profile_id ? text(input.default_profile_id, 'default_profile_id', 128) : null;
     const tags = normalizeStringList(input.allowed_host_tags, 'allowed_host_tags', MAX_TAG_LEN) ?? [];
     const playbooks = normalizeStringList(input.allowed_playbooks, 'allowed_playbooks', MAX_PLAYBOOK_LEN) ?? [];
@@ -182,14 +202,16 @@ export class ProjectRegistry {
     requireThat(prevRow.state !== ProjectState.archived, 'project-archived', `project ${projectId} is archived`);
     fields(patch, ['name', 'description', 'default_profile_id', 'allowed_host_tags', 'allowed_playbooks', 'budget']);
     const prev = formatProjectRow(prevRow);
-    const name = patch.name !== undefined ? text(patch.name, 'name', 120) : prev.name;
+    const name = patch.name !== undefined ? cleanProjectText(text(patch.name, 'name', 120), 'name', 120) : prev.name;
     if (name.toLowerCase() !== prev.name.toLowerCase()) {
       const dup = this.#store.db
         .prepare('SELECT project_id FROM studio_projects WHERE principal_id=? AND lower(name)=lower(?) AND state=? AND project_id!=?')
         .get(principal, name, ProjectState.active, projectId);
       requireThat(!dup, 'duplicate-project-name', `active project "${name}" already exists`);
     }
-    const description = patch.description !== undefined ? String(patch.description ?? '').trim().slice(0, 1000) : prev.description;
+    const description = patch.description !== undefined
+      ? (patch.description === null ? '' : cleanProjectText(patch.description, 'description', 1000, { allowEmpty: true }))
+      : prev.description;
     const defaultProfileId = patch.default_profile_id === null
       ? null
       : (patch.default_profile_id !== undefined ? text(patch.default_profile_id, 'default_profile_id', 128) : prev.default_profile_id);

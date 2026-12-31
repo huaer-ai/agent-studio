@@ -7,11 +7,10 @@ import { StudioError, fields, now, requireThat, text } from '../store.mjs';
 import { isStudioRemoteProvider } from './budget-ledger.mjs';
 import { isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { resolveStoredSessionPreset, tryRealpath } from './resident-preset.mjs';
+export { installStudioMemoryContext } from './assistant-context.mjs';
 
 const HOME_KV_PREFIX = 'studio_resident_assistant';
 const TRIAGE_OVERRIDE_KV_PREFIX = 'studio_triage_model';
-const STUDIO_MEMORY_CONTEXT_NAME = 'studio-memory';
-const STUDIO_MEMORY_CONTEXT_ORDER = 230;
 
 /** Resolve a DSH WorkspaceEntity's directory (DSH 0.4 uses registry.environments.mainDirectory(defaultEnvironmentId)). */
 function resolveWorkspaceDir(registry, entity) {
@@ -338,59 +337,6 @@ export function isVerifiedResidentAssistantCaller({ ctx, callerSessionId }) {
   return readLivePreset(ctx, live) === 'super-agent';
 }
 
-/**
- * Mount zero-fork DSH 0.4 `ctx.systemPrompt.context` provider injecting scoped Layer 1 Long-Term Memory
- * into every turn with `interpolate: false` so literal `{{...}}` in user memories never throw.
- */
-export function installStudioMemoryContext(ctx, {
-  assistantMemory, router, workspaces, projects, principal, maxChars = 2400, logger = null,
-} = {}) {
-  if (!ctx || typeof ctx.inject !== 'function' || !assistantMemory) return { dispose() {} };
-  let disposed = false;
-  let fork = null;
-  try {
-    fork = ctx.inject(['systemPrompt'], scope => {
-      if (disposed || typeof scope?.systemPrompt?.context !== 'function') return;
-      const disposeCtx = scope.systemPrompt.context({
-        name: STUDIO_MEMORY_CONTEXT_NAME,
-        order: STUDIO_MEMORY_CONTEXT_ORDER,
-        interpolate: false,
-        text: assemblyCtx => {
-          if (disposed) return '';
-          try {
-            let projectId = null;
-            const session = assemblyCtx?.session;
-            if (session && router && workspaces && projects?.resolveForWorkspace) {
-              const cwd = ctx.workingDirectory?.get?.(session) ?? session.header?.cwd ?? null;
-              const hit = cwd ? router.locate(cwd) : null;
-              const ws = hit ? workspaces.byAnchor(principal, hit.anchor) : null;
-              if (ws?.workspace_id) {
-                projectId = projects.resolveForWorkspace(principal, ws.workspace_id, { workspaces })?.project_id ?? null;
-              }
-            }
-            return assistantMemory.formatContext(principal, { project_id: projectId, maxChars }) || '';
-          } catch (err) {
-            logger?.warn?.('agent-studio: studio-memory context render skipped: %s', err?.message ?? err);
-            return '';
-          }
-        },
-      });
-      if (typeof scope.effect === 'function' && typeof disposeCtx === 'function') {
-        scope.effect(() => disposeCtx);
-      }
-    });
-  } catch (err) {
-    logger?.debug?.('agent-studio: optional systemPrompt memory injection skipped: %s', err?.message ?? err);
-  }
-  return {
-    dispose() {
-      disposed = true;
-      try { fork?.dispose?.(); } catch (err) { logger?.debug?.('agent-studio: memory context dispose skipped: %s', err?.message ?? err); }
-      fork = null;
-    },
-  };
-}
-
 /** Promote a read-only triaged event into either the Resident Assistant (via followup) or a Layer 2 Playbook Workflow. */
 export async function promoteTriageItem(principal, input = {}, {
   ctx, router, store, workspaces, projects, assistantTriage, workflowEngine,
@@ -428,6 +374,7 @@ export async function promoteTriageItem(principal, input = {}, {
     });
     const promotedRef = started?.workflow?.workflow_run_id ?? null;
     const updated = assistantTriage.resolveTriage(principal, tid, 'promoted', { promoted_ref: promotedRef });
+    store?.audit?.(principal, 'triage.promote', tid, 'promoted', { mode: 'workflow', promoted_ref: promotedRef, title: item.title });
     return { mode: 'workflow', item: updated, workflow: started.workflow, promoted_ref: promotedRef };
   }
 
@@ -466,6 +413,7 @@ export async function promoteTriageItem(principal, input = {}, {
   });
   const promotedRef = home.session_id;
   const updated = assistantTriage.resolveTriage(principal, tid, 'promoted', { promoted_ref: promotedRef });
+  store?.audit?.(principal, 'triage.promote', tid, 'promoted', { mode: 'assistant', promoted_ref: promotedRef, title: item.title });
   return {
     mode: 'assistant',
     item: updated,

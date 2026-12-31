@@ -180,9 +180,11 @@ function Panel({useWorkspaces}={}) {
       if(!alive.current||seq<=appliedSeq.current) return;
       const used=[...new Set(hosts.map(host=>host.profile_id).filter(Boolean))];
       const onlineHosts=hosts.filter(host=>host.daemon_online);
-      const [checkOutcomes,egressOutcomes]=await Promise.all([
+      const [checkOutcomes,egressOutcomes,nextProjects,nextTasks]=await Promise.all([
         Promise.all(used.map(id=>call(`profile.check`,{profile_id:id},readOpts).then(value=>({ok:true,id,value}),err=>({ok:false,id,error:err})))),
         Promise.all(onlineHosts.map(host=>call(`egress.status`,{host_id:host.host_id},readOpts).then(value=>({ok:true,id:host.host_id,value}),err=>({ok:false,id:host.host_id,error:err})))),
+        call(`project.list`,{},readOpts).then(v=>Array.isArray(v?.projects)?v.projects:null,err=>{void err;return null;}),
+        call(`task.list`,{include_closed:false,limit:150},readOpts).then(v=>Array.isArray(v?.tasks)?v.tasks:null,err=>{void err;return null;}),
       ]);
       let partialError=runsOutcome.ok?null:runsOutcome.error;
       for(const item of egressOutcomes) if(!item.ok&&!partialError) partialError=item.error;
@@ -206,7 +208,7 @@ function Panel({useWorkspaces}={}) {
           return {
             hosts,workspaces,profiles,
             runs:runsOutcome.ok?(runsOutcome.value?.runs??[]):prev.runs,
-            projects:prev.projects,tasks:prev.tasks,
+            projects:nextProjects??prev.projects,tasks:nextTasks??prev.tasks,
             egress:nextEgress,checks:nextChecks,
             stale:{runs:!runsOutcome.ok,egress:staleEgress,checks:staleChecks},
             loaded:true,
@@ -214,8 +216,6 @@ function Panel({useWorkspaces}={}) {
         });
         hasLoadError.current=Boolean(partialError);
         setLoadError(partialError);
-        Promise.allSettled([call(`project.list`,{},readOpts),call(`task.list`,{include_closed:false,limit:150},readOpts)])
-          .then(([pS,tS])=>{if(!alive.current) return;const pRes=pS.status===`fulfilled`?pS.value:null,tRes=tS.status===`fulfilled`?tS.value:null;if(pRes||tRes) setData(prev=>({...prev,projects:Array.isArray(pRes?.projects)?pRes.projects:prev.projects,tasks:Array.isArray(tRes?.tasks)?tRes.tasks:prev.tasks}));});
       }
     } catch(failure) {
       if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; hasLoadError.current=true; setLoadError(failure); }
@@ -271,10 +271,10 @@ function Panel({useWorkspaces}={}) {
   const go=(name,next)=>{const r=resolveTabTarget(name,next);setIntent(r.intent);setTab(r.tab);remembered.set(r.tab);};
   const consumeIntent=useCallback(()=>setIntent(null),[]);
   const run=useCallback(async(name,action)=>{
-    if(activeOps.current.has(name)) return;
+    if(activeOps.current.has(name)) return {ok:false,reason:`busy`};
     activeOps.current.add(name); setError(null); setBusy(name);
-    try { await action(); }
-    catch(failure) { if(alive.current) setError(failure); await load(); if(alive.current) setError(failure); }
+    try { const value=await action(); return {ok:true,value}; }
+    catch(failure) { if(alive.current) setError(failure); await load(); if(alive.current) setError(failure); return {ok:false,error:failure}; }
     finally { activeOps.current.delete(name); if(alive.current) setBusy([...activeOps.current].at(-1)??null); }
   },[load]);
 
@@ -296,6 +296,7 @@ function Panel({useWorkspaces}={}) {
   const openRunSession=uiWorkspace?.openSession?entry=>{if(entry?.session_id) uiWorkspace.openSession(entry.session_id);}:null;
   const onToggleNotify=typeof globalThis.Notification===`function`&&activeEventRuntime?async()=>{const perm=await activeEventRuntime.toggleNotify(eventsState.pendingApprovals??[]);if(alive.current) setNotifyPermission(perm);}:null;
   const onTabKeyDown=event=>{
+    if(/^(?:INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName)||event.target?.isContentEditable) return;
     const idx=TABS.indexOf(tab);
     const nextIdx=(event.key===`ArrowRight`||event.key===`ArrowDown`)?(idx+1)%TABS.length:(event.key===`ArrowLeft`||event.key===`ArrowUp`)?(idx-1+TABS.length)%TABS.length:event.key===`Home`?0:event.key===`End`?TABS.length-1:-1;
     if(nextIdx<0) return;
@@ -355,14 +356,14 @@ function Panel({useWorkspaces}={}) {
         h(`div`,{className:`as-shell-main`},
           ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
             hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
-            tab===`work`?h(mods.WorkHubTab,{t,data,run,busy,go,view:workScope.view,projectId:workScope.projectId,projects:data.projects??[],onProjectsChanged:load,openSession,openRunSession,onOpenAssistant:startSuperAgentSession,onSendPrompt:sendDshPrompt,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.run??0}:${eventsState.resyncSeq??0}`})
+            tab===`work`?h(mods.WorkHubTab,{t,data,run,busy,go,view:workScope.view,projectId:workScope.projectId,projects:data.projects??[],onProjectsChanged:load,onDataMutated:load,openSession,openRunSession,onOpenAssistant:startSuperAgentSession,onSendPrompt:sendDshPrompt,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.run??0}:${eventsState.resyncSeq??0}`})
             :tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
             :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,onQuickSetup:mods.openQuickModelSetup,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
             :tab===`agents`?h(mods.AgentsTab,{...common,onOpenQuickSetup:mods.openQuickModelSetup})
             :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
             :tab===`workflows`?h(mods.WorkflowsTab,{t,workspaces:data.workspaces,run,busy,eventTick:`${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
             :tab===`autopilot`?h(mods.AutopilotTab,{...common,eventTick:`${eventsState.topicAt?.autopilot??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
-            :tab===`assistant`?h(mods.AssistantTab,{t,run,busy,workspaces:data.workspaces,onOpenAssistant:startSuperAgentSession,onOpenWorkflows:()=>go(`workflows`),onOpenAutopilot:()=>go(`autopilot`),onOpenWorkspace:dshWsId=>uiWorkspace?.openWorkspace?.(dshWsId),onOpenSession:sid=>uiWorkspace?.openSession?.(sid),eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.resyncSeq??0}`})
+            :tab===`assistant`?h(mods.AssistantTab,{t,run,busy,workspaces:data.workspaces,onOpenAssistant:startSuperAgentSession,onOpenWorkflows:()=>go(`workflows`),onOpenAutopilot:()=>go(`autopilot`),onOpenRuns:()=>go(`runs`),onDataMutated:load,onSendPrompt:sendDshPrompt,onOpenWorkspace:dshWsId=>uiWorkspace?.openWorkspace?.(dshWsId),onOpenSession:sid=>uiWorkspace?.openSession?.(sid),eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.resyncSeq??0}`})
             :tab===`notify`?h(mods.NotifyTab,{...common,onOpenAssistant:startSuperAgentSession,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.notify??0}:${eventsState.resyncSeq??0}`})
             :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))))));
 }
@@ -416,7 +417,7 @@ function apply(ctx) {
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{if(!closed) stop=watchSidebarResize(scope.get(`sidebarRight`));}).catch(e=>console.warn(`agent-studio: sidebar resize`,e));
     return ()=>{closed=true;stop?.();};});
   ctx.inject?.([`sidebarRightTabs`,`sidebarRight`],scope=>{let closed=false,stop;const sidebarRight=scope.get(`sidebarRight`),sidebarRightTabs=scope.get(`sidebarRightTabs`);
-    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installSidebarWorkbench})=>{if(!closed&&installSidebarWorkbench) stop=installSidebarWorkbench({slots:scope.slots,sidebarRight,sidebarRightTabs,React,call,isZh,readTimeoutMs:READ_TIMEOUT_MS,useGlobalEvents,openRunsPanel,onOpenAssistant:startSuperAgentSession,sendDshPrompt,getUiWorkspace:()=>activeUiWorkspace});}).catch(e=>console.warn(`agent-studio: sidebar workbench`,e));
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installSidebarWorkbench})=>{if(!closed&&installSidebarWorkbench) stop=installSidebarWorkbench({slots:scope.slots,sidebarRight,sidebarRightTabs,React,call,isZh,readTimeoutMs:READ_TIMEOUT_MS,useGlobalEvents,openRunsPanel,onOpenAssistant:startSuperAgentSession,onOpenAssistantPanel:()=>openStudioTab(`assistant`),sendDshPrompt,getUiWorkspace:()=>activeUiWorkspace});}).catch(e=>console.warn(`agent-studio: sidebar workbench`,e));
     return ()=>{closed=true;stop?.();};});
   // Optional services: keep Hosts independent of Better Sidebar and its load order.
   ctx.inject?.([`betterSidebar`,`sidebarRight`],scope=>{

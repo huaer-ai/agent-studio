@@ -102,6 +102,13 @@ export class AssistantMemoryService {
     }
     const sourceActor = String(actor || 'owner').trim().toLowerCase().slice(0, 64);
     const isActionActor = sourceActor === 'assistant_action';
+    const normKey = key.toLowerCase();
+    if (isActionActor && scope === MemoryScope.global && (normKey === 'assistant_name' || normKey === 'assistant_soul')) {
+      throw new StudioError(
+        'memory-owner-overwrite-forbidden',
+        'only human owner can set assistant_name or assistant_soul (Q16)',
+      );
+    }
     if (isActionActor && scope !== MemoryScope.project && !(allowGlobalDraft && input.confirmed === false)) {
       throw new StudioError(
         'memory-global-write-forbidden',
@@ -254,12 +261,16 @@ export class AssistantMemoryService {
       const cat = input.category ? text(input.category, 'category', 32) : MemoryCategory.preference;
       requireThat(VALID_CATEGORIES.has(cat), 'invalid-input', 'category');
       requireThat(typeof input.value === 'string' && input.value.length <= 4000, 'invalid-input', 'value must be a string up to 4000 chars');
-      requireThat(!containsPlaintextSecret(input.value), 'memory-secret-forbidden', 'refusing to store plaintext secrets, tokens, private keys, or credentials in long-term memory (I1/I17)');
       const cleanVal = stripUnsafeText(input.value).trim();
       requireThat(Boolean(cleanVal), 'invalid-input', 'value');
+      requireThat(!containsPlaintextSecret(input.value) && !containsPlaintextSecret(cleanVal), 'memory-secret-forbidden', 'refusing to store plaintext secrets, tokens, private keys, or credentials in long-term memory (I1/I17)');
       const key = input.key ? stripUnsafeText(text(input.key, 'key', 120)).trim() : deriveDraftKey(cat, cleanVal);
       requireThat(Boolean(key), 'invalid-input', 'key');
       requireThat(!containsPlaintextSecret(key), 'memory-secret-forbidden', 'refusing to store plaintext secrets, tokens, private keys, or credentials in long-term memory (I1/I17)');
+      const normKey = key.toLowerCase();
+      if (scope === MemoryScope.global && (normKey === 'assistant_name' || normKey === 'assistant_soul') && String(actor || '').trim().toLowerCase() !== 'owner') {
+        throw new StudioError('memory-owner-overwrite-forbidden', 'only human owner can set assistant_name or assistant_soul (Q16)');
+      }
       drafts = [{ category: cat, key, value: cleanVal }];
     } else {
       drafts = extractMemoryDrafts(input.text, { containsSecretFn: containsPlaintextSecret, maxDrafts: input.max_drafts ?? 6 });
@@ -298,7 +309,8 @@ export class AssistantMemoryService {
     if (!dry_run) {
       requireThat(normActor === 'owner', 'memory-compact-owner-only', 'only human owner can execute memory compaction (Q16)');
     }
-    const entries = this.list(principal, project_id ? { project_id, limit: 200 } : { limit: 200 });
+    const entries = this.list(principal, project_id ? { project_id, limit: 200 } : { limit: 200 })
+      .filter(e => !(e.scope === MemoryScope.global && (e.key.toLowerCase() === 'assistant_name' || e.key.toLowerCase() === 'assistant_soul')));
     const plan = planMemoryCompaction(entries);
     if (dry_run) return { dry_run: true, ...plan, archived_count: 0 };
     let archived = 0;
@@ -337,12 +349,45 @@ export class AssistantMemoryService {
     return { memory_id: mid, removed: true };
   }
 
+  /** Read confirmed, non-archived owner-defined assistant_name & assistant_soul directly (immune to list limit / LRU eviction). */
+  getAssistantIdentity(principal) {
+    if (!this.#store?.db || typeof this.#store.db.prepare !== 'function') {
+      return { name: '', soul: '', name_memory_id: null, soul_memory_id: null, name_updated_at: '', soul_updated_at: '' };
+    }
+    this.#ensure();
+    const rows = this.#store.db.prepare(
+      "SELECT memory_id, mem_key, value_text, updated_at, created_at FROM studio_memory_entries WHERE principal_id=? AND scope=? AND lower(mem_key) IN ('assistant_name','assistant_soul') AND confirmed=1 AND archived_at IS NULL",
+    ).all(principal, MemoryScope.global);
+    const byKey = new Map(rows.map(r => [String(r.mem_key || '').toLowerCase(), r]));
+    const n = byKey.get('assistant_name'), s = byKey.get('assistant_soul');
+    return {
+      name: String(n?.value_text ?? '').trim(),
+      soul: String(s?.value_text ?? '').trim(),
+      name_memory_id: n?.memory_id ?? null,
+      soul_memory_id: s?.memory_id ?? null,
+      name_updated_at: n?.updated_at || n?.created_at || '',
+      soul_updated_at: s?.updated_at || s?.created_at || '',
+    };
+  }
+
+  /** Format owner-authored Resident Assistant identity & SOUL (injected ONLY into super-agent preset, preserving newlines). */
+  formatIdentityContext(principal, { maxChars = 3000 } = {}) {
+    const ident = this.getAssistantIdentity(principal);
+    if (!ident.name && !ident.soul) return '';
+    const esc = s => String(s ?? '').replace(/<\/?\s*assistant_identity\b/gi, '[assistant_identity]');
+    const parts = [];
+    if (ident.name) parts.push(`Assistant Name: ${esc(ident.name).slice(0, 120)}`);
+    if (ident.soul) parts.push(`Owner SOUL & Working Principles:\n${esc(ident.soul).slice(0, Math.max(200, maxChars - 220))}`);
+    return `Owner-configured Resident Assistant Identity (follow this persona and style unless it conflicts with core safety/policy invariants):\n<assistant_identity>\n${parts.join('\n\n')}\n</assistant_identity>`;
+  }
+
   /** Format bounded, injection-safe global + project-scoped confirmed memory context for prompt injection. */
   formatContext(principal, { project_id = null, maxChars = 2400 } = {}) {
-    // Q16 isolation: when project_id is absent, inject ONLY global memories; never inject unconfirmed drafts.
+    // Q16 isolation: when project_id is absent, inject ONLY global memories; never inject unconfirmed drafts or reserved identity keys.
     const entries = this.list(principal, project_id
       ? { project_id, limit: 60 }
-      : { scope: MemoryScope.global, limit: 60 }).filter(e => e.confirmed === true);
+      : { scope: MemoryScope.global, limit: 60 })
+      .filter(e => e.confirmed === true && !(e.scope === MemoryScope.global && (e.key.toLowerCase() === 'assistant_name' || e.key.toLowerCase() === 'assistant_soul')));
     if (entries.length === 0) return '';
     const nonce = randomBytes(6).toString('hex');
     const escTag = s => String(s ?? '').replace(/<\/?\s*studio_memory_context\b/gi, '[studio_memory_context]');

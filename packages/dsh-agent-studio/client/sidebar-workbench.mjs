@@ -116,9 +116,9 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
   const MuseAssistantDrawer = createMuseAssistantDrawer({ React, call, Button, Problem });
 
-  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, refreshTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInspectRun, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onOpenAssistant, onSpawnedSession, onClose }) {
+  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, refreshTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onSendAssistantPrompt, onOpenPreviewPort, onOpenPrTab, onInspectRun, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onOpenAssistant, onOpenAssistantPanel, onSpawnedSession, onClose }) {
     if (!section) return null;
-    if (section === 'assistant') return h(MuseAssistantDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenAssistant, onOpenRuns, onOpenPrTab, onSendPrompt });
+    if (section === 'assistant') return h(MuseAssistantDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenAssistant, onOpenAssistantPanel, onOpenRuns, onSendPrompt: onSendAssistantPrompt });
     if (section === 'inbox') return h(CockpitInboxDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenAssistant, onOpenWorkspace: onSpawnedSession, onOpenRuns, onInspectRun, onOpenPrTab, onCounts: onInboxCounts, onClose });
     if (section === 'runs') return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, fleet: rich?.fleet ?? null, eventTick: eventTick + refreshTick, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: (refreshDiff = false) => onChanged?.(Boolean(refreshDiff)), onOpenRuns, onOpenSession, onOpenWorkspace: onSpawnedSession, onClose });
     if (!ws) return null;
@@ -138,7 +138,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   };
 }
 
-export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs, React, call, isZh, readTimeoutMs, useGlobalEvents, openRunsPanel, onOpenAssistant, sendDshPrompt, getUiWorkspace }) {
+export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs, React, call, isZh, readTimeoutMs, useGlobalEvents, openRunsPanel, onOpenAssistant, onOpenAssistantPanel, sendDshPrompt, getUiWorkspace }) {
   if (!slots || !sidebarRight || !sidebarRightTabs) return () => {};
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
@@ -192,9 +192,10 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const moreWrapRef = useRef(null);
     const moreBtnRef = useRef(null);
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
-    const wbTopicTick = events.topicAt
+    const rawWbTick = events.topicAt
       ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.autopilot ?? 0, events.topicAt.host ?? 0, events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0)
       : (events.lastEventAt ?? 0);
+    const wbTopicTick = rawWbTick + (events.resyncSeq ?? 0);
 
     useEffect(() => {
       if (navSec && WB_SECTIONS.includes(navSec)) { setSection(navSec); if (sessionId) wbSectionBySession.set(sessionId, navSec); }
@@ -440,15 +441,16 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
               t.wbNoWorkspace ?? 'Open a registered Agent Studio workspace session to inspect Git, PR/CI, Preview, Runs & Worktrees here.')
           : h(WorkbenchSectionView, {
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
-              eventTick: wbTopicTick + refreshTick, refreshTick,
+              eventTick: wbTopicTick, refreshTick,
               initialPreviewPort: pendingPort, initialRunId: focusRunId,
               onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
+              onSendAssistantPrompt: isOrchOnly && typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
               onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
               onOpenPrTab: () => pickSection('pr'),
               onInspectRun: inspectRunInWb,
               onInboxCounts: setInboxCounts,
               onChanged: handleChanged, onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById,
-              onOpenAssistant, onSpawnedSession: openSpawnedSession, onClose: closeTab,
+              onOpenAssistant, onOpenAssistantPanel, onSpawnedSession: openSpawnedSession, onClose: closeTab,
             })));
   }
 

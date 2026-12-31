@@ -132,6 +132,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
           include_archived: input.include_archived === true,
           limit: input.limit,
         }),
+        ...(typeof assistantMemory.getAssistantIdentity === 'function' ? { identity: assistantMemory.getAssistantIdentity(principal) } : {}),
       };
     }
     case 'memory.get': {
@@ -238,6 +239,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       return { items, envelope_nonce: wrapped.nonce, untrusted_envelope: wrapped.envelope };
     }
     case 'triage.ingest': {
+      requireOwnerActor('triage.ingest');
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
       const resolvedProject = resolveConsistentProjectId(principal, input ?? {}, { projects, workspaces });
       return assistantTriage.ingestEvent(principal, { ...input, ...(resolvedProject ? { project_id: resolvedProject } : {}) }, { signal });
@@ -245,7 +247,9 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     case 'triage.resolve': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
       fields(input, ['triage_id', 'state'], ['triage_id']);
-      return { item: assistantTriage.resolveTriage(principal, text(input.triage_id, 'triage_id', 128), input.state ? text(input.state, 'state', 32) : 'dismissed') };
+      const nextState = input.state ? text(input.state, 'state', 32) : 'dismissed';
+      if (nextState === 'promoted') requireOwnerActor('triage.resolve(promoted)');
+      return { item: assistantTriage.resolveTriage(principal, text(input.triage_id, 'triage_id', 128), nextState) };
     }
     case 'triage.digest': {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');

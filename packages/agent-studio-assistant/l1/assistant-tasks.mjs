@@ -29,12 +29,15 @@ const MAX_OPEN_TASKS = 200;
 const MAX_TOTAL_TASKS = 1000;
 const SQL_TASK_ORDER = `CASE status WHEN 'waiting_human' THEN 0 WHEN 'blocked' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'todo' THEN 3 WHEN 'done' THEN 4 ELSE 5 END ASC, CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, updated_at DESC`;
 
-function cleanOptionalText(raw, name, maxLen) {
+function cleanOptionalText(raw, name, maxLen, { preserveNewlines = false } = {}) {
   if (raw === undefined) return undefined;
   if (raw === null || raw === '') return '';
   requireThat(typeof raw === 'string', 'invalid-input', `${name} must be a string`);
   requireThat(raw.length <= maxLen * 4, 'invalid-input', `${name} exceeds maximum raw length`);
-  const cleaned = stripUnsafeText(raw).replace(/\s+/g, ' ').trim();
+  const stripped = stripUnsafeText(raw);
+  const cleaned = preserveNewlines
+    ? stripped.replace(/\r\n?/g, '\n').split('\n').map(l => l.replace(/[ \t]+/g, ' ').trimEnd()).join('\n').replace(/\n{3,}/g, '\n\n').trim()
+    : stripped.replace(/\s+/g, ' ').trim();
   requireThat(cleaned.length <= maxLen, 'invalid-input', `${name} exceeds ${maxLen} chars`);
   if (containsPlaintextSecret(cleaned)) {
     throw new StudioError('task-secret-rejected', `refusing to store plaintext secret in ${name} (I2/Q16)`);
@@ -138,12 +141,15 @@ export class AssistantTaskService {
     requireThat(Boolean(title && title.length > 0), 'invalid-input', 'title must be non-empty');
     const status = input.status !== undefined ? text(input.status, 'status', 32) : TaskStatus.todo;
     requireThat(VALID_STATUSES.has(status), 'invalid-input', `status must be one of: ${[...VALID_STATUSES].join(', ')}`);
+    if (actor !== 'owner' && CLOSED_STATUSES.has(status)) {
+      throw new StudioError('invalid-state', `actor "${actor}" cannot create task directly in closed status "${status}" (Q21)`);
+    }
     const priority = input.priority !== undefined ? text(input.priority, 'priority', 16) : TaskPriority.normal;
     requireThat(VALID_PRIORITIES.has(priority), 'invalid-input', `priority must be one of: ${[...VALID_PRIORITIES].join(', ')}`);
 
-    const notes = cleanOptionalText(input.notes, 'notes', 2000) ?? '';
+    const notes = cleanOptionalText(input.notes, 'notes', 2000, { preserveNewlines: true }) ?? '';
     const nextStep = cleanOptionalText(input.next_step, 'next_step', 400) ?? '';
-    const progressNote = cleanOptionalText(input.progress_note, 'progress_note', 400) ?? '';
+    const progressNote = cleanOptionalText(input.progress_note, 'progress_note', 1200) ?? '';
     const projectId = cleanOptionalId(input.project_id, 'project_id', 128) ?? null;
     const envId = cleanOptionalId(input.environment_id, 'environment_id', 128) ?? null;
     const sessionId = cleanOptionalId(input.session_id, 'session_id', 160) ?? null;
@@ -220,12 +226,23 @@ export class AssistantTaskService {
     requireThat(Boolean(nextTitle && nextTitle.length > 0), 'invalid-input', 'title must be non-empty');
     const nextStatus = patch.status !== undefined ? text(patch.status, 'status', 32) : existing.status;
     requireThat(VALID_STATUSES.has(nextStatus), 'invalid-input', `status must be one of: ${[...VALID_STATUSES].join(', ')}`);
+    if (nextStatus !== existing.status && CLOSED_STATUSES.has(existing.status)) {
+      if (actor !== 'owner') {
+        throw new StudioError('invalid-state', `only owner can reopen terminal task from "${existing.status}" (Q21)`);
+      }
+      const reopenAllowed = existing.status === TaskStatus.done
+        ? (nextStatus === TaskStatus.todo || nextStatus === TaskStatus.inProgress)
+        : (nextStatus === TaskStatus.todo);
+      requireThat(reopenAllowed, 'invalid-state', `cannot transition task from "${existing.status}" to "${nextStatus}" (Q21)`);
+      const openCnt = Number(this.#store.db.prepare("SELECT COUNT(*) AS cnt FROM studio_assistant_tasks WHERE principal_id=? AND status NOT IN ('done','cancelled')").get(principal)?.cnt ?? 0);
+      requireThat(openCnt < MAX_OPEN_TASKS, 'task-limit-reached', `open task limit (${MAX_OPEN_TASKS}) reached; complete or cancel existing tasks first`);
+    }
     const nextPriority = patch.priority !== undefined ? text(patch.priority, 'priority', 16) : existing.priority;
     requireThat(VALID_PRIORITIES.has(nextPriority), 'invalid-input', `priority must be one of: ${[...VALID_PRIORITIES].join(', ')}`);
 
-    const nextNotes = patch.notes !== undefined ? cleanOptionalText(patch.notes, 'notes', 2000) : existing.notes;
+    const nextNotes = patch.notes !== undefined ? cleanOptionalText(patch.notes, 'notes', 2000, { preserveNewlines: true }) : existing.notes;
     const nextStep = patch.next_step !== undefined ? cleanOptionalText(patch.next_step, 'next_step', 400) : existing.next_step;
-    const nextProgress = patch.progress_note !== undefined ? cleanOptionalText(patch.progress_note, 'progress_note', 400) : existing.progress_note;
+    const nextProgress = patch.progress_note !== undefined ? cleanOptionalText(patch.progress_note, 'progress_note', 1200) : existing.progress_note;
     const nextProject = patch.project_id !== undefined ? cleanOptionalId(patch.project_id, 'project_id', 128) : existing.project_id;
     const nextEnv = patch.environment_id !== undefined ? cleanOptionalId(patch.environment_id, 'environment_id', 128) : existing.environment_id;
     const nextSession = patch.session_id !== undefined ? cleanOptionalId(patch.session_id, 'session_id', 160) : existing.session_id;

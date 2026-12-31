@@ -43,15 +43,8 @@ export function createMulticaSidebar({ React, call }) {
     const activeProjects = (Array.isArray(projects) ? projects : []).filter(p => p && p.state !== 'archived');
     const shownProjects = showAllProj ? activeProjects : activeProjects.slice(0, 8);
     const openTasks = (Array.isArray(tasks) ? tasks : []).filter(x => x && x.status !== 'done' && x.status !== 'cancelled');
-    const boundWsIds = new Set(activeProjects.flatMap(p => (Array.isArray(p.workspace_ids) ? p.workspace_ids : [])));
-    const unassignedTotal = openTasks.filter(x => !x.project_id).length
-      + (Array.isArray(workspaces) ? workspaces : []).filter(w => w && w.state !== 'removed' && !boundWsIds.has(w.workspace_id)).length;
-
-    const projectBadge = p => {
-      const tCount = openTasks.filter(x => x.project_id === p.project_id).length;
-      const wCount = Array.isArray(p.workspace_ids) ? p.workspace_ids.length : 0;
-      return tCount > 0 ? tCount : (wCount > 0 ? wCount : 0);
-    };
+    const unassignedTotal = openTasks.filter(x => !x.project_id).length;
+    const projectBadge = p => openTasks.filter(x => x.project_id === p.project_id).length;
 
     const submitProject = async ev => {
       ev.preventDefault();
@@ -76,7 +69,7 @@ export function createMulticaSidebar({ React, call }) {
 
     const isWork = tab === 'work';
     const navBtn = ({ key, icon, label, active, count, warn, testId, onClick }) => h('button', {
-      key, type: 'button', className: 'as-tab as-ms-nav-btn',
+      key, type: 'button', className: 'as-tab as-ms-nav-btn', title: label,
       'data-active': String(Boolean(active)), 'data-testid': testId, onClick,
     },
       h(MsIcon, { name: icon }),
@@ -88,7 +81,7 @@ export function createMulticaSidebar({ React, call }) {
       return h('button', {
         key: name, ref: el => { if (tabRefs?.current) tabRefs.current[name] = el; },
         type: 'button', role: 'tab', id: `${tabId}-tab-${name}`, 'aria-controls': `${tabId}-panel-${name}`,
-        tabIndex: tab === name ? 0 : -1, className: 'as-tab', 'aria-selected': String(selected),
+        tabIndex: tab === name ? 0 : -1, className: 'as-tab', title: label, 'aria-selected': String(selected),
         'data-testid': `tab-${name}`,
         onClick: () => (name === 'work' ? onSelectWork('all', null) : onGo(name)),
       },

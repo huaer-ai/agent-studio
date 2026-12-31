@@ -168,6 +168,15 @@ decision:
     why: "消除热表全表扫描、嵌套事务崩溃、高吞吐事件流写锁抖动与 445/450 行贴边风险，同时严格遵守 KC-01/N1 单向无环边界"
     source: human
 
+  Q21:
+    question: "Kanban 任务看板与个人助手的 TaskStatus 回退与重开规则如何建模？"
+    options:
+      A: "TaskStatus 允许任意开放态回退到 todo（in_progress/waiting_human/blocked -> todo）以支持看板拖拽回退；允许仅 human owner 将 done -> todo|in_progress、cancelled -> todo 重开并重新校验 200 条开放上限（assistant_action 仍将 done/cancelled 视为终态且不可直建终态）；因元模型规则不允许 terminal 列出存在出边的状态，TaskStatus.terminal 置空并在 I18 声明 owner-only 重开不变量"
+      B: "维持 done/cancelled 严格不可重开并禁止开放态回退到 todo"
+    chosen: A
+    why: "消除 Multica 看板左移/Muse 任务勾选重开与内核状态机定义冲突，同时守住 assistant_action 不可自重开或绕过 200 上限的安全边界（Q16）"
+    source: human
+
 log:
   - date: "2026-12-04"
     change: 确立中央 dsh 控制面 + 静态 Go Host Daemon + 外置 Egress Gateway 架构并锁定 Q1–Q12
@@ -201,6 +210,11 @@ log:
     change: 锁定 Q20：落地 5 项内核保护区优化（Schema v22 复合索引、Store SAVEPOINT 嵌套事务、Go ringbuf O(1) 环形数组与锁外序列化 + Go 单测补齐、router/agent-run-reconcile.mjs 拆解及单真源 DDL 对齐）
     why: 消除高负载下的查询全扫、嵌套事务报错、ringbuf O(N) 写锁卡顿与 router 450 行上限贴边风险
     affected: [daemon, control_plane, extensions, assistant]
+
+  - date: "2026-12-31"
+    change: "锁定 Q21：校准 TaskStatus 状态机（允许开放态回退 todo 与仅 owner 重开 done/cancelled 并复检开放上限），同步收口 Wave I 安全/产品闭环/交互对齐治理"
+    why: "使 Multica 看板回退、Muse 任务重开与内核元模型 100% 咬合，同时机械阻断非 owner 重开或绕过 200 条开放任务上限"
+    affected: [assistant, control_plane]
 
 check:
   view: compact

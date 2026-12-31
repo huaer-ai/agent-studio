@@ -230,7 +230,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'autopilot-save' }))));
   }
 
-  return function AutopilotTab({ t, data, run, busy, intent, consumeIntent, eventTick = 0 }) {
+  return function AutopilotTab({ t, data, run, busy, go, intent, consumeIntent, eventTick = 0 }) {
     const [subView, setSubView] = useState(() => (intent?.view === 'workflows' ? 'workflows' : 'rules'));
     const [rules, setRules] = useState([]);
     const [runs, setRuns] = useState([]);
@@ -424,7 +424,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             ruleName(item.rule_id) ? h('strong', { style: { fontSize: '12.5px' }, 'data-testid': `autopilot-run-rule-${item.ap_run_id}` }, ruleName(item.rule_id)) : null,
             h(Badge, { state: item.state, label: t.apStates?.[item.state] ?? item.state }),
             item.verdict ? h('span', { className: 'as-chip', 'data-tone': item.verdict === 'pass' ? 'ok' : item.verdict === 'fail' ? 'bad' : 'warn' }, t.verifierVerdicts?.[item.verdict] ?? item.verdict) : null,
-            item.workflow_run_id ? h(Button, { label: `🧩 ${item.workflow_run_id.slice(0, 12)} ↗`, small: true, variant: 'ghost', testId: `autopilot-wf-link-${item.ap_run_id}`, onClick: () => setSubView('workflows') }) : null,
+            item.workflow_run_id ? h(Button, { label: `🧩 ${item.workflow_run_id.slice(0, 12)} ↗`, small: true, variant: 'ghost', testId: `autopilot-wf-link-${item.ap_run_id}`, onClick: () => (go ? go('workflows') : setSubView('workflows')) }) : null,
             h('span', { className: 'as-muted' }, `${t.apTriggers?.[item.trigger_kind] ?? item.trigger_kind} · ${item.trigger_key}`),
             h('span', { className: 'as-grow' }),
             held ? h(Button, {

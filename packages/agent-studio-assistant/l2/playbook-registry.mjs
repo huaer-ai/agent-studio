@@ -287,12 +287,20 @@ export function validatePlaybookSpec(raw) {
  * Compute subtractive-privilege intersection between a Playbook and the owning Project / Profile policy (Q15/Q16).
  * Fails closed if the Playbook requests any backend, host tag, or playbook ID disallowed by the Project.
  */
-export function intersectPlaybookWithPolicy(playbook, { project = null, profileBackends = null, profileMcpNames = null } = {}) {
-  if (project?.allowed_playbooks?.length > 0 && !project.allowed_playbooks.includes(playbook.playbook_id)) {
-    throw new StudioError(
-      'playbook-not-allowed-for-project',
-      `playbook "${playbook.playbook_id}" is not in project "${project.name}" allowed_playbooks`,
-    );
+export function intersectPlaybookWithPolicy(playbook, { project = null, profileBackends = null, profileMcpNames = null, isEphemeral = false } = {}) {
+  if (project?.allowed_playbooks?.length > 0) {
+    if (isEphemeral) {
+      throw new StudioError(
+        'playbook-not-allowed-for-project',
+        `ephemeral playbook "${playbook.playbook_id}" is forbidden when project "${project.name}" restricts allowed_playbooks`,
+      );
+    }
+    if (!project.allowed_playbooks.includes(playbook.playbook_id)) {
+      throw new StudioError(
+        'playbook-not-allowed-for-project',
+        `playbook "${playbook.playbook_id}" is not in project "${project.name}" allowed_playbooks`,
+      );
+    }
   }
   assertRoleMcpIntersection(playbook, profileMcpNames);
   let allowedBackends = new Set(playbook.constraints?.allowed_backends ?? BUILTIN_REMOTE_BACKENDS);
@@ -381,6 +389,15 @@ export class PlaybookRegistry {
   static #getDefaultClone() {
     if (!PlaybookRegistry.#cachedDefault) PlaybookRegistry.#cachedDefault = validatePlaybookSpec(DEFAULT_GENERAL_PLAYBOOK);
     return structuredClone(PlaybookRegistry.#cachedDefault);
+  }
+
+  has(principal, playbookId) {
+    const pid = String(playbookId ?? '').trim();
+    if (!pid) return false;
+    if (pid === DEFAULT_PLAYBOOK_ID) return true;
+    if (!this.#store?.db || typeof this.#store.db.prepare !== 'function') return false;
+    this.#ensure();
+    return Boolean(this.#store.db.prepare('SELECT 1 FROM studio_playbooks WHERE principal_id=? AND playbook_id=?').get(principal, pid));
   }
 
   get(principal, playbookId) {

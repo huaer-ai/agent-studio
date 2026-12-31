@@ -23,11 +23,13 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
   const AssistantGoalsSection = createAssistantGoalsSection({ React, call, Badge, Button, Field, TextInput, Empty, SectionHead });
   const { MuseHeader, MuseTabBar, MuseScheduledList, MuseApprovalsHistory, MuseSoulMemoryCards } = createMuseAssistantChrome({ React });
 
-  return function AssistantPanel({ t, run, busy, eventTick = 0, workspaces = [], onOpenAssistant, onOpenWorkflows, onOpenWorkspace, onOpenSession, onOpenAutopilot }) {
+  return function AssistantPanel({ t, run, busy, eventTick = 0, workspaces = [], onOpenAssistant, onOpenWorkflows, onOpenWorkspace, onOpenSession, onOpenAutopilot, onOpenRuns, onDataMutated, onSendPrompt }) {
     const [museTab, setMuseTab] = useState('tasks');
     const [patrol, setPatrol] = useState(null);
     const [autopilots, setAutopilots] = useState([]);
     const [auditEvents, setAuditEvents] = useState([]);
+    const [pendingApprovals, setPendingApprovals] = useState([]);
+    const [serverIdentity, setServerIdentity] = useState(null);
     const [digest, setDigest] = useState(null);
     const [triageStatus, setTriageStatus] = useState(null);
     const [centralModels, setCentralModels] = useState([]);
@@ -77,22 +79,25 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
             call('task.list', { include_closed: true, limit: 100 }, opts),
             call('assistant.patrol.status', {}, opts),
             call('autopilot.list', {}, opts),
-            call('audit.list', { limit: 40 }, opts),
+            call('audit.list', { category: 'approvals', limit: 40 }, opts),
+            call('inbox.summary', {}, opts),
           ]),
         ]);
-        const [prjS, stS, modS, schedS, taskS, patS, apS, audS] = optSettled;
+        const [prjS, stS, modS, schedS, taskS, patS, apS, audS, ibxS] = optSettled;
         const ok = s => (s.status === 'fulfilled' ? s.value : null);
         const prjRes = ok(prjS) ?? { projects: [] }, stRes = ok(stS), modRes = ok(modS) ?? { providers: [] };
-        const schedRes = ok(schedS), taskRes = ok(taskS) ?? { tasks: [] }, patRes = ok(patS), apRes = ok(apS), audRes = ok(audS);
+        const schedRes = ok(schedS), taskRes = ok(taskS) ?? { tasks: [] }, patRes = ok(patS), apRes = ok(apS), audRes = ok(audS), ibxRes = ok(ibxS);
         if (!alive.current || seqRef.current !== seq) return;
         setDigest(digRes ?? null);
         setTasks(Array.isArray(taskRes?.tasks) ? taskRes.tasks : []);
         setPatrol(patRes?.patrol ?? null);
-        setAutopilots(Array.isArray(apRes?.rules) ? apRes.rules : (Array.isArray(apRes?.autopilots) ? apRes.autopilots : []));
+        setAutopilots(Array.isArray(apRes) ? apRes : (Array.isArray(apRes?.rules) ? apRes.rules : []));
         setAuditEvents(Array.isArray(audRes?.events) ? audRes.events : []);
+        setPendingApprovals(Array.isArray(ibxRes?.approvals) ? ibxRes.approvals : []);
         setTriage(Array.isArray(trgRes?.items) ? trgRes.items : []);
         setCheckpoints(Array.isArray(cpRes?.checkpoints) ? cpRes.checkpoints : []);
         setMemories(Array.isArray(memRes?.entries) ? memRes.entries : []);
+        setServerIdentity(memRes?.identity ?? null);
         setProjects(Array.isArray(prjRes?.projects) ? prjRes.projects : []);
         setTriageStatus(stRes ?? null);
         if (!editingTriageRef.current) setTriageModelPick(stRes?.override?.provider && stRes?.override?.model ? `${stRes.override.provider}::${stRes.override.model}` : '');
@@ -223,18 +228,28 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
     const counts = digest?.counts ?? { urgent: 0, action: 0, info: 0, sleeping_checkpoints: 0 };
     const memCanSave = Boolean(memForm.key.trim() && memForm.value.trim() && (memForm.scope !== 'project' || memForm.project_id));
     const triageDegraded = triageStatus ? Boolean(triageStatus.degraded_to_regex) : false;
-    const identity = mhExtractAssistantIdentity(memories, t);
+    const identity = mhExtractAssistantIdentity(memories, t, serverIdentity);
     const scheduled = mhBuildScheduledItems({ patrol, digestSched, autopilots, t });
     const museBadges = {
       tasks: tasks.filter(x => x.status === 'waiting_human' || x.status === 'blocked').length,
-      approvals: checkpoints.length,
+      approvals: pendingApprovals.length + checkpoints.length,
       identity: identity.draftCount,
       inbox: triage.filter(x => x.state === 'open').length,
     };
     const saveIdentityMem = (key, value) => run(`as1-id:${key}`, async () => {
-      await call('memory.put', { scope: 'global', category: 'preference', key, value });
+      if (key === 'assistant_soul' && !value) {
+        if (identity.soulMemoryId) await call('memory.archive', { memory_id: identity.soulMemoryId });
+      } else {
+        await call('memory.put', { scope: 'global', category: 'preference', key, value });
+      }
       if (alive.current) await refresh(triageFilter);
     });
+    const runPatrolNow = onSendPrompt && onOpenAssistant ? () => run('as1-patrol-now', async () => {
+      const opened = await onOpenAssistant();
+      const sid = opened?.sessionId || patrol?.target_session_id;
+      if (sid) await onSendPrompt(sid, 'Run a cross-workspace multi-goal patrol now.', 'queue');
+      if (alive.current) setNotice(t.whMusePatrolTriggered ?? 'Patrol triggered.');
+    }) : null;
 
     return h('div', { className: 'as-muse-panel', 'data-testid': 'assistant-panel' },
       h('div', { className: 'as-row', style: { justifyContent: 'flex-end' } },
@@ -253,13 +268,22 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
           t, items: scheduled, patrolMins: patrol?.interval_minutes || 15, busy: busy !== null,
           onTogglePatrol: enabled => run('patrol-toggle', async () => { await call('assistant.patrol.set', { enabled, interval_minutes: patrol?.interval_minutes || 15 }); if (alive.current) await refresh(triageFilter); }),
           onPatrolInterval: mins => run('patrol-interval', async () => { await call('assistant.patrol.set', { enabled: patrol?.enabled === true, interval_minutes: mins }); if (alive.current) await refresh(triageFilter); }),
+          onRunPatrol: runPatrolNow,
           onToggleDigest: enabled => saveDigestSched({ enabled, hour_utc: digestSched?.hour_utc ?? 1, minute_utc: digestSched?.minute_utc ?? 0 }),
           onManageAll: onOpenAutopilot,
         }),
-        h(AssistantGoalsSection, { t, run, busy, tasks, workspaces, loaded, onRefresh: () => refresh(triageFilter), onNotice: msg => setNotice(msg), onOpenWorkspace, onOpenSession, onOpenWorkflows })),
+        h(AssistantGoalsSection, { t, run, busy, tasks, workspaces, loaded, onRefresh: async () => { await refresh(triageFilter); onDataMutated?.(); }, onNotice: msg => setNotice(msg), onOpenWorkspace, onOpenSession, onOpenWorkflows })),
 
       // Muse Tab 2: Approvals & Overnight Checkpoints + Approvals History
       h('div', { className: 'as-muse-pane', role: 'tabpanel', hidden: museTab !== 'approvals', 'data-testid': 'muse-pane-approvals' },
+        pendingApprovals.length > 0 ? h(React.Fragment, null,
+          h(SectionHead, { title: t.whMuseApprovalsPending ? t.whMuseApprovalsPending(pendingApprovals.length) : `Pending (${pendingApprovals.length})` }),
+          ...pendingApprovals.map(a => h('div', { key: a.run_id || a.approval_id, className: 'as-card', 'data-tone': 'bad', 'data-testid': 'as1-pending-approval-row' },
+            h('div', { className: 'as-row' },
+              h('strong', null, a.session_title || a.task || a.backend || a.run_id),
+              h('span', { className: 'as-chip' }, a.workspace_name || a.environment_id || ''),
+              h('span', { className: 'as-grow' }),
+              h(Button, { label: t.open ?? 'Open', small: true, variant: 'primary', onClick: () => (a.session_id && onOpenSession ? onOpenSession(a.session_id) : onOpenRuns?.()) }))))) : null,
         h(SectionHead, { title: t.as1CheckpointsTitle ?? 'Overnight Human Checkpoints', count: checkpoints.length }),
         loaded && checkpoints.length === 0 ? h(Empty, { text: t.as1CheckpointsEmpty ?? 'No sleeping checkpoints.' }) : null,
         ...checkpoints.map(cp => {
@@ -375,7 +399,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
 
       // Muse Tab 3: Identity · SOUL & MEMORY Cards + Long-Term Memory Manager
       h('div', { className: 'as-muse-pane', role: 'tabpanel', hidden: museTab !== 'identity', 'data-testid': 'muse-pane-identity' },
-        h(MuseSoulMemoryCards, { t, identity, busy: busy !== null, onSaveSoul: val => saveIdentityMem('assistant_soul', val || 'Default helpful personal assistant.'), onOpenMemory: () => setAddingMem(false) }),
+        h(MuseSoulMemoryCards, { t, identity, busy: busy !== null, onSaveSoul: val => saveIdentityMem('assistant_soul', val), onOpenMemory: () => setAddingMem(false) }),
         h(SectionHead, { title: t.as1MemoryTitle ?? 'Long-Term Memory', count: shownMemories.length },
           h(TextInput, { value: memQuery, onChange: setMemQuery, placeholder: t.as1MemorySearch ?? 'Search memory…', testId: 'as1-mem-search' }),
           h(Button, {

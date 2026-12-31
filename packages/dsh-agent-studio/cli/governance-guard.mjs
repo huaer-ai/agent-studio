@@ -10,7 +10,7 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'project.create', 'project.update', 'project.archive', 'project.bind_workspace', 'project.unbind_workspace',
   'playbook.register', 'playbook.import', 'playbook.remove', 'workflow.resume',
   'checkpoint.resume', 'memory.confirm', 'memory.remove', 'task.remove',
-  'triage.config.set', 'triage.promote', 'triage.digest.push',
+  'triage.config.set', 'triage.ingest', 'triage.promote', 'triage.digest.push',
   'assistant.home.bind', 'assistant.digest_schedule.set', 'assistant.patrol.set',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove',
   'notify.channel.pause', 'notify.channel.resume',

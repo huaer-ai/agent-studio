@@ -1,7 +1,7 @@
 // Business Layer 1 Read-Only Event Triage, Attention Compression & Morning Digest (Q14, Q16, Q17).
 // Pure-Node engine (N1): zero DSH dependency; delegates overnight checkpoints to `assistant-checkpoints.mjs`.
 import { randomBytes } from 'node:crypto';
-import { fields, id, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { StudioError, fields, id, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { sanitizeCommentBody } from '../sanitize.mjs';
 import { ASSISTANT_DDL, ASSISTANT_LIMITS } from '../schema.mjs';
 import {
@@ -317,9 +317,13 @@ export class AssistantTriageService {
     const ref = promoted_ref ? text(promoted_ref, 'promoted_ref', 200) : null;
     const ts = new Date(this.#nowMsFn()).toISOString();
     const changes = this.#store.db.prepare(
-      'UPDATE studio_triage_items SET state=?, promoted_ref=COALESCE(?, promoted_ref), resolved_at=?, updated_at=? WHERE triage_id=? AND principal_id=?',
+      "UPDATE studio_triage_items SET state=?, promoted_ref=COALESCE(?, promoted_ref), resolved_at=?, updated_at=? WHERE triage_id=? AND principal_id=? AND state='open'",
     ).run(state, ref, ts, ts, tid, principal).changes;
-    requireThat(changes > 0, 'triage-not-found', `triage item ${tid} not found`);
+    if (changes === 0) {
+      const existing = this.#store.db.prepare('SELECT state FROM studio_triage_items WHERE triage_id=? AND principal_id=?').get(tid, principal);
+      requireThat(Boolean(existing), 'triage-not-found', `triage item ${tid} not found`);
+      throw new StudioError('invalid-state', `triage item ${tid} is already terminal (${existing.state})`);
+    }
     return formatTriageRow(this.#store.db.prepare('SELECT * FROM studio_triage_items WHERE triage_id=?').get(tid));
   }
 

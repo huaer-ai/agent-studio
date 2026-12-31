@@ -196,6 +196,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       workflowEngine: deps.workflowEngine,
       workspaces: deps.workspaces,
       git: deps.git,
+      assistantTasks: deps.assistantTasks,
       via: deps.via ?? null,
     });
   }
