@@ -279,6 +279,7 @@ export function installWorkspaceModelMemory(ctx, {
 } = {}) {
   if (!ctx || typeof ctx.on !== 'function' || !store?.db) return { dispose() {} };
   const restoring = new Set();
+  const siblingSyncGen = new Map();
   const disposers = [installResidentSessionDefaultPreset(ctx, { store, principal, logger }).dispose];
   let disposed = false;
 
@@ -303,10 +304,14 @@ export function installWorkspaceModelMemory(ctx, {
 
   async function syncSiblingBlankSessions(scope, rawSelection, sourceSessionId) {
     const listFn = ctx.agents?.list;
-    if (typeof listFn !== 'function') return;
+    if (disposed || typeof listFn !== 'function') return;
+    const scopeKey = scope.kind === 'super-agent' ? 'sa' : scope.kind === 'workspace' ? `ws:${scope.workspaceId}` : `cwd:${scope.normCwd}`;
+    const gen = (siblingSyncGen.get(scopeKey) ?? 0) + 1;
+    siblingSyncGen.set(scopeKey, gen);
     const validated = await validateSelection(ctx, rawSelection);
-    if (!validated) return;
+    if (disposed || !validated || siblingSyncGen.get(scopeKey) !== gen) return;
     for (const agent of listFn.call(ctx.agents) ?? []) {
+      if (disposed || siblingSyncGen.get(scopeKey) !== gen) return;
       if (!agent?.id || agent.id === sourceSessionId || restoring.has(agent.id)) continue;
       if (typeof agent.model?.select !== 'function' || isSubagentSession(agent.session)) continue;
       const cwd = typeof agent.session?.header?.cwd === 'string' ? agent.session.header.cwd : '';
@@ -319,7 +324,7 @@ export function installWorkspaceModelMemory(ctx, {
           : (!isSa && !wsId && cwd && resolve(cwd) === scope.normCwd);
       if (!matches) continue;
       const st = await analyzeSessionModelState(agent.session);
-      if (!st.isBlank || sameSelection(st.lastSelection, validated)) continue;
+      if (disposed || siblingSyncGen.get(scopeKey) !== gen || restoring.has(agent.id) || !st.isBlank || sameSelection(st.lastSelection, validated)) continue;
       applySelectionToAgent(agent, validated, wsId);
     }
   }
@@ -436,7 +441,9 @@ export function installWorkspaceModelMemory(ctx, {
       }
       if (!candidate) return;
       const validated = await validateSelection(ctx, candidate);
-      if (!validated || sameSelection(st.lastSelection, validated)) return;
+      if (disposed || !validated || restoring.has(agent.id) || sameSelection(st.lastSelection, validated)) return;
+      const latest = await analyzeSessionModelState(agent.session);
+      if (disposed || !latest.isBlank || sameSelection(latest.lastSelection, validated)) return;
       applySelectionToAgent(agent, validated, wsId);
     } catch (err) {
       logger?.debug?.('agent-studio: workspace model memory restore skipped: %s', err?.message ?? err);

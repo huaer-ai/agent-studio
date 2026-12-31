@@ -9,9 +9,19 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
+
+func removeSocketIfSame(path string, ownInfo os.FileInfo) {
+	if ownInfo == nil {
+		return
+	}
+	if curInfo, err := os.Lstat(path); err == nil && os.SameFile(ownInfo, curInfo) {
+		_ = os.Remove(path)
+	}
+}
 
 func newUpstreamProxyTransport(rule *CompiledRule) *http.Transport {
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
@@ -25,6 +35,44 @@ func newUpstreamProxyTransport(rule *CompiledRule) *http.Transport {
 		tr.ProxyConnectHeader = http.Header{"Proxy-Authorization": []string{rule.ProxyAuthHdr}}
 	}
 	return tr
+}
+
+func buildUpstreamTransports(policy *Policy) map[*CompiledRule]*http.Transport {
+	if policy == nil || len(policy.Rules) == 0 {
+		return nil
+	}
+	var out map[*CompiledRule]*http.Transport
+	for i := range policy.Rules {
+		r := &policy.Rules[i]
+		if r.Raw.Action == "upstream_proxy" && r.UpstreamURL != nil {
+			if out == nil {
+				out = make(map[*CompiledRule]*http.Transport)
+			}
+			out[r] = newUpstreamProxyTransport(r)
+		}
+	}
+	return out
+}
+
+func closeUpstreamTransports(trs map[*CompiledRule]*http.Transport) {
+	for _, tr := range trs {
+		if tr != nil {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
+func (g *Gateway) upstreamTransportFor(rule *CompiledRule) (*http.Transport, bool) {
+	if rule == nil {
+		return nil, false
+	}
+	g.mu.RLock()
+	tr := g.upstreamTransports[rule]
+	g.mu.RUnlock()
+	if tr != nil {
+		return tr, false
+	}
+	return newUpstreamProxyTransport(rule), true
 }
 
 type bufferedConn struct {

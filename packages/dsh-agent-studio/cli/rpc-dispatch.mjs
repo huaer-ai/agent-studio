@@ -64,7 +64,7 @@ export function createRpcDispatcher({
   };
 
   return async function dispatch(method, input, signal, principal, via = null) {
-    assertOwnerGovernanceAllowed(method, via, { store, principal });
+    assertOwnerGovernanceAllowed(method, via, { store, principal, input, coordinator });
     if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, profiles, daemons, git, coordinator, runLineage, sessionDefaults, notify, prReactions, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, playbooks, workflowEngine, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via });
     if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, autopilot, assistantTriage, assistantTasks, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger });
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync });

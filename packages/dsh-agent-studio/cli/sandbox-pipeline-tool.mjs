@@ -78,7 +78,7 @@ function buildTaskSchema() {
  */
 export function createSandboxPipelineTool({
   ctx, providerName = 'studio-sandbox', limits, router, acts, anchorsRoot, store, principal,
-  workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator, playbooks = null, workflowEngine = null, missionTracker = sharedMissionTracker,
+  workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator, playbooks = null, workflowEngine = null, guard = null, missionTracker = sharedMissionTracker,
 }) {
   return {
     name: STUDIO_SANDBOX_PIPELINE_TOOL,
@@ -133,7 +133,7 @@ export function createSandboxPipelineTool({
         const firstWs = args.environment_id || args.stages.flatMap(s => s.tasks).find(t => t?.workspace)?.workspace;
         const goal = args.goal || args.stages.map((s, i) => s.name || `stage-${i + 1}`).join(' -> ');
         const spec = compilePipelineToPlaybook({ stages: args.stages, goal, maxBudgetUsd: limits?.hardCostUsd });
-        return launchDetachedWorkflow({ workflowEngine, playbooks, principal, workspaces, environmentCandidate: firstWs, projectId: args.project_id, opId: args.op_id, goal, playbookSpec: spec });
+        return launchDetachedWorkflow({ workflowEngine, playbooks, principal, workspaces, environmentCandidate: firstWs, projectId: args.project_id, opId: args.op_id, goal, playbookSpec: spec, guard, exec });
       }
 
       const parent = exec?.agent;

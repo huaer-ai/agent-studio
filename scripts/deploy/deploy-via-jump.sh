@@ -210,7 +210,7 @@ if [ "$REMOTE_DIR" != '$HOME/agent-studio' ]; then
   REMOTE_DIR_EXPR="$(printf '%q' "$REMOTE_DIR")"
 fi
 ssh -F "$SSH_CFG" studio-deploy-target "mkdir -p ${REMOTE_DIR_EXPR}"
-cat "$BUNDLE_TAR" | ssh -F "$SSH_CFG" studio-deploy-target "cd ${REMOTE_DIR_EXPR} && rm -rf packages/dsh-agent-studio packages/agent-studio-extensions packages/agent-studio-assistant && tar -xzf -"
+cat "$BUNDLE_TAR" | ssh -F "$SSH_CFG" studio-deploy-target "set -euo pipefail; cd ${REMOTE_DIR_EXPR}; STAGE=\$(mktemp -d .deploy-stage.XXXXXX); trap 'rm -rf \"\$STAGE\"' EXIT; tar -xzf - -C \"\$STAGE\"; for pkg in dsh-agent-studio agent-studio-extensions agent-studio-assistant; do if [ -d \"\$STAGE/packages/\$pkg\" ]; then mkdir -p packages; rm -rf \"packages/\${pkg}.prev\"; [ -e \"packages/\$pkg\" ] && mv \"packages/\$pkg\" \"packages/\${pkg}.prev\"; mv \"\$STAGE/packages/\$pkg\" \"packages/\$pkg\"; rm -rf \"packages/\${pkg}.prev\"; fi; done; rm -rf \"\$STAGE/packages\"; cp -a \"\$STAGE/.\" ."
 
 echo "==> [4/4] Updating Agent Studio DSH profile & restarting :${DSH_PORT} on ${TARGET_SPEC}..."
 ssh -F "$SSH_CFG" studio-deploy-target "DSH_PORT=$(printf '%q' "$DSH_PORT") DSH_BIND=$(printf '%q' "$DSH_BIND") DSH_PROFILE_NAME=$(printf '%q' "$DSH_PROFILE_NAME") REMOTE_DIR_RAW=$(printf '%q' "$REMOTE_DIR") bash -s" <<'REMOTE_SH'
@@ -267,9 +267,10 @@ done
 # 3) Detect how :$DSH_PORT is managed (active process OR enabled systemd user unit)
 SYSTEMD_SCOPE=""
 SYSTEMD_UNIT=""
-EXISTING_PID="$(ss -tlnp 2>/dev/null | awk -v p=":${DSH_PORT}" '$4 ~ p"$" { match($0, /pid=([0-9]+)/, m); if (m[1]) { print m[1]; exit } }')"
+# Drain full stdin inside awk (no early `exit`) so `ss` never dies with SIGPIPE (141) under `set -euo pipefail` (R3).
+EXISTING_PID="$(ss -tlnp 2>/dev/null | awk -v p=":${DSH_PORT}" '$4 ~ p"$" && !found { match($0, /pid=([0-9]+)/, m); if (m[1]) { found=m[1] } } END { if (found) print found }')"
 if [ -z "$EXISTING_PID" ] && command -v lsof >/dev/null 2>&1; then
-  EXISTING_PID="$(lsof -tiTCP:"${DSH_PORT}" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
+  EXISTING_PID="$(lsof -tiTCP:"${DSH_PORT}" -sTCP:LISTEN 2>/dev/null | awk 'NR==1 { first=$0 } END { if (first) print first }')"
 fi
 
 PATCH_FILE="$DSH_HOME/profiles/$DSH_PROFILE_NAME/cordis.patch.yml"
@@ -320,6 +321,18 @@ if [ -n "$EXISTING_PID" ]; then
     kill -0 "$EXISTING_PID" 2>/dev/null || break
     sleep 0.25
   done
+  if kill -0 "$EXISTING_PID" 2>/dev/null; then
+    echo "  Process pid=${EXISTING_PID} did not exit after 10s; escalating to SIGKILL..."
+    kill -9 "$EXISTING_PID" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$EXISTING_PID" 2>/dev/null || break
+      sleep 0.25
+    done
+    if kill -0 "$EXISTING_PID" 2>/dev/null; then
+      echo "ERROR: old DSH process pid=${EXISTING_PID} still alive on :${DSH_PORT}" >&2
+      exit 1
+    fi
+  fi
 else
   # Even if already stopped, discover matching systemd user unit for --port $DSH_PORT
   for unit_file in "$HOME"/.config/systemd/user/*.service; do
@@ -343,7 +356,7 @@ else
 fi
 if [ "$CUSTOM_OVERLAY_JSON" != "[]" ] && [ -f "$PATCH_FILE" ]; then
   node --input-type=module -e '
-    import { readFileSync, writeFileSync } from "node:fs";
+    import { chmodSync, readFileSync, renameSync, writeFileSync } from "node:fs";
     import { createRequire } from "node:module";
     const req = createRequire(process.argv[3]);
     const yaml = req("yaml");
@@ -361,7 +374,10 @@ if [ "$CUSTOM_OVERLAY_JSON" != "[]" ] && [ -f "$PATCH_FILE" ]; then
         uniqueExtras.push(it);
       }
       if (uniqueExtras.length > 0) {
-        writeFileSync(process.argv[1], JSON.stringify([...base, ...uniqueExtras], null, 2) + "\n", { mode: 0o600 });
+        const tmp = `${process.argv[1]}.tmp.${process.pid}`;
+        writeFileSync(tmp, JSON.stringify([...base, ...uniqueExtras], null, 2) + "\n", { mode: 0o600 });
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, process.argv[1]);
       }
     }
   ' "$PATCH_FILE" "$CUSTOM_OVERLAY_JSON" "$DSH_HOME/profiles/$DSH_PROFILE_NAME/package.json"

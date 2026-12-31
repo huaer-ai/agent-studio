@@ -57,7 +57,11 @@ func (s *Server) execManager() *hostexec.Manager {
 	if s.Exec == nil {
 		mgr := hostexec.NewManager()
 		if s.Sandbox != nil {
-			mgr.WithDockerHost(s.Sandbox.DockerHost)
+			sb := s.Sandbox
+			mgr.WithDockerHost(sb.DockerHost).WithContainerGuard(func(gCtx context.Context, containerID string) error {
+				_, gErr := sb.VerifyContainerForExec(gCtx, containerID, "")
+				return gErr
+			})
 		}
 		s.Exec = mgr
 	}

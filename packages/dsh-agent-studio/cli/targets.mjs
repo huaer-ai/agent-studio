@@ -3,9 +3,9 @@
 import { ClientError } from './client.mjs';
 import { UsageError } from './args.mjs';
 
-const prefix = { host: 'host-', profile: 'profile-', workspace: 'ws-' };
+const prefix = { host: 'host-', profile: 'profile-', workspace: 'ws-', project: 'proj-' };
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
-const keys = { host_id: 'host', target_host_id: 'host', profile_id: 'profile', workspace_id: 'workspace', environment_id: 'workspace', target_env_id: 'workspace' };
+const keys = { host_id: 'host', target_host_id: 'host', profile_id: 'profile', workspace_id: 'workspace', environment_id: 'workspace', target_env_id: 'workspace', project_id: 'project' };
 const pathKey = path => path.replace(/\/{2,}/g, '/').replace(/\/$/, '') || '/';
 
 export function resolveTargets(call) {
@@ -14,7 +14,8 @@ export function resolveTargets(call) {
     if (!lists.has(kind)) {
       // A failed or partially created workspace can share a name with a ready one.
       const params = kind === 'workspace' ? { include_failed: true } : {};
-      const rows = await call(`${kind}.list`, params);
+      const raw = await call(`${kind}.list`, params);
+      const rows = kind === 'project' && raw && !Array.isArray(raw) ? raw.projects : raw;
       const fields = kind === 'workspace' ? ['workspace_id', 'name', 'host_id', 'remote_root'] : [`${kind}_id`, 'name'];
       if (!Array.isArray(rows) || rows.some(row => fields.some(key => typeof row?.[key] !== 'string' || !row[key]))) {
         throw new ClientError('invalid-response', `Cannot resolve targets: invalid ${kind}.list result`);

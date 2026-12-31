@@ -70,7 +70,30 @@ export function createNotifyRuntime({ ctx, router, store, hosts, workspaces, pro
     getNotifyService: () => service, isDisposed, logger,
     buildSnapshot: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, assistantTriage, assistantTasks, assistantMemory }),
   });
-  service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, logger });
+  const getApprovalDetail = (_principal, runId, approvalId) => {
+    const live = runLineage?.entries?.get?.(runId)?.pending_approval ?? null;
+    if (live && (!approvalId || String(live.approval_id ?? '') === String(approvalId))) return live;
+    if (!store?.db || !runId) return null;
+    try {
+      const rows = store.db.prepare("SELECT payload_json FROM run_events WHERE run_id=? AND kind='approval_request' ORDER BY seq DESC LIMIT 8").all(runId);
+      for (const r of rows) {
+        const d = JSON.parse(r.payload_json || '{}');
+        const aid = d.approval_id ?? d.id ?? '';
+        if (!approvalId || String(aid) === String(approvalId)) {
+          return {
+            approval_id: String(aid),
+            tool_name: d.tool ?? d.tool_name ?? '',
+            command: d.command ?? d.cmd ?? (Array.isArray(d.argv) ? d.argv.join(' ') : ''),
+            summary: d.summary ?? d.command ?? d.cmd ?? '',
+            preview_truncated: Boolean(d.details_truncated || d.preview_truncated || d.truncated),
+            file_paths: extractApprovalPaths(d),
+          };
+        }
+      }
+    } catch { /* ignore */ }
+    return null;
+  };
+  service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, getApprovalDetail, logger });
   const http = createMobileApprovalHttp({ notifyService: service, admit });
   const assistantPush = attachAssistantProactivePush({
     principal: store?.principal, store, assistantTriage, workflowEngine, budgetLedger, notifyService: service, logger, isDisposed,

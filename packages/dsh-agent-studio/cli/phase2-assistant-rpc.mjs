@@ -232,6 +232,9 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
         limit: input.limit,
       });
       const wrapped = wrapUntrustedTriageItems(items, { tag: 'untrusted_triage_list' });
+      if (via === 'mcp' || via === 'orchestrator') {
+        return { count: items.length, untrusted_envelope: wrapped.envelope };
+      }
       return { items, envelope_nonce: wrapped.nonce, untrusted_envelope: wrapped.envelope };
     }
     case 'triage.ingest': {
@@ -248,7 +251,12 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       requireThat(Boolean(assistantTriage), 'assistant-triage-unavailable', 'assistant triage service is not mounted');
       fields(input, ['project_id', 'max_items']);
       const projectId = input.project_id ? text(input.project_id, 'project_id', 128) : null;
-      return buildDigestWithBudget(principal, { assistantTriage, budgetLedger, workflowEngine, prReactions, coordinator, project_id: projectId, maxItems: input.max_items });
+      const digest = buildDigestWithBudget(principal, { assistantTriage, budgetLedger, workflowEngine, prReactions, coordinator, project_id: projectId, maxItems: input.max_items });
+      if (via === 'mcp' || via === 'orchestrator') {
+        const { triage: _rawTriage, items: _rawItems, envelope_nonce: _nonce, ...safeDigest } = digest;
+        return safeDigest;
+      }
+      return digest;
     }
     case 'checkpoint.park':
     case 'checkpoint.list':
@@ -294,7 +302,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
         ctx, router, store, hosts, workspaces, profiles, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks,
         workflowEngine, coordinator, runLineage, prReactions, sessionDefaults, dshModelSync, getSessionPersistence,
         serverActor, requireOwnerActor, resolveConsistentProjectId: (p, inp) => resolveConsistentProjectId(p, inp, { projects, workspaces }),
-        isResidentCaller: isResident, callerSessionId: callerSid,
+        isResidentCaller: isResident, callerSessionId: callerSid, via,
       });
     }
     default:

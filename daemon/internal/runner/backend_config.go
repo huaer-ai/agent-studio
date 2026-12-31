@@ -307,8 +307,19 @@ func claudeNeedsHostMCPGateway(managedDir string) bool {
 	return false
 }
 
-func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGatewayFunc, mf syncer.Manifest, hasMF bool) (string, bool, error) {
+func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGatewayFunc, mf syncer.Manifest, hasMF bool, allowedMCP []string) (string, bool, error) {
+	restrictMCP := len(allowedMCP) > 0
+	var allowSet map[string]struct{}
+	if restrictMCP {
+		allowSet = make(map[string]struct{}, len(allowedMCP))
+		for _, name := range allowedMCP {
+			allowSet[name] = struct{}{}
+		}
+	}
 	if !hasMF {
+		if restrictMCP {
+			return `{"mcpServers":{}}`, false, nil
+		}
 		return "", false, nil
 	}
 	servers := make(map[string]any)
@@ -319,6 +330,11 @@ func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGat
 		baseURL = strings.TrimRight(baseURL, "/")
 	}
 	for _, name := range sortedMapKeys(mf.MCPServers) {
+		if restrictMCP {
+			if _, ok := allowSet[name]; !ok {
+				continue
+			}
+		}
 		srv := mf.MCPServers[name]
 		if !manifestBackendsInclude(srv.Backends, proto.BackendClaudeCode) {
 			continue
@@ -350,6 +366,13 @@ func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGat
 			"headers": map[string]string{"Authorization": "Bearer ${" + hostGatewayTokenEnv + "}"},
 		}
 	}
+	if restrictMCP {
+		raw, err := json.Marshal(map[string]any{"mcpServers": servers})
+		if err != nil {
+			return "", false, err
+		}
+		return string(raw), hasRemote, nil
+	}
 	if len(servers) == 0 {
 		return "", false, nil
 	}
@@ -375,17 +398,24 @@ func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGat
 // claudeManagedFlags returns the native Claude Code CLI flags (--mcp-config, --settings, repeatable --plugin-dir)
 // required for Claude 2.1.x to load Profile MCP servers, honor enabledPlugins switches, and discover local Git plugins.
 // Note: --mcp-config is emitted BEFORE --settings so commander's variadic --mcp-config never swallows positional prompt.
-func claudeManagedFlags(managedDir string, inContainer bool, hostGW HostGatewayFunc) (flags []string, hasMCP bool, hasTrailingFlag bool, err error) {
+func claudeManagedFlags(managedDir string, inContainer bool, hostGW HostGatewayFunc, allowedMCP []string) (flags []string, hasMCP bool, hasTrailingFlag bool, err error) {
 	if managedDir == "" {
+		if len(allowedMCP) > 0 {
+			return []string{"--mcp-config", `{"mcpServers":{}}`, "--strict-mcp-config"}, true, true, nil
+		}
 		return nil, false, false, nil
 	}
 	mf, hasMF := loadFullManagedManifest(managedDir)
-	mcpArg, _, mcpErr := buildClaudeMCPConfigArg(managedDir, inContainer, hostGW, mf, hasMF)
+	mcpArg, _, mcpErr := buildClaudeMCPConfigArg(managedDir, inContainer, hostGW, mf, hasMF, allowedMCP)
 	if mcpErr != nil {
 		return nil, false, false, mcpErr
 	}
 	if mcpArg != "" {
 		flags = append(flags, "--mcp-config", mcpArg)
+		if len(allowedMCP) > 0 {
+			flags = append(flags, "--strict-mcp-config")
+			hasTrailingFlag = true
+		}
 		hasMCP = true
 	}
 	if settingsPath := managedClaudeSettingsPath(managedDir, inContainer); settingsPath != "" {

@@ -319,11 +319,14 @@ export class AssistantMemoryService {
     const plan = planMemoryCompaction(entries);
     if (dry_run) return { dry_run: true, ...plan, archived_count: 0 };
     let archived = 0;
-    for (const cand of plan.archive_candidates) {
-      this.archive(principal, cand.memory_id, { actor: 'owner', triageMode: false });
-      archived += 1;
-    }
-    this.#store.audit?.(principal, 'memory.compact', project_id ?? 'all', 'compacted', { archived_count: archived });
+    const runCompact = () => {
+      for (const cand of plan.archive_candidates) {
+        this.archive(principal, cand.memory_id, { actor: 'owner', triageMode: false });
+        archived += 1;
+      }
+      this.#store.audit?.(principal, 'memory.compact', project_id ?? 'all', 'compacted', { archived_count: archived });
+    };
+    if (typeof this.#store.transaction === 'function') this.#store.transaction(runCompact); else runCompact();
     return { dry_run: false, ...plan, archived_count: archived };
   }
 

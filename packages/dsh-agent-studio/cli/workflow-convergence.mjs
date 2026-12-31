@@ -146,7 +146,9 @@ export function compilePipelineToPlaybook({ stages, goal = '', maxBudgetUsd = 10
     roles,
     stages: compiledStages,
     constraints: {
-      max_budget_usd: Math.max(0.5, Math.min(200, Number(maxBudgetUsd) || 10)),
+      max_budget_usd: Number.isFinite(Number(maxBudgetUsd)) && Number(maxBudgetUsd) > 0
+        ? Math.max(0.01, Math.min(200, Number(maxBudgetUsd)))
+        : 10,
       allowed_backends: allowedBackends,
       allowed_host_tags: [],
       require_ro_verifier: hasVerify,
@@ -199,7 +201,9 @@ export function compileReviewLoopToPlaybook({ coder, reviewer = {}, maxRounds = 
     roles,
     stages,
     constraints: {
-      max_budget_usd: Math.max(0.5, Math.min(200, Number(maxBudgetUsd) || 10)),
+      max_budget_usd: Number.isFinite(Number(maxBudgetUsd)) && Number(maxBudgetUsd) > 0
+        ? Math.max(0.01, Math.min(200, Number(maxBudgetUsd)))
+        : 10,
       allowed_backends: allowedBackends,
       allowed_host_tags: [],
       require_ro_verifier: true,
@@ -208,20 +212,30 @@ export function compileReviewLoopToPlaybook({ coder, reviewer = {}, maxRounds = 
   };
 }
 
-/** Register compiled PlaybookSpec and launch crash-safe detached workflow via Layer 2 WorkflowEngine. */
+/** Launch a crash-safe detached workflow via Layer 2 WorkflowEngine without mutating owner-governed `studio_playbooks` (F3, Q15). */
 export async function launchDetachedWorkflow({
-  workflowEngine, playbooks, principal, workspaces, environmentCandidate, projectId = null, opId, goal, playbookSpec,
+  workflowEngine, principal, workspaces, environmentCandidate, projectId = null, opId, goal, playbookSpec, guard = null, exec = null,
 }) {
-  requireThat(Boolean(workflowEngine && playbooks), 'workflow-engine-unavailable', 'Layer 2 WorkflowEngine is not mounted; detached execution unavailable');
+  requireThat(Boolean(workflowEngine), 'workflow-engine-unavailable', 'Layer 2 WorkflowEngine is not mounted; detached execution unavailable');
   const envId = resolveWorkflowEnvironmentId({ principal, workspaces, candidate: environmentCandidate });
   requireThat(Boolean(envId), 'invalid-input', 'detached workflow requires environment_id or workspace');
-  const saved = playbooks.register(principal, playbookSpec);
+  const normalizedGoal = String(goal || playbookSpec?.name || 'Detached workflow run').trim().slice(0, 4000) || 'Detached workflow run';
+  if (typeof guard === 'function') {
+    guard(exec, {
+      method: 'workflow.start',
+      args: {
+        environment_id: envId,
+        ...(projectId ? { project_id: String(projectId).trim() } : {}),
+        goal: normalizedGoal,
+      },
+    });
+  }
   const started = await workflowEngine.startWorkflow(principal, {
     ...(opId ? { op_id: String(opId).trim() } : {}),
-    playbook_id: saved.playbook_id,
+    ephemeral_spec: playbookSpec,
     ...(projectId ? { project_id: String(projectId).trim() } : {}),
     environment_id: envId,
-    goal: String(goal || saved.name).trim().slice(0, 4000) || 'Detached workflow run',
+    goal: normalizedGoal,
   });
   return {
     mode: 'detached_workflow',

@@ -386,9 +386,16 @@ export class PlaybookRegistry {
     return this.get(principal, valid.playbook_id);
   }
 
+  static #cachedDefault = null;
+
+  static #getDefaultClone() {
+    if (!PlaybookRegistry.#cachedDefault) PlaybookRegistry.#cachedDefault = validatePlaybookSpec(DEFAULT_GENERAL_PLAYBOOK);
+    return structuredClone(PlaybookRegistry.#cachedDefault);
+  }
+
   get(principal, playbookId) {
     const pid = text(playbookId, 'playbook_id', 64);
-    if (pid === DEFAULT_PLAYBOOK_ID) return validatePlaybookSpec(DEFAULT_GENERAL_PLAYBOOK);
+    if (pid === DEFAULT_PLAYBOOK_ID) return PlaybookRegistry.#getDefaultClone();
     this.#ensure();
     const row = this.#store.db
       .prepare('SELECT spec_json, created_at, updated_at FROM studio_playbooks WHERE principal_id=? AND playbook_id=?')
@@ -398,7 +405,7 @@ export class PlaybookRegistry {
   }
 
   list(principal) {
-    const out = [validatePlaybookSpec(DEFAULT_GENERAL_PLAYBOOK)];
+    const out = [PlaybookRegistry.#getDefaultClone()];
     if (!this.#store?.db || typeof this.#store.db.exec !== 'function') return out;
     this.#ensure();
     const rows = this.#store.db

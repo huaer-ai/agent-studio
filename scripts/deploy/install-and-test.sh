@@ -102,12 +102,19 @@ node packages/dsh-agent-studio/cli/check-node.cjs
 
 if [ "$INSTALL_ONLY" -eq 1 ]; then
   # The plugin serves these two binaries to execution hosts. The central machine
-  # does not need an installed daemon, a Docker engine or an SSH fixture.
-  for tool in npm make go sha256sum; do
+  # does not need an installed daemon, a Docker engine or an SSH fixture; accept prebuilt dist binaries when `go` is absent (R3).
+  for tool in npm sha256sum; do
     command -v "$tool" >/dev/null || { echo "ERROR: missing $tool; install it before running --install-only" >&2; exit 2; }
   done
-  echo '==> Building Host Daemon downloads for linux/amd64 and linux/arm64'
-  make -C daemon build-all
+  if command -v go >/dev/null 2>&1 && command -v make >/dev/null 2>&1; then
+    echo '==> Building Host Daemon downloads for linux/amd64 and linux/arm64'
+    make -C daemon build-all
+  elif [ -x daemon/dist/agent-studio-daemon-linux-amd64 ] && [ -x daemon/dist/agent-studio-daemon-linux-arm64 ]; then
+    echo '==> Using prebuilt Host Daemon downloads in daemon/dist/ (go/make absent on target)'
+  else
+    echo 'ERROR: missing go/make and prebuilt daemon/dist binaries; install Go or provide daemon/dist/ before running --install-only' >&2
+    exit 2
+  fi
 else
   echo "========================================================================"
   echo " Agent Studio v0.5+ Full Deploy & Verification ($(hostname))"

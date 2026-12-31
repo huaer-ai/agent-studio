@@ -325,6 +325,7 @@ export function installResidentSessionDefaultPreset(ctx, { store, principal = 'o
   return {
     dispose() {
       disposed = true;
+      storedPresetCache.clear();
       for (const fn of cleanups.splice(0).reverse()) {
         try { fn(); } catch (err) { logger?.debug?.('agent-studio: resident preset cleanup skipped: %s', err?.message ?? err); }
       }

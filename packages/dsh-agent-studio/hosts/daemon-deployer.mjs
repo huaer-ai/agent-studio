@@ -37,9 +37,10 @@ export class DaemonDeployer {
     this.reconciledHosts = new Set();
   }
 
-  /** Mark a host as having completed post-connect workspace/run reconciliation (DistSys-P1-6). */
-  markHostReconciled(host_id) {
-    if (host_id && this.getClient(host_id)) this.reconciledHosts.add(host_id);
+  /** Mark a host as having completed post-connect workspace/run reconciliation (DistSys-P1-6, R5). */
+  markHostReconciled(host_id, expectedClient = null) {
+    const current = host_id ? this.getClient(host_id) : null;
+    if (host_id && current && (!expectedClient || current === expectedClient)) this.reconciledHosts.add(host_id);
   }
 
   /** Clear post-connect reconciliation flag when a host disconnects or reconnects. */

@@ -21,7 +21,7 @@ import {
 const hashNonce = raw => createHash('sha256').update(String(raw ?? ''), 'utf8').digest('hex');
 
 export class NotifyService {
-  #store; #coordinator; #credentials; #getCentralOrigin; #getDesktopClientCount; #fetchImpl; #endpointValidator; #commandHost; #logger;
+  #store; #coordinator; #credentials; #getCentralOrigin; #getDesktopClientCount; #fetchImpl; #endpointValidator; #commandHost; #getApprovalDetail; #logger;
   #vapid = null;
   #pendingTimers = new Map(); // approval_id -> Set<timer>
   #sentKeys = new Set(); // dedup `${targetId}:${approvalId}`
@@ -38,12 +38,12 @@ export class NotifyService {
 
   constructor({
     store, coordinator, credentials, getCentralOrigin = () => '', getDesktopClientCount = () => 0,
-    fetchImpl = globalThis.fetch, endpointValidator = validatePushEndpoint, commandHost = null, logger = console,
+    fetchImpl = globalThis.fetch, endpointValidator = validatePushEndpoint, commandHost = null, getApprovalDetail = null, logger = console,
     telegramPollIntervalMs = 3000,
   }) {
     this.#store = store; this.#coordinator = coordinator; this.#credentials = credentials;
     this.#getCentralOrigin = getCentralOrigin; this.#getDesktopClientCount = getDesktopClientCount;
-    this.#fetchImpl = fetchImpl; this.#endpointValidator = endpointValidator; this.#commandHost = commandHost; this.#logger = logger;
+    this.#fetchImpl = fetchImpl; this.#endpointValidator = endpointValidator; this.#commandHost = commandHost; this.#getApprovalDetail = getApprovalDetail; this.#logger = logger;
     this.#telegramPollIntervalMs = Math.max(25, Number(telegramPollIntervalMs) || 3000);
   }
 
@@ -273,7 +273,7 @@ export class NotifyService {
     const base = String(this.#getCentralOrigin() ?? '').replace(/\/+$/, '');
     const pwaUrl = base ? `${base}${minimal.path}` : '';
     const risk = assessApprovalRisk({ command: event.command, summary: event.summary, toolName: event.tool_name, previewTruncated: event.preview_truncated, filePaths: event.file_paths });
-    const payloadSha256 = createHash('sha256').update(String(event.command ?? event.summary ?? '')).digest('hex');
+    const payloadSha256 = createHash('sha256').update(String(event.command || event.summary || '')).digest('hex');
     if (event.run_id && event.approval_id) {
       if (this.#approvalMeta.size > 1024) this.#approvalMeta.delete(this.#approvalMeta.keys().next().value);
       this.#approvalMeta.set(`${event.run_id}:${event.approval_id}`, { payloadSha256, highRisk: risk.highRisk });
@@ -393,7 +393,7 @@ export class NotifyService {
     }
     if (consumed.decision === 'allow') {
       let liveDetail = null;
-      try { liveDetail = this.#coordinator?.get?.(channel.principal_id, consumed.run_id)?.pending_approval_detail ?? null; }
+      try { liveDetail = this.#getApprovalDetail?.(channel.principal_id, consumed.run_id, consumed.approval_id) ?? this.#coordinator?.get?.(channel.principal_id, consumed.run_id)?.pending_approval_detail ?? null; }
       catch (err) { void err; }
       const liveRisk = liveDetail ? assessApprovalRisk({
         command: liveDetail.command ?? '', summary: liveDetail.summary ?? '',
@@ -406,7 +406,7 @@ export class NotifyService {
         return { status: 403, body: { ok: false, error: 'high-risk-requires-pwa' } };
       }
       if (liveDetail && consumed.payload_sha256) {
-        const liveSha = createHash('sha256').update(String(liveDetail.command ?? liveDetail.summary ?? '')).digest('hex');
+        const liveSha = createHash('sha256').update(String(liveDetail.command || liveDetail.summary || '')).digest('hex');
         if (liveSha !== consumed.payload_sha256) {
           this.#store.audit(channel.principal_id, 'im.callback.denied', consumed.run_id, 'payload-mismatch', { channel_id: channel.channel_id, approval_id: consumed.approval_id });
           return { status: 409, body: { ok: false, error: 'payload-mismatch' } };

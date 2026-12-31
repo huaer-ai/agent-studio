@@ -202,7 +202,7 @@ export class BudgetLedger {
   }
 
   /** Sum settled non-run_history ledger entries (central_llm / auxiliary_triage / verifier) for today, month, and all-time. */
-  getLedgerSpend(principal, { project_id = null, nowMs = this.#nowMsFn() } = {}) {
+  getLedgerSpend(principal, { project_id = null, nowMs = this.#nowMsFn(), includeBreakdown = true } = {}) {
     if (!this.#ensure()) {
       return { today_usd: 0, month_usd: 0, all_time_usd: 0, tokens_today: 0, tokens_month: 0, by_source: {} };
     }
@@ -210,28 +210,30 @@ export class BudgetLedger {
     const monthKey = utcMonthKey(nowMs);
     const whereProject = project_id ? ' AND project_id=?' : '';
     const baseParams = project_id ? [principal, project_id] : [principal];
-    const dayRow = this.#store.db.prepare(
-      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND day_key=?`,
-    ).get(...baseParams, dayKey);
-    const monthRow = this.#store.db.prepare(
-      `SELECT COALESCE(SUM(cost_usd),0) AS usd, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=?`,
-    ).get(...baseParams, monthKey);
-    const allRow = this.#store.db.prepare(
-      `SELECT COALESCE(SUM(cost_usd),0) AS usd FROM budget_ledger_entries WHERE principal_id=?${whereProject}`,
-    ).get(...baseParams);
-    const sourceRows = this.#store.db.prepare(
-      `SELECT source, COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) AS count, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=? GROUP BY source`,
-    ).all(...baseParams, monthKey);
+    const agg = this.#store.db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN day_key=? THEN cost_usd ELSE 0 END),0) AS day_usd,
+        COALESCE(SUM(CASE WHEN day_key=? THEN input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens ELSE 0 END),0) AS day_tok,
+        COALESCE(SUM(CASE WHEN month_key=? THEN cost_usd ELSE 0 END),0) AS month_usd,
+        COALESCE(SUM(CASE WHEN month_key=? THEN input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens ELSE 0 END),0) AS month_tok,
+        COALESCE(SUM(cost_usd),0) AS all_usd
+      FROM budget_ledger_entries WHERE principal_id=?${whereProject}
+    `).get(dayKey, dayKey, monthKey, monthKey, ...baseParams);
     const bySource = {};
-    for (const r of sourceRows) {
-      bySource[r.source] = { cost_usd: roundUsd(r.usd), count: Number(r.count) || 0, tokens: Number(r.tok) || 0 };
+    if (includeBreakdown) {
+      const sourceRows = this.#store.db.prepare(
+        `SELECT source, COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) AS count, COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+cache_write_tokens+reasoning_tokens),0) AS tok FROM budget_ledger_entries WHERE principal_id=?${whereProject} AND month_key=? GROUP BY source`,
+      ).all(...baseParams, monthKey);
+      for (const r of sourceRows) {
+        bySource[r.source] = { cost_usd: roundUsd(r.usd), count: Number(r.count) || 0, tokens: Number(r.tok) || 0 };
+      }
     }
     return {
-      today_usd: roundUsd(dayRow?.usd),
-      month_usd: roundUsd(monthRow?.usd),
-      all_time_usd: roundUsd(allRow?.usd),
-      tokens_today: Number(dayRow?.tok) || 0,
-      tokens_month: Number(monthRow?.tok) || 0,
+      today_usd: roundUsd(agg?.day_usd),
+      month_usd: roundUsd(agg?.month_usd),
+      all_time_usd: roundUsd(agg?.all_usd),
+      tokens_today: Number(agg?.day_tok) || 0,
+      tokens_month: Number(agg?.month_tok) || 0,
       by_source: bySource,
     };
   }
@@ -246,20 +248,17 @@ export class BudgetLedger {
     ).all(...params);
   }
 
-  /** Sum ALL remote runs in current UTC month (no LIMIT 1000 cap!) + live coordinator runs, with estimated_cost_usd included. */
-  getRemoteRunSpend(principal, { project_id = null, nowMs = this.#nowMsFn() } = {}) {
-    const dayKey = utcDayKey(nowMs);
+  /** Collect merged monthly remote runs once so global & project spend share a single DB/coordinator scan (P0-2). */
+  #collectMonthlyRemoteRuns(principal, nowMs) {
     const monthKey = utcMonthKey(nowMs);
     const monthStartIso = `${monthKey}-01T00:00:00.000Z`;
     const byId = new Map();
-
     if (this.#runLineage?.journal?.hasTables?.()) {
       const rows = typeof this.#runLineage.journal.listSince === 'function'
         ? this.#runLineage.journal.listSince(principal, monthStartIso)
         : this.#runLineage.journal.listHistory(principal, { include_read: true, limit: 500 });
       for (const r of rows ?? []) if (r?.run_id) byId.set(r.run_id, r);
     }
-
     const rawLive = (typeof this.#coordinator?.list === 'function'
       ? this.#coordinator.list(principal)
       : this.#coordinator?.listAgentRuns?.(principal)) ?? [];
@@ -276,24 +275,39 @@ export class BudgetLedger {
         started_at: r.started_at ?? prev?.started_at ?? r.created_at ?? null,
       });
     }
+    return [...byId.values()];
+  }
 
+  #sumRemoteRuns(principal, runs, { project_id = null, nowMs }) {
+    const dayKey = utcDayKey(nowMs);
+    const monthKey = utcMonthKey(nowMs);
+    const envProjectCache = new Map();
     let todayUsd = 0;
     let monthUsd = 0;
-    for (const r of byId.values()) {
+    for (const r of runs) {
       if (project_id) {
-        // CP-02: Prefer immutable persisted project_id snapshot over live workspace binding so deleting/unbinding worktrees never zeroes Project spend.
-        const runProjectId = (typeof r.project_id === 'string' && r.project_id)
-          ? r.project_id
-          : this.resolveProjectId(principal, { environment_id: r.environment_id });
+        let runProjectId = (typeof r.project_id === 'string' && r.project_id) ? r.project_id : null;
+        if (!runProjectId && r.environment_id) {
+          if (!envProjectCache.has(r.environment_id)) {
+            envProjectCache.set(r.environment_id, this.resolveProjectId(principal, { environment_id: r.environment_id }));
+          }
+          runProjectId = envProjectCache.get(r.environment_id);
+        }
         if (runProjectId !== project_id) continue;
       }
-      const ts = Date.parse(r.started_at || r.updated_at || r.finished_at || '') || 0;
+      // Prefer updated_at/finished_at so long-lived sessions crossing UTC midnight still count toward today's cap (F7).
+      const ts = Date.parse(r.updated_at || r.finished_at || r.started_at || '') || 0;
       const rDay = ts > 0 ? utcDayKey(ts) : dayKey;
       const cost = effectiveRunCostUsd(r);
       if (rDay === dayKey) todayUsd += cost;
       if (rDay.startsWith(monthKey)) monthUsd += cost;
     }
     return { today_usd: roundUsd(todayUsd), month_usd: roundUsd(monthUsd) };
+  }
+
+  /** Sum ALL remote runs in current UTC month (no LIMIT 1000 cap!) + live coordinator runs, with estimated_cost_usd included. */
+  getRemoteRunSpend(principal, { project_id = null, nowMs = this.#nowMsFn() } = {}) {
+    return this.#sumRemoteRuns(principal, this.#collectMonthlyRemoteRuns(principal, nowMs), { project_id, nowMs });
   }
 
   #lookupProject(principal, projectId) {
@@ -364,10 +378,11 @@ export class BudgetLedger {
     let minHeadroom = Infinity;
     let globalToday = 0;
     let globalMonth = 0;
+    const monthlyRuns = this.#collectMonthlyRemoteRuns(principal, nowMs);
 
     if (globalEnforced) {
-      const ledgerSpend = this.getLedgerSpend(principal, { nowMs });
-      const remoteSpend = this.getRemoteRunSpend(principal, { nowMs });
+      const ledgerSpend = this.getLedgerSpend(principal, { nowMs, includeBreakdown: false });
+      const remoteSpend = this.#sumRemoteRuns(principal, monthlyRuns, { nowMs });
       globalToday = roundUsd(ledgerSpend.today_usd + remoteSpend.today_usd);
       globalMonth = roundUsd(ledgerSpend.month_usd + remoteSpend.month_usd);
       const ev = this.#evaluateScope({ scope: 'global', cfg: globalCfg, todayUsd: globalToday, monthUsd: globalMonth, heldUsd: held.globalUsd, explicitReserve, globalCfg });
@@ -376,8 +391,8 @@ export class BudgetLedger {
     }
 
     if (projectEnforced && resolvedProjectId) {
-      const pLedger = this.getLedgerSpend(principal, { project_id: resolvedProjectId, nowMs });
-      const pRemote = this.getRemoteRunSpend(principal, { project_id: resolvedProjectId, nowMs });
+      const pLedger = this.getLedgerSpend(principal, { project_id: resolvedProjectId, nowMs, includeBreakdown: false });
+      const pRemote = this.#sumRemoteRuns(principal, monthlyRuns, { project_id: resolvedProjectId, nowMs });
       const pToday = roundUsd(pLedger.today_usd + pRemote.today_usd);
       const pMonth = roundUsd(pLedger.month_usd + pRemote.month_usd);
       const ev = this.#evaluateScope({ scope: 'project', project: projectObj, cfg: projectCfg, todayUsd: pToday, monthUsd: pMonth, heldUsd: held.projectUsd, explicitReserve, globalCfg });

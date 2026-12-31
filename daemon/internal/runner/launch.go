@@ -209,7 +209,7 @@ func buildCommandWithSub(setupCtx, runCtx context.Context, p proto.AgentStartPar
 				merged["OPENCODE_PERMISSION"] = permJSON
 			}
 		}
-		applyOpencodeRoleToolGuard(merged, p.PermissionMode, p.Env)
+		applyOpencodeRoleToolGuard(merged, p.PermissionMode, p.Env, managedDir)
 	}
 	boundRoute := resolveEffectiveBoundRoute(managedDir, backend, inContainer, selectedRoute, merged, hostGW)
 	if inContainer {

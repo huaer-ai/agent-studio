@@ -208,9 +208,14 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, proje
   let totalRuns = 0, completedRuns = 0, failedRuns = 0, totalTokens = 0, totalCost = 0, unpricedTokens = 0;
   let todayCost = 0, monthCost = 0;
 
+  const wsProjectCache = new Map();
   for (const r of allRuns) {
     const wsId = r.environment_id || 'unknown';
-    const resolvedProj = projects?.resolveForWorkspace ? projects.resolveForWorkspace(principal, wsId, { workspaces }) : null;
+    let resolvedProj = null;
+    if (projects?.resolveForWorkspace) {
+      if (!wsProjectCache.has(wsId)) wsProjectCache.set(wsId, projects.resolveForWorkspace(principal, wsId, { workspaces }) ?? null);
+      resolvedProj = wsProjectCache.get(wsId);
+    }
     if (projectFilter && resolvedProj?.project_id !== projectFilter) continue;
 
     const ts = Date.parse(r.started_at || r.updated_at || r.finished_at || '') || 0;

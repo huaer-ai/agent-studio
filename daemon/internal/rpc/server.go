@@ -388,7 +388,10 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		}
 		var h *subHandle
 		var subFn func(proto.AgentEvent)
-		if subs != nil && !subs.hasRun(p.RunID) {
+		// Always atomically replace any existing subscription for this run on the connection:
+		// 1) keeps at most one live subscriber per (conn, run) (no duplicate wire frames);
+		// 2) clears any permanently overflowed subscriber during resync_required gap recovery (R1).
+		if subs != nil {
 			h = subs.reserveRun(p.RunID)
 			subFn = func(ev proto.AgentEvent) {
 				emit(ev)

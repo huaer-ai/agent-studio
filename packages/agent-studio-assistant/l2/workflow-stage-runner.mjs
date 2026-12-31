@@ -263,7 +263,7 @@ async function executeParallelStage(ctx, { principal, row, playbook, spec, stage
         : { id: spec.tasks[idx].id, ok: false, summary: s.reason?.message ?? String(s.reason) });
       const failed = results.filter(r => !r.ok);
       if (failed.length > 0) cancelSiblings(null);
-      const finalized = await finalizeParallelWorktrees(ctx, { principal, row, spec, taskState, allSucceeded: failed.length === 0 });
+      const finalized = await finalizeParallelWorktrees(ctx, { principal, row, spec, taskState, saveTaskState, allSucceeded: failed.length === 0 });
       const taskSummary = results.map(r => `[${r.id}:${r.ok ? 'ok' : 'fail'}] ${r.summary}`).join('\n');
       const fullSummary = finalized.summaryNote ? `${taskSummary}\n${finalized.summaryNote}` : taskSummary;
       if (failed.length > 0) {

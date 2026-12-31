@@ -5,8 +5,9 @@ import { createInterface } from 'node:readline';
 import { StudioError } from '../store.mjs';
 import { localHostIdentity } from './ssh-host.mjs';
 import {
-  ATTACH_ACTIVE_CONCURRENCY, DEFAULT_GAP_RECOVER_MS, clearSubGapTimer, createSubState,
-  ingestAttachEvents, isRangeTruncated, prepareReattachCommit, recordHoldbackEvent, runBoundedConcurrent,
+  ATTACH_ACTIVE_CONCURRENCY, DEFAULT_GAP_RECOVER_MS, clearSubGapTimer, getOrCreateSubState,
+  ingestAttachEvents, isRangeTruncated, prepareReattachCommit, recordHoldbackEvent,
+  runBoundedConcurrent, setBoundedLastSeq,
 } from './daemon-replay-helpers.mjs';
 
 export const DAEMON_RPC_PROTOCOL = '1.0.0';
@@ -84,6 +85,13 @@ export class DaemonClient {
       signal?.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, { resolve, reject, cleanup, method });
       const raw = JSON.stringify(frame);
+      if (!this.sendLineImpl && this.output && typeof this.output.writableLength === 'number' && this.output.writableLength > 4 * 1024 * 1024) {
+        if (this.pending.delete(id)) {
+          cleanup();
+          reject(Object.assign(new StudioError('daemon-backpressure', `daemon_rpc ${method} rejected: write buffer full`), { unsent: true }));
+        }
+        return;
+      }
       try { if (this.sendLineImpl) this.sendLineImpl(raw); else this.output.write(`${raw}\n`); }
       catch (err) { if (this.pending.delete(id)) { cleanup(); reject(Object.assign(new StudioError('daemon-disconnected', err?.message ?? 'write failed'), { unsent: true })); } }
     });
@@ -229,29 +237,9 @@ export class DaemonClient {
     return res;
   }
 
-  #sub(run_id) {
-    let sub = this.subState.get(run_id);
-    if (!sub) {
-      sub = createSubState();
-      this.subState.set(run_id, sub);
-      if (this.subState.size > 1024) {
-        for (const [k, s] of this.subState) {
-          if (k !== run_id && s.active === 0 && s.holdback.size === 0) { this.subState.delete(k); if (this.subState.size <= 768) break; }
-        }
-      }
-    }
-    return sub;
-  }
+  #sub(run_id) { return getOrCreateSubState(this.subState, run_id); }
 
-  #setLastSeq(run_id, seq) {
-    if (seq <= this.lastSeqOf(run_id)) return;
-    this.lastSeqByRun.set(run_id, seq);
-    if (this.lastSeqByRun.size > 2048) {
-      for (const k of this.lastSeqByRun.keys()) {
-        if (k !== run_id && !this.subState.has(k)) { this.lastSeqByRun.delete(k); if (this.lastSeqByRun.size <= 1536) break; }
-      }
-    }
-  }
+  #setLastSeq(run_id, seq) { setBoundedLastSeq(this.lastSeqByRun, this.subState, run_id, seq); }
 
   #emitAgentEvent(ev, sub) {
     if (!ev || typeof ev !== 'object') return;
@@ -455,7 +443,7 @@ export class DaemonClient {
 
   #onClosed(reason) {
     if (this.closed) return;
-    this.closed = true; this.#clearSubState(); this.#rejectAll(reason); this.#notifyClose(reason);
+    this.closed = true; this.reader?.close(); this.#clearSubState(); this.#rejectAll(reason); this.#notifyClose(reason);
   }
 
   #notifyClose(reason) {

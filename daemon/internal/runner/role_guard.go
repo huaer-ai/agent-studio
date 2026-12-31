@@ -2,8 +2,11 @@ package runner
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
 const (
@@ -44,6 +47,20 @@ func parseRoleAllowlist(env map[string]string, key string) []string {
 	return out
 }
 
+// validateRoleGuardSupport fails closed when a workflow role declares subtractive allowed_tools or
+// allowed_mcp on a backend that cannot mechanically enforce them (F5, I20).
+func validateRoleGuardSupport(backend proto.BackendName, env map[string]string) error {
+	hasTools := len(parseRoleAllowlist(env, envRoleAllowedTools)) > 0
+	hasMCP := len(parseRoleAllowlist(env, envRoleAllowedMCP)) > 0
+	if !hasTools && !hasMCP {
+		return nil
+	}
+	if backend == proto.BackendClaudeCode || backend == proto.BackendOpencode {
+		return nil
+	}
+	return fmt.Errorf("role-guard-unsupported: backend %q cannot mechanically enforce role allowed_tools/allowed_mcp (I20); use claude-code or opencode", backend)
+}
+
 // claudeRoleToolFlags appends --allowedTools when a workflow role declares a subtractive tool allowlist (Wave C5).
 func claudeRoleToolFlags(env map[string]string) []string {
 	tools := parseRoleAllowlist(env, envRoleAllowedTools)
@@ -54,30 +71,63 @@ func claudeRoleToolFlags(env map[string]string) []string {
 }
 
 // applyOpencodeRoleToolGuard tightens OpenCode's OPENCODE_PERMISSION to a subtractive role tool allowlist
-// without ever relaxing read_only denies on mutating tools (edit/write/patch/bash/webfetch).
-func applyOpencodeRoleToolGuard(merged map[string]string, permissionMode string, rawEnv map[string]string) {
-	tools := parseRoleAllowlist(rawEnv, envRoleAllowedTools)
-	if len(tools) == 0 {
+// without ever relaxing read_only denies on mutating tools (edit/write/patch/bash/webfetch), and enforces
+// subtractive role allowed_mcp by disabling disallowed MCP servers in OPENCODE_CONFIG_CONTENT (F5, I20).
+func applyOpencodeRoleToolGuard(merged map[string]string, permissionMode string, rawEnv map[string]string, managedDir string) {
+	if tools := parseRoleAllowlist(rawEnv, envRoleAllowedTools); len(tools) > 0 {
+		readOnly := strings.TrimSpace(permissionMode) == PermissionReadOnly
+		blockedInReadOnly := map[string]bool{
+			"edit": true, "write": true, "patch": true, "bash": true, "webfetch": true,
+		}
+		rules := map[string]string{"*": "deny"}
+		for _, tok := range tools {
+			lower := strings.ToLower(tok)
+			if readOnly && blockedInReadOnly[lower] {
+				continue
+			}
+			rules[lower] = "allow"
+		}
+		if readOnly {
+			for k := range blockedInReadOnly {
+				rules[k] = "deny"
+			}
+		}
+		if b, err := json.Marshal(rules); err == nil {
+			merged["OPENCODE_PERMISSION"] = string(b)
+		}
+	}
+	allowedMCP := parseRoleAllowlist(rawEnv, envRoleAllowedMCP)
+	if len(allowedMCP) == 0 {
 		return
 	}
-	readOnly := strings.TrimSpace(permissionMode) == PermissionReadOnly
-	blockedInReadOnly := map[string]bool{
-		"edit": true, "write": true, "patch": true, "bash": true, "webfetch": true,
+	allowSet := make(map[string]struct{}, len(allowedMCP))
+	for _, name := range allowedMCP {
+		allowSet[name] = struct{}{}
 	}
-	rules := map[string]string{"*": "deny"}
-	for _, tok := range tools {
-		lower := strings.ToLower(tok)
-		if readOnly && blockedInReadOnly[lower] {
-			continue
+	cfg := make(map[string]any)
+	if raw := strings.TrimSpace(merged["OPENCODE_CONFIG_CONTENT"]); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &cfg)
+	}
+	mcpObj, _ := cfg["mcp"].(map[string]any)
+	if mcpObj == nil {
+		mcpObj = make(map[string]any)
+	}
+	for name := range mcpObj {
+		if _, ok := allowSet[name]; !ok {
+			mcpObj[name] = map[string]any{"enabled": false}
 		}
-		rules[lower] = "allow"
 	}
-	if readOnly {
-		for k := range blockedInReadOnly {
-			rules[k] = "deny"
+	if managedDir != "" {
+		if mf, ok := loadFullManagedManifest(managedDir); ok {
+			for name := range mf.MCPServers {
+				if _, allowed := allowSet[name]; !allowed {
+					mcpObj[name] = map[string]any{"enabled": false}
+				}
+			}
 		}
 	}
-	if b, err := json.Marshal(rules); err == nil {
-		merged["OPENCODE_PERMISSION"] = string(b)
+	cfg["mcp"] = mcpObj
+	if b, err := json.Marshal(cfg); err == nil {
+		merged["OPENCODE_CONFIG_CONTENT"] = string(b)
 	}
 }

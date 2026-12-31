@@ -121,7 +121,10 @@ export function validateWorkflowInputs(raw) {
 /** Reject idempotent `op_id` reuse when explicitly supplied parameters conflict with the original run (L2-03). */
 export function assertOpIdReplayConsistent(existingRow, input = {}) {
   if (!existingRow) return;
-  if (input.playbook_id !== undefined && String(input.playbook_id).trim() && String(input.playbook_id).trim() !== existingRow.playbook_id) {
+  const requestedPbId = input.playbook_id !== undefined
+    ? String(input.playbook_id).trim()
+    : (input.ephemeral_spec?.playbook_id ? String(input.ephemeral_spec.playbook_id).trim() : '');
+  if (requestedPbId && requestedPbId !== existingRow.playbook_id) {
     throw new StudioError('op-id-conflict', `op_id "${existingRow.op_id}" already bound to playbook "${existingRow.playbook_id}"`);
   }
   if (input.environment_id !== undefined && String(input.environment_id || '').trim() && String(input.environment_id).trim() !== (existingRow.environment_id ?? '')) {
@@ -173,14 +176,15 @@ export function expireWorkflowOnCheckpoint(store, principal, workflowRunId, ts) 
   ).run(ts, ts, workflowRunId, StageStatus.sleepingAwaitingHuman);
 }
 
-export function applyWorkflowResumeCas(store, principal, workflowRunId, stages, ts, { humanGateKind = 'human_gate' } = {}) {
+export function applyWorkflowResumeCas(store, principal, workflowRunId, stages, ts, { humanGateKind = 'human_gate', currentStageId = null } = {}) {
   const changes = store.db.prepare(
     'UPDATE studio_workflow_runs SET workflow_status=?, checkpoint_id=NULL, updated_at=? WHERE workflow_run_id=? AND principal_id=? AND workflow_status=?',
   ).run(WorkflowStatus.running, ts, workflowRunId, principal, WorkflowStatus.sleepingAwaitingHuman).changes;
   if (changes !== 1) {
     throw new StudioError('workflow-not-sleeping', `workflow ${workflowRunId} was already resumed or cancelled`);
   }
-  const sleepingStage = stages.find(s => s.stage_status === StageStatus.sleepingAwaitingHuman);
+  const sleepingStage = stages.find(s => s.stage_status === StageStatus.sleepingAwaitingHuman)
+    ?? (currentStageId ? stages.find(s => s.stage_id === currentStageId && s.stage_status === StageStatus.pending && s.kind === humanGateKind) : null);
   if (!sleepingStage) return;
   if (sleepingStage.kind === humanGateKind) {
     store.db.prepare(
@@ -203,6 +207,66 @@ export function collectCancellableRunIds(stages) {
     }
   }
   return toCancel;
+}
+
+export function collectIsolatedTaskWorkspaces(stages) {
+  const seen = new Set();
+  const out = [];
+  for (const st of stages) {
+    const tasks = parseTaskState(st.task_state_json);
+    for (const [taskId, t] of Object.entries(tasks)) {
+      if (taskId.startsWith('__') || !t?.task_env_id || seen.has(t.task_env_id)) continue;
+      seen.add(t.task_env_id);
+      out.push({ stage_id: st.stage_id, task_id: taskId, environment_id: t.task_env_id });
+    }
+  }
+  return out;
+}
+
+export function stagesByWorkflowIds(store, runIds) {
+  const map = new Map();
+  if (!Array.isArray(runIds) || runIds.length === 0) return map;
+  const placeholders = runIds.map(() => '?').join(',');
+  const rows = store.db
+    .prepare(`SELECT * FROM studio_workflow_stages WHERE workflow_run_id IN (${placeholders}) ORDER BY workflow_run_id ASC, stage_index ASC`)
+    .all(...runIds);
+  for (const r of rows) {
+    let list = map.get(r.workflow_run_id);
+    if (!list) { list = []; map.set(r.workflow_run_id, list); }
+    list.push(r);
+  }
+  return map;
+}
+
+export function failWorkflowRunCas(store, principal, workflowRunId, stageRow, { errorCode, error, summary, verdict }, ts) {
+  const changes = store.db.prepare(
+    "UPDATE studio_workflow_runs SET workflow_status='failed', error_code=?, error_message=?, finished_at=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'",
+  ).run(errorCode || 'workflow-stage-failed', sanitizeOutputText(error ?? 'stage failed', 500), ts, ts, workflowRunId).changes;
+  if (changes !== 1) return null;
+  if (stageRow) {
+    store.db.prepare(
+      "UPDATE studio_workflow_stages SET stage_status='failed', output_summary=?, verdict=?, error_message=?, finished_at=?, updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')",
+    ).run(sanitizeOutputText(summary ?? ''), verdict ?? 'fail', sanitizeOutputText(error ?? 'stage failed', 500), ts, ts, stageRow.stage_exec_id);
+  }
+  store.audit?.(principal, 'workflow.failed', workflowRunId, WorkflowStatus.failed, { stage_id: stageRow?.stage_id ?? null, error_code: errorCode || 'workflow-stage-failed' });
+  const meta = store.db.prepare('SELECT project_id, environment_id FROM studio_workflow_runs WHERE workflow_run_id=?').get(workflowRunId);
+  return { type: 'workflow_failed', workflow_run_id: workflowRunId, project_id: meta?.project_id ?? null, environment_id: meta?.environment_id ?? null, stage_id: stageRow?.stage_id ?? null, error_code: errorCode || 'workflow-stage-failed', error: sanitizeOutputText(error ?? 'stage failed', 300) };
+}
+
+export function persistParkWorkflowCas(store, workflowRunId, stageExecId, cpId, gateSummary, ts) {
+  let changes = 0;
+  const runTx = () => {
+    changes = store.db.prepare(
+      "UPDATE studio_workflow_runs SET workflow_status='sleeping_awaiting_human', checkpoint_id=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'",
+    ).run(cpId, ts, workflowRunId).changes;
+    if (changes === 1) {
+      store.db.prepare(
+        "UPDATE studio_workflow_stages SET stage_status='sleeping_awaiting_human', output_summary=CASE WHEN output_summary IS NULL OR output_summary='' THEN ? ELSE output_summary END, started_at=COALESCE(started_at, ?), updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')",
+      ).run(gateSummary, ts, ts, stageExecId);
+    }
+  };
+  if (typeof store.transaction === 'function') store.transaction(runTx); else runTx();
+  return changes === 1;
 }
 
 /** Pure data-only placeholder substitution (zero eval, Object.hasOwn guarded, redacted blackboard values). */
