@@ -27,10 +27,11 @@
     @kotlinx.serialization.SerialName <fields>;
 }
 
-# OkHttp / Okio optional JVM platform integrations not present on Android
+# OkHttp / Okio & Tink compile-only annotations not packaged at Android runtime
 -dontwarn okhttp3.internal.platform.**
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 -dontwarn javax.annotation.**
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
+-dontwarn com.google.errorprone.annotations.**
