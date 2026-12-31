@@ -170,7 +170,7 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
   await ui('sa-toggle-launcher').click();
 
   // Clean non-truncated tab title
-  assert.equal((await ui('studio-workbench-tab-title').innerText()).trim(), '任务');
+  assert.equal((await ui('studio-workbench-tab-title').innerText()).trim(), '运行');
 
   // Blackboard expand -> Steer -> Abort
   await ui('mb-bb-toggle-msn-1').click();
