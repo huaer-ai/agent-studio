@@ -17,17 +17,18 @@ export function createCockpitContextMeter({ React, call, Button }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitContextMeter({ t, sessionId, meter, pinned = false, onPinnedChange, onCompact, onOpenUsage }) {
+  return function CockpitContextMeter({ t, sessionId, meter, pinned = false, onPinnedChange, onCompact, onOpenUsage, onOpenSession }) {
     const [open, setOpen] = useState(false);
     const [alignLeft, setAlignLeft] = useState(false);
     const [busyPin, setBusyPin] = useState(false);
     const [busyCompact, setBusyCompact] = useState(false);
+    const [busyFork, setBusyFork] = useState(false);
     const [note, setNote] = useState(null);
     const boxRef = useRef(null);
     const sessionIdRef = useRef(sessionId);
     sessionIdRef.current = sessionId;
 
-    useEffect(() => { setOpen(false); setNote(null); setBusyPin(false); setBusyCompact(false); }, [sessionId]);
+    useEffect(() => { setOpen(false); setNote(null); setBusyPin(false); setBusyCompact(false); setBusyFork(false); }, [sessionId]);
 
     useEffect(() => {
       if (!open) return undefined;
@@ -84,6 +85,34 @@ export function createCockpitContextMeter({ React, call, Button }) {
       }
     };
 
+    const triggerFork = async () => {
+      if (!sessionId || !onOpenSession || busyFork) return;
+      const reqSessionId = sessionId;
+      setBusyFork(true);
+      setNote(null);
+      try {
+        const res = await call('session.fork', { session_id: reqSessionId });
+        if (sessionIdRef.current !== reqSessionId) return;
+        const nextSid = typeof res?.session_id === 'string' ? res.session_id : '';
+        if (!nextSid) throw new Error('Server did not return a forked session id');
+        const carried = Number(res?.carried_messages ?? 0);
+        setNote({
+          tone: 'ok',
+          text: typeof t.ctxForkDone === 'function' ? t.ctxForkDone(carried) : `Forked (${carried} msgs carried).`,
+        });
+        setTimeout(() => {
+          if (sessionIdRef.current === reqSessionId) {
+            setOpen(false);
+            onOpenSession(nextSid);
+          }
+        }, 350);
+      } catch (err) {
+        if (sessionIdRef.current === reqSessionId) setNote({ tone: 'bad', text: err?.message || err?.code || String(err) });
+      } finally {
+        if (sessionIdRef.current === reqSessionId) setBusyFork(false);
+      }
+    };
+
     const pctLabel = used > 0 && pct === 0 ? '<1%' : `${pct}%`;
     const pillLabel = used > 0
       ? `${pctLabel} · ${ccmFormatTokens(used)}/${ccmFormatTokens(win)}`
@@ -136,6 +165,11 @@ export function createCockpitContextMeter({ React, call, Button }) {
             label: busyCompact ? '…' : `${t.ctxCompactBtn ?? 'Compact (/compact)'}`,
             small: true, variant: level === 'ok' ? 'ghost' : 'primary', disabled: busyCompact,
             onClick: () => void triggerCompact(), testId: 'cockpit-compact-btn',
+          }) : null,
+          sessionId && onOpenSession ? h(Button, {
+            label: busyFork ? '…' : `${t.ctxForkBtn ?? 'Fork session'}`,
+            small: true, variant: 'ghost', disabled: busyFork,
+            onClick: () => void triggerFork(), testId: 'cockpit-fork-session-btn',
           }) : null,
           onOpenUsage ? h(Button, {
             label: `${t.ctxUsageBtn ?? 'Usage'}`, small: true, variant: 'ghost',
