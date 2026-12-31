@@ -440,7 +440,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
               t.wbNoWorkspace ?? 'Open a registered Agent Studio workspace session to inspect Git, PR/CI, Preview, Runs & Worktrees here.')
           : h(WorkbenchSectionView, {
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
-              eventTick: (events.lastEventAt ?? 0) + refreshTick, refreshTick,
+              eventTick: wbTopicTick + refreshTick, refreshTick,
               initialPreviewPort: pendingPort, initialRunId: focusRunId,
               onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
               onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
