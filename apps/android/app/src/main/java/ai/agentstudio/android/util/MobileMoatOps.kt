@@ -224,7 +224,7 @@ object MobileMoatOps {
                 .url("${profile.origin}/agent-studio-rpc/verifier.run")
                 .post(bodyStr.toRequestBody(jsonMediaType))
                 .build()
-            longClient.newCall(req).execute().use { resp ->
+            return longClient.newCall(req).execute().use { resp ->
                 resp.code to (resp.body?.string().orEmpty())
             }
         }
