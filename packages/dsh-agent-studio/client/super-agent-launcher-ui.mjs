@@ -4,10 +4,10 @@
 const SAL_BACKENDS = ['claude-code', 'codex', 'opencode', 'agy'];
 
 const SAL_TEMPLATES = [
-  { id: 'review_loop', icon: '🔁', key: 'saTplReviewLoop', fallback: 'Coder ↔ Reviewer' },
-  { id: 'pipeline', icon: '⚡', key: 'saTplPipeline', fallback: 'Multi-Stage DAG' },
-  { id: 'audit', icon: '🛡', key: 'saTplAudit', fallback: 'Dual-Track Audit' },
-  { id: 'race', icon: '🌿', key: 'saTplRace', fallback: 'Parallel Race' },
+  { id: 'review_loop', icon: '↻', key: 'saTplReviewLoop', fallback: 'Coder ↔ Reviewer' },
+  { id: 'pipeline', icon: '▸', key: 'saTplPipeline', fallback: 'Multi-Stage DAG' },
+  { id: 'audit', icon: '◎', key: 'saTplAudit', fallback: 'Dual-Track Audit' },
+  { id: 'race', icon: '⎇', key: 'saTplRace', fallback: 'Parallel Race' },
 ];
 
 /** Build a structured Super Agent prompt for one of the 4 visual orchestration playbooks. */
@@ -30,7 +30,7 @@ export function buildSuperAgentLaunchPrompt({
   }
   if (mode === 'race') {
     return zh
-      ? `请使用 studio_sandbox_batch 在工作区 ${wsRef} 上启动两路并行方案竞速，每路独立 isolation="worktree"：\n- 任务目标：${cleanGoal}\n- 方案 A：后端 ${coderBackend}；\n- 方案 B：后端 ${reviewerBackend}；\n- 两路完成后请对比两者的 diff_summary、实现质量与测试表现，保留工作树以便我在「🔀 汇合工作树」中查看文件差异并择优合并。`
+      ? `请使用 studio_sandbox_batch 在工作区 ${wsRef} 上启动两路并行方案竞速，每路独立 isolation="worktree"：\n- 任务目标：${cleanGoal}\n- 方案 A：后端 ${coderBackend}；\n- 方案 B：后端 ${reviewerBackend}；\n- 两路完成后请对比两者的 diff_summary、实现质量与测试表现，保留工作树以便我在「汇合工作树」中查看文件差异并择优合并。`
       : `Use studio_sandbox_batch on workspace ${wsRef} to race two independent solutions, each with isolation="worktree":\n- Goal: ${cleanGoal}\n- Candidate A: backend ${coderBackend};\n- Candidate B: backend ${reviewerBackend};\n- Compare diff_summary, code quality, and test results, keeping both worktrees ready for diff inspection and selection in "Integrate worktrees".`;
   }
   return zh
@@ -124,7 +124,7 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
       onKeyDown: e => { if (e.key === 'Escape' && onClose) { e.stopPropagation(); onClose(); } },
     },
       h('div', { className: 'as-head' },
-        h('strong', { style: { fontSize: '12px' } }, `🚀 ${t.saLaunchTitle ?? 'Quick Orchestrate'}`),
+        h('strong', { style: { fontSize: '12px' } }, `${t.saLaunchTitle ?? 'Quick Orchestrate'}`),
         h('span', { className: 'as-grow' }),
         onClose ? h(Button, { label: t.close ?? '✕', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'sal-close' }) : null),
       sendErr ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'sal-error' }, sendErr) : null,
@@ -144,7 +144,7 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
           className: 'as-input', style: { flex: '1 1 auto', padding: '2px 6px', fontSize: '12px' },
           value: wsId, onChange: e => setWsId(e.target.value), 'data-testid': 'sal-ws-select',
         }, ...list.map(w => h('option', { key: w.workspace_id, value: w.workspace_id },
-          `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name}${w.host_name ? ` · ${w.host_name}` : ''}`)))) : null,
+          `${w.kind === 'sandbox' ? '[SBX] ' : ''}${w.name}${w.host_name ? ` · ${w.host_name}` : ''}`)))) : null,
       h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap', fontSize: '12px' } },
         h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flex: '1 1 130px' } },
           h('span', { className: 'as-muted', style: { flex: 'none' } }, `${t.saLaunchPrimary ?? 'Primary'}:`),
@@ -169,7 +169,7 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
           'data-testid': 'sal-goal-input',
         }),
         h(Button, {
-          label: sending ? (t.loading ?? 'Sending…') : `🚀 ${t.saLaunchRunBtn ?? 'Dispatch'}`, small: true, variant: 'primary',
+          label: sending ? (t.loading ?? 'Sending…') : `${t.saLaunchRunBtn ?? 'Dispatch'}`, small: true, variant: 'primary',
           disabled: sending || !goal.trim() || typeof onSendPrompt !== 'function',
           onClick: launch, testId: 'sal-dispatch-btn',
         })),

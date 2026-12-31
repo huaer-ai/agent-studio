@@ -216,13 +216,13 @@ export function createDiffReviewBar({ React, Button }) {
         h('button', {
           type: 'button', className: 'as-btn as-btn-small as-btn-ghost',
           onClick: () => setExpanded(v => !v), 'data-testid': 'diff-review-toggle',
-        }, `💬 ${t.diffReviewCount ? t.diffReviewCount(list.length) : `${list.length} review comment${list.length === 1 ? '' : 's'}`} ${expanded ? '▴' : '▾'}`),
+        }, `${t.diffReviewCount ? t.diffReviewCount(list.length) : `${list.length} review comment${list.length === 1 ? '' : 's'}`} ${expanded ? '▴' : '▾'}`),
         h('div', { className: 'as-actions' },
           h(Button, { label: t.diffReviewClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: sending, onClick: onClear, testId: 'diff-review-clear' }),
           h(Button, {
             label: sending
               ? (t.loading ?? 'Sending…')
-              : `✨ ${t.diffReviewSendBtn ? t.diffReviewSendBtn(list.length) : `Send ${list.length} to Agent`}`,
+              : `${t.diffReviewSendBtn ? t.diffReviewSendBtn(list.length) : `Send ${list.length} to Agent`}`,
             small: true, variant: 'primary', disabled: sending, onClick: onSend, testId: 'diff-review-send',
           }))),
       expanded ? h('div', { className: 'as-scroll', style: { maxHeight: '140px', display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' } },

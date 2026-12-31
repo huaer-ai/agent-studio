@@ -230,7 +230,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
             onClick: () => setTab('changes'), testId: 'cockpit-diff-tab-changes',
           }),
           h(Button, {
-            label: `🕘 ${t.gitHistoryTab ?? 'History'}`, small: true, pressed: tab === 'history',
+            label: `${t.gitHistoryTab ?? 'History'}`, small: true, pressed: tab === 'history',
             onClick: () => setTab('history'), testId: 'cockpit-diff-tab-history',
           }),
           h(Button, {
@@ -322,7 +322,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                     h('span', { className: 'as-chip', 'data-tone': f.staged && !f.unstaged ? 'ok' : 'warn', style: { fontSize: '10.5px', padding: '0 6px' } }, badge),
                     h('span', { className: 'as-name', title: f.path }, f.path),
                     reviewComments.some(c => c.path === f.path)
-                      ? h('span', { className: 'as-chip as-mono', style: { fontSize: '10px', padding: '0 5px', flex: 'none' } }, `💬 ${reviewComments.filter(c => c.path === f.path).length}`)
+                      ? h('span', { className: 'as-chip as-mono', style: { fontSize: '10px', padding: '0 5px', flex: 'none' } }, `${reviewComments.filter(c => c.path === f.path).length}`)
                       : null,
                     f.binary ? h('span', { className: 'as-muted' }, 'bin')
                       : (f.untracked && !f.additions && !f.deletions) ? h('span', { className: 'as-muted', style: { flex: 'none', fontSize: '11px' } }, t.cockpitUntrackedBadge ?? 'new')
@@ -423,7 +423,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
             h('input', { type: 'checkbox', checked: commitAmend, disabled: Boolean(busy), onChange: e => setCommitAmend(e.target.checked), 'data-testid': 'cockpit-commit-amend' }),
             h('span', null, t.cockpitAmendLabel ?? 'Amend')),
           h(Button, {
-            label: busy === 'suggest' ? (t.loading ?? '…') : `✨ ${t.cockpitSuggestCommitBtn ?? 'Suggest'}`,
+            label: busy === 'suggest' ? (t.loading ?? '…') : `${t.cockpitSuggestCommitBtn ?? 'Suggest'}`,
             small: true, variant: 'ghost', disabled: Boolean(busy),
             onClick: suggestCommit, testId: 'cockpit-suggest-commit',
           }),
@@ -451,7 +451,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
           testId: 'cockpit-push-btn',
         }) : null,
         onOpenPrTab && branch?.head && branch.head !== 'HEAD' ? h(Button, {
-          label: `🔀 ${t.cockpitOpenPrBtn ?? 'PR →'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
+          label: `${t.cockpitOpenPrBtn ?? 'PR →'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
           onClick: onOpenPrTab, testId: 'cockpit-diff-open-pr',
         }) : null) : null);
   };

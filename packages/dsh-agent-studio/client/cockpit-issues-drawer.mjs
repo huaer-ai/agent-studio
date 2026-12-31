@@ -169,7 +169,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'cockpit-issues-drawer' },
       linked ? h('div', { className: 'as-note', 'data-tone': 'ok', style: { display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 8px' }, 'data-testid': 'cockpit-linked-issue-banner' },
-        h('span', { className: 'as-mono', style: { fontWeight: 600, flex: 'none' } }, `🔗 #${linked.number}`),
+        h('span', { className: 'as-mono', style: { fontWeight: 600, flex: 'none' } }, `#${linked.number}`),
         h('span', { className: 'as-name', title: linked.title }, linked.title),
         h('span', { className: 'as-chip as-mono', style: { fontSize: '10px', flex: 'none' } }, `Closes #${linked.number}`),
         h(Button, {
@@ -225,7 +225,7 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
             onChange: e => setManualTitle(e.target.value), 'data-testid': 'cockpit-issue-manual-title',
           }),
           h(Button, {
-            label: busy === 'manual-link' ? '…' : `🔗 ${t.issuesLinkBtn ?? 'Link'}`, small: true, variant: 'primary',
+            label: busy === 'manual-link' ? '…' : `${t.issuesLinkBtn ?? 'Link'}`, small: true, variant: 'primary',
             submit: true, disabled: Boolean(busy) || !/^#?[1-9]\d*$/.test(manualNum.trim()), testId: 'cockpit-issue-manual-submit',
           })))
         : loading && issues.length === 0 ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
@@ -255,17 +255,17 @@ export function createCockpitIssuesDrawer({ React, call, Button, Problem }) {
                   : null,
                 h('div', { className: 'as-actions' },
                   h(Button, {
-                    label: busy === `wt:${it.number}` ? (t.loading ?? '…') : `🌿 ${t.issuesStartWorktreeBtn ?? 'Start Worktree'}`,
+                    label: busy === `wt:${it.number}` ? (t.loading ?? '…') : `${t.issuesStartWorktreeBtn ?? 'Start Worktree'}`,
                     small: true, variant: 'primary', disabled: Boolean(busy),
                     onClick: () => void startWorktreeForIssue(it), testId: `issue-start-worktree-${it.number}`,
                   }),
                   h(Button, {
-                    label: busy === `send:${it.number}` ? (t.loading ?? '…') : `✨ ${t.issuesSendAgentBtn ?? 'Send to Agent'}`,
+                    label: busy === `send:${it.number}` ? (t.loading ?? '…') : `${t.issuesSendAgentBtn ?? 'Send to Agent'}`,
                     small: true, disabled: Boolean(busy),
                     onClick: () => void sendIssueToAgent(it), testId: `issue-send-agent-${it.number}`,
                   }),
                   h(Button, {
-                    label: isLinked ? `✓ ${t.issuesLinkedBadge ?? 'Linked'}` : `🔗 ${t.issuesLinkBtn ?? 'Link'}`,
+                    label: isLinked ? `✓ ${t.issuesLinkedBadge ?? 'Linked'}` : `${t.issuesLinkBtn ?? 'Link'}`,
                     small: true, variant: 'ghost', disabled: Boolean(busy),
                     onClick: () => void toggleLink(it), testId: `issue-link-${it.number}`,
                   })));

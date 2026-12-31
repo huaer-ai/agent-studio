@@ -4,9 +4,9 @@
 // Column 3 = Thinking Level + Real Permission Mode (syncs DSH remote.session.selectModel + dsh-permission-presets!)
 
 const CP_PERMS = Object.freeze([
-  ['read_only', '🔒', 'cockpitPermReadOnly', 'cockpitPermReadOnlyDesc', '只读审查', '仅检视与规划，不修改文件或执行高危命令'],
-  ['auto_edit', '✏️', 'cockpitPermAutoEdit', 'cockpitPermAutoEditDesc', '自动编辑', '自动编辑工作区文件，危险命令仍需确认'],
-  ['full_access', '⚡', 'cockpitPermFullAccess', 'cockpitPermFullAccessDesc', '完全访问', '在当前工作区/沙箱内全自动执行命令与编辑'],
+  ['read_only', '◎', 'cockpitPermReadOnly', 'cockpitPermReadOnlyDesc', '只读审查', '仅检视与规划，不修改文件或执行高危命令'],
+  ['auto_edit', '✎', 'cockpitPermAutoEdit', 'cockpitPermAutoEditDesc', '自动编辑', '自动编辑工作区文件，危险命令仍需确认'],
+  ['full_access', '◆', 'cockpitPermFullAccess', 'cockpitPermFullAccessDesc', '完全访问', '在当前工作区/沙箱内全自动执行命令与编辑'],
 ]);
 
 const CP_API_BACKENDS = Object.freeze({
@@ -357,7 +357,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             h('button', {
               type: 'button', className: 'as-picker-rail-btn',
               onClick: () => { setOpen(false); openAgentsTab?.(); }, 'data-testid': 'picker-manage-agents',
-            }, t.cockpitManageAgents ?? '🔑 订阅与智能体'),
+            }, t.cockpitManageAgents ?? '订阅与智能体'),
             h('button', {
               type: 'button', className: 'as-picker-rail-btn',
               onClick: () => { setOpen(false); onOpenSetup?.(); }, 'data-testid': 'picker-manage-models',
@@ -446,7 +446,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             onClick: () => void applyPolicy({ ...feedback.forkOffer, stop_active: true, _closeOnSuccess: true }),
           }) : null,
           feedback.forkOffer && onForkSession ? h(Button, {
-            label: `⚡ ${t.cockpitForkAndSwitchBtn ?? 'New session & switch'}`, small: true, variant: 'primary',
+            label: `${t.cockpitForkAndSwitchBtn ?? 'New session & switch'}`, small: true, variant: 'primary',
             testId: 'picker-fork-switch-btn',
             onClick: () => { setOpen(false); void onForkSession(feedback.forkOffer); },
           }) : null) : null) : null);

@@ -174,8 +174,8 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
       h('div', { className: 'as-head' },
         h('div', { className: 'as-seg', role: 'group', 'aria-label': t.wbTabScripts ?? 'Scripts views' },
           h(Button, { label: `▶ ${t.wbTabScripts ?? 'Scripts'}`, small: true, pressed: subTab === 'scripts', onClick: () => setSubTab('scripts'), testId: 'scripts-subtab-scripts' }),
-          h(Button, { label: `⚡ ${t.acToggleBtn ?? 'Auto-Check'}`, small: true, pressed: subTab === 'autocheck', onClick: () => setSubTab('autocheck'), testId: 'scripts-subtab-autocheck' }),
-          h(Button, { label: `📚 ${t.skillsSubTab ?? 'Skills & Templates'}`, small: true, pressed: subTab === 'skills', onClick: () => setSubTab('skills'), testId: 'scripts-subtab-skills' })),
+          h(Button, { label: `${t.acToggleBtn ?? 'Auto-Check'}`, small: true, pressed: subTab === 'autocheck', onClick: () => setSubTab('autocheck'), testId: 'scripts-subtab-autocheck' }),
+          h(Button, { label: `${t.skillsSubTab ?? 'Skills & Templates'}`, small: true, pressed: subTab === 'skills', onClick: () => setSubTab('skills'), testId: 'scripts-subtab-skills' })),
         h('span', { className: 'as-grow' }),
         subTab === 'scripts' ? h(Button, { label: adding ? (t.cancel ?? 'Cancel') : `+ ${t.scriptsAddBtn ?? 'Save script'}`, small: true, variant: adding ? 'ghost' : undefined, onClick: () => setAdding(v => !v), testId: 'scripts-add-toggle' }) : null,
         subTab === 'scripts' ? h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadAll(false), testId: 'scripts-refresh' }) : null,
@@ -224,7 +224,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
                   sc.inherited ? (t.scriptsInheritedBadge ?? 'inherited')
                     : sc.source === 'saved' ? (t.scriptsSavedBadge ?? 'saved')
                     : sc.source),
-                sc.run_on_worktree ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10.5px', padding: '0 6px' }, 'data-testid': `script-hook-badge-${sc.id}` }, `🌿 ${t.scriptsWorktreeBadge ?? 'worktree hook'}`) : null,
+                sc.run_on_worktree ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10.5px', padding: '0 6px' }, 'data-testid': `script-hook-badge-${sc.id}` }, `${t.scriptsWorktreeBadge ?? 'worktree hook'}`) : null,
                 sc.preview_port ? h('span', { className: 'as-chip as-mono', style: { fontSize: '10.5px', padding: '0 6px' } }, `:${sc.preview_port}`) : null,
                 h('span', { className: 'as-name as-mono as-muted', style: { fontSize: '11.5px' }, title: sc.raw_command || sc.command }, sc.raw_command || sc.command),
                 running
@@ -239,16 +239,16 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
         h('div', { className: 'as-row', style: { gap: '4px', flexWrap: 'wrap' } },
           ...runs.slice(0, 6).map(r => h(Button, {
             key: r.run_id, small: true, pressed: activeRun?.run_id === r.run_id,
-            label: `${r.state === 'running' ? '● ' : (r.exit_code === 0 ? '✓ ' : '✕ ')}${r.trigger === 'worktree_setup' ? '⚡ ' : ''}${r.name}`,
+            label: `${r.state === 'running' ? '● ' : (r.exit_code === 0 ? '✓ ' : '✕ ')}${r.name}`,
             onClick: () => setActiveRunId(r.run_id), testId: `script-run-tab-${r.run_id}`,
           }))),
         activeRun ? h('div', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
           h('div', { className: 'as-row', style: { justifyContent: 'space-between' } },
             h('span', { className: 'as-mono', style: { fontSize: '11.5px' }, 'data-testid': 'script-run-status' },
-              `${activeRun.trigger === 'worktree_setup' ? `⚡ ${t.scriptsSetupTriggerBadge ?? 'setup hook'} · ` : ''}${activeRun.name} · ${t.scriptsState?.[activeRun.state] ?? activeRun.state}${activeRun.exit_code !== null && activeRun.exit_code !== undefined ? ` (${t.scriptsExitCode ? t.scriptsExitCode(activeRun.exit_code) : `exit ${activeRun.exit_code}`})` : ''}`),
+              `${activeRun.trigger === 'worktree_setup' ? `${t.scriptsSetupTriggerBadge ?? 'setup hook'} · ` : ''}${activeRun.name} · ${t.scriptsState?.[activeRun.state] ?? activeRun.state}${activeRun.exit_code !== null && activeRun.exit_code !== undefined ? ` (${t.scriptsExitCode ? t.scriptsExitCode(activeRun.exit_code) : `exit ${activeRun.exit_code}`})` : ''}`),
             h('div', { className: 'as-actions' },
               activeRun.preview_port && onOpenPreviewPort ? h(Button, {
-                label: `🌐 ${t.wbTabPreview ?? 'Preview'} :${activeRun.preview_port}`, small: true, variant: 'primary',
+                label: `${t.wbTabPreview ?? 'Preview'} :${activeRun.preview_port}`, small: true, variant: 'primary',
                 onClick: () => onOpenPreviewPort(activeRun.preview_port), testId: 'script-open-preview',
               }) : null,
               cleanScriptOutput ? h(Button, {
@@ -256,7 +256,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
                 onClick: () => void copyScriptOutput(), testId: 'script-copy-output',
               }) : null,
               onSendPrompt && cleanScriptOutput ? h(Button, {
-                label: `✨ ${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true,
+                label: `${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true,
                 variant: activeRun.exit_code && activeRun.exit_code !== 0 ? 'primary' : 'ghost',
                 onClick: () => void sendScriptToAgent(), testId: 'script-send-agent',
               }) : null,

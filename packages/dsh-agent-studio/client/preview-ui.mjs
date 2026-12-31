@@ -9,9 +9,9 @@ function pvFormatTtlMin(expiresAt) {
 }
 
 const PV_VIEWPORTS = Object.freeze([
-  ['desktop', '🖥️', '100%'],
-  ['tablet', '▭', '768px'],
-  ['mobile', '📱', '390px'],
+  ['desktop', 'Desktop', '100%'],
+  ['tablet', 'Tablet', '768px'],
+  ['mobile', 'Mobile', '390px'],
 ]);
 
 const pvSafeHref = raw => { const s = typeof raw === 'string' ? raw.trim() : ''; return (/^https?:\/\//i.test(s) || (s.startsWith('/') && !s.startsWith('//'))) ? s : null; };
@@ -273,7 +273,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
               onClick: () => { if (it.mode === 'isolated_domain' && handoffUrlsRef.current.has(it.preview_id)) setTimeout(() => { if (alive.current) markHandoffConsumed(it.preview_id); }, 0); },
             }, it.base_url ?? it.url) : h('span', { className: 'as-mono as-grow' }, it.base_url ?? it.url),
             h(Button, {
-              label: isEmbedded ? (t.previewEmbedHide ?? 'Hide') : `👁 ${t.previewEmbedBtn ?? 'Embed'}`,
+              label: isEmbedded ? (t.previewEmbedHide ?? 'Hide') : `${t.previewEmbedBtn ?? 'Embed'}`,
               small: true, variant: isEmbedded ? 'primary' : 'ghost',
               onClick: () => selectEmbed(cur => (cur === it.preview_id ? null : it.preview_id)),
               testId: 'preview-embed-toggle',

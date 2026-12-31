@@ -42,7 +42,7 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
     items.push({
       id: 'act-fleet-inbox',
       group: tr('快捷操作', 'Quick Actions'),
-      title: tr('📥 多机注意力收件箱（待审批 / 失败 PR / 未阅收尾）', '📥 Fleet Attention Inbox (Approvals / PRs / Unread)'),
+      title: tr('多机注意力收件箱（待审批 / 失败 PR / 未阅收尾）', 'Fleet Attention Inbox (Approvals / PRs / Unread)'),
       subtitle: tr('在右侧工作台集中分诊并一键跳转会话或收尾已阅任务', 'Triage approvals, failing PRs & unread runs in right sidebar'),
       keywords: 'inbox triage attention unread approvals pr settle 收件箱 待审批 待阅 收尾 通知',
       tone: 'ok',
@@ -52,13 +52,13 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
   if (handlers.openWorkbenchSection) {
     for (const [sec, zhTitle, enTitle, kw] of [
       ['diff', '± 打开 Git 变更与审阅 (Git Diff)', '± Open Git Diff & Review', 'git diff review commit stage 变更 差异 提交 审阅'],
-      ['pr', '🔀 打开 PR 交付与 CI 追踪 (PR)', '🔀 Open PR Delivery & CI Checks', 'pr pull request ci checks merge 拉取请求 交付 检查'],
-      ['runs', '⚡ 打开运行树与日志回放 (Runs)', '⚡ Open Run Tree & Live Logs', 'runs tree logs replay inspector 运行 日志 回放'],
-      ['verify', '🛡 打开只读机械验证 (:ro Verifier)', '🛡 Open Read-Only Verifier (:ro)', 'verify verifier ro audit 验证 只读 审查'],
+      ['pr', '打开 PR 交付与 CI 追踪 (PR)', 'Open PR Delivery & CI Checks', 'pr pull request ci checks merge 拉取请求 交付 检查'],
+      ['runs', '打开运行树与日志回放 (Runs)', 'Open Run Tree & Live Logs', 'runs tree logs replay inspector 运行 日志 回放'],
+      ['verify', '打开只读机械验证 (:ro Verifier)', 'Open Read-Only Verifier (:ro)', 'verify verifier ro audit 验证 只读 审查'],
       ['scripts', '▶ 打开工作区脚本 (Scripts)', '▶ Open Workspace Scripts', 'scripts dev build test 脚本 命令'],
-      ['race', '🏁 打开并行赛马对比 (Race)', '🏁 Open Parallel Agent Race', 'race compare parallel multi 赛马 并行 对比'],
-      ['worktree', '🌿 打开工作树派生/结算 (Worktree)', '🌿 Open Git Worktree Spawn/Settle', 'worktree branch settle 工作树 分支'],
-      ['preview', '🌐 打开零打洞端口预览 (Preview)', '🌐 Open Zero-Hole Port Preview', 'preview port web localhost 预览 端口'],
+      ['race', '打开并行赛马对比 (Race)', 'Open Parallel Agent Race', 'race compare parallel multi 赛马 并行 对比'],
+      ['worktree', '打开工作树派生/结算 (Worktree)', 'Open Git Worktree Spawn/Settle', 'worktree branch settle 工作树 分支'],
+      ['preview', '打开零打洞端口预览 (Preview)', 'Open Zero-Hole Port Preview', 'preview port web localhost 预览 端口'],
       ['terminal', '>_ 打开工作区 PTY 终端 (Shell)', '>_ Open Workspace PTY Shell', 'shell terminal pty bash 终端'],
     ]) {
       items.push({

@@ -79,7 +79,7 @@ export function createMissionBoardCard({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' }, 'data-testid': 'mb-mission-board' },
       h('div', { className: 'as-head', style: { gap: '6px' } },
-        h('strong', { style: { fontSize: '12px' } }, `🧭 ${t?.mbTitle ?? 'Collaborative Missions'}`),
+        h('strong', { style: { fontSize: '12px' } }, `${t?.mbTitle ?? 'Collaborative Missions'}`),
         h('span', { className: 'as-chip as-mono' }, String(list.length))),
       error ? h(Problem, { t, error, testId: 'mb-error' }) : null,
       notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { fontSize: '11.5px', display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'mb-notice' },
@@ -92,12 +92,12 @@ export function createMissionBoardCard({ React, call, Button, Problem }) {
         return h('div', { key: m.mission_id, style: { borderTop: '1px solid var(--as-soft)', paddingTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }, 'data-testid': `mb-mission-${m.mission_id}` },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
             h('span', { className: `as-dot${running ? ' as-pulse' : ''}`, 'data-tone': mbStateTone(m.state) }),
-            h('strong', { className: 'as-name', style: { fontSize: '12px', flex: '1 1 120px' }, title: m.title }, `${m.kind === 'review_loop' ? '🔁' : '⚡'} ${m.title}`),
+            h('strong', { className: 'as-name', style: { fontSize: '12px', flex: '1 1 120px' }, title: m.title }, `${m.kind === 'review_loop' ? '↻' : '▸'} ${m.title}`),
             h('span', { className: 'as-chip as-mono', 'data-tone': mbStateTone(m.state) }, mbPhaseLabel(t, m)),
             m.branch ? h('span', { className: 'as-chip as-mono' }, `⎇ ${m.branch}`) : null),
           h('div', { className: 'as-actions', style: { gap: '4px' } },
-            bb.length > 0 ? h(Button, { label: `📋 ${t?.mbBlackboardBtn ?? 'Blackboard'} (${bb.length})`, small: true, variant: 'ghost', onClick: () => setBbOpenId(bbOpen ? null : m.mission_id), testId: `mb-bb-toggle-${m.mission_id}` }) : null,
-            running ? h(Button, { label: `💬 ${t?.mbSteerBtn ?? 'Steer'}`, small: true, variant: steerOpen ? 'primary' : 'ghost', onClick: () => { setSteerOpenId(steerOpen ? null : m.mission_id); setSteerText(''); setError(null); }, testId: `mb-steer-toggle-${m.mission_id}` }) : null,
+            bb.length > 0 ? h(Button, { label: `${t?.mbBlackboardBtn ?? 'Blackboard'} (${bb.length})`, small: true, variant: 'ghost', onClick: () => setBbOpenId(bbOpen ? null : m.mission_id), testId: `mb-bb-toggle-${m.mission_id}` }) : null,
+            running ? h(Button, { label: `${t?.mbSteerBtn ?? 'Steer'}`, small: true, variant: steerOpen ? 'primary' : 'ghost', onClick: () => { setSteerOpenId(steerOpen ? null : m.mission_id); setSteerText(''); setError(null); }, testId: `mb-steer-toggle-${m.mission_id}` }) : null,
             running ? h(Button, { label: busy === `abort:${m.mission_id}` ? '…' : `⏹ ${t?.mbAbortBtn ?? 'Abort'}`, small: true, danger: true, disabled: Boolean(busy), onClick: () => void abortMission(m.mission_id), testId: `mb-abort-${m.mission_id}` }) : null,
             m.guidance_count > 0 ? h('span', { className: 'as-muted', style: { fontSize: '11px' } }, typeof t?.mbGuidanceCount === 'function' ? t.mbGuidanceCount(m.guidance_count) : `${m.guidance_count} steer(s)`) : null),
           m.summary && !running ? h('div', { className: 'as-muted', style: bbOpen ? { fontSize: '11.5px' } : { fontSize: '11.5px', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }, title: mbFormatSummary(m.summary) }, mbFormatSummary(m.summary)) : null,
@@ -224,7 +224,7 @@ export function createAutoCheckConfigPanel({ React, call, Button, Problem }) {
       'data-testid': 'ac-panel', onKeyDown: e => { if (e.key === 'Escape' && onClose) { e.stopPropagation(); onClose(); } },
     },
       h('div', { className: 'as-head', style: { gap: '6px' } },
-        h('strong', { style: { fontSize: '12px' } }, `⚡ ${t?.acTitle ?? 'Post-Turn Auto-Check'}`),
+        h('strong', { style: { fontSize: '12px' } }, `${t?.acTitle ?? 'Post-Turn Auto-Check'}`),
         inheritedFrom ? h('span', { className: 'as-chip' },
           typeof t?.acInheritedBadge === 'function' ? t.acInheritedBadge(inheritedFrom) : `↳ ${inheritedFrom}`) : null,
         h('span', { className: 'as-grow' }),
@@ -280,7 +280,7 @@ export function createAutoCheckConfigPanel({ React, call, Button, Problem }) {
             h('option', { value: '120' }, '120s')))),
       h('div', { className: 'as-actions' },
         h(Button, {
-          label: busy === 'save' ? '…' : `💾 ${t?.save ?? 'Save'}`,
+          label: busy === 'save' ? '…' : `${t?.save ?? 'Save'}`,
           small: true, variant: 'primary', submit: true, disabled: loading || Boolean(busy), testId: 'ac-save-btn',
         }),
         h(Button, {
@@ -364,7 +364,7 @@ export function createAutoCheckDockPill({ React, call }) {
     useEffect(() => { onState?.({ cfg, running, runNow: () => void runRef.current?.() }); }, [cfg, running]);
     if (!cfg?.enabled) return null;
     const last = cfg.last_result ?? null, failed = Boolean(last && last.passed === false), passed = Boolean(last && last.passed === true);
-    const label = running ? `⏳ ${t?.acDockRunning ?? 'Checking'}` : failed ? `✗ ${t?.acDockFail ?? 'Check failed'}` : passed ? `✓ ${t?.acDockPass ?? 'Checks'}` : `⚡ ${t?.acDockRun ?? 'Check'}`;
+    const label = running ? `… ${t?.acDockRunning ?? 'Checking'}` : failed ? `✗ ${t?.acDockFail ?? 'Check failed'}` : passed ? `✓ ${t?.acDockPass ?? 'Checks'}` : `${t?.acDockRun ?? 'Check'}`;
     return h('button', {
       type: 'button', className: 'as-cockpit-link', 'data-warn': failed ? 'true' : undefined,
       style: passed ? { color: 'var(--dsw-alias-state-success-primary,#2e9d57)' } : undefined,
@@ -409,7 +409,7 @@ export function createAutoCheckFailureStrip({ React, Button }) {
     },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
         h('span', { style: { flex: '1 1 auto' } }, `✗ ${t?.acRunFailed ?? 'Auto-check failed'} (${result.command} · exit ${result.exit_code ?? -1} · ${result.duration_ms ?? 0}ms)`),
-        typeof onSendPrompt === 'function' ? h(Button, { label: sent ? `✓ ${t?.acDockFixSent ?? 'Sent'}` : `✨ ${t?.acDockFixBtn ?? 'Fix with Agent'}`, small: true, variant: 'primary', disabled: running || sending, onClick: sendFix, testId: 'ac-dock-fix-btn' }) : null,
+        typeof onSendPrompt === 'function' ? h(Button, { label: sent ? `✓ ${t?.acDockFixSent ?? 'Sent'}` : `${t?.acDockFixBtn ?? 'Fix with Agent'}`, small: true, variant: 'primary', disabled: running || sending, onClick: sendFix, testId: 'ac-dock-fix-btn' }) : null,
         h(Button, { label: running ? '…' : `▶ ${t?.acDockRerunBtn ?? 'Re-run'}`, small: true, variant: 'ghost', disabled: running, onClick: onRunNow, testId: 'ac-dock-rerun-btn' }),
         result.output_tail ? h(Button, { label: showLogs ? (t?.saIntegrateDiffHide ?? 'Hide') : (t?.acDockLogsBtn ?? 'Logs'), small: true, variant: 'ghost', onClick: () => setShowLogs(v => !v), testId: 'ac-dock-logs-btn' }) : null,
         onDismiss ? h(Button, { label: t?.close ?? '✕', ariaLabel: t?.close ?? 'Close', small: true, variant: 'ghost', onClick: onDismiss, testId: 'ac-dock-dismiss-btn' }) : null),

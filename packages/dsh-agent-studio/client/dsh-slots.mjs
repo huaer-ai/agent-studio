@@ -60,7 +60,7 @@ export function installDshNativeSlots(slots, { React, call, isZh, openStudioTab 
     return h('div', { className: 'as-slot-box', 'data-testid': 'studio-dsh-models-footer' },
       h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-grow' }, zh ? '⚡ Agent Studio · 远端主机与沙箱统一模型同步' : '⚡ Agent Studio · Remote Host & Sandbox Sync'),
+        h('strong', { className: 'as-grow' }, zh ? 'Agent Studio · 远端主机与沙箱统一模型同步' : 'Agent Studio · Remote Host & Sandbox Sync'),
         h('span', { className: 'as-chip', 'data-tone': snap.auto_sync ? 'ok' : undefined },
           zh ? `${syncedCount} 个提供方 · ${snap.online_hosts ?? 0} 台主机在线` : `${syncedCount} provider(s) · ${snap.online_hosts ?? 0} host(s) online`)),
       h('div', { className: 'as-muted' }, zh

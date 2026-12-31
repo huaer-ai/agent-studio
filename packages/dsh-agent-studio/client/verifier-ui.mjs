@@ -160,7 +160,7 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
         'data-testid': 'verifier-prompt',
       }),
       running ? h('div', { className: 'as-muted', role: 'status', 'aria-live': 'polite', style: { fontSize: '11.5px' }, 'data-testid': 'verifier-running-hint' },
-        `⏳ ${t.verifierRunningHint ?? 'Running isolated --network none :ro verifier container…'}`) : null,
+        `${t.verifierRunningHint ?? 'Running isolated --network none :ro verifier container…'}`) : null,
       result ? h('div', { className: 'as-note', 'data-tone': tone, 'data-testid': 'verifier-result' },
         h('div', { className: 'as-head' },
           h('strong', null, (() => {
@@ -182,7 +182,7 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
           : null,
         h('div', { className: 'as-actions', style: { marginTop: '8px' } },
           h(Button, {
-            label: sending ? (t.loading ?? 'Sending…') : `✨ ${t.verifierSendToAgentBtn ?? 'Send findings to Agent'}`,
+            label: sending ? (t.loading ?? 'Sending…') : `${t.verifierSendToAgentBtn ?? 'Send findings to Agent'}`,
             small: true, variant: result.verdict === 'pass' ? undefined : 'primary', disabled: sending,
             onClick: () => void sendFindings(), testId: 'verifier-send-to-agent',
           })),

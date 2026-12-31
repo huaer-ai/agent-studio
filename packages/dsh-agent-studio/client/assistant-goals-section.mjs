@@ -8,7 +8,7 @@ const AG_ALL_STATUSES = ['todo', 'in_progress', 'waiting_human', 'blocked', 'don
 const AG_PRIORITIES = ['high', 'normal', 'low'];
 
 const AG_STATUS_ZH = Object.freeze({
-  todo: '待办', in_progress: '进行中', waiting_human: '待你拍板', blocked: '阻塞', done: '已完成', cancelled: '已取消',
+  todo: '待办', in_progress: '进行中', waiting_human: '待你处理', blocked: '阻塞', done: '已完成', cancelled: '已取消',
 });
 const AG_STATUS_EN = Object.freeze({
   todo: 'To-do', in_progress: 'Active', waiting_human: 'Needs you', blocked: 'Blocked', done: 'Done', cancelled: 'Cancelled',
@@ -26,7 +26,8 @@ function agEmptyForm() {
 
 function agStatusTone(status) {
   if (status === 'waiting_human' || status === 'blocked') return 'warn';
-  if (status === 'in_progress' || status === 'done') return 'ok';
+  if (status === 'in_progress') return 'accent';
+  if (status === 'done') return 'ok';
   return undefined;
 }
 
@@ -167,7 +168,7 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
           h(Button, { label: t.cancel ?? tr('取消', 'Cancel'), small: true, variant: 'ghost', onClick: () => { setForm(agEmptyForm()); setFormOpen(false); }, testId: 'ag-form-cancel' }))) : null,
 
       loaded && shown.length === 0 && !formOpen
-        ? h(Empty, { text: filter === 'closed' ? tr('暂无已完成目标。', 'No completed goals yet.') : (filter === 'needs_human' ? tr('暂无等待你拍板或阻塞的目标。', 'No goals currently waiting on you.') : tr('暂无进行中的跨工作区目标。点击右上角「+ 新建目标」，或在 Super Agent 对话中创建。', 'No active goals yet. Click "+ Add goal" or ask Super Agent to track goals across workspaces.')) })
+        ? h(Empty, { text: filter === 'closed' ? tr('暂无已完成目标。', 'No completed goals yet.') : (filter === 'needs_human' ? tr('暂无待你处理或阻塞的目标。', 'No goals currently waiting on you.') : tr('暂无进行中的跨工作区目标。点击右上角「+ 新建目标」，或在 Super Agent 对话中创建。', 'No active goals yet. Click "+ Add goal" or ask Super Agent to track goals across workspaces.')) })
         : null,
 
       ...shown.map(task => {
@@ -178,11 +179,11 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
         return h('div', { key: task.task_id, className: 'as-card', 'data-testid': 'ag-task-row', 'data-task-id': task.task_id },
           h('div', { className: 'as-row', style: { flexWrap: 'wrap', gap: '6px' } },
             h('span', { className: 'as-chip', 'data-tone': agStatusTone(task.status) }, statusLabel(task.status)),
-            task.priority === 'high' ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, `⚡ ${prioLabel('high')}`) : null,
+            task.priority === 'high' ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, prioLabel('high')) : null,
             h('strong', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, task.title),
             task.workspace_name ? h('span', { className: 'as-chip as-mono' }, task.host_name ? `${task.host_name}/${task.workspace_name}` : task.workspace_name) : null,
-            task.live_pending_approval ? h('span', { className: 'as-chip', 'data-tone': 'bad', 'data-testid': `ag-task-approval-${task.task_id}` }, tr('⚠ 审批中', '⚠ Approval')) : null,
-            task.live_run_state === 'running' ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, tr('⚡ 运行中', '⚡ Running')) : null,
+            task.live_pending_approval ? h('span', { className: 'as-chip', 'data-tone': 'bad', 'data-testid': `ag-task-approval-${task.task_id}` }, tr('审批中', 'Approval')) : null,
+            task.live_run_state === 'running' ? h('span', { className: 'as-chip', 'data-tone': 'accent' }, tr('运行中', 'Running')) : null,
             task.live_pr_ci ? h('span', { className: 'as-chip', 'data-tone': ciBad ? 'bad' : (ciGood ? 'ok' : undefined) }, `PR CI: ${task.live_pr_ci}`) : null,
             task.live_workflow_status ? h('button', {
               type: 'button', className: 'as-chip as-mono', style: { cursor: onOpenWorkflows ? 'pointer' : 'default' },
@@ -196,7 +197,7 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
               ? h(Button, { label: tr('重开', 'Reopen'), small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setTaskStatus(task, 'in_progress'), testId: `ag-task-reopen-${task.task_id}` })
               : h(Button, { label: tr('✓ 完成', '✓ Done'), small: true, variant: 'primary', disabled: busy !== null, onClick: () => setTaskStatus(task, 'done'), testId: `ag-task-done-${task.task_id}` }),
             !confirming
-              ? h(Button, { label: t.remove ?? tr('删除', 'Remove'), small: true, variant: 'danger', disabled: busy !== null, onClick: () => setConfirmRemoveId(task.task_id), testId: `ag-task-remove-${task.task_id}` })
+              ? h(Button, { label: t.remove ?? tr('删除', 'Remove'), small: true, variant: 'danger-ghost', disabled: busy !== null, onClick: () => setConfirmRemoveId(task.task_id), testId: `ag-task-remove-${task.task_id}` })
               : h(React.Fragment, null,
                   h(Button, { label: tr('确认删除', 'Confirm'), small: true, variant: 'danger', disabled: busy !== null, onClick: () => removeTask(task), testId: `ag-task-remove-confirm-${task.task_id}` }),
                   h(Button, { label: t.cancel ?? tr('取消', 'Cancel'), small: true, variant: 'ghost', onClick: () => setConfirmRemoveId(null), testId: `ag-task-remove-abort-${task.task_id}` }))),

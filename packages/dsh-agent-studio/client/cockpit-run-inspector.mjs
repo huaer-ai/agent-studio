@@ -389,7 +389,7 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
               },
             }),
             h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setUndoConfirm(false) })) : null,
-          onSendPrompt && timeline.length > 0 ? h(Button, { label: `✨ ${t.riSendAgentBtn ?? 'To Agent'}`, small: true, variant: 'ghost', disabled: Boolean(busy), onClick: () => void sendRunToAgent(), testId: 'ri-send-agent' }) : null,
+          onSendPrompt && timeline.length > 0 ? h(Button, { label: `${t.riSendAgentBtn ?? 'To Agent'}`, small: true, variant: 'ghost', disabled: Boolean(busy), onClick: () => void sendRunToAgent(), testId: 'ri-send-agent' }) : null,
           tab === 'diff' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: diffLoading, onClick: () => loadDiff(true) }) : null)),
 
       tab === 'timeline' && timeline.length > 0 ? h('div', { className: 'as-chips', style: { marginBottom: '4px' } },

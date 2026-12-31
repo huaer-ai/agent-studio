@@ -68,10 +68,10 @@ export function createSubscriptionPoolPanel({ React, call, Button, Problem }) {
     return h('div', { className: 'as-pool-box', 'data-testid': `agent-pool-panel-${agent.id}` },
       h('div', { className: 'as-head', style: { gap: '6px' } },
         h('strong', { style: { fontSize: '12px' } }, t.agentPoolTitle ?? 'Multi-Account Pool & 429 Failover'),
-        pool.failover_count > 0 ? h('span', { className: 'as-chip as-mono', 'data-tone': 'warn' }, `⚡ ${pool.failover_count}`) : null,
+        pool.failover_count > 0 ? h('span', { className: 'as-chip as-mono', 'data-tone': 'warn' }, `${pool.failover_count}`) : null,
         h('span', { className: 'as-grow' }),
         slots.length > 0 ? h(Button, {
-          label: busy === 'failover' ? (t.loading ?? '…') : `⚡ ${t.agentPoolFailoverBtn ?? 'Failover (429)'}`,
+          label: busy === 'failover' ? (t.loading ?? '…') : `${t.agentPoolFailoverBtn ?? 'Failover (429)'}`,
           small: true, disabled: Boolean(busy),
           title: t.agentPoolFailoverHint ?? 'Mark active slot in 15m cooldown and promote the next healthy account across all hosts',
           onClick: triggerFailover, testId: `agent-pool-failover-${agent.id}`,

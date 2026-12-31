@@ -234,11 +234,11 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
       h('div', { className: 'as-head' },
         h('div', { className: 'as-seg', role: 'group', 'aria-label': t.cockpitPrDrawerTitle ?? 'PR and Issues' },
           h(Button, {
-            label: binding ? `🔀 #${binding.pr_number}` : `🔀 ${t.cockpitPrSubTabPr ?? 'Pull Request'}`,
+            label: binding ? `#${binding.pr_number}` : `${t.cockpitPrSubTabPr ?? 'Pull Request'}`,
             small: true, pressed: subTab === 'pr', onClick: () => setSubTab('pr'), testId: 'cockpit-pr-subtab-pr',
           }),
           h(Button, {
-            label: `🏷️ ${t.cockpitPrSubTabIssues ?? 'Issues'}`,
+            label: `${t.cockpitPrSubTabIssues ?? 'Issues'}`,
             small: true, pressed: subTab === 'issues', onClick: () => setSubTab('issues'), testId: 'cockpit-pr-subtab-issues',
           })),
         h('span', { className: 'as-grow' }),
@@ -272,7 +272,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
               })),
             h('div', { className: 'as-actions' },
               h(Button, {
-                label: busy === 'draft' ? (t.loading ?? '…') : `✨ ${t.cockpitPrDraftBtn ?? 'Draft & Create PR'}`,
+                label: busy === 'draft' ? (t.loading ?? '…') : `${t.cockpitPrDraftBtn ?? 'Draft & Create PR'}`,
                 small: true, disabled: Boolean(busy), onClick: () => void loadDraft(), testId: 'cockpit-pr-draft',
               }),
               cprSafeHref(fallbackUrl || compareUrl) ? h('a', {
@@ -318,16 +318,16 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
 
             h('div', { className: 'as-actions' },
               h(Button, {
-                label: `🔧 ${t.cockpitPrFixBtn ?? 'Fix CI / Reviews'}`, small: true, variant: 'primary', disabled: Boolean(busy),
+                label: `${t.cockpitPrFixBtn ?? 'Fix CI / Reviews'}`, small: true, variant: 'primary', disabled: Boolean(busy),
                 onClick: () => runAction('fix', 'pr.trigger_fix', { binding_id: binding.binding_id }, t.cockpitPrFixQueued ?? 'Fix reaction triggered.'),
                 testId: 'cockpit-pr-fix',
               }),
               h(Button, {
-                label: busy === 'logs' ? (t.loading ?? '…') : `📋 ${t.cockpitPrLogsBtn ?? 'CI Logs'}`, small: true, disabled: Boolean(busy),
+                label: busy === 'logs' ? (t.loading ?? '…') : `${t.cockpitPrLogsBtn ?? 'CI Logs'}`, small: true, disabled: Boolean(busy),
                 onClick: () => void loadCiLogs(), testId: 'cockpit-pr-ci-logs',
               }),
               h(Button, {
-                label: `💬 ${t.prThreadsTitle ?? 'Review Threads'}`, small: true, pressed: threadsOpen, disabled: Boolean(busy),
+                label: `${t.prThreadsTitle ?? 'Review Threads'}`, small: true, pressed: threadsOpen, disabled: Boolean(busy),
                 onClick: () => setThreadsOpen(v => !v), testId: 'cockpit-pr-threads-toggle',
               }),
               h(Button, {
@@ -340,7 +340,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 : h(Button, { label: `⏸ ${t.autopilotPause ?? 'Pause'}`, small: true, disabled: Boolean(busy), onClick: () => runAction('pause', 'pr.pause', { binding_id: binding.binding_id }), testId: 'cockpit-pr-pause' }),
               exhausted ? h(Button, { label: `↻ ${t.cockpitPrResetBudget ?? 'Reset rounds'}`, small: true, disabled: Boolean(busy), onClick: () => runAction('reset', 'pr.reset_budget', { binding_id: binding.binding_id }) }) : null,
               binding.last_head_sha && !confirmMerge
-                ? h(Button, { label: `🔀 ${t.cockpitPrMergeBtn ?? 'Merge'}`, small: true, disabled: Boolean(busy), onClick: () => setConfirmMerge(true), testId: 'cockpit-pr-merge' })
+                ? h(Button, { label: `${t.cockpitPrMergeBtn ?? 'Merge'}`, small: true, disabled: Boolean(busy), onClick: () => setConfirmMerge(true), testId: 'cockpit-pr-merge' })
                 : null,
               confirmMerge ? h(React.Fragment, null,
                 h('select', {
@@ -373,7 +373,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                       h('strong', { className: 'as-mono' }, chk.name),
                       h('span', { className: 'as-muted as-grow' }, chk.conclusion),
                       onSendPrompt ? h(Button, {
-                        label: `🔧 ${t.cockpitPrFixCheckBtn ?? 'Fix'}`, small: true, variant: 'ghost',
+                        label: `${t.cockpitPrFixCheckBtn ?? 'Fix'}`, small: true, variant: 'ghost',
                         testId: `cockpit-pr-fix-check-${chk.source_id}`,
                         onClick: async e => {
                           e.preventDefault(); e.stopPropagation();

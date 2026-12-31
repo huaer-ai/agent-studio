@@ -133,12 +133,12 @@ export function createCockpitContextMeter({ React, call, Button }) {
         }, note.text) : null,
         h('div', { className: 'as-actions', style: { marginTop: '2px' } },
           onCompact ? h(Button, {
-            label: busyCompact ? '…' : `⚡ ${t.ctxCompactBtn ?? 'Compact (/compact)'}`,
+            label: busyCompact ? '…' : `${t.ctxCompactBtn ?? 'Compact (/compact)'}`,
             small: true, variant: level === 'ok' ? 'ghost' : 'primary', disabled: busyCompact,
             onClick: () => void triggerCompact(), testId: 'cockpit-compact-btn',
           }) : null,
           onOpenUsage ? h(Button, {
-            label: `📊 ${t.ctxUsageBtn ?? 'Usage'}`, small: true, variant: 'ghost',
+            label: `${t.ctxUsageBtn ?? 'Usage'}`, small: true, variant: 'ghost',
             onClick: () => { setOpen(false); onOpenUsage(); }, testId: 'cockpit-usage-jump-btn',
           }) : null)) : null);
   };

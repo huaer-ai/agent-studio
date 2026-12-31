@@ -400,20 +400,20 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
           h(Button, { label: busy === 'open' ? '…' : `+ ${t.terminalNewBtn ?? 'New'}`, small: true, variant: 'ghost', disabled: Boolean(busy), onClick: () => void openNewShell(), testId: 'terminal-new-btn' })),
         h('div', { className: 'as-actions', style: { gap: '2px', flexWrap: 'wrap' } },
           activeTerm?.detected_port && onOpenPreviewPort ? h(Button, {
-            label: `🌐 :${activeTerm.detected_port}`, small: true, variant: 'primary',
+            label: `:${activeTerm.detected_port}`, small: true, variant: 'primary',
             onClick: () => onOpenPreviewPort(activeTerm.detected_port), testId: 'terminal-open-port',
           }) : null,
           !autoFollow ? h(Button, {
             label: `↓ ${t.riFollowBtn ?? 'Follow'}`, small: true, variant: 'primary',
             onClick: () => { setAutoFollow(true); scrollToBottom(true); }, testId: 'terminal-follow-btn',
           }) : null,
-          h(Button, { label: `🔍 ${t.terminalSearchBtn ?? 'Find'}`, small: true, variant: 'ghost', pressed: searchOpen, disabled: !activeId, onClick: () => setSearchOpen(v => { if (v) setSearchQuery(''); return !v; }), testId: 'terminal-search-toggle' }),
+          h(Button, { label: `${t.terminalSearchBtn ?? 'Find'}`, small: true, variant: 'ghost', pressed: searchOpen, disabled: !activeId, onClick: () => setSearchOpen(v => { if (v) setSearchQuery(''); return !v; }), testId: 'terminal-search-toggle' }),
           h(Button, { label: expanded ? '⤡' : '⤢', small: true, variant: 'ghost', title: expanded ? (t.terminalCompactBtn ?? 'Compact height') : (t.terminalExpandBtn ?? 'Expand height'), onClick: () => setExpanded(v => !v), testId: 'terminal-expand-btn' }),
           isRunning ? h(Button, { label: 'Ctrl+C', small: true, variant: 'ghost', onClick: () => void sendSigint(), testId: 'terminal-sigint-btn' }) : null,
           h(Button, { label: t.terminalCopyBtn ?? 'Copy', small: true, variant: 'ghost', disabled: !activeId, onClick: () => void copyOutput(), testId: 'terminal-copy-btn' }),
           isRunning ? h(Button, { label: t.terminalPasteBtn ?? 'Paste', small: true, variant: 'ghost', onClick: () => void pasteClipboard(), testId: 'terminal-paste-btn' }) : null,
           h(Button, { label: t.terminalClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: !activeId, onClick: clearScreen, testId: 'terminal-clear-btn' }),
-          onSendPrompt ? h(Button, { label: `✨ ${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost', disabled: !activeId, onClick: () => void sendToAgent(), testId: 'terminal-send-agent-btn' }) : null,
+          onSendPrompt ? h(Button, { label: `${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost', disabled: !activeId, onClick: () => void sendToAgent(), testId: 'terminal-send-agent-btn' }) : null,
           h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'terminal-close' }))),
 
       error ? h(Problem, { t, error, testId: 'terminal-error' }) : null,
@@ -428,7 +428,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
               h(Button, { label: `>_ ${t.terminalOpenBtn ?? 'Start Shell'}`, small: true, variant: 'primary', onClick: () => void openNewShell(), testId: 'terminal-start-empty' }))
           : h(React.Fragment, null,
               h('div', { className: 'as-row as-mono', style: { justifyContent: 'space-between', fontSize: '11px', color: 'var(--as-muted)' } },
-                h('span', null, `${workspace?.kind === 'sandbox' ? `🔒 ${t.terminalSandboxLabel ?? 'sandbox'} · /workspace` : `🖥 ${t.terminalHostLabel ?? 'host'} · ${workspace?.remote_root || '/'}`}${activeEntry?.buf?.title ? ` · ${activeEntry.buf.title}` : ''}${transport === 'ws' ? ' · WS' : ''}`),
+                h('span', null, `${workspace?.kind === 'sandbox' ? `${t.terminalSandboxLabel ?? 'sandbox'} · /workspace` : `${t.terminalHostLabel ?? 'host'} · ${workspace?.remote_root || '/'}`}${activeEntry?.buf?.title ? ` · ${activeEntry.buf.title}` : ''}${transport === 'ws' ? ' · WS' : ''}`),
                 h('span', { 'data-testid': 'terminal-status-label' }, isRunning
                   ? (focused ? `${t.terminalFocusedHint ?? 'PTY active · type directly'} (Shift+Esc)` : (t.terminalClickHint ?? 'Click terminal to type'))
                   : `${t.terminalExited ?? 'Exited'}${activeTerm.exit_code !== null && activeTerm.exit_code !== undefined ? ` (${activeTerm.exit_code})` : ''}`)),

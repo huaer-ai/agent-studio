@@ -23,7 +23,7 @@ function praceBuildCandidatePool(rich, workspace = null) {
     if (seen.has(key)) return;
     seen.add(key);
     const disabledReason = cliMissing ? 'cli' : (subBlocked ? 'sub' : '');
-    pool.push({ key, backend, model: model || '', label, icon: icon || '⚡', ready: Boolean(ready) && !disabledReason, cliMissing: Boolean(cliMissing), disabledReason });
+    pool.push({ key, backend, model: model || '', label, icon: icon || '◆', ready: Boolean(ready) && !disabledReason, cliMissing: Boolean(cliMissing), disabledReason });
   };
   for (const ag of agents) {
     const cliMissing = Boolean(ag.workspace_cli_missing);
@@ -93,7 +93,7 @@ function praceStateTone(state, adopted) {
 }
 
 function praceStateLabel(t, state, adopted = false) {
-  if (adopted) return `🏆 ${t?.raceStateAdopted ?? 'Adopted'}`;
+  if (adopted) return `${t?.raceStateAdopted ?? 'Adopted'}`;
   if (state === 'running') return t?.raceStateRunning ?? 'Running';
   if (state === 'queued') return t?.raceStateQueued ?? 'Queued';
   if (state === 'completed') return t?.raceStateCompleted ?? 'Completed';
@@ -303,7 +303,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '8px' }, 'data-testid': 'race-drawer' },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-title as-grow' }, `🏁 ${t.raceTitle ?? 'Parallel Agent Race'}`),
+        h('strong', { className: 'as-title as-grow' }, `${t.raceTitle ?? 'Parallel Agent Race'}`),
         h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: loading || busy, onClick: () => void loadRaces(false), testId: 'race-refresh' }),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'race-close' })),
       h('form', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, onSubmit: launchRace, 'data-testid': 'race-form' },
@@ -346,7 +346,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
             onChange: e => setBaseRef(e.target.value), 'data-testid': 'race-base-ref',
           }),
           h(Button, {
-            label: busy ? (t.loading ?? 'Launching…') : `🏁 ${t.raceLaunchBtn ?? 'Launch Race'}`,
+            label: busy ? (t.loading ?? 'Launching…') : `${t.raceLaunchBtn ?? 'Launch Race'}`,
             small: true, variant: 'primary', submit: true,
             title: !prompt.trim() ? (t.raceNeedPromptHint ?? 'Enter a task prompt to launch')
               : validSelectedCount < 2 ? (t.raceNeedCandidatesHint ?? 'Select at least 2 candidates') : undefined,
@@ -406,19 +406,19 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                     const dur = praceFormatDuration(c.started_at, c.finished_at, c.state, isZhUi);
                     return h('div', { key: c.id, className: 'as-race-card', 'data-winner': isWinner ? 'true' : undefined, 'data-testid': `race-cand-${c.id}` },
                       h('div', { className: 'as-head' },
-                        h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: c.label }, `${isWinner ? '🏆 ' : ''}${c.label}`),
+                        h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: c.label }, `${isWinner ? '★ ' : ''}${c.label}`),
                         c.pending_approval_id ? h('span', { className: 'as-chip', 'data-tone': 'bad', title: c.pending_approval?.summary || '', 'data-testid': `race-approval-badge-${c.id}` }, `! ${t.pendingApproval ?? 'Approval'}`) : null,
                         h('span', { className: 'as-chip', 'data-tone': praceStateTone(c.state, isWinner) }, praceStateLabel(t, c.state, false))),
                       h('div', { className: 'as-chips as-mono', style: { fontSize: '11px' } },
                         dur ? h('span', { className: 'as-chip' }, `⏱ ${dur}`) : null,
-                        usage ? h('span', { className: 'as-chip' }, `🪙 ${usage}`) : null,
+                        usage ? h('span', { className: 'as-chip' }, `${usage}`) : null,
                         ds ? h('span', { className: 'as-chip' },
                           h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${adds}`), ' ',
                           h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${dels}`), ` (${files})`) : null),
                       c.spawn_error ? h('div', { className: 'as-muted', style: { color: 'var(--as-danger)', fontSize: '11.5px' } }, c.spawn_error) : null,
                       h('div', { className: 'as-actions' },
                         c.pending_approval_id ? h(Button, {
-                          label: `🔍 ${t.inboxReviewBtn ?? 'Review'}`, small: true, variant: 'primary',
+                          label: `${t.inboxReviewBtn ?? 'Review'}`, small: true, variant: 'primary',
                           onClick: () => (c.run_id && onInspectRun ? onInspectRun(c.run_id) : onOpenRuns?.()),
                           testId: `race-review-${c.id}`,
                         }) : null,
@@ -432,7 +432,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                         }) : null,
                         c.workspace_id && !c.removed && !isWinner ? h(React.Fragment, null,
                           h(Button, {
-                            label: confirmAdoptKey === key ? (t.raceAdoptConfirm ?? 'Confirm Adopt?') : `🏆 ${t.raceAdoptBtn ?? 'Adopt'}`,
+                            label: confirmAdoptKey === key ? (t.raceAdoptConfirm ?? 'Confirm Adopt?') : `${t.raceAdoptBtn ?? 'Adopt'}`,
                             small: true, variant: confirmAdoptKey === key ? 'primary' : undefined, disabled: busy,
                             onClick: () => void adoptWinner(race.race_id, c), testId: `race-adopt-${c.id}`,
                           }),

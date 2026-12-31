@@ -90,9 +90,11 @@ button.as-chip{background:transparent;color:inherit;font:inherit;font-size:12px;
 button.as-chip:hover{background:var(--as-hover)}
 .as-chip.as-persistence{max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .as-chip[data-tone=ok]{color:var(--as-ok);border-color:color-mix(in srgb,var(--as-ok) 45%,transparent)}
+.as-chip[data-tone=accent]{color:var(--as-accent);border-color:color-mix(in srgb,var(--as-accent) 45%,transparent)}
 .as-chip[data-tone=warn]{color:var(--as-warn);border-color:color-mix(in srgb,var(--as-warn) 45%,transparent)}
 .as-chip[data-tone=bad]{color:var(--as-danger);border-color:color-mix(in srgb,var(--as-danger) 45%,transparent)}
 button.as-chip[data-tone=ok]{background:color-mix(in srgb,var(--as-ok) 14%,transparent)}
+button.as-chip[data-tone=accent]{background:color-mix(in srgb,var(--as-accent) 14%,transparent)}
 button.as-chip[data-tone=warn]{background:color-mix(in srgb,var(--as-warn) 14%,transparent)}
 button.as-chip[data-tone=bad]{background:color-mix(in srgb,var(--as-danger) 14%,transparent)}
 .as-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
