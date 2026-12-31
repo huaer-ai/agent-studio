@@ -63,7 +63,7 @@ test('M6/M7 live dsh 0.3.0-rc.4: Desktop Autopilot & Notify tabs create, toggle,
 
   await page.goto(dsh.origin, { waitUntil: 'networkidle' });
   await dismissPreviewNotice(page, 'Continue');
-  await page.getByRole('button', { name: 'Hosts', exact: true }).click();
+  await page.getByRole('button', { name: 'Studio', exact: true }).click();
 
   // 1) M6 Autopilot tab: create rule, trigger manual run, pause rule
   await page.getByTestId('tab-autopilot').click();

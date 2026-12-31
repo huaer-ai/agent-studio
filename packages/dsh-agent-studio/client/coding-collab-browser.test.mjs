@@ -270,7 +270,7 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
   assert.ok(narrowDock.overflowPx <= 2 && narrowDock.barScrollOverflow <= 2, `narrow 3-col dock overflowed: ${JSON.stringify(narrowDock)}`);
 
   // Mobile 390px Hosts tab layout regression check: section & Register button must stay within 390px viewport!
-  await page.getByRole('button', { name: '主机', exact: true }).click();
+  await page.getByRole('button', { name: '工作台', exact: true }).click();
   await ui('tab-hosts').waitFor({ timeout: 10000 });
   await ui('tab-hosts').click();
   await ui('register-host-open').waitFor({ timeout: 10000 });

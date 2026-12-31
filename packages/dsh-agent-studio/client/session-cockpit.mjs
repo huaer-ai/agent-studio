@@ -290,7 +290,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       : ok ? tr('已连接', 'Connected') : target.offline ? tr('主机离线', 'Host offline') : tr('工作区不可用', 'Workspace unavailable');
     const hint = ok ? null : !snapshot.unknown && target.offline
       ? tr('暂时无法发起新操作。已有任务可能仍在运行，重连后请先核对结果，勿重复发送。', 'New operations are blocked. Your task may still be running. Check the result after reconnecting before you retry.')
-      : tr('请到「主机 → 工作区」检查后再继续。', 'Check Hosts → Workspaces before continuing.');
+      : tr('请到「工作台 → 工作区」检查后再继续。', 'Check Studio → Workspaces before continuing.');
     const accent = ok ? 'var(--dsw-alias-state-success-primary,#2e9d57)' : 'var(--dsw-alias-state-warn-primary,#d19a1e)';
 
     const diff = rich?.diff_summary;

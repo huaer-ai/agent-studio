@@ -8,7 +8,7 @@ async function openRuns(t, entry, control) {
   await page.route('**/agent-studio-rpc/agent.control', route => control(route, route.request().postDataJSON().payload));
   await page.goto(dsh.origin, { waitUntil: 'networkidle' });
   await dismissPreviewNotice(page, '继续');
-  await page.getByRole('button', { name: '主机', exact: true }).click();
+  await page.getByRole('button', { name: '工作台', exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId('tab-runs').click();
   return { page, pageErrors, ui: id => page.getByTestId(`run-${id}`) };

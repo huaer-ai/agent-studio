@@ -311,7 +311,7 @@ function Panel({useWorkspaces}={}) {
         h(Button,{label:isZh()?`重试`:`Retry`,small:true,onClick:()=>setModAttempt(n=>n+1),testId:`panel-retry-load`}))));
   if(!mods) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`,'aria-busy':true},
     cssLink,
-    h(`div`,{className:`as-wrap`,role:`status`},isZh()?`正在加载主机与工作区…`:`Loading hosts and workspaces…`));
+    h(`div`,{className:`as-wrap`,role:`status`},isZh()?`正在加载工作台…`:`Loading Studio workspace…`));
 
   const t=mods.dictionary();
   const hostName=id=>data.hosts.find(host=>host.host_id===id)?.name;
@@ -369,13 +369,12 @@ function Panel({useWorkspaces}={}) {
 
 function PanelIcon({size}) {
   const edge=size??16;
-  return h(`svg`,{width:edge,height:edge,viewBox:`0 0 16 16`,fill:`none`,stroke:`currentColor`,strokeWidth:1.3,strokeLinecap:`round`,'aria-hidden':true},
-    h(`rect`,{x:2,y:2.5,width:12,height:4.5,rx:1}),h(`rect`,{x:2,y:9,width:12,height:4.5,rx:1}),
-    h(`path`,{d:`M4.5 4.75h.01M4.5 11.25h.01`}));
+  return h(`svg`,{width:edge,height:edge,viewBox:`0 0 16 16`,fill:`none`,stroke:`currentColor`,strokeWidth:1.3,strokeLinecap:`round`,strokeLinejoin:`round`,'aria-hidden':true},
+    h(`rect`,{x:2,y:2.5,width:5,height:11,rx:1.2}),h(`rect`,{x:9,y:2.5,width:5,height:4.5,rx:1.2}),h(`rect`,{x:9,y:9,width:5,height:4.5,rx:1.2}));
 }
 
 function apply(ctx) {
-  const label=()=>isZh()?`主机`:`Hosts`;
+  const label=()=>isZh()?`工作台`:`Studio`;
   if(typeof ctx.effect===`function`) {
     ctx.effect(()=>{
       let closed=false,disposeWidgets=null,disposeHeader=null,runtime=null;

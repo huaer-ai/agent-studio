@@ -136,7 +136,7 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   const ui = id => page.getByTestId(id);
 
   // 1) Open Studio panel -> verify grouped left nav + localized Workspace actions + Worktree Spawn drawer
-  await page.getByRole('button', { name: '主机', exact: true }).click();
+  await page.getByRole('button', { name: '工作台', exact: true }).click();
   await ui('workspace').waitFor();
   assert.match(await ui('workspace-preview').innerText(), /端口预览/);
   assert.match(await ui('workspace-verify-ro').innerText(), /只读验证/);
