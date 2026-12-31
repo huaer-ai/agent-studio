@@ -46,6 +46,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [acState, setAcState] = useState(null);
     const [acDismissedAt, setAcDismissedAt] = useState(null);
     const seenMissionIdsRef = useRef(new Set());
+    const seenAssistantSidebarRef = useRef(new Set());
     const cockpitSeqRef = useRef(0);
     const cockpitAliveRef = useRef(true);
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
@@ -172,6 +173,16 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
 
     const target = snapshot?.sessionId === sessionId ? snapshot?.target : null;
     const rich = cockpit?.sessionId === sessionId ? cockpit?.data : null;
+    const isSuperAgentReady = Boolean(!target && rich?.central_orchestrator && rich?.is_super_agent);
+    useEffect(() => {
+      if (!sessionId || !isSuperAgentReady || seenAssistantSidebarRef.current.has(sessionId)) return undefined;
+      if (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth < 960) return undefined;
+      const timer = setTimeout(() => {
+        if (openSidebarWorkbench(sessionId, 'assistant', {})) seenAssistantSidebarRef.current.add(sessionId);
+      }, 220);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    }, [sessionId, isSuperAgentReady]);
     const t = scDictionary();
     const tr = (zh, en) => (isZh() ? zh : en);
     const openRunSessionById = sid => { const uiWs = getUiWorkspace?.(); if (sid && uiWs?.openSession) void uiWs.openSession(sid); };
@@ -232,13 +243,15 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         globalThis.document?.head?.querySelector?.('link[data-agent-studio-css]') ? null : h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '3px 6px', flexWrap: 'wrap', minWidth: 0 } },
           h('span', { className: 'as-dot', 'data-tone': hostTone ?? 'ok', style: { flex: 'none' } }),
-          h('strong', { style: { fontWeight: 550, whiteSpace: 'nowrap', flex: 'none' } }, `⚡ ${t.cockpitSuperAgentDockTitle ?? tr('Super Agent 总控', 'Super Agent')}`),
+          h('strong', { style: { fontWeight: 550, whiteSpace: 'nowrap', flex: 'none' } }, t.cockpitSuperAgentDockTitle ?? tr('Super Agent 总控', 'Super Agent')),
           fleet ? h('span', { className: 'as-muted', title: fleetTitle, 'data-testid': 'super-agent-fleet-meta', style: { fontSize: '11.5px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 } }, `${t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total}`} · ${t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected}`} · ${t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `${fleet.active_runs}/${fleet.max_concurrent_runs}`}`) : null,
           costText ? h('span', { className: 'as-chip as-mono', style: { flex: 'none' }, ...(costTone ? { 'data-tone': costTone } : {}), 'data-testid': 'super-agent-budget-chip' }, costText) : null,
           liveMissionLabel ? h('button', { type: 'button', className: 'as-cockpit-link', 'data-testid': 'super-agent-live-mission-pill', style: { flex: 'none', whiteSpace: 'nowrap', color: 'var(--dsw-alias-state-business-primary,#3b82c4)', fontWeight: 600 }, title: activeMissions[0]?.title || '', onClick: () => openSection('runs') }, liveMissionLabel) : null,
           h('span', { style: { flex: '1 1 auto' } }),
           h(SuperAgentPatrolControls, { sessionId, attentionCount: Number(events.summary?.assistant?.urgent_triage || 0) + Number(events.summary?.assistant?.action_triage || 0) + Number(events.summary?.assistant?.sleeping_checkpoints || 0) + Number(events.summary?.assistant?.waiting_human || 0) + Number(events.summary?.assistant?.blocked || 0), eventTick: events.topicAt?.assistant ?? 0 }),
+          h('button', { type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'assistant'), style: { flex: 'none', whiteSpace: 'nowrap', fontWeight: 550 }, title: t.wbOpenSidebarHint ?? tr('在右侧边栏打开助手面板', 'Open assistant drawer in right sidebar'), onClick: () => openSection('assistant'), 'data-testid': 'super-agent-muse-toggle' }, tr('助手侧栏', 'Assistant')),
           h('button', { type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'), style: { flex: 'none', whiteSpace: 'nowrap' }, title: t.wbOpenSidebarHint ?? tr('在右侧边栏打开', 'Open in right sidebar'), onClick: () => openSection('runs'), 'data-testid': 'cockpit-runs-toggle' }, `${t.wbTabRuns ?? tr('任务', 'Runs')}${cRuns.length > 0 ? ` (${cRuns.length})` : ''} ↗`),
+          openStudioTab ? h('button', { type: 'button', className: 'as-cockpit-link', style: { flex: 'none', whiteSpace: 'nowrap' }, onClick: () => openStudioTab('work'), 'data-testid': 'super-agent-work-link' }, `${t.whNavAllTasks ?? tr('项目任务', 'Tasks')} ↗`) : null,
           openStudioTab ? h('button', { type: 'button', className: 'as-cockpit-link', style: { flex: 'none', whiteSpace: 'nowrap' }, onClick: () => openStudioTab('workspaces'), 'data-testid': 'super-agent-fleet-link' }, `${t.cockpitSuperAgentFleetBtn ?? tr('舰队', 'Fleet')} ↗`) : null),
         h(SuperAgentBriefing, {
           sessionId,
@@ -266,7 +279,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           onOpenAssistantTab: openStudioTab ? () => openStudioTab('assistant') : null,
         }),
         cRuns.length > 0 ? h(CockpitLiveRunStrip, { key: sessionId, t, activeRun: rich.active_run, sessionRuns: cRuns, onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onInspectRun: runId => openSection('runs', { runId }) }) : null,
-        drawer === 'runs' ? h(WorkbenchSectionView, { section: 'runs', t, sessionId, ws: null, rich, sessionRuns: cRuns, onChanged: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null) }) : null);
+        drawer === 'runs' || drawer === 'assistant' ? h(WorkbenchSectionView, { section: drawer, t, sessionId, ws: null, rich, sessionRuns: cRuns, onChanged: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null) }) : null);
     }
     const ws = rich?.workspace ?? null;
     const kind = target.kind === 'sandbox' ? tr('沙箱', 'Sandbox') : tr('远程目录', 'Remote folder');

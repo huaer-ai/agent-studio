@@ -2,7 +2,6 @@
 // I17-redacted Morning Digest, Zero-Process Overnight Checkpoints (with fail-closed HEAD-drift confirmation),
 // Read-Only External Event Triage Queue, and Zero-Secret Long-Term Memory manager.
 // Inlined into /agent-studio-assets/profiles-tab.mjs via notify-tab.mjs; top-level names use `as1` / `AS1_` prefix.
-import { createAssistantPatrolCard } from './patrol-controls.mjs';
 import { agLocalTimeHint, createAssistantGoalsSection } from './assistant-goals-section.mjs';
 import { createMuseAssistantChrome, mhBuildScheduledItems, mhExtractAssistantIdentity } from './hosts-tab.mjs';
 
@@ -21,7 +20,6 @@ function as1IsCentralProvider(route) {
 export function createAssistantPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
-  const AssistantPatrolCard = createAssistantPatrolCard({ React, call, isZh: () => /^zh\b/i.test(String(globalThis.document?.documentElement?.lang || globalThis.navigator?.language || '')), readTimeoutMs: 10000 });
   const AssistantGoalsSection = createAssistantGoalsSection({ React, call, Badge, Button, Field, TextInput, Empty, SectionHead });
   const { MuseHeader, MuseTabBar, MuseScheduledList, MuseApprovalsHistory, MuseSoulMemoryCards } = createMuseAssistantChrome({ React });
 
@@ -240,7 +238,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
 
     return h('div', { className: 'as-muse-panel', 'data-testid': 'assistant-panel' },
       h('div', { className: 'as-row', style: { justifyContent: 'flex-end' } },
-        onOpenAssistant ? h(Button, { label: `💬 ${t.as1OpenAssistantBtn ?? 'Open Assistant'}`, small: true, variant: 'primary', disabled: busy !== null, onClick: onOpenAssistant, testId: 'as1-open-assistant' }) : null,
+        onOpenAssistant ? h(Button, { label: t.as1OpenAssistantBtn ?? 'Open Assistant', small: true, variant: 'primary', disabled: busy !== null, onClick: onOpenAssistant, testId: 'as1-open-assistant' }) : null,
         h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: () => void refresh(triageFilter), testId: 'as1-refresh' })),
       h(MuseHeader, { t, identity, patrol, busy: busy !== null, onSaveName: name => saveIdentityMem('assistant_name', name) }),
       h(MuseTabBar, { t, activeTab: museTab, onSelect: setMuseTab, badges: museBadges }),
@@ -252,12 +250,12 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
       // Muse Tab 1: Tasks & Schedules (Scheduled Patrol/Digest/Autopilots + Today/Goals)
       h('div', { className: 'as-muse-pane', role: 'tabpanel', hidden: museTab !== 'tasks', 'data-testid': 'muse-pane-tasks' },
         h(MuseScheduledList, {
-          t, items: scheduled, busy: busy !== null,
+          t, items: scheduled, patrolMins: patrol?.interval_minutes || 15, busy: busy !== null,
           onTogglePatrol: enabled => run('patrol-toggle', async () => { await call('assistant.patrol.set', { enabled, interval_minutes: patrol?.interval_minutes || 15 }); if (alive.current) await refresh(triageFilter); }),
+          onPatrolInterval: mins => run('patrol-interval', async () => { await call('assistant.patrol.set', { enabled: patrol?.enabled === true, interval_minutes: mins }); if (alive.current) await refresh(triageFilter); }),
           onToggleDigest: enabled => saveDigestSched({ enabled, hour_utc: digestSched?.hour_utc ?? 1, minute_utc: digestSched?.minute_utc ?? 0 }),
           onManageAll: onOpenAutopilot,
         }),
-        h(AssistantPatrolCard, { eventTick, onNotice: msg => setNotice(msg), onError: err => setLocalError(err) }),
         h(AssistantGoalsSection, { t, run, busy, tasks, workspaces, loaded, onRefresh: () => refresh(triageFilter), onNotice: msg => setNotice(msg), onOpenWorkspace, onOpenSession, onOpenWorkflows })),
 
       // Muse Tab 2: Approvals & Overnight Checkpoints + Approvals History
@@ -295,7 +293,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
       h('div', { className: 'as-muse-pane', role: 'tabpanel', hidden: museTab !== 'inbox', 'data-testid': 'muse-pane-inbox' },
         h('div', { className: 'as-card', 'data-testid': 'as1-digest-card' },
           h('div', { className: 'as-row' },
-            h('strong', null, `☀️ ${t.as1DigestTitle ?? 'Morning & Attention Digest'}`),
+            h('strong', null, t.as1DigestTitle ?? 'Morning & Attention Digest'),
             triageStatus ? h('span', {
               className: 'as-chip as-mono', 'data-tone': triageDegraded ? 'warn' : 'ok', 'data-testid': 'as1-triage-status-pill',
               title: triageStatus.last_runner_error?.message || triageStatus.error_message || '',

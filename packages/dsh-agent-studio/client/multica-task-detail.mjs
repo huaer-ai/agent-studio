@@ -326,8 +326,10 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
           h('div', { className: 'as-mc-rail-head' }, t.whHubPropsTitle ?? 'Properties'),
           h('label', { className: 'as-mc-prop-row' },
             h('span', { className: 'as-mc-prop-key' }, t.whHubPropStatus ?? 'Status'),
-            h('select', { className: 'as-input as-mc-prop-val', value: task.status, disabled: isBusy, 'data-testid': 'mc-prop-status', onChange: e => runAction(() => onUpdate(task.task_id, { status: e.target.value })) },
-              ...MD_STATUSES.map(s => h('option', { key: s, value: s }, statusLabel(s))))),
+            h('span', { className: 'as-mc-prop-dotwrap' },
+              h('span', { className: 'as-dot', 'data-tone': task.status === 'waiting_human' || task.status === 'blocked' ? 'warn' : (task.status === 'in_progress' || task.status === 'done' ? 'ok' : undefined) }),
+              h('select', { className: 'as-input as-mc-prop-val', value: task.status, disabled: isBusy, 'data-testid': 'mc-prop-status', onChange: e => runAction(() => onUpdate(task.task_id, { status: e.target.value })) },
+                ...MD_STATUSES.map(s => h('option', { key: s, value: s }, statusLabel(s)))))),
           h('label', { className: 'as-mc-prop-row' },
             h('span', { className: 'as-mc-prop-key' }, t.whHubPropPriority ?? 'Priority'),
             h('select', { className: 'as-input as-mc-prop-val', value: task.priority, disabled: isBusy, 'data-testid': 'mc-prop-priority', onChange: e => runAction(() => onUpdate(task.task_id, { priority: e.target.value })) },
@@ -358,9 +360,9 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
           artifacts.length === 0 && !task.live_pr_state && !ws?.dsh_workspace_id
             ? h('div', { className: 'as-muted', style: { fontSize: '12px' } }, t.whHubArtifactsEmpty)
             : h('div', { className: 'as-mc-rail-list' },
-                ws?.dsh_workspace_id && onOpenWorkspace ? h('button', { type: 'button', className: 'as-mc-artifact-row', onClick: () => onOpenWorkspace(ws.dsh_workspace_id) }, `📁 ${ws.name}`) : null,
-                task.live_pr_state ? h('div', { className: 'as-mc-artifact-row' }, `🔀 PR · ${task.live_pr_state}${task.live_pr_ci ? ` (${task.live_pr_ci})` : ''}`) : null,
-                ...artifacts.map(a => h('div', { key: a.id, className: 'as-mc-artifact-row', title: a.text }, `📄 ${a.label}`)))),
+                ws?.dsh_workspace_id && onOpenWorkspace ? h('button', { type: 'button', className: 'as-mc-artifact-row', onClick: () => onOpenWorkspace(ws.dsh_workspace_id) }, h('span', { className: 'as-dot', 'data-tone': wsConnected ? 'ok' : undefined }), h('span', null, ws.name)) : null,
+                task.live_pr_state ? h('div', { className: 'as-mc-artifact-row' }, h('span', { className: 'as-muted' }, 'PR'), h('span', null, `${task.live_pr_state}${task.live_pr_ci ? ` · ${task.live_pr_ci}` : ''}`)) : null,
+                ...artifacts.map(a => h('div', { key: a.id, className: 'as-mc-artifact-row', title: a.text }, h('span', { className: 'as-mono' }, a.label))))),
 
         h('div', { className: 'as-mc-rail-sec', 'data-testid': 'mc-exec-logs' },
           h('div', { className: 'as-mc-rail-head' },

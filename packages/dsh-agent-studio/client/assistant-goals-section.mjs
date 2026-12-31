@@ -131,7 +131,7 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
     const readyWorkspaces = (workspaces ?? []).filter(w => w && w.state !== 'removed');
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'as1-goals-section' },
-      h(SectionHead, { title: tr('🎯 跨工作区目标板', '🎯 Cross-Workspace Goal Board'), count: activeTasks.length },
+      h(SectionHead, { title: tr('跨工作区目标板', 'Cross-Workspace Goal Board'), count: activeTasks.length },
         h('div', { className: 'as-seg' },
           h(Button, { label: `${tr('进行中', 'Active')} (${activeTasks.length})`, small: true, pressed: filter === 'active', onClick: () => setFilter('active'), testId: 'ag-filter-active' }),
           h(Button, { label: `${tr('待你处理', 'Needs you')} (${humanTasks.length})`, small: true, pressed: filter === 'needs_human', onClick: () => setFilter('needs_human'), testId: 'ag-filter-needs-human' }),
