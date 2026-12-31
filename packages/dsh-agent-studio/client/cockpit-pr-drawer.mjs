@@ -2,6 +2,7 @@
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cpr` / `CPR_`.
 import { createCockpitIssuesDrawer } from './cockpit-issues-drawer.mjs';
 import { createPrThreadsPanel } from './cockpit-pr-threads.mjs';
+import { createPrReviewGuidePanel } from './pr-review-guide-panel.mjs';
 
 function cprBuildCompareUrl(upstreamUrl, branch) {
   if (!upstreamUrl || !branch || branch === 'HEAD') return null;
@@ -48,9 +49,10 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
   const { useState, useEffect, useRef } = React;
   const CockpitIssuesDrawer = createCockpitIssuesDrawer({ React, call, Button, Problem });
   const PrThreadsPanel = createPrThreadsPanel({ React, call, Button, Problem });
+  const PrReviewGuidePanel = createPrReviewGuidePanel({ React, call, Button, Problem });
 
   return function CockpitPrDrawer({ t, workspace, initialBinding = null, initialSubTab = 'pr', refreshTick = 0, onSendPrompt, onSpawnedSession, onChanged, onClose }) {
-    const [subTab, setSubTab] = useState(initialSubTab === 'issues' ? 'issues' : 'pr');
+    const [subTab, setSubTab] = useState(initialSubTab === 'issues' ? 'issues' : (initialSubTab === 'guide' ? 'guide' : 'pr'));
     const [binding, setBinding] = useState(initialBinding);
     const [events, setEvents] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -238,6 +240,10 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
             small: true, pressed: subTab === 'pr', onClick: () => setSubTab('pr'), testId: 'cockpit-pr-subtab-pr',
           }),
           h(Button, {
+            label: `${t.cockpitPrSubTabGuide ?? '审阅导览'}`,
+            small: true, pressed: subTab === 'guide', onClick: () => setSubTab('guide'), testId: 'cockpit-pr-subtab-guide',
+          }),
+          h(Button, {
             label: `${t.cockpitPrSubTabIssues ?? 'Issues'}`,
             small: true, pressed: subTab === 'issues', onClick: () => setSubTab('issues'), testId: 'cockpit-pr-subtab-issues',
           })),
@@ -250,7 +256,9 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
 
       subTab === 'issues'
         ? h(CockpitIssuesDrawer, { t, workspace, refreshTick, onSendPrompt, onSpawnedSession, onChanged })
-        : h(React.Fragment, null,
+        : subTab === 'guide'
+          ? h(PrReviewGuidePanel, { t, workspace, base: draftBase || '', onSendPrompt })
+          : h(React.Fragment, null,
       error ? h(Problem, { t, error, testId: 'cockpit-pr-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', style: { display: 'flex', alignItems: 'center', gap: '6px' }, 'data-testid': 'cockpit-pr-feedback' },
         h('span', { className: 'as-grow' }, feedback),

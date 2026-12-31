@@ -51,6 +51,7 @@ fun DiffViewerScreen(
     var createdPr by remember { mutableStateOf<CreatedPrInfo?>(null) }
     var showCommitDialog by remember { mutableStateOf(false) }
     var showPrDialog by remember { mutableStateOf(false) }
+    var showGuideDialog by remember { mutableStateOf(false) }
 
     fun loadFileDiff(file: GitStatusFileDto) {
         selectedFile = file
@@ -184,6 +185,10 @@ fun DiffViewerScreen(
                     enabled = !loading,
                     onClick = { showPrDialog = true },
                 ) { Text("创建 PR") }
+                OutlinedButton(
+                    enabled = !loading,
+                    onClick = { showGuideDialog = true },
+                ) { Text("审阅导览") }
             }
 
             statusNotice?.let {
@@ -324,6 +329,20 @@ fun DiffViewerScreen(
                 createdPr = pr
                 statusNotice = "PR #${pr.number} 创建成功"
             },
+        )
+    }
+
+    if (showGuideDialog) {
+        PrReviewGuideDialog(
+            rpc = repository.rpc,
+            profile = profile,
+            workspaceId = workspace.workspaceId,
+            onSelectFilePath = { path ->
+                val matched = files.firstOrNull { it.path == path }
+                    ?: GitStatusFileDto(path = path, status = "M", staged = false, untracked = false)
+                loadFileDiff(matched)
+            },
+            onDismiss = { showGuideDialog = false },
         )
     }
 }

@@ -323,9 +323,13 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     case 'session.chat.history':
     case 'session.chat.send':
     case 'session.chat.cancel':
+    case 'session.fork':
+    case 'session.models.available':
     case 'mobile.pair.info':
+    case 'pr.review_guide':
       return dispatchMobileChatRpc(method, input, signal, principal, {
-        ctx, store, coordinator, runLineage, via,
+        ctx, router, store, hosts, workspaces, profiles, git, projects, budgetLedger, assistantTasks,
+        coordinator, runLineage, sessionDefaults, dshModelSync, getSessionPersistence, via,
       });
     default:
       return undefined;

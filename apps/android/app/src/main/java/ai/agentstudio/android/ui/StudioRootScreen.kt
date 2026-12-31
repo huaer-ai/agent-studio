@@ -165,6 +165,7 @@ fun StudioRootScreen(
                 initialTitle = route.title,
                 refreshSignal = refreshSignal,
                 onBack = { overlay = OverlayRoute.None },
+                onOpenSession = { nextSid, nextTitle -> overlay = OverlayRoute.Chat(nextSid, nextTitle) },
             )
             return
         }

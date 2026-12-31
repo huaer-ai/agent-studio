@@ -13,7 +13,7 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'triage.config.set', 'triage.ingest', 'triage.promote', 'triage.digest.push',
   'assistant.home.bind', 'assistant.digest_schedule.set', 'assistant.patrol.set',
   'assistant.schedule.create', 'assistant.schedule.update', 'assistant.schedule.delete',
-  'session.chat.send', 'session.chat.cancel', 'mobile.pair.info',
+  'session.chat.send', 'session.chat.cancel', 'session.fork', 'mobile.pair.info',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove',
   'notify.channel.pause', 'notify.channel.resume',
   'notify.push.subscribe', 'notify.push.unsubscribe',

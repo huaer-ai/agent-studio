@@ -7,12 +7,17 @@ import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { readSessionTitles } from './attention-inbox.mjs';
 import { inspectSession } from './session-inspect.mjs';
 import { encodeQrMatrix } from './qr-encoder.mjs';
+import { generateWorkspaceReviewGuide } from './pr-review-guide.mjs';
+import { handleAvailableModels, handleSessionFork } from './mobile-session-fork.mjs';
 
 export const MOBILE_CHAT_RPC_METHODS = Object.freeze([
   'session.chat.history',
   'session.chat.send',
   'session.chat.cancel',
+  'session.fork',
+  'session.models.available',
   'mobile.pair.info',
+  'pr.review_guide',
 ]);
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -282,6 +287,22 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
       deep_link: deepLink,
       qr,
     };
+  }
+
+  if (method === 'pr.review_guide') {
+    fields(input ?? {}, ['workspace_id', 'environment_id', 'base'], []);
+    return generateWorkspaceReviewGuide(principal, input ?? {}, { workspaces: deps.workspaces, git: deps.git, signal });
+  }
+
+  if (method === 'session.models.available') {
+    fields(input ?? {}, ['session_id'], []);
+    return handleAvailableModels(principal, input ?? {}, deps);
+  }
+
+  if (method === 'session.fork') {
+    requireOwner('session.fork');
+    fields(input ?? {}, ['session_id', 'environment_id', 'title', 'note', 'backend', 'model', 'reasoning_effort'], ['session_id']);
+    return handleSessionFork(principal, input ?? {}, signal, { ...deps, normalizeHistoryRecords });
   }
 
   throw new StudioError('unknown-method', `unknown mobile chat method: ${method}`);

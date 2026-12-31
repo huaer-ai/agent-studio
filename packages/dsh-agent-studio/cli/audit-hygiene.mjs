@@ -123,7 +123,7 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['assistant.schedule.create', 'assistant'], ['assistant.schedule.update', 'assistant'], ['assistant.schedule.delete', 'assistant'],
   ['checkpoint.park', 'assistant'], ['checkpoint.resume', 'assistant'], ['checkpoint.cancel', 'assistant'],
   ['session.followup', 'assistant'], ['session.create_managed', 'assistant'],
-  ['session.chat.send', 'assistant'], ['session.chat.cancel', 'assistant'],
+  ['session.chat.send', 'assistant'], ['session.chat.cancel', 'assistant'], ['session.fork', 'assistant'],
   ['task.create', 'assistant'], ['task.update', 'assistant'], ['task.remove', 'assistant'],
   ['playbook.register', 'workflow'], ['playbook.import', 'workflow'], ['playbook.remove', 'workflow'],
   ['workflow.start', 'workflow'], ['workflow.resume', 'workflow'], ['workflow.cancel', 'workflow'], ['workflow.reconcile', 'workflow'],

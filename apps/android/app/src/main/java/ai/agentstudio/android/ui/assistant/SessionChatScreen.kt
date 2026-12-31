@@ -49,6 +49,7 @@ fun SessionChatScreen(
     initialTitle: String,
     refreshSignal: Int,
     onBack: () -> Unit,
+    onOpenSession: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -63,6 +64,10 @@ fun SessionChatScreen(
     var liveToolCalls by remember(sessionId) { mutableStateOf<List<String>>(emptyList()) }
     var streamConnected by remember(sessionId) { mutableStateOf(false) }
     var sendMode by remember { mutableStateOf("queue") }
+    var showModelDialog by remember { mutableStateOf(false) }
+    var showQueueDialog by remember { mutableStateOf(false) }
+    var showForkDialog by remember { mutableStateOf(false) }
+    var infoBanner by remember(sessionId) { mutableStateOf<String?>(null) }
 
     var loading by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
@@ -298,6 +303,9 @@ fun SessionChatScreen(
                     }
                 },
                 actions = {
+                    TextButton(onClick = { showModelDialog = true }) { Text("模型") }
+                    TextButton(onClick = { showQueueDialog = true }) { Text("队列") }
+                    TextButton(onClick = { showForkDialog = true }) { Text("分叉") }
                     if (running) {
                         IconButton(onClick = {
                             scope.launch {
@@ -315,6 +323,9 @@ fun SessionChatScreen(
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            infoBanner?.let {
+                Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+            }
             errorMsg?.let {
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
             }
@@ -410,5 +421,30 @@ fun SessionChatScreen(
                 }
             }
         }
+    }
+
+    if (showModelDialog) {
+        ModelSwitcherDialog(
+            profile = profile, repository = repository, sessionId = sessionId,
+            onDismiss = { showModelDialog = false },
+            onSwitched = { msg -> showModelDialog = false; infoBanner = msg },
+        )
+    }
+    if (showQueueDialog) {
+        PromptQueueDialog(
+            profile = profile, repository = repository, sessionId = sessionId,
+            onDismiss = { showQueueDialog = false },
+            onSteered = { running = true; infoBanner = "已插队发送排队指令" },
+        )
+    }
+    if (showForkDialog) {
+        SessionForkDialog(
+            profile = profile, repository = repository, sessionId = sessionId, currentTitle = title,
+            onDismiss = { showForkDialog = false },
+            onForked = { res ->
+                showForkDialog = false
+                if (res.sessionId.isNotBlank()) onOpenSession(res.sessionId, res.title)
+            },
+        )
     }
 }
