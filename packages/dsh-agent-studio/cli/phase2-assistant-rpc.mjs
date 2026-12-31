@@ -11,6 +11,7 @@ import { ASSISTANT_SCHEDULE_RPC_METHODS, dispatchAssistantScheduleRpc } from './
 import { readSuperAgentModelMemory } from './workspace-model-memory.mjs';
 import { dispatchCheckpointRpc } from './phase2-checkpoint-rpc.mjs';
 import { ASSISTANT_TASK_RPC_METHODS, dispatchAssistantTaskRpc } from './assistant-tasks-rpc.mjs';
+import { MOBILE_CHAT_RPC_METHODS, dispatchMobileChatRpc } from './mobile-chat-rpc.mjs';
 import { buildDigestWithBudget } from './notify-assistant-wire.mjs';
 
 export const ASSISTANT_RPC_METHODS = Object.freeze([
@@ -44,6 +45,7 @@ export const ASSISTANT_RPC_METHODS = Object.freeze([
   'checkpoint.cancel',
   'session.followup',
   ...ASSISTANT_TASK_RPC_METHODS,
+  ...MOBILE_CHAT_RPC_METHODS,
 ]);
 
 export const ASSISTANT_TOOL_NAMES = Object.freeze([
@@ -318,6 +320,12 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
         isResidentCaller: isResident, callerSessionId: callerSid, via,
       });
     }
+    case 'session.chat.history':
+    case 'session.chat.send':
+    case 'session.chat.cancel':
+      return dispatchMobileChatRpc(method, input, signal, principal, {
+        ctx, store, coordinator, runLineage, via,
+      });
     default:
       return undefined;
   }

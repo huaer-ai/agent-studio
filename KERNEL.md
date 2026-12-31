@@ -2,7 +2,7 @@
 
 > **由 `kernel.yaml` 生成（内核元模型 v2 · 系统地图），不要手改。** 改地图就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
 > **面向个人的三层业务架构 Agent 工作台（运行时维持单 SQLite bindings.sqlite、单 DSH 插件与单面板）：业务 Layer 1 常驻个人助手（dsh-schedule 管定时巡检、无工具 dsh-auxiliary-model 管外部高频事件只读分诊、受控 followup 管跨会话推进，Studio 补齐长期记忆、注意力压缩与安全隔离）；业务 Layer 2 分离异步通用编排运行壳（确定性 op_id 重启续跑 + 纯声明式零 eval 外部 Playbook 配置包 + 出厂默认通用编排，不写死行业流程）；业务 Layer 3 跨订阅安全执行底座（中央 dsh 控制面与唯一薄 DSH 0.4 适配缝、Project 归属与全栈 BudgetLedger、静态 Go Host Daemon、--network none 沙箱与容器外 Egress Gateway、PR 反应、零打洞预览、:ro Verifier 与移动端审批）。**
-> **刻意不做：** 不在每台执行主机部署完整 dsh 再聚合；不 fork 或魔改 dsh 核心源码（全插件化可随上游升级）；不在沙箱容器内塞 sshd，也不要求执行主机安装 Node/Python（统一零依赖静态 Go Host Daemon）；不把上游代理账密、分流规则或模型/Git/远程 MCP 真密文放进沙箱容器，禁止绕过外置网关直连外网或未放行私网；不做本地镜像同步式远程开发、code-server 或逐环境 IDE；不做 ProfileVersion 多版本表、多租户或静默跨主机迁移；不重造独立 iOS/Android 原生 App（移动端审批与触达统一以认证 WebPush PWA 与受控 IM 卡片实现）；不把特定垂直行业（App 研发、游戏制作、短视频等）的角色与流程写死进 Studio 内核；Layer 2 仅装载纯声明式、零 eval、权限只减不增的外部 Playbook 配置包（出厂仅带 1 个默认通用编排；行业自定义代码走沙箱 M8/MCP 或独立上游 DSH 插件，绝不向中控进程加载第三方 JS 代码）；不重造 DSH 0.4 已原生提供的定时巡检（dsh-schedule）、跨会话底座（sessionController）、目标循环（dsh-goal）、共享任务板（dsh-agent-team）与辅助模型（dsh-auxiliary-model）；不把 dsh-schedule（60s 节流/单飞锁）误作高频外部事件总线，也不无 ACL 全局放开 session_send_message；不为业务三层而拆多 SQLite 库或割裂的多套 DSH 插件与 Web 面板（维持单库 bindings.sqlite 事务一致性与单面板；内核文档可按 24 KB / 80 元素上限独立演进拆分）
+> **刻意不做：** 不在每台执行主机部署完整 dsh 再聚合；不 fork 或魔改 dsh 核心源码（全插件化可随上游升级）；不在沙箱容器内塞 sshd，也不要求执行主机安装 Node/Python（统一零依赖静态 Go Host Daemon）；不把上游代理账密、分流规则或模型/Git/远程 MCP 真密文放进沙箱容器，禁止绕过外置网关直连外网或未放行私网；不做本地镜像同步式远程开发、code-server 或逐环境 IDE；不做 ProfileVersion 多版本表、多租户或静默跨主机迁移；不在移动端内置 PRoot/Node/Docker 本地执行引擎或落盘上游模型/Git/MCP 密文（允许提供直连用户自有控制面的纯原生瘦客户端，且保留认证 WebPush PWA 与受控 IM 卡片）；不把特定垂直行业（App 研发、游戏制作、短视频等）的角色与流程写死进 Studio 内核；Layer 2 仅装载纯声明式、零 eval、权限只减不增的外部 Playbook 配置包（出厂仅带 1 个默认通用编排；行业自定义代码走沙箱 M8/MCP 或独立上游 DSH 插件，绝不向中控进程加载第三方 JS 代码）；不重造 DSH 0.4 已原生提供的定时巡检（dsh-schedule）、跨会话底座（sessionController）、目标循环（dsh-goal）、共享任务板（dsh-agent-team）与辅助模型（dsh-auxiliary-model）；不把 dsh-schedule（60s 节流/单飞锁）误作高频外部事件总线，也不无 ACL 全局放开 session_send_message；不为业务三层而拆多 SQLite 库或割裂的多套 DSH 插件与 Web 面板（维持单库 bindings.sqlite 事务一致性与单面板；内核文档可按 24 KB / 80 元素上限独立演进拆分）
 > **怎么读：** 先读这一页，再读你要改的那个系统目录里的 KERNEL.md；系统之间只经下面的契约来往，不直接引用对方的代码（exports 除外）。
 
 ## 1. 系统
@@ -13,6 +13,7 @@
 | `control_plane` | 业务 Layer 3 中央控制面核心与唯一薄 DSH 0.4 适配缝（单库 bindings.sqlite、Project 归属与全栈 BudgetLedger、透明路由 5 后端 + M8 Harness、dsh-schedule/dsh-auxiliary-model/sessionController/llm-stream 桥接、唯一桌面面板与 CLI/MCP 入口） | `packages/dsh-agent-studio/` | owner | `packages/dsh-agent-studio/ext-sdk.mjs`、`packages/dsh-agent-studio/ext-test-sdk.mjs` | 80 | 0 | 0 | 7 |
 | `extensions` | 纯 Node 零 DSH 依赖交付与执行扩展引擎（N1）：M4 PR 自动反应、M5 零打洞预览代理、M6 Autopilot 熔断与 :ro Verifier、M7 移动 PWA/WebPush 与 IM 审批 | `packages/agent-studio-extensions/` | owner | `packages/agent-studio-extensions/schema.mjs`、`packages/agent-studio-extensions/index.mjs` | 76 | 0 | 0 | 13 |
 | `assistant` | 纯 Node 零 DSH 依赖业务 L1/L2 核心（N1，按 Q13 拆分内核文档、零拆库零拆插件）：业务 Layer 1 常驻个人助手（长期记忆、无工具只读分诊、零进程过夜检查点、跨工作区目标任务）+ 业务 Layer 2 声明式零 eval Playbook 与确定性 op_id 分离异步编排引擎 | `packages/agent-studio-assistant/` | owner | `packages/agent-studio-assistant/schema.mjs`、`packages/agent-studio-assistant/index.mjs` | 52 | 0 | 0 | 10 |
+| `android` | 纯原生 Android 瘦客户端（Kotlin + Jetpack Compose Material 3，按 Q22 引入）：扫码配对与多控制台 Keystore 加密仓、常驻前台 SSE 通知栏一键幂等审批与生物识别门禁、四视图工作台（收件箱/看板/Muse 多模态语音图文助手/工作区 Diff·终端·端口预览），零本地执行引擎与零上游密文落盘 | `apps/android/` | owner | — | 34 | 0 | 0 | 10 |
 
 ## 2. 系统之间
 
@@ -24,6 +25,7 @@ flowchart LR
   n1["control_plane"]
   n2["extensions"]
   n3["assistant"]
+  n4["android"]
   n1 -->|"daemon_rpc"| n0
   n1 -->|"extensions_api"| n2
   n1 -->|"assistant_api"| n3
@@ -31,6 +33,8 @@ flowchart LR
   n2 -->|"preview_ws"| n0
   n2 -->|"assistant_api"| n3
   n1 -.->|"lifecycle_events"| n2
+  n4 -->|"owner_rpc"| n1
+  n1 -.->|"owner_events"| n4
 ```
 
 ## 3. 跨系统的契约
@@ -42,6 +46,8 @@ flowchart LR
 | `assistant` | `assistant_api` | lib | additive | control_plane（调用）、extensions（调用） |
 | `daemon` | `preview_ws` | rpc | additive | extensions（调用） |
 | `control_plane` | `lifecycle_events` | event | additive | extensions（订阅） |
+| `control_plane` | `owner_rpc` | rpc | additive | android（调用） |
+| `control_plane` | `owner_events` | event | additive | android（订阅） |
 
 ## 4. 地图的发现
 
@@ -74,6 +80,7 @@ _（无）_
 | Q19 | studio_assistant_tasks 正式入库与 Q13 业务 L1/L2 内核拆分如何落地？ | A：① SQLite 升至 Schema v21 正式迁移 studio_assistant_tasks 及双索引并纳入 verifyBackup 与 COUNTED；② 按 Q13 拆出第四子系统内核 assistant（packages/agent-studio-assistant/，纯 Node 零 DSH 依赖 N1），显式建模 L1（AssistantMemory/TriageItem/HumanCheckpoint/AssistantTask）与 L2（Playbook/WorkflowRun）及 I18–I21 与实测验收 E32–E38；③ 运行时维持单 SQLite bindings.sqlite、单 DSH 插件、单面板与单 control_plane 适配端口 cli/extensions-port.mjs，形成无环 DAG | 消除热备与迁移盲区，同时在不拆库不拆插件前提下解除 control_plane 80/80 与 extensions 74/80 视界上限并实现 L1/L2 100% 内核级契约与不变量守护 | — | — |
 | Q20 | 内核保护区深度优化（Schema v22 复合索引、嵌套 SAVEPOINT 事务、Go ringbuf 环形队列、router/agent-run 拆解与 DDL 去重对齐）如何落地？ | A：① SQLite 升至 Schema v22 为 approval_nonces/audit_events/autopilot_runs/studio_triage_items/budget_ledger_entries 补齐 10 条复合二级索引；② Store.transaction() 用 SAVEPOINT 支持嵌套事务与局部回滚；③ Go ringbuf.Buffer 改 O(1) 环形数组 + O(log N) 二分 + 锁外 JSON 序列化并补齐 role_guard/attach Go 单测；④ router/agent-run.mjs 拆出 agent-run-reconcile.mjs 保持全锚点与 writes_in；⑤ control_plane 与 assistant 内部单真源复用 DDL、extensions-port 注册 Phase B 迁移并以 CI 结构比对测试杜绝跨包 DDL 漂移 | 消除热表全表扫描、嵌套事务崩溃、高吞吐事件流写锁抖动与 445/450 行贴边风险，同时严格遵守 KC-01/N1 单向无环边界 | — | — |
 | Q21 | Kanban 任务看板与个人助手的 TaskStatus 回退与重开规则如何建模？ | A：TaskStatus 允许任意开放态回退到 todo（in_progress/waiting_human/blocked -> todo）以支持看板拖拽回退；允许仅 human owner 将 done -> todo\|in_progress、cancelled -> todo 重开并重新校验 200 条开放上限（assistant_action 仍将 done/cancelled 视为终态且不可直建终态）；因元模型规则不允许 terminal 列出存在出边的状态，TaskStatus.terminal 置空并在 I18 声明 owner-only 重开不变量 | 消除 Multica 看板左移/Muse 任务勾选重开与内核状态机定义冲突，同时守住 assistant_action 不可自重开或绕过 200 上限的安全边界（Q16） | — | — |
+| Q22 | 移动端是否引入纯原生 Android 客户端及其安全/架构边界如何定义？ | A：修订原 non_goals[4] 并在本仓库 apps/android/ 登记第 5 子系统 android（纯 Kotlin + Jetpack Compose 瘦客户端，直接消费 control_plane 的 owner_rpc 与 owner_events）：严禁在手机内置 PRoot/Node/Docker 执行引擎或落盘上游模型/Git/MCP 密文；凭据仅存 Android Keystore EncryptedSharedPreferences、ScopedCookieJar 严格按 scheme+host+port 隔离、通知载荷强制脱敏且审批强制确定性 op_id + 生物识别门禁；同时新增 owner-only session.chat.{history,send,cancel} 桥接支持原生语音与图片多模态对话，并保留 PWA/IM 渠道 | 在完全守住零本地执行引擎、零密文上手机、零第三方中继（I1/I2/I3/I17/I22-I24）的前提下，以原生前台 SSE、通知栏审批、生物识别、CameraX+ZXing 离线扫码与原生语音/相册多模态补齐手机高频体验 | — | — |
 
 ## 6. 变更记录
 
@@ -88,3 +95,4 @@ _（无）_
 | 2026-12-30 | 锁定 Q19：SQLite 升至 Schema v21 正式纳入 studio_assistant_tasks 与热备校验，并按 Q13 拆分第四纯 Node 子系统内核 assistant（建模 L1/L2 全部对象、状态机、I18–I21 与 E32–E38 实测验收，维持单库单插件单面板无环 DAG） | 消除跨工作区目标表的迁移与热备盲区，并解除 80 元素/24 KB 内核视界上限以实现 L1/L2 完整契约守护 | control_plane, extensions, assistant |
 | 2026-12-31 | 锁定 Q20：落地 5 项内核保护区优化（Schema v22 复合索引、Store SAVEPOINT 嵌套事务、Go ringbuf O(1) 环形数组与锁外序列化 + Go 单测补齐、router/agent-run-reconcile.mjs 拆解及单真源 DDL 对齐） | 消除高负载下的查询全扫、嵌套事务报错、ringbuf O(N) 写锁卡顿与 router 450 行上限贴边风险 | daemon, control_plane, extensions, assistant |
 | 2026-12-31 | 锁定 Q21：校准 TaskStatus 状态机（允许开放态回退 todo 与仅 owner 重开 done/cancelled 并复检开放上限），同步收口 Wave I 安全/产品闭环/交互对齐治理 | 使 Multica 看板回退、Muse 任务重开与内核元模型 100% 咬合，同时机械阻断非 owner 重开或绕过 200 条开放任务上限 | assistant, control_plane |
+| 2026-12-31 | 锁定 Q22：修订移动端非目标并在 apps/android/ 登记第 5 子系统 android（纯 Kotlin + Compose 瘦客户端，消费 control_plane.owner_rpc/owner_events，建模 I22–I24 与 E39–E44），同步接入 owner-only session.chat.* 多模态桥接与 Android CI 自动编译测试 | 补齐手机端扫码配对、常驻 SSE 通知栏幂等审批、生物识别、离线扫码与语音/图文多模态对话体验，同时机械守住零本地引擎与零上游密文底线 | control_plane, android |

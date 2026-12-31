@@ -219,8 +219,8 @@ _（无）_
 | 契约 | 形式 | 暴露 | 唯一来源 | 兼容策略 | 谁在依赖 |
 | --- | --- | --- | --- | --- | --- |
 | `dsh_runtime_seam` | lib | executeOnEnvironment, manageEnvironment | `plugin.mjs` | 只增不改 | dsh_core |
-| `owner_rpc` | rpc | manageProfile, manageHost, manageEnvironment, syncEnvironmentChannel, switchSessionModel, dispatchAgentRun, controlAgentRun | `cli/rpc-dispatch.mjs` | 只增不改 | 面板, CLI/MCP |
-| `owner_events` | event | Environment, EnvironmentChannel, AgentRun | `cli/owner-events.mjs` | 只增不改 | 面板, PWA |
+| `owner_rpc` | rpc | manageProfile, manageHost, manageEnvironment, syncEnvironmentChannel, switchSessionModel, dispatchAgentRun, controlAgentRun | `cli/rpc-dispatch.mjs` | 只增不改 | 面板, CLI/MCP, android |
+| `owner_events` | event | Environment, EnvironmentChannel, AgentRun | `cli/owner-events.mjs` | 只增不改 | 面板, PWA, android |
 | `sidebar_bridge` | http | accessEnvironmentFiles, operateEnvironmentGit | `sidebar/bridge.mjs` | 只增不改 | Sidebar |
 | `sqlite_schema` | db | Host, Profile, Environment | `store.mjs` | 只增不改 | backup/restore |
 | `lifecycle_events` | event | Environment, EnvironmentChannel, AgentRun | `cli/owner-events-wire.mjs` | 只增不改 | extensions |

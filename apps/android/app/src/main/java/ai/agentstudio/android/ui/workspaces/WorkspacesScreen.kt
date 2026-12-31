@@ -1,0 +1,187 @@
+package ai.agentstudio.android.ui.workspaces
+
+import ai.agentstudio.android.data.ConsoleProfile
+import ai.agentstudio.android.data.StudioRepository
+import ai.agentstudio.android.data.WorkspaceDto
+import ai.agentstudio.android.data.WorkspacesSnapshot
+import ai.agentstudio.android.ui.theme.StudioColors
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+
+@Composable
+fun WorkspacesScreen(
+    profile: ConsoleProfile,
+    repository: StudioRepository,
+    refreshSignal: Int,
+    onOpenDiff: (WorkspaceDto) -> Unit,
+    onOpenTerminal: (WorkspaceDto) -> Unit,
+    onOpenPreview: (WorkspaceDto) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var snapshot by remember { mutableStateOf(WorkspacesSnapshot()) }
+    var loading by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    fun reload() {
+        loading = true
+        errorMsg = null
+        scope.launch {
+            runCatching { repository.loadWorkspaces(profile) }
+                .onSuccess { snapshot = it }
+                .onFailure { errorMsg = it.message ?: "加载工作区失败" }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(profile.id, refreshSignal) { reload() }
+
+    val hostNameById = remember(snapshot.hosts) { snapshot.hosts.associate { it.hostId to it.name } }
+
+    Column(Modifier.fillMaxSize()) {
+        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    val onlineHosts = snapshot.hosts.count { it.daemonOnline || it.state == "ready" }
+                    Column {
+                        Text("工作区与运行", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "$onlineHosts/${snapshot.hosts.size} 主机就绪 · ${snapshot.workspaces.size} 工作区 · ${snapshot.runs.count { it.state == "running" }} 运行中",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
+                }
+                errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+
+            items(snapshot.workspaces, key = { it.workspaceId }) { ws ->
+                val connected = ws.connection?.state == "connected"
+                val hostLabel = hostNameById[ws.hostId] ?: ws.hostId
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(ws.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (ws.kind == "sandbox") "强隔离沙箱" else "主机目录",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (ws.kind == "sandbox") StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            "$hostLabel:${ws.remoteRoot}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = if (connected) "已连接" else "未连接 (${ws.connection?.code ?: ws.state})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (connected) StudioColors.Ok else StudioColors.Warn,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { onOpenDiff(ws) }, enabled = connected) { Text("Git Diff") }
+                            OutlinedButton(onClick = { onOpenTerminal(ws) }, enabled = connected) { Text("终端") }
+                            OutlinedButton(onClick = { onOpenPreview(ws) }, enabled = connected) { Text("端口预览") }
+                        }
+                    }
+                }
+            }
+
+            if (snapshot.runs.isNotEmpty()) {
+                item {
+                    Text(
+                        "Agent 运行流 (${snapshot.runs.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+                items(snapshot.runs.take(15), key = { it.runId }) { run ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("${run.backend} · ${run.model.ifBlank { run.runId.take(8) }}", fontWeight = FontWeight.Medium)
+                                Text(
+                                    "${run.state}${run.usageSummary?.costUsd?.takeIf { it > 0 }?.let { " · $${"%.3f".format(it)}" } ?: ""}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (run.state == "running") StudioColors.Accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (run.state == "running") {
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { repository.interruptRun(profile, run.runId) }
+                                            reload()
+                                        }
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = StudioColors.Danger),
+                                ) { Text("停止") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (snapshot.workflows.isNotEmpty()) {
+                item {
+                    Text(
+                        "异步编排 Workflow (${snapshot.workflows.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+                items(snapshot.workflows.take(10), key = { it.workflowRunId }) { wf ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(wf.goal.ifBlank { wf.playbookId }, fontWeight = FontWeight.Medium, maxLines = 2)
+                            Text(
+                                "${wf.playbookId} · ${wf.status}${wf.currentStage?.let { " · $it" } ?: ""}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            item { Spacer(Modifier.height(20.dp)) }
+        }
+    }
+}

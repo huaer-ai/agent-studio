@@ -10,12 +10,12 @@ kernel:
     - "不在沙箱容器内塞 sshd，也不要求执行主机安装 Node/Python（统一零依赖静态 Go Host Daemon）"
     - "不把上游代理账密、分流规则或模型/Git/远程 MCP 真密文放进沙箱容器，禁止绕过外置网关直连外网或未放行私网"
     - "不做本地镜像同步式远程开发、code-server 或逐环境 IDE；不做 ProfileVersion 多版本表、多租户或静默跨主机迁移"
-    - "不重造独立 iOS/Android 原生 App（移动端审批与触达统一以认证 WebPush PWA 与受控 IM 卡片实现）"
+    - "不在移动端内置 PRoot/Node/Docker 本地执行引擎或落盘上游模型/Git/MCP 密文（允许提供直连用户自有控制面的纯原生瘦客户端，且保留认证 WebPush PWA 与受控 IM 卡片）"
     - "不把特定垂直行业（App 研发、游戏制作、短视频等）的角色与流程写死进 Studio 内核；Layer 2 仅装载纯声明式、零 eval、权限只减不增的外部 Playbook 配置包（出厂仅带 1 个默认通用编排；行业自定义代码走沙箱 M8/MCP 或独立上游 DSH 插件，绝不向中控进程加载第三方 JS 代码）"
     - "不重造 DSH 0.4 已原生提供的定时巡检（dsh-schedule）、跨会话底座（sessionController）、目标循环（dsh-goal）、共享任务板（dsh-agent-team）与辅助模型（dsh-auxiliary-model）；不把 dsh-schedule（60s 节流/单飞锁）误作高频外部事件总线，也不无 ACL 全局放开 session_send_message"
     - "不为业务三层而拆多 SQLite 库或割裂的多套 DSH 插件与 Web 面板（维持单库 bindings.sqlite 事务一致性与单面板；内核文档可按 24 KB / 80 元素上限独立演进拆分）"
   status: confirmed
-  date: "2026-12-30"
+  date: "2026-12-31"
 
 systems:
   daemon:
@@ -45,6 +45,10 @@ systems:
     exports:
       - packages/agent-studio-assistant/schema.mjs
       - packages/agent-studio-assistant/index.mjs
+  android:
+    def: "纯原生 Android 瘦客户端（Kotlin + Jetpack Compose Material 3，按 Q22 引入）：扫码配对与多控制台 Keystore 加密仓、常驻前台 SSE 通知栏一键幂等审批与生物识别门禁、四视图工作台（收件箱/看板/Muse 多模态语音图文助手/工作区 Diff·终端·端口预览），零本地执行引擎与零上游密文落盘"
+    path: apps/android
+    owner: owner
 
 decision:
   Q1:
@@ -177,6 +181,16 @@ decision:
     why: "消除 Multica 看板左移/Muse 任务勾选重开与内核状态机定义冲突，同时守住 assistant_action 不可自重开或绕过 200 上限的安全边界（Q16）"
     source: human
 
+  Q22:
+    question: "移动端是否引入纯原生 Android 客户端及其安全/架构边界如何定义？"
+    options:
+      A: "修订原 non_goals[4] 并在本仓库 apps/android/ 登记第 5 子系统 android（纯 Kotlin + Jetpack Compose 瘦客户端，直接消费 control_plane 的 owner_rpc 与 owner_events）：严禁在手机内置 PRoot/Node/Docker 执行引擎或落盘上游模型/Git/MCP 密文；凭据仅存 Android Keystore EncryptedSharedPreferences、ScopedCookieJar 严格按 scheme+host+port 隔离、通知载荷强制脱敏且审批强制确定性 op_id + 生物识别门禁；同时新增 owner-only session.chat.{history,send,cancel} 桥接支持原生语音与图片多模态对话，并保留 PWA/IM 渠道"
+      B: "仅保留移动 Web PWA，不提供原生 Android 客户端"
+    chosen: A
+    why: "在完全守住零本地执行引擎、零密文上手机、零第三方中继（I1/I2/I3/I17/I22-I24）的前提下，以原生前台 SSE、通知栏审批、生物识别、CameraX+ZXing 离线扫码与原生语音/相册多模态补齐手机高频体验"
+    deviates: "将原禁止原生 App 的非目标收窄为禁止手机端内置执行引擎与密文，允许单仓受治理的纯原生瘦客户端"
+    source: human
+
 log:
   - date: "2026-12-04"
     change: 确立中央 dsh 控制面 + 静态 Go Host Daemon + 外置 Egress Gateway 架构并锁定 Q1–Q12
@@ -215,6 +229,11 @@ log:
     change: "锁定 Q21：校准 TaskStatus 状态机（允许开放态回退 todo 与仅 owner 重开 done/cancelled 并复检开放上限），同步收口 Wave I 安全/产品闭环/交互对齐治理"
     why: "使 Multica 看板回退、Muse 任务重开与内核元模型 100% 咬合，同时机械阻断非 owner 重开或绕过 200 条开放任务上限"
     affected: [assistant, control_plane]
+
+  - date: "2026-12-31"
+    change: "锁定 Q22：修订移动端非目标并在 apps/android/ 登记第 5 子系统 android（纯 Kotlin + Compose 瘦客户端，消费 control_plane.owner_rpc/owner_events，建模 I22–I24 与 E39–E44），同步接入 owner-only session.chat.* 多模态桥接与 Android CI 自动编译测试"
+    why: "补齐手机端扫码配对、常驻 SSE 通知栏幂等审批、生物识别、离线扫码与语音/图文多模态对话体验，同时机械守住零本地引擎与零上游密文底线"
+    affected: [control_plane, android]
 
 check:
   view: compact
