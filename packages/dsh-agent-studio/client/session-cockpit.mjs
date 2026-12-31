@@ -235,8 +235,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       ].filter(Boolean).join(' · ') : '';
       const activeMissions = Array.isArray(fleet?.active_missions) ? fleet.active_missions : [];
       const liveMissionLabel = activeMissions.length === 1
-        ? `🧭 ${activeMissions[0].kind === 'review_loop' ? tr('轮次', 'Round') : tr('阶段', 'Stage')} ${activeMissions[0].current_step ?? 1}/${activeMissions[0].total_steps ?? 1}${activeMissions[0].phase ? ` · ${activeMissions[0].phase}` : ''} · ${tr('纠偏', 'Steer')} ↗`
-        : (activeMissions.length > 1 ? `🧭 ${tr(`协作进行中 (${activeMissions.length})`, `Missions (${activeMissions.length})`)} · ${tr('纠偏', 'Steer')} ↗` : '');
+        ? `${activeMissions[0].kind === 'review_loop' ? tr('轮次', 'Round') : tr('阶段', 'Stage')} ${activeMissions[0].current_step ?? 1}/${activeMissions[0].total_steps ?? 1}${activeMissions[0].phase ? ` · ${activeMissions[0].phase}` : ''} · ${tr('纠偏', 'Steer')} ↗`
+        : (activeMissions.length > 1 ? `${tr(`协作进行中 (${activeMissions.length})`, `Missions (${activeMissions.length})`)} · ${tr('纠偏', 'Steer')} ↗` : '');
       return h('div', {
         role: 'status', className: 'as-cockpit-dock', 'data-testid': 'super-agent-cockpit',
         style: { position: 'relative', boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))', maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: '12px', lineHeight: 1.4, padding: '4px 10px' },
@@ -409,7 +409,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
             type: 'button', style: setupPillStyle,
             onClick: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             'data-testid': 'cockpit-quick-model',
-          }, `⚡ ${t.cockpitSetupModel ?? tr('一键配模型', 'Set up models')}`) : null) : null),
+          }, `${t.cockpitSetupModel ?? tr('一键配模型', 'Set up models')}`) : null) : null),
 
       hint ? h('div', { style: { paddingInlineStart: 14 } }, hint) : null,
 

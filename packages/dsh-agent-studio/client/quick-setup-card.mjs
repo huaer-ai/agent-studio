@@ -266,7 +266,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
 
     return h('form', { className: 'as-card as-wizard-card', 'data-testid': 'quick-setup-card', onSubmit: submit },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-title as-grow' }, `⚡ ${t.quickSetupTitle ?? 'Quick AI Provider & Host Setup'}`),
+        h('strong', { className: 'as-title as-grow' }, `${t.quickSetupTitle ?? 'Quick AI Provider & Host Setup'}`),
         dshWritable ? h('div', { className: 'as-seg', role: 'group', 'aria-label': 'Save target' },
           h(Button, { label: t.qsTargetDsh ?? 'DSH 统一模型库', small: true, pressed: saveTarget === 'dsh', onClick: () => setSaveTarget('dsh'), testId: 'quick-target-dsh' }),
           h(Button, { label: t.qsTargetProfile ?? '环境档案', small: true, pressed: saveTarget === 'profile', onClick: () => setSaveTarget('profile'), testId: 'quick-target-profile' })) : h('span', { className: 'as-chip', 'data-tone': 'ok' }, 'Zero YAML')),
@@ -275,7 +275,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
         targetHost ? h('span', { className: 'as-chip' }, `☁ ${targetHost.name}`) : null,
         selectedProfileObj ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${t.qsBoundProfileChip ?? '档案'}: ${selectedProfileObj.name}`) : null,
         selectedProfileObj?.content?.egress_rules?.length ? h('span', { className: 'as-chip' }, `${t.qsEgressChip ?? '出网规则'}: ${selectedProfileObj.content.egress_rules.length}`) : null,
-        selectedProfileObj?.content?.sandbox_spec?.image ? h('span', { className: 'as-chip as-mono' }, `🐳 ${selectedProfileObj.content.sandbox_spec.image}`) : null) : null,
+        selectedProfileObj?.content?.sandbox_spec?.image ? h('span', { className: 'as-chip as-mono' }, `${selectedProfileObj.content.sandbox_spec.image}`) : null) : null,
 
       h('div', { className: 'as-chips', role: 'group', 'aria-label': t.quickSetupProvider ?? 'Provider' },
         ...PB_PROVIDERS.map(p => h(Button, {
@@ -396,7 +396,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
             h('div', { className: 'as-field-head' },
               h('span', { className: 'as-label' }, t.quickSetupSandboxImage ?? '默认沙箱 Docker 镜像'),
               targetHost?.docker_ready ? h(Button, {
-                label: imagesBusy ? (t.loading ?? '…') : `🐳 ${t.dockerImagesDetectBtn ?? 'Detect local images'}`,
+                label: imagesBusy ? (t.loading ?? '…') : `${t.dockerImagesDetectBtn ?? 'Detect local images'}`,
                 small: true, variant: 'ghost', disabled: imagesBusy, onClick: () => void detectImages(), testId: 'quick-detect-images',
               }) : null),
             h('input', { className: 'as-input as-mono', value: sandboxImage, placeholder: 'ghcr.io/huaer-ai/agent-studio-sandbox:all-in-one-v0.8.0', onChange: e => setSandboxImage(e.target.value), 'data-testid': 'quick-sandbox-image' }),

@@ -10,7 +10,7 @@ const PANEL_ID=`agent-studio-hosts`;
 const POLL_MS=3000;
 const LIVE_SAFETY_POLL_MS=9000;
 const EVENT_REFRESH_DEBOUNCE_MS=80;
-const READ_TIMEOUT_MS=5000;
+const READ_TIMEOUT_MS=15000;
 const TABS=[`workspaces`,`hosts`,`agents`,`profiles`,`runs`,`workflows`,`autopilot`,`assistant`,`notify`,`work`];
 const resolveTabTarget=(name,nextIntent)=>(name===`notify`&&nextIntent?.view===`assistant`?{tab:`assistant`,intent:null}:name===`autopilot`&&nextIntent?.view===`workflows`?{tab:`workflows`,intent:null}:{tab:name,intent:nextIntent??null});
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,resumed:`ok`,promoted:`ok`,info:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,sleeping_awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,action:`warn`,archived:`warn`,dismissed:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`,expired:`bad`,urgent:`bad`};
@@ -156,8 +156,7 @@ function Panel({useWorkspaces}={}) {
   const eventsModeRef=useRef(eventStreamSnapshot.mode);
   const unmountCtrl=useRef(null);
   const openSessionSeq=useRef(0);
-  const activeOps=useRef(new Set());
-  const tabRefs=useRef({});
+  const activeOps=useRef(new Set()),tabRefs=useRef({}),hasLoaded=useRef(false),bgTimeoutStreak=useRef(0);
   const tabId=React.useId?.()??PANEL_ID;
 
   useEffect(()=>{
@@ -167,19 +166,23 @@ function Panel({useWorkspaces}={}) {
     return ()=>{active=false;};
   },[modAttempt]);
 
-  const load=useCallback(async()=>{
-    const seq=++loadSeq.current;
-    inFlight.current+=1;
-    lastLoadAt.current=Date.now();
+  const load=useCallback(async(opts={})=>{
+    const isBg=Boolean(opts?.background),seq=++loadSeq.current;
+    inFlight.current+=1; lastLoadAt.current=Date.now();
     const readOpts={timeoutMs:READ_TIMEOUT_MS,signal:unmountCtrl.current?.signal??null};
+    const reportErr=err=>{
+      if(!err) { bgTimeoutStreak.current=0; hasLoadError.current=false; setLoadError(null); return; }
+      hasLoadError.current=true;
+      if(isBg&&hasLoaded.current&&err?.code===`timeout`&&bgTimeoutStreak.current<1) { bgTimeoutStreak.current+=1; return; }
+      bgTimeoutStreak.current=0; setLoadError(err);
+    };
     try {
       const [hosts,workspaces,profiles,runsOutcome]=await Promise.all([
         call(`host.list`,{},readOpts), call(`workspace.list`,{include_failed:true},readOpts), call(`profile.list`,{},readOpts),
         call(`agent.list`,{},readOpts).then(value=>({ok:true,value}),err=>({ok:false,error:err})),
       ]);
       if(!alive.current||seq<=appliedSeq.current) return;
-      const used=[...new Set(hosts.map(host=>host.profile_id).filter(Boolean))];
-      const onlineHosts=hosts.filter(host=>host.daemon_online);
+      const used=[...new Set(hosts.map(host=>host.profile_id).filter(Boolean))],onlineHosts=hosts.filter(host=>host.daemon_online);
       const [checkOutcomes,egressOutcomes,nextProjects,nextTasks]=await Promise.all([
         Promise.all(used.map(id=>call(`profile.check`,{profile_id:id},readOpts).then(value=>({ok:true,id,value}),err=>({ok:false,id,error:err})))),
         Promise.all(onlineHosts.map(host=>call(`egress.status`,{host_id:host.host_id},readOpts).then(value=>({ok:true,id:host.host_id,value}),err=>({ok:false,id:host.host_id,error:err})))),
@@ -190,38 +193,28 @@ function Panel({useWorkspaces}={}) {
       for(const item of egressOutcomes) if(!item.ok&&!partialError) partialError=item.error;
       for(const item of checkOutcomes) if(!item.ok&&!partialError) partialError=item.error;
       if(alive.current&&seq>appliedSeq.current) {
-        appliedSeq.current=seq;
+        appliedSeq.current=seq; hasLoaded.current=true;
         setData(prev=>{
           const merge=(outcomes,prevMap)=>{
             const next={},stale={};
             for(const item of outcomes) {
               if(item.ok) next[item.id]=item.value;
-              else {
-                if(Object.hasOwn(prevMap??{},item.id)) next[item.id]=prevMap[item.id];
-                stale[item.id]=item.error?.message??item.error?.code??`error`;
-              }
+              else { if(Object.hasOwn(prevMap??{},item.id)) next[item.id]=prevMap[item.id]; stale[item.id]=item.error?.message??item.error?.code??`error`; }
             }
             return [next,stale];
           };
-          const [nextEgress,staleEgress]=merge(egressOutcomes,prev.egress);
-          const [nextChecks,staleChecks]=merge(checkOutcomes,prev.checks);
+          const [nextEgress,staleEgress]=merge(egressOutcomes,prev.egress),[nextChecks,staleChecks]=merge(checkOutcomes,prev.checks);
           return {
-            hosts,workspaces,profiles,
-            runs:runsOutcome.ok?(runsOutcome.value?.runs??[]):prev.runs,
+            hosts,workspaces,profiles,runs:runsOutcome.ok?(runsOutcome.value?.runs??[]):prev.runs,
             projects:nextProjects??prev.projects,tasks:nextTasks??prev.tasks,
-            egress:nextEgress,checks:nextChecks,
-            stale:{runs:!runsOutcome.ok,egress:staleEgress,checks:staleChecks},
-            loaded:true,
+            egress:nextEgress,checks:nextChecks,stale:{runs:!runsOutcome.ok,egress:staleEgress,checks:staleChecks},loaded:true,
           };
         });
-        hasLoadError.current=Boolean(partialError);
-        setLoadError(partialError);
+        reportErr(partialError);
       }
     } catch(failure) {
-      if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; hasLoadError.current=true; setLoadError(failure); }
-    } finally {
-      inFlight.current=Math.max(0,inFlight.current-1);
-    }
+      if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; reportErr(failure); }
+    } finally { inFlight.current=Math.max(0,inFlight.current-1); }
   },[]);
 
   useEffect(()=>{
@@ -234,7 +227,7 @@ function Panel({useWorkspaces}={}) {
       const mode=eventsModeRef.current;
       if(mode===`unauthorized`) return;
       if(mode===`live`&&!hasLoadError.current&&Date.now()-lastLoadAt.current<LIVE_SAFETY_POLL_MS) return;
-      load();
+      load({background:true});
     },POLL_MS);
     return ()=>{alive.current=false;clearInterval(timer);unmountCtrl.current?.abort();};
   },[load]);

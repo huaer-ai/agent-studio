@@ -204,7 +204,7 @@ export function createCommitHistorySection({ React, call, Button }) {
                   h('div', { className: 'as-row', style: { justifyContent: 'space-between', alignItems: 'center' } },
                     h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${detail.author} · ${detail.date.slice(0, 19).replace('T', ' ')}`),
                     onSendPrompt ? h(Button, {
-                      label: `✨ ${t.gitCommitSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost',
+                      label: `${t.gitCommitSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost',
                       onClick: () => void sendCommitToAgent(), testId: 'git-commit-send-agent',
                     }) : null),
                   detail.body ? h('pre', { className: 'as-mono', style: { margin: 0, fontSize: '11.5px', whiteSpace: 'pre-wrap', opacity: 0.85 } }, detail.body) : null,

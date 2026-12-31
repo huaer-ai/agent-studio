@@ -326,7 +326,7 @@ export function createSuperAgentBriefing({ React, call, isZh, readTimeoutMs, sen
               h('div', { style: { flex: '1 1 auto', minWidth: 0 } },
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', minWidth: 0 } },
                   h('span', { style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }, title: t.title },
-                    `${t.priority === 'high' ? '⚡ ' : ''}${t.title}`),
+                    `${t.priority === 'high' ? '! ' : ''}${t.title}`),
                   t.live_pending_approval ? h('span', { className: 'as-chip', 'data-tone': 'bad', style: { flex: 'none', fontSize: '10px' } }, tr('审批中', 'Approval')) : null,
                   t.live_pr_ci ? h('span', { className: 'as-chip', 'data-tone': ciBad ? 'bad' : (ciGood ? 'ok' : undefined), style: { flex: 'none', fontSize: '10px' } }, `CI:${t.live_pr_ci}`) : null,
                   t.live_workflow_status ? h('button', {
@@ -340,7 +340,7 @@ export function createSuperAgentBriefing({ React, call, isZh, readTimeoutMs, sen
                   title: [t.workspace_name, t.progress_note, t.next_step].filter(Boolean).join(' · '),
                 }, [
                   t.workspace_name ? `[${t.workspace_name}]` : null,
-                  t.live_run_state === 'running' ? tr('⚡ 运行中', '⚡ running') : null,
+                  t.live_run_state === 'running' ? tr('运行中', 'running') : null,
                   t.progress_note || null,
                   t.next_step ? `${tr('下一步', 'Next')}: ${t.next_step}` : null,
                 ].filter(Boolean).join(' · ')) : null),

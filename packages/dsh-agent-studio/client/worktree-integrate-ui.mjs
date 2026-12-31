@@ -214,7 +214,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' }, 'data-testid': 'wti-panel' },
       h('div', { className: 'as-head' },
-        h('strong', { style: { fontSize: '12px' } }, `🔀 ${t.saIntegrateBtn ?? 'Integrate worktrees'}`),
+        h('strong', { style: { fontSize: '12px' } }, `${t.saIntegrateBtn ?? 'Integrate worktrees'}`),
         h('span', { className: 'as-grow' }),
         onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'wti-close' }) : null),
       h('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
@@ -226,11 +226,11 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
         h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${t.saIntegrateSources ?? 'Source worktrees'}:`),
         !hasDerived ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': 'wti-no-derived-hint' },
-          t.saIntegrateNoDerived ?? 'No derived worktrees yet. Spawn a worktree (🌿) or launch Quick Orchestrate (🚀) first, or manually check another workspace below.') : null,
+          t.saIntegrateNoDerived ?? 'No derived worktrees yet. Spawn a worktree or launch Quick Orchestrate first, or manually check another workspace below.') : null,
         h('div', { className: 'as-chips' },
           ...shownCandidates.map(w => {
             const checked = sourceIds.includes(w.workspace_id);
-            const prefix = w.branch ? '🌿 ' : (w.kind === 'sandbox' ? '🔒 ' : '📁 ');
+            const prefix = w.branch ? '⎇ ' : (w.kind === 'sandbox' ? '[SBX] ' : '');
             return h('label', {
               key: w.workspace_id, className: 'as-chip', style: { cursor: 'pointer', gap: '4px' },
               'data-tone': checked ? 'ok' : undefined,
@@ -244,7 +244,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
           }) : null)),
       h('div', { className: 'as-actions' },
         h(Button, {
-          label: busy === 'preflight' ? '…' : `🔍 ${t.saIntegratePreflight ?? 'Preflight check'}`,
+          label: busy === 'preflight' ? '…' : `${t.saIntegratePreflight ?? 'Preflight check'}`,
           small: true, disabled: Boolean(busy) || !targetId || sourceIds.length === 0,
           onClick: () => runIntegrate(true), testId: 'wti-preflight-btn',
         }),
@@ -261,7 +261,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
             ? `${typeof t.saIntegrateClean === 'function' ? t.saIntegrateClean(preflight.total_files ?? 0) : `${t.saIntegrateClean ?? 'Ready to apply cleanly'} (${preflight.total_files ?? 0} files)`}${preflight.merge_mode === '3way' ? (t.saIntegrate3WayNote ?? ' (3-way merge)') : ''}`
             : (typeof t.saIntegrateOverlap === 'function' ? t.saIntegrateOverlap((preflight.overlaps ?? []).filter(o => !o.auto_mergeable).length, preflight.conflicts?.length ?? 0) : `${t.saIntegrateOverlap ?? 'Conflicts or overlapping files detected'} (${preflight.overlaps?.length ?? 0} overlaps, ${preflight.conflicts?.length ?? 0} conflicts)`)),
           !preflight.can_apply_cleanly && typeof onSendPrompt === 'function' ? h(Button, {
-            label: `🤝 ${t.saIntegrateResolveBtn ?? 'Ask Super Agent to resolve'}`,
+            label: `${t.saIntegrateResolveBtn ?? 'Ask Super Agent to resolve'}`,
             small: true, variant: 'primary',
             onClick: async () => {
               const targetName = list.find(w => w.workspace_id === targetId)?.name ?? targetId;
@@ -358,7 +358,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
             ? t.saIntegrateDone(applied.applied_files?.length ?? 0, applied.backup_checkpoint?.short_oid ?? '')
             : `${t.saIntegrateDone ?? 'Integrated cleanly'}: ${(applied.applied_files?.length ?? 0)} files${applied.backup_checkpoint?.short_oid ? ` · checkpoint ${applied.backup_checkpoint.short_oid}` : ''}`),
           Array.isArray(applied.merged_worktrees) && applied.merged_worktrees.length > 0 && !cleanupNote ? h(Button, {
-            label: busy === 'cleanup' ? '…' : `🧹 ${t.saIntegrateCleanupBtn ?? 'Clean merged worktrees'}`,
+            label: busy === 'cleanup' ? '…' : `${t.saIntegrateCleanupBtn ?? 'Clean merged worktrees'}`,
             small: true, variant: 'ghost', disabled: Boolean(busy),
             onClick: cleanupMerged, testId: 'wti-cleanup-merged-btn',
           }) : null),
@@ -419,9 +419,9 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
             h(Button, { label: t.saScopeSession ?? 'Session', small: true, pressed: runScope === 'session', onClick: () => onScopeChange('session'), testId: 'sa-scope-session' }),
             h(Button, { label: `${t.saScopeFleet ?? 'Fleet'}${fleetRunCount !== null ? ` (${fleetRunCount})` : ''}`, small: true, pressed: runScope === 'fleet', onClick: () => onScopeChange('fleet'), testId: 'sa-scope-fleet' })),
           h('span', { className: 'as-grow' }),
-          typeof onSendPrompt === 'function' ? h(Button, { label: `🚀 ${t.saLaunchBtn ?? 'Orchestrate'}`, small: true, variant: activeTool === 'launcher' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'launcher' ? null : 'launcher')), testId: 'sa-toggle-launcher' }) : null,
-          canIntegrate ? h(Button, { label: `🔀 ${t.saIntegrateBtn ?? 'Integrate'}`, small: true, variant: activeTool === 'integrate' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'integrate' ? null : 'integrate')), testId: 'sa-toggle-integrate' }) : null,
-          wsList.length > 0 ? h(Button, { label: `⚡ ${t.acToggleBtn ?? 'Auto-Check'}`, small: true, variant: activeTool === 'autocheck' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'autocheck' ? null : 'autocheck')), testId: 'sa-toggle-autocheck' }) : null,
+          typeof onSendPrompt === 'function' ? h(Button, { label: `${t.saLaunchBtn ?? 'Orchestrate'}`, small: true, variant: activeTool === 'launcher' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'launcher' ? null : 'launcher')), testId: 'sa-toggle-launcher' }) : null,
+          canIntegrate ? h(Button, { label: `${t.saIntegrateBtn ?? 'Integrate'}`, small: true, variant: activeTool === 'integrate' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'integrate' ? null : 'integrate')), testId: 'sa-toggle-integrate' }) : null,
+          wsList.length > 0 ? h(Button, { label: `${t.acToggleBtn ?? 'Auto-Check'}`, small: true, variant: activeTool === 'autocheck' ? 'primary' : 'ghost', onClick: () => setActiveTool(v => (v === 'autocheck' ? null : 'autocheck')), testId: 'sa-toggle-autocheck' }) : null,
           typeof onSendPrompt === 'function' && nextSteps.length > 0 ? h(Button, { label: `↻ ${t.saResumeBtn ?? 'Resume pending'}`, small: true, variant: 'ghost', onClick: triggerResume, testId: 'sa-resume-prompt-btn' }) : null),
         h('div', { className: 'as-chips' },
           h('span', { className: 'as-chip', 'data-tone': fleet.hosts_ready > 0 ? 'ok' : 'warn' }, t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total} hosts`),
@@ -433,7 +433,7 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
             key: w.workspace_id, type: 'button', className: 'as-btn as-btn-small as-btn-ghost',
             title: `${w.host_name ? `${w.host_name} / ` : ''}${w.name}${w.branch ? ` (${w.branch})` : ''}`,
             disabled: !w.dsh_workspace_id || !onOpenWorkspace, onClick: () => onOpenWorkspace?.(w),
-          }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`))) : null,
+          }, `${w.kind === 'sandbox' ? '[SBX] ' : ''}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`))) : null,
         nextSteps.length > 0 ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
           h('span', { className: 'as-muted', style: { fontSize: '11.5px', flex: '1 1 auto' }, 'data-testid': 'sa-next-steps' }, nextSteps.slice(0, 2).join(' · ')),
           unreadIds.length > 0 ? h(Button, { label: markingRead ? '…' : `✓ ${t.saMarkAllReadBtn ?? 'Mark read'}`, small: true, variant: 'ghost', disabled: markingRead, onClick: markAllUnread, testId: 'sa-mark-read-btn' }) : null) : null,

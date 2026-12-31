@@ -343,7 +343,7 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
       'data-testid': 'worktree-spawn-drawer', onSubmit: submit,
     },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-title as-grow' }, `🌿 ${t.worktreeSpawnTitle ?? 'Spawn isolated Git worktree / sandbox clone'}`),
+        h('strong', { className: 'as-title as-grow' }, `${t.worktreeSpawnTitle ?? 'Spawn isolated Git worktree / sandbox clone'}`),
         h('span', { className: 'as-chip as-mono' }, workspace.kind === 'sandbox' ? 'sandbox-clone (--network none)' : 'git-worktree'),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'worktree-spawn-close' })),
       h('div', { className: 'as-grid-2' },
@@ -375,14 +375,14 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
         handoffMeta ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'worktree-handoff-summary' },
           typeof t.worktreeHandoffDone === 'function' ? t.worktreeHandoffDone(transferredCount, handoffMeta.checkpoint_backup_id) : `Transferred ${transferredCount} file(s) · Context ready`) : null,
         setupRunsCount > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'worktree-setup-hooks-badge' },
-          `⚡ ${typeof t.worktreeSetupHooksRunning === 'function' ? t.worktreeSetupHooksRunning(setupRunsCount) : `Running ${setupRunsCount} setup hook(s)`}`) : null,
+          `${typeof t.worktreeSetupHooksRunning === 'function' ? t.worktreeSetupHooksRunning(setupRunsCount) : `Running ${setupRunsCount} setup hook(s)`}`) : null,
         openSession && created.dsh_workspace_id ? h(Button, {
           label: t.openSession, small: true, variant: 'primary',
           onClick: () => { onClose?.(); openSession(created); }, testId: 'worktree-spawn-open-session',
         }) : null) : null,
       h('div', { className: 'as-actions' },
         h(Button, {
-          label: busy ? (t.opening ?? 'Creating…') : (handoff ? `🚀 ${t.worktreeHandoffSubmit ?? 'Handoff to worktree'}` : `🌿 ${t.worktreeSpawnCreate ?? 'Create worktree'}`),
+          label: busy ? (t.opening ?? 'Creating…') : (handoff ? `${t.worktreeHandoffSubmit ?? 'Handoff to worktree'}` : `${t.worktreeSpawnCreate ?? 'Create worktree'}`),
           small: true, variant: 'primary', submit: true, disabled: busy, testId: 'worktree-spawn-submit',
         })),
       siblings.length > 0 ? h('div', {
@@ -397,7 +397,7 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
           'data-testid': `worktree-existing-${w.workspace_id}`,
         },
           h('span', { className: 'as-mono as-grow', style: { fontSize: '11.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: w.remote_root || w.name },
-            `🌿 ${w.name}${w.worktree?.branch ? ` · ⎇ ${w.worktree.branch}` : ''}`),
+            `⎇ ${w.name}${w.worktree?.branch ? ` · ⎇ ${w.worktree.branch}` : ''}`),
           openSession && w.dsh_workspace_id ? h(Button, {
             label: t.openSession ?? 'Open session', small: true, variant: 'ghost',
             onClick: () => { onClose?.(); openSession(w); }, testId: `worktree-existing-open-${w.workspace_id}`,

@@ -122,7 +122,7 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
     return h('div', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'cockpit-pr-threads-panel' },
       h('div', { className: 'as-head', style: { flexWrap: 'wrap', gap: '4px' } },
         h('strong', { style: { fontSize: '12px' }, className: 'as-grow' },
-          `💬 ${t.prThreadsTitle ?? 'Review Threads'}${data ? ` (${unresolvedCount} / ${data.total_count})` : ''}`),
+          `${t.prThreadsTitle ?? 'Review Threads'}${data ? ` (${unresolvedCount} / ${data.total_count})` : ''}`),
         h('label', { className: 'as-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', cursor: 'pointer' } },
           h('input', {
             type: 'checkbox', checked: includeResolved,
@@ -131,7 +131,7 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
           }),
           t.prThreadsShowResolved ?? 'Show resolved'),
         onSendPrompt && unresolvedCount > 0 ? h(Button, {
-          label: `✨ ${t.prThreadsSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'primary',
+          label: `${t.prThreadsSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'primary',
           onClick: () => void sendAllUnresolved(), testId: 'pr-threads-send-agent',
         }) : null,
         h(Button, { label: loading ? '…' : '↻', small: true, variant: 'ghost', disabled: loading, title: t.refresh ?? 'Refresh', ariaLabel: t.refresh ?? 'Refresh', onClick: () => void loadThreads(includeResolved), testId: 'pr-threads-refresh' }),
@@ -159,7 +159,7 @@ export function createPrThreadsPanel({ React, call, Button, Problem }) {
                     h('span', { className: 'as-chip', 'data-tone': th.is_resolved ? 'ok' : 'warn', style: { fontSize: '10px' } },
                       th.is_resolved ? (t.prThreadStateResolved ?? 'Resolved') : (t.prThreadStateOpen ?? 'Open')),
                     onSendPrompt && !th.is_resolved ? h(Button, {
-                      label: `✨ ${t.cockpitPrFixCheckBtn ?? 'Fix'}`, small: true, variant: 'ghost',
+                      label: `${t.cockpitPrFixCheckBtn ?? 'Fix'}`, small: true, variant: 'ghost',
                       disabled: Boolean(busyId), onClick: () => void sendSingleThread(th),
                       testId: `pr-thread-send-${th.id}`,
                     }) : null,

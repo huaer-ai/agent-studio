@@ -145,11 +145,11 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
       },
     },
       st.pinned ? h('span', { style: { color: '#d19a1e', fontWeight: 700 }, 'data-testid': 'sidebar-badge-pin' }, '★') : null,
-      h('span', { 'aria-hidden': true }, st.offline ? '⚠' : (ws.kind === 'sandbox' ? '🔒' : '☁️')),
+      h('span', { 'aria-hidden': true }, st.offline ? '⚠' : (ws.kind === 'sandbox' ? '◎' : '●')),
       st.branch ? h('span', { 'aria-hidden': true, style: { opacity: 0.75 } }, '⎇') : null,
       st.dirty ? h('span', { style: { fontSize: '10px', color: 'var(--dsw-alias-state-success-primary,#2e9d57)' }, 'data-testid': 'sidebar-badge-dirty' }, `+${st.diffAdds}`) : null,
       st.hasApproval ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary,#d6453d)', fontWeight: 700 }, 'data-testid': 'sidebar-badge-approval' }, '!')
-        : st.activeRun ? h('span', { style: { color: 'var(--dsw-alias-state-success-primary,#2e9d57)', fontWeight: 700 }, 'data-testid': 'sidebar-badge-running' }, '⚡')
+        : st.activeRun ? h('span', { style: { color: 'var(--dsw-alias-state-success-primary,#2e9d57)', fontWeight: 700 }, 'data-testid': 'sidebar-badge-running' }, '▸')
         : st.hasUnreadFailed ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary,#d6453d)', fontWeight: 700 }, 'data-testid': 'sidebar-badge-failed' }, '✕')
         : st.hasUnreadDone ? h('span', { style: { color: 'var(--dsw-alias-state-success-primary,#2e9d57)', fontWeight: 700 }, 'data-testid': 'sidebar-badge-done' }, '●')
         : null);

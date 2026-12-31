@@ -283,11 +283,11 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px' } },
         h('div', { className: 'as-chips' },
           h(Button, {
-            label: inspectingMode === 'inspect' ? (t.loading ?? 'Inspecting…') : `🔍 ${t.previewInspectBtn ?? 'Inspect Errors'}`,
+            label: inspectingMode === 'inspect' ? (t.loading ?? 'Inspecting…') : `${t.previewInspectBtn ?? 'Inspect Errors'}`,
             small: true, disabled: inspecting || sending, onClick: () => void runInspect(false), testId: 'preview-inspect-btn',
           }),
           h(Button, {
-            label: inspectingMode === 'snapshot' ? (t.loading ?? 'Capturing…') : `📸 ${t.previewSnapshotBtn ?? 'Snapshot'}`,
+            label: inspectingMode === 'snapshot' ? (t.loading ?? 'Capturing…') : `${t.previewSnapshotBtn ?? 'Snapshot'}`,
             small: true, variant: snapshot ? 'primary' : 'ghost', disabled: inspecting || sending,
             onClick: () => void runInspect(true), testId: 'preview-snapshot-btn',
           }),
@@ -350,7 +350,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
           onChange: e => setNote(e.target.value), 'data-testid': 'preview-feedback-input',
         }),
         h(Button, {
-          label: sending ? (t.loading ?? 'Sending…') : `✨ ${t.previewSendAgentBtn ?? 'Send to Agent'}`,
+          label: sending ? (t.loading ?? 'Sending…') : `${t.previewSendAgentBtn ?? 'Send to Agent'}`,
           small: true, variant: hasErrors || note.trim() ? 'primary' : undefined,
           submit: true, disabled: sending || inspecting, testId: 'preview-send-to-agent',
         })));

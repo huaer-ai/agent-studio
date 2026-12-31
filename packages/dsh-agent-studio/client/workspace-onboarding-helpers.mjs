@@ -179,7 +179,7 @@ export function createDockerImagePicker({ React, call, Button }) {
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' }, 'data-testid': 'docker-images-picker' },
       h('div', { className: 'as-row', style: { gap: '6px', fontSize: '11.5px' } },
         h(Button, {
-          label: state.loading ? (t.dockerImagesDetecting ?? 'Detecting…') : `🐳 ${state.loaded ? (t.dockerImagesFound ? t.dockerImagesFound(state.images.length) : `Installed (${state.images.length})`) : (t.dockerImagesDetectBtn ?? 'Detect local images')}`,
+          label: state.loading ? (t.dockerImagesDetecting ?? 'Detecting…') : `${state.loaded ? (t.dockerImagesFound ? t.dockerImagesFound(state.images.length) : `Installed (${state.images.length})`) : (t.dockerImagesDetectBtn ?? 'Detect local images')}`,
           small: true, variant: 'ghost', disabled: state.loading || Boolean(state.pullingImage),
           onClick: () => void load(hostId), testId: 'docker-images-detect',
         }),

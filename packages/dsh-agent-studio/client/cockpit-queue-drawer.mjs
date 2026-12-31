@@ -281,7 +281,7 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
                             onClick: () => void dispatchItem(item, 'queue'), testId: `queue-send-${item.id}`,
                           }),
                           h(Button, {
-                            label: `⚡ ${t.queueSteerBtn ?? 'Steer now'}`, small: true, disabled: Boolean(busy),
+                            label: `${t.queueSteerBtn ?? 'Steer now'}`, small: true, disabled: Boolean(busy),
                             onClick: () => void dispatchItem(item, 'steer'), testId: `queue-steer-${item.id}`,
                           }),
                           h(Button, {
