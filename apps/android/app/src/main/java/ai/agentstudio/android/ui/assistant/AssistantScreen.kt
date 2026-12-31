@@ -2,8 +2,10 @@ package ai.agentstudio.android.ui.assistant
 
 import ai.agentstudio.android.data.AssistantSnapshot
 import ai.agentstudio.android.data.ConsoleProfile
+import ai.agentstudio.android.data.SessionSummaryDto
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.MobileMoatOps
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,7 +15,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AssistantScreen(
     profile: ConsoleProfile,
@@ -33,8 +38,11 @@ fun AssistantScreen(
 ) {
     val scope = rememberCoroutineScope()
     var snapshot by remember { mutableStateOf(AssistantSnapshot()) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<SessionSummaryDto>?>(null) }
     var pane by remember { mutableStateOf("sessions") }
     var loading by remember { mutableStateOf(false) }
+    var noticeText by remember { mutableStateOf<String?>(null) }
     var errText by remember { mutableStateOf<String?>(null) }
     var modal by remember { mutableStateOf<String?>(null) }
 
@@ -49,6 +57,19 @@ fun AssistantScreen(
         }
     }
 
+    fun runSearch(q: String) {
+        searchQuery = q
+        if (q.isBlank()) {
+            searchResults = null
+            return
+        }
+        scope.launch {
+            runCatching { MobileMoatOps.searchSessions(repository.rpc, profile, q) }
+                .onSuccess { searchResults = it }
+                .onFailure { errText = it.message ?: "跨主机搜索会话失败" }
+        }
+    }
+
     LaunchedEffect(profile.id, refreshSignal) { refresh() }
 
     val displayName = remember(snapshot.memories) {
@@ -60,10 +81,13 @@ fun AssistantScreen(
     val notes = remember(snapshot.memories) {
         snapshot.memories.filterNot { it.key == "assistant.name" || it.key == "assistant.soul" }
     }
+    val visibleSessions = searchResults ?: snapshot.recentSessions
 
-    Column(Modifier.fillMaxSize()) {
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-
+    PullToRefreshBox(
+        isRefreshing = loading,
+        onRefresh = { refresh() },
+        modifier = Modifier.fillMaxSize(),
+    ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -103,6 +127,7 @@ fun AssistantScreen(
                     FilterChip(selected = pane == "schedules", onClick = { pane = "schedules" }, label = { Text("定时 (${snapshot.schedules.size})") })
                     FilterChip(selected = pane == "vault", onClick = { pane = "vault" }, label = { Text("SOUL & 记忆") })
                 }
+                noticeText?.let { Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall) }
                 errText?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
 
@@ -113,33 +138,55 @@ fun AssistantScreen(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("定时自动巡检", fontWeight = FontWeight.Medium)
-                                    Text(
-                                        "每 ${snapshot.patrol?.intervalMinutes ?: 15} 分钟汇总跨工作区任务与 PR",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("定时自动巡检", fontWeight = FontWeight.Medium)
+                                        Text(
+                                            "每 ${snapshot.patrol?.intervalMinutes ?: 15} 分钟汇总跨工作区任务与 PR",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = snapshot.patrol?.enabled == true,
+                                        onCheckedChange = { on ->
+                                            scope.launch {
+                                                runCatching { repository.togglePatrol(profile, on, snapshot.patrol?.intervalMinutes ?: 15) }
+                                                refresh()
+                                            }
+                                        },
                                     )
                                 }
-                                Switch(
-                                    checked = snapshot.patrol?.enabled == true,
-                                    onCheckedChange = { on ->
-                                        scope.launch {
-                                            runCatching { repository.togglePatrol(profile, on, snapshot.patrol?.intervalMinutes ?: 15) }
-                                            refresh()
-                                        }
-                                    },
-                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = searchQuery,
+                                        onValueChange = { runSearch(it) },
+                                        placeholder = { Text("跨主机搜索会话 / 分支 / 模型…") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    FilledTonalButton(
+                                        onClick = {
+                                            noticeText = null
+                                            errText = null
+                                            scope.launch {
+                                                runCatching { MobileMoatOps.pushMorningDigest(repository.rpc, profile) }
+                                                    .onSuccess { noticeText = "已推送今日简报到通知通道" }
+                                                    .onFailure { errText = it.message ?: "推送简报失败" }
+                                            }
+                                        },
+                                    ) { Text("推简报") }
+                                }
                             }
                         }
                     }
 
-                    items(snapshot.recentSessions, key = { it.sessionId }) { s ->
+                    items(visibleSessions, key = { it.sessionId }) { s ->
                         Card(
                             onClick = { onOpenChat(s.sessionId, s.title.ifBlank { s.workspaceName ?: s.sessionId }) },
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -190,6 +237,18 @@ fun AssistantScreen(
                                         }
                                     },
                                 )
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { MobileMoatOps.deleteSchedule(repository.rpc, profile, sc.id) }
+                                                .onSuccess { noticeText = "已删除定时任务「${sc.title}」" }
+                                                .onFailure { errText = it.message ?: "删除定时任务失败" }
+                                            refresh()
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Default.Delete, contentDescription = "删除定时任务", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }
@@ -228,9 +287,26 @@ fun AssistantScreen(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("${m.category} · ${m.key}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
-                                Text(m.value, style = MaterialTheme.typography.bodySmall)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("${m.category} · ${m.key}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
+                                    Text(m.value, style = MaterialTheme.typography.bodySmall)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { MobileMoatOps.removeMemory(repository.rpc, profile, m.memoryId) }
+                                                .onSuccess { noticeText = "已移除记忆「${m.key}」" }
+                                                .onFailure { errText = it.message ?: "删除记忆失败" }
+                                            refresh()
+                                        }
+                                    },
+                                ) {
+                                    Icon(Icons.Default.Delete, contentDescription = "删除记忆", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }

@@ -50,10 +50,25 @@ jobs:
       - name: Verify Release R8 Minification Build
         run: gradle assembleRelease --stacktrace
 
+      - name: Report APK Sizes (Debug vs R8 Release)
+        run: |
+          {
+            echo "### Android APK Build Summary"
+            ls -lh app/build/outputs/apk/debug/*.apk app/build/outputs/apk/release/*.apk 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agent-studio-android-debug-apk
           path: apps/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Release R8 APK artifact (unsigned)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-studio-android-release-unsigned-apk
+          path: apps/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14

@@ -29,6 +29,7 @@ fun WorkspacesScreen(
     refreshSignal: Int,
     onOpenDiff: (WorkspaceDto) -> Unit,
     onOpenPr: (WorkspaceDto) -> Unit = {},
+    onOpenRaceVerify: (WorkspaceDto) -> Unit = {},
     onOpenTerminal: (WorkspaceDto) -> Unit,
     onOpenPreview: (WorkspaceDto) -> Unit,
     onOpenChat: (sessionId: String, title: String) -> Unit = { _, _ -> },
@@ -140,6 +141,7 @@ fun WorkspacesScreen(
                             ) { Text(if (creatingChatFor == ws.workspaceId) "创建中…" else "新建会话") }
                             OutlinedButton(onClick = { onOpenDiff(ws) }, enabled = connected) { Text("Diff") }
                             OutlinedButton(onClick = { onOpenPr(ws) }, enabled = connected) { Text("PR·CI") }
+                            OutlinedButton(onClick = { onOpenRaceVerify(ws) }, enabled = connected) { Text("竞速·校验") }
                             OutlinedButton(onClick = { onOpenTerminal(ws) }, enabled = connected) { Text("终端") }
                             OutlinedButton(onClick = { onOpenPreview(ws) }, enabled = connected) { Text("预览") }
                         }
