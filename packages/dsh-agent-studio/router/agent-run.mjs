@@ -5,23 +5,21 @@ import { StudioError, requireThat } from '../store.mjs';
 import {
   claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch, confirmUncertainDispatchOp,
   deleteControlOp, deleteDispatchRegistration, fingerprintMatches, flushPendingDispatchTransition,
-  flushPendingRetryableTransition, hasDurableStore, listVerifiedRunBindingsForEnv, loadControlOp,
+  flushPendingRetryableTransition, hasDurableStore, loadControlOp,
   loadDispatchOp, loadDispatchOpStatusIndex, loadVerifiedRunBinding, markControlOpSending, markInterruptRetryable,
-  markRunBindingEvicted, markRunBindingsEvicted, migrateLegacyOpFingerprints,
-  persistCompletedControlReceipt, persistCompletedDispatchOp, persistFailedDispatchOp,
+  migrateLegacyOpFingerprints, persistCompletedControlReceipt, persistCompletedDispatchOp, persistFailedDispatchOp,
   recordUncertainControlError, renewInterruptLease, resolveExistingControlOp, updateDispatchOp,
 } from './agent-run-bindings.mjs';
 import { pruneExpiredAgentOps, pruneWorkspaceAgentData } from './agent-run-gc.mjs';
 import {
-  DEFAULT_INTERRUPT_LEASE_MS, applyEventModelFields, applyExistingDiscoverySummary,
-  applySessionOrApprovalEvent, applyStartedMeta, applySwitchMeta, buildAgentRunView,
-  buildAttachSnapshotView, buildRunPropsFromBinding, buildStartPayload, compareRunOrder,
-  controlFingerprint, createDiscoveryStager, dispatchFingerprint, enterPendingDispatchGate,
-  formatDispatchFailure, isExecutionEvidenceAttach, isExecutionEvidenceEvent, isRangeTruncated, isRunNotFoundRpcError, isUncertainPostSendError,
-  makeRunTargetMismatchError, mergeAttachMetadata, normalizeBackend, notifySyntheticExit, probeCandidateAttach,
-  reconcilePersistedBindings, resolveEffectiveAttachState, safeAudit, sortEventsBySeq,
+  DEFAULT_INTERRUPT_LEASE_MS, applyEventModelFields, applySessionOrApprovalEvent, applyStartedMeta, applySwitchMeta,
+  buildAgentRunView, buildAttachSnapshotView, buildRunPropsFromBinding, buildStartPayload, compareRunOrder,
+  controlFingerprint, dispatchFingerprint, enterPendingDispatchGate, formatDispatchFailure, isExecutionEvidenceAttach,
+  isExecutionEvidenceEvent, isRangeTruncated, isRunNotFoundRpcError, isUncertainPostSendError, makeRunTargetMismatchError,
+  mergeAttachMetadata, normalizeBackend, notifySyntheticExit, resolveEffectiveAttachState, safeAudit, sortEventsBySeq,
   startLeaseTimer, trackInFlightOp, validateControlInput, validateDispatchInput,
 } from './agent-run-helpers.mjs';
+import { probePersistedBinding, reconcileEnvironmentRuns, resolvePriorDispatchRun } from './agent-run-reconcile.mjs';
 /** Canonical RunState enum matching kernel.yaml machine.RunState verbatim. */
 export const RunState = Object.freeze({ running: 'running', completed: 'completed', interrupted: 'interrupted', failed: 'failed' });
 const TERMINAL_RUN_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
@@ -168,64 +166,25 @@ export class AgentRunCoordinator {
     const st = binding ? (loadDispatchOpStatusIndex(this.store, [binding]).get(run.id) ?? null) : null;
     return st === 'pending' || st === 'unsent';
   }
-  async #probePersistedBinding(daemon, binding, environment_id, { markEvicted = true, onEvicted } = {}) {
-    if (this.inFlightProbes.has(binding.run_id)) return this.inFlightProbes.get(binding.run_id);
-    const probe = (async () => this.runs.has(binding.run_id) ? null : probeCandidateAttach({
-      daemon, binding, candidate: this.#buildRunFromBinding(binding, environment_id),
-      publishRun: (p, r) => this.#publishRun(p, r), consumeAttached: (r, a) => this.#consumeAttached(r, a),
-      applyAttachMeta: (r, a) => this.#applyAttachMeta(r, a), markEvicted,
-      onEvicted: onEvicted ?? (() => markRunBindingEvicted(this.store, binding.run_id)),
-    }))();
-    this.inFlightProbes.set(binding.run_id, probe);
-    try { return await probe; } finally { if (this.inFlightProbes.get(binding.run_id) === probe) this.inFlightProbes.delete(binding.run_id); }
+  #probePersistedBinding(daemon, binding, environment_id, opts = {}) {
+    return probePersistedBinding({
+      store: this.store, runs: this.runs, inFlightProbes: this.inFlightProbes, daemon, binding, environment_id,
+      buildRun: (b, envId) => this.#buildRunFromBinding(b, envId), publishRun: (p, r) => this.#publishRun(p, r),
+      consumeAttached: (r, a) => this.#consumeAttached(r, a), applyAttachMeta: (r, a) => this.#applyAttachMeta(r, a), ...opts,
+    });
   }
   /** Hook a newly connected DaemonClient, rehydrate verified surviving & replay-only runs after central restart, and replay missed events (I11). */
-  async reconcileEnvironment(environment_id, daemon) {
-    if (!daemon) return [];
-    this.#hookDaemon(daemon);
-    const fromSeqByRun = new Map(), envRuns = [];
-    for (const run of this.runs.values()) {
-      if (run.environment_id !== environment_id) continue;
-      envRuns.push(run); fromSeqByRun.set(run.id, run.contiguous_seq);
-    }
-    const { ensurePublished, onDiscovered } = createDiscoveryStager({
-      environment_id, runs: this.runs, fromSeqByRun,
-      loadBinding: id => loadVerifiedRunBinding(this.store, id, environment_id),
-      buildRun: b => this.#buildRunFromBinding(b, environment_id),
-      publishRun: (p, r) => this.#publishRun(p, r),
-      onExistingSummary: (existing, summary) => applyExistingDiscoverySummary(existing, summary, TERMINAL_RUN_STATES),
+  reconcileEnvironment(environment_id, daemon) {
+    return reconcileEnvironmentRuns({
+      store: this.store, runs: this.runs, startingRuns: this.startingRuns, terminalStates: TERMINAL_RUN_STATES,
+      environment_id, daemon, hookDaemon: d => this.#hookDaemon(d),
+      buildRun: (b, envId) => this.#buildRunFromBinding(b, envId), publishRun: (p, r) => this.#publishRun(p, r),
+      rehydrateRun: (id, envId, sum) => this.#rehydrateRun(id, envId, sum),
+      consumeAttached: (r, a) => this.#consumeAttached(r, a), applyAttachMeta: (r, a) => this.#applyAttachMeta(r, a),
+      attachAndConsume: (d, r, seq) => this.#attachAndConsume(d, r, seq),
+      isStartPending: r => this.#isStartPending(r), markRunNotFound: r => this.#markRunNotFound(r),
+      probeBinding: (d, b, envId, opts) => this.#probePersistedBinding(d, b, envId, opts),
     });
-    const onAttached = (runId, att, ord) => ensurePublished(runId)?.resetContiguousBaseline(att, ord?.length ? ord : att?.events);
-    const onFlushed = (runId, att) => { const r = ensurePublished(runId); if (r) this.#applyAttachMeta(r, att); };
-    const rawReplayed = await daemon.attachActiveRuns(environment_id, { fromSeqByRun, onDiscovered, onAttached, onFlushed });
-    const replayed = Array.isArray(rawReplayed) ? [...rawReplayed] : [];
-    const attachedById = new Map(replayed.filter(a => a?.run_id).map(a => [a.run_id, a]));
-    for (const att of replayed) {
-      if (!att?.run_id || this.runs.has(att.run_id)) continue;
-      const rehydrated = ensurePublished(att.run_id) ?? this.#rehydrateRun(att.run_id, environment_id, att.summary ?? att);
-      if (rehydrated) this.#consumeAttached(rehydrated, att);
-    }
-    const canAttach = typeof daemon.attachAndReplay === 'function' || typeof daemon.attachAgent === 'function';
-    for (const run of envRuns) {
-      const found = attachedById.get(run.id);
-      if (found) { if (typeof daemon.attachAndReplay !== 'function') this.#applyAttachMeta(run, found); }
-      else if ((!TERMINAL_RUN_STATES.has(run.state) || run.replayPending || !run.exitEventDelivered) && canAttach && !this.startingRuns.has(run.id)) {
-        try { replayed.push(await this.#attachAndConsume(daemon, run, run.contiguous_seq)); }
-        catch (err) {
-          if (isRunNotFoundRpcError(err)) { if (!this.#isStartPending(run)) this.#markRunNotFound(run); }
-          else console.warn('agent.reconcile attach failed; keeping run reconnectable', err);
-        }
-      }
-    }
-    if (canAttach) {
-      const unattached = listVerifiedRunBindingsForEnv(this.store, environment_id).filter(b => !attachedById.has(b.run_id) && !this.runs.has(b.run_id));
-      if (unattached.length > 0) await reconcilePersistedBindings({
-        unattached, statusByRunId: loadDispatchOpStatusIndex(this.store, unattached), replayed,
-        probe: (b, opts) => this.#probePersistedBinding(daemon, b, environment_id, opts),
-        markEvictedBatch: ids => markRunBindingsEvicted(this.store, ids),
-      });
-    }
-    return replayed;
   }
   /** Fail-closed environment/daemon resolution enforcing I3 before dispatch, control, or model switch. */
   async resolveExecutionEnv(principal, environment_id, purpose = 'control') {
@@ -256,25 +215,13 @@ export class AgentRunCoordinator {
     const matched = [...this.runs.entries()].filter(([id, r]) => this.owners.get(id) === principal && (!environment_id || r.environment_id === environment_id) && (!session_id || r.session_id === session_id)).map(([, r]) => r);
     return matched.sort(compareRunOrder).map(r => r.view());
   }
-  async #resolvePriorDispatch(principal, op_id, prior, rawFp, notifyReg) {
-    requireThat(fingerprintMatches(this.store, prior.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with prior dispatch request`);
-    this.dispatchOps.set(`${principal}:${op_id}`, prior);
-    if (prior.status === 'failed') { const err = new StudioError(prior.error_code || 'dispatch-failed', prior.error_message || 'prior dispatch failed'); err.run_id = prior.run_id; throw err; }
-    let existing = this.runs.get(prior.run_id);
-    if (!existing) {
-      try {
-        const resolved = await this.resolveExecutionEnv(principal, prior.environment_id, 'control');
-        const binding = loadVerifiedRunBinding(this.store, prior.run_id, prior.environment_id);
-        const markEvicted = prior.status !== 'pending' && prior.status !== 'unsent' && prior.status !== 'uncertain';
-        if (binding) await this.#probePersistedBinding(resolved.daemon, binding, prior.environment_id, { markEvicted });
-        existing = this.runs.get(prior.run_id);
-      } catch (recErr) { console.warn('dispatch replay lookup failed', recErr); }
-    }
-    const curPrior = loadDispatchOp(this.store, principal, op_id) ?? this.dispatchOps.get(`${principal}:${op_id}`) ?? prior; this.dispatchOps.set(`${principal}:${op_id}`, curPrior);
-    const ambiguousTerminal = existing && curPrior.status !== 'completed' && (existing.state === RunState.failed || existing.state === RunState.interrupted);
-    if (existing && !ambiguousTerminal) { notifyReg(prior.run_id); return existing.view(); }
-    const err = new StudioError('dispatch-result-unknown', curPrior.error_message || `prior dispatch ${prior.run_id} ${ambiguousTerminal ? `ended in ${existing.state} without completed receipt` : 'state unknown after restart'}`);
-    err.run_id = prior.run_id; throw err;
+  #resolvePriorDispatch(principal, op_id, prior, rawFp, notifyReg) {
+    return resolvePriorDispatchRun({
+      store: this.store, runs: this.runs, dispatchOps: this.dispatchOps, runStates: RunState,
+      principal, op_id, prior, rawFp, notifyReg,
+      resolveExecutionEnv: (p, envId, purpose) => this.resolveExecutionEnv(p, envId, purpose),
+      probeBinding: (d, b, envId, opts) => this.#probePersistedBinding(d, b, envId, opts),
+    });
   }
 
   /** Dispatch a managed Code Agent run on a host or sandbox environment (kernel action.dispatchAgentRun). */

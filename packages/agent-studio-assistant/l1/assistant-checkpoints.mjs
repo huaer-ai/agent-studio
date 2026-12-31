@@ -3,36 +3,12 @@
 // atomic CAS transition, and expiry tracking (zero live processes or held concurrency slots overnight).
 import { StudioError, fields, id, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { redactForgeSecrets, stripUnsafeText } from '../sanitize.mjs';
-import { ASSISTANT_LIMITS } from '../schema.mjs';
-
-import { HumanCheckpointState } from '../schema.mjs';
+import { ASSISTANT_DDL, ASSISTANT_LIMITS, HumanCheckpointState } from '../schema.mjs';
 export { HumanCheckpointState };
 
 export function ensureHumanCheckpointsTable(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS studio_human_checkpoints(
-      checkpoint_id TEXT PRIMARY KEY,
-      principal_id TEXT NOT NULL,
-      project_id TEXT,
-      environment_id TEXT,
-      workflow_run_id TEXT,
-      source_run_id TEXT,
-      git_ref TEXT,
-      expected_head_sha TEXT,
-      native_session_id TEXT,
-      title TEXT NOT NULL,
-      summary TEXT NOT NULL,
-      resume_prompt TEXT NOT NULL DEFAULT '',
-      state TEXT NOT NULL DEFAULT 'sleeping_awaiting_human'
-        CHECK(state IN ('sleeping_awaiting_human','resumed','cancelled','expired')),
-      expires_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      resolved_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS studio_checkpoints_principal_state ON studio_human_checkpoints(principal_id, state, updated_at);
-  `);
+  store.db.exec(ASSISTANT_DDL.checkpoints);
   return true;
 }
 

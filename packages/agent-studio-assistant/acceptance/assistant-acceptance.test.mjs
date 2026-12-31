@@ -58,7 +58,7 @@ test('E32, E33: AssistantMemoryService & AssistantTaskService enforce I18 (triag
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
   t.after(() => store.close());
-  assert.equal(CURRENT_SCHEMA_VERSION, 21);
+  assert.equal(CURRENT_SCHEMA_VERSION, 22);
 
   const mem = new AssistantMemoryService({ store });
   const fakeTok = ['ghp', '1234567890abcdefghij1234567890'].join('_');

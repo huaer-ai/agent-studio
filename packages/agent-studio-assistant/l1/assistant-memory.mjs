@@ -6,7 +6,7 @@ import { StudioError, fields, id, now, requireThat, text } from '../../dsh-agent
 import { containsForgeSecret, redactForgeSecrets, stripUnsafeText } from '../sanitize.mjs';
 import { deriveDraftKey, extractMemoryDrafts, planMemoryCompaction } from './assistant-memory-ops.mjs';
 
-import { MemoryCategory, MemoryScope } from '../schema.mjs';
+import { ASSISTANT_DDL, MemoryCategory, MemoryScope } from '../schema.mjs';
 export { MemoryCategory, MemoryScope };
 
 const VALID_SCOPES = new Set(Object.values(MemoryScope));
@@ -23,24 +23,7 @@ export function containsPlaintextSecret(raw) {
 
 export function ensureMemoryTable(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS studio_memory_entries(
-      memory_id TEXT PRIMARY KEY,
-      principal_id TEXT NOT NULL,
-      project_id TEXT,
-      scope TEXT NOT NULL CHECK(scope IN ('global','project')),
-      category TEXT NOT NULL CHECK(category IN ('preference','decision','fact','contact','workflow_note')),
-      mem_key TEXT NOT NULL,
-      value_text TEXT NOT NULL,
-      source_actor TEXT NOT NULL DEFAULT 'owner',
-      confirmed INTEGER NOT NULL DEFAULT 1,
-      archived_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS studio_memory_principal_scope ON studio_memory_entries(principal_id, scope, project_id);
-    CREATE INDEX IF NOT EXISTS studio_memory_principal_key ON studio_memory_entries(principal_id, mem_key);
-  `);
+  store.db.exec(ASSISTANT_DDL.memory);
   return true;
 }
 

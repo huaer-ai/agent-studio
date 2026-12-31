@@ -65,7 +65,7 @@ _（无）_
 
 | 模块 | 层 | 负责 | 路径 | 可以依赖（白名单） |
 | --- | --- | --- | --- | --- |
-| `store` | 内核 | SQLite 内核与 v21 迁移 | `store.mjs`, `store-migrations.mjs` | （不依赖任何模块） |
+| `store` | 内核 | SQLite 内核与 v22 迁移（SAVEPOINT + 复合索引） | `store.mjs`, `store-migrations.mjs` | （不依赖任何模块） |
 | `router` | 内核 | 透明路由、锚点与 AgentRun 协调 | `router/` | store |
 | `profiles` | 树枝 | 单版本档案与 5 后端投影 | `profiles/` | store |
 | `providers` | 树枝 | 主机池、WS/SSH 与环境对账 | `providers/`, `hosts/` | store, router, profiles |

@@ -3,6 +3,7 @@ package ringbuf
 
 import (
 	"encoding/json"
+	"sort"
 	"sync"
 	"time"
 
@@ -189,17 +190,39 @@ func (s *subscriber) drain() {
 	}
 }
 
-// Buffer stores up to capacity recent events (and maxBytes estimated RAM) with strictly monotonic seq numbers starting at 1.
+// Buffer stores up to capacity recent events (and maxBytes estimated RAM) in an O(1) circular ring with strictly monotonic seq numbers starting at 1.
 type Buffer struct {
 	mu         sync.RWMutex
 	runID      string
 	capacity   int
 	maxBytes   int
 	totalBytes int
-	items      []ringItem
+	ring       []ringItem
+	head       int
+	count      int
 	nextSeq    uint64
 	subs       map[uint64]*subscriber
 	nextSub    uint64
+}
+
+func (b *Buffer) atLocked(i int) ringItem {
+	return b.ring[(b.head+i)%len(b.ring)]
+}
+
+func (b *Buffer) growLocked() {
+	newCap := len(b.ring) * 2
+	if newCap < 64 {
+		newCap = 64
+	}
+	if newCap > b.capacity {
+		newCap = b.capacity
+	}
+	next := make([]ringItem, newCap)
+	for i := 0; i < b.count; i++ {
+		next[i] = b.atLocked(i)
+	}
+	b.ring = next
+	b.head = 0
 }
 
 // New creates a ring buffer for one AgentRun bounded by both event count and defaultMaxRingBytes.
@@ -219,7 +242,7 @@ func NewWithMaxBytes(runID string, capacity, maxBytes int) *Buffer {
 		runID:    runID,
 		capacity: capacity,
 		maxBytes: maxBytes,
-		items:    make([]ringItem, 0, min(capacity, 64)),
+		ring:     make([]ringItem, min(capacity, 64)),
 		nextSeq:  1,
 		subs:     make(map[uint64]*subscriber),
 	}
@@ -239,25 +262,25 @@ func (b *Buffer) AppendOnly(kind string, data map[string]any) (proto.AgentEvent,
 	b.nextSeq++
 	sz := estimateEventBytes(ev)
 	entry := ringItem{ev: ev, bytes: sz}
-	if len(b.items) >= b.capacity {
-		b.totalBytes -= b.items[0].bytes
-		copy(b.items, b.items[1:])
-		b.items[len(b.items)-1] = entry
+	if b.count >= b.capacity {
+		b.totalBytes -= b.ring[b.head].bytes
+		b.ring[b.head] = entry
+		b.head = (b.head + 1) % len(b.ring)
 	} else {
-		b.items = append(b.items, entry)
+		if b.count == len(b.ring) {
+			b.growLocked()
+		}
+		tail := (b.head + b.count) % len(b.ring)
+		b.ring[tail] = entry
+		b.count++
 	}
 	b.totalBytes += sz
-	if b.maxBytes > 0 && b.totalBytes > b.maxBytes && len(b.items) > 1 {
-		drop := 0
-		for len(b.items)-drop > 1 && b.totalBytes > b.maxBytes {
-			b.totalBytes -= b.items[drop].bytes
-			drop++
-		}
-		if drop > 0 {
-			remain := len(b.items) - drop
-			copy(b.items, b.items[drop:])
-			clear(b.items[remain:])
-			b.items = b.items[:remain]
+	if b.maxBytes > 0 && b.totalBytes > b.maxBytes && b.count > 1 {
+		for b.count > 1 && b.totalBytes > b.maxBytes {
+			b.totalBytes -= b.ring[b.head].bytes
+			b.ring[b.head] = ringItem{}
+			b.head = (b.head + 1) % len(b.ring)
+			b.count--
 		}
 	}
 	subs := make([]*subscriber, 0, len(b.subs))
@@ -295,25 +318,23 @@ func (b *Buffer) Replay(lastSeq uint64) (events []proto.AgentEvent, currentLast 
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	currentLast = b.nextSeq - 1
-	if len(b.items) == 0 {
+	if b.count == 0 {
 		return []proto.AgentEvent{}, currentLast, false
 	}
-	oldest := b.items[0].ev.Seq
+	oldest := b.atLocked(0).ev.Seq
 	if oldest > 1 && lastSeq < oldest-1 {
 		truncated = true
 	}
-	out := make([]proto.AgentEvent, 0, len(b.items))
-	for _, item := range b.items {
-		if item.ev.Seq > lastSeq {
-			out = append(out, item.ev)
-		}
+	start := sort.Search(b.count, func(i int) bool { return b.atLocked(i).ev.Seq > lastSeq })
+	out := make([]proto.AgentEvent, 0, b.count-start)
+	for i := start; i < b.count; i++ {
+		out = append(out, b.atLocked(i).ev)
 	}
 	return out, currentLast, truncated
 }
 
 // ReplayBounded returns events with seq > lastSeq up to maxBytes of JSON-encoded payload (#67).
-// When remaining events exceed maxBytes, hasMore is true and nextSeq points to the last event returned
-// so callers can page forward without tripping the 16 MiB WebSocket frame limit.
+// Snapshots candidate events under RLock and performs JSON marshaling outside the lock (P1-4).
 func (b *Buffer) ReplayBounded(lastSeq uint64, maxBytes int) (events []proto.AgentEvent, currentLast uint64, truncated bool, hasMore bool, nextSeq uint64) {
 	if maxBytes <= 0 {
 		events, currentLast, truncated = b.Replay(lastSeq)
@@ -321,22 +342,25 @@ func (b *Buffer) ReplayBounded(lastSeq uint64, maxBytes int) (events []proto.Age
 		return events, currentLast, truncated, false, nextSeq
 	}
 	b.mu.RLock()
-	defer b.mu.RUnlock()
 	currentLast = b.nextSeq - 1
-	if len(b.items) == 0 {
+	if b.count == 0 {
+		b.mu.RUnlock()
 		return []proto.AgentEvent{}, currentLast, false, false, currentLast
 	}
-	oldest := b.items[0].ev.Seq
+	oldest := b.atLocked(0).ev.Seq
 	if oldest > 1 && lastSeq < oldest-1 {
 		truncated = true
 	}
-	out := make([]proto.AgentEvent, 0, min(len(b.items), 64))
+	start := sort.Search(b.count, func(i int) bool { return b.atLocked(i).ev.Seq > lastSeq })
+	cand := make([]proto.AgentEvent, b.count-start)
+	for i := start; i < b.count; i++ {
+		cand[i-start] = b.atLocked(i).ev
+	}
+	b.mu.RUnlock()
+
+	out := make([]proto.AgentEvent, 0, min(len(cand), 64))
 	used := 2 // JSON array brackets
-	for i, item := range b.items {
-		ev := item.ev
-		if ev.Seq <= lastSeq {
-			continue
-		}
+	for i, ev := range cand {
 		raw, err := json.Marshal(ev)
 		evBytes := len(raw) + 1
 		if err != nil {
@@ -358,7 +382,7 @@ func (b *Buffer) ReplayBounded(lastSeq uint64, maxBytes int) (events []proto.Age
 				},
 			}
 			out = append(out, clipped)
-			more := i+1 < len(b.items)
+			more := i+1 < len(cand)
 			return out, currentLast, truncated, more, ev.Seq
 		}
 		out = append(out, ev)

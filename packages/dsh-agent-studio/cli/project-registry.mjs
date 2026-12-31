@@ -2,6 +2,7 @@
 // Groups repos/workspaces/derived worktrees, per-project USD budgets, allowed host tags, and allowed playbooks
 // inside the single `bindings.sqlite` database (N2 VACUUM INTO + foreign-key safe).
 import { StudioError, fields, id, now, requireThat, text } from '../store.mjs';
+import { PROJECT_TABLES_DDL } from '../store-migrations.mjs';
 
 export const ProjectState = Object.freeze({
   active: 'active',
@@ -69,30 +70,7 @@ export function normalizeProjectBudget(input, prev = null) {
 
 export function ensureProjectTables(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS studio_projects(
-      project_id TEXT PRIMARY KEY,
-      principal_id TEXT NOT NULL,
-      name TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      default_profile_id TEXT,
-      allowed_host_tags_json TEXT NOT NULL DEFAULT '[]',
-      allowed_playbooks_json TEXT NOT NULL DEFAULT '[]',
-      budget_json TEXT NOT NULL DEFAULT '{}',
-      state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','archived')),
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS studio_projects_principal_state ON studio_projects(principal_id, state);
-    CREATE TABLE IF NOT EXISTS studio_project_workspaces(
-      project_id TEXT NOT NULL REFERENCES studio_projects(project_id) ON DELETE CASCADE,
-      principal_id TEXT NOT NULL,
-      workspace_id TEXT NOT NULL,
-      bound_at TEXT NOT NULL,
-      PRIMARY KEY(principal_id, workspace_id)
-    );
-    CREATE INDEX IF NOT EXISTS studio_project_ws_project ON studio_project_workspaces(project_id);
-  `);
+  store.db.exec(PROJECT_TABLES_DDL);
   return true;
 }
 

@@ -10,7 +10,7 @@ import {
 
 export { PLAYBOOK_BUNDLE_FORMAT, ParallelIsolation, ParallelMergeStrategy };
 
-import { DEFAULT_PLAYBOOK_ID, PLAYBOOK_SCHEMA_VERSION, StageFailurePolicy, StageKind } from '../schema.mjs';
+import { ASSISTANT_DDL, DEFAULT_PLAYBOOK_ID, PLAYBOOK_SCHEMA_VERSION, StageFailurePolicy, StageKind } from '../schema.mjs';
 export { DEFAULT_PLAYBOOK_ID, PLAYBOOK_SCHEMA_VERSION, StageFailurePolicy, StageKind };
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
@@ -338,17 +338,7 @@ export function intersectPlaybookWithPolicy(playbook, { project = null, profileB
 
 export function ensurePlaybookTable(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS studio_playbooks(
-      playbook_id TEXT NOT NULL,
-      principal_id TEXT NOT NULL,
-      name TEXT NOT NULL,
-      spec_json TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(principal_id, playbook_id)
-    );
-  `);
+  store.db.exec(ASSISTANT_DDL.playbooks);
   return true;
 }
 

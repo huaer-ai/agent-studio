@@ -3,7 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import { fields, id, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { sanitizeCommentBody } from '../sanitize.mjs';
-import { ASSISTANT_LIMITS } from '../schema.mjs';
+import { ASSISTANT_DDL, ASSISTANT_LIMITS } from '../schema.mjs';
 import {
   HumanCheckpointState, cancelHumanCheckpoint, ensureHumanCheckpointsTable, getHumanCheckpoint,
   listHumanCheckpoints, parkHumanCheckpoint, resumeHumanCheckpoint, sanitizeDigestLine,
@@ -39,29 +39,7 @@ function serializeBoundedPayload(payload) {
 
 export function ensureAssistantTriageTables(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS studio_triage_items(
-      triage_id TEXT PRIMARY KEY,
-      principal_id TEXT NOT NULL,
-      project_id TEXT,
-      environment_id TEXT,
-      source_kind TEXT NOT NULL,
-      dedupe_key TEXT,
-      priority TEXT NOT NULL CHECK(priority IN ('urgent','action','info','noise')),
-      title TEXT NOT NULL,
-      summary TEXT NOT NULL,
-      suggested_action TEXT NOT NULL DEFAULT '',
-      requires_human INTEGER NOT NULL DEFAULT 0,
-      state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','dismissed','promoted')),
-      triage_model TEXT,
-      promoted_ref TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      resolved_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS studio_triage_principal_state ON studio_triage_items(principal_id, state, updated_at);
-    CREATE INDEX IF NOT EXISTS studio_triage_dedupe ON studio_triage_items(principal_id, dedupe_key, updated_at);
-  `);
+  store.db.exec(ASSISTANT_DDL.triage);
   // Idempotent column migration for existing DBs created before promoted_ref was added.
   const cols = store.db.prepare('PRAGMA table_info(studio_triage_items)').all();
   if (!cols.some(c => c.name === 'promoted_ref')) {
