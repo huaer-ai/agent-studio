@@ -611,7 +611,7 @@ contract:
     exposes: [manageProfile, manageHost, manageEnvironment, syncEnvironmentChannel, switchSessionModel, dispatchAgentRun, controlAgentRun]
     spec: cli/rpc-dispatch.mjs
     compat: additive
-    consumers: [面板, CLI/MCP]
+    consumers: [面板, CLI/MCP, android]
     source: human
   owner_events:
     def: /agent-studio-events 实时 SSE 快照与增量
@@ -620,7 +620,7 @@ contract:
     exposes: [Environment, EnvironmentChannel, AgentRun]
     spec: cli/owner-events.mjs
     compat: additive
-    consumers: [面板, PWA]
+    consumers: [面板, PWA, android]
     source: human
   sidebar_bridge:
     def: Better Sidebar 文件/Git 透明代理

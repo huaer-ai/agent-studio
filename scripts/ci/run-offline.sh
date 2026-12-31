@@ -28,7 +28,7 @@ fi
 
 if [ -f .kernel-map/bin/check_alignment.py ] && [ -f kernel.yaml ]; then
   echo '== kernel-map alignment'
-  python3 .kernel-map/bin/check_alignment.py --root . --base HEAD
+  python3 .kernel-map/bin/check_alignment.py --root . --base HEAD --commands stop
 fi
 
 echo '== node'

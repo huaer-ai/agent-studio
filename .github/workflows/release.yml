@@ -27,7 +27,7 @@ jobs:
         run: |
           python3 -I scripts/check_docs.py
           python3 -I scripts/test_check_docs.py
-          python3 .kernel-map/bin/check_alignment.py --root . --base HEAD
+          python3 .kernel-map/bin/check_alignment.py --root . --base HEAD --commands stop
       - name: Run Go Host Daemon race tests
         run: make -C daemon test
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

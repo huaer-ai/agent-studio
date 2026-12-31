@@ -140,7 +140,7 @@ jobs:
           node-version: '24'
       - name: Pre-publish verification gate (kernel alignment, Go -race tests, bridge-ready tests)
         run: |
-          python3 .kernel-map/bin/check_alignment.py --root . --base HEAD
+          python3 .kernel-map/bin/check_alignment.py --root . --base HEAD --commands stop
           make -C daemon test
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
             NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \

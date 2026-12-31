@@ -35,10 +35,10 @@ jobs:
             echo 'The checkout does not match this pull request base.' >&2
             exit 1
           fi
-          python3 .kernel-map/bin/check_alignment.py --root . --base "$parent"
+          python3 .kernel-map/bin/check_alignment.py --root . --base "$parent" --commands stop
       - name: Kernel-map alignment (push)
         if: github.event_name != 'pull_request'
-        run: python3 .kernel-map/bin/check_alignment.py --root . --base HEAD
+        run: python3 .kernel-map/bin/check_alignment.py --root . --base HEAD --commands stop
       - name: Documentation and Python checks
         run: |
           python3 -I scripts/check_docs.py

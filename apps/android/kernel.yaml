@@ -1,0 +1,393 @@
+# 子系统内核：android（纯原生 Android 瘦客户端：Kotlin + Jetpack Compose Material 3，按 Q22 引入）
+metamodel: 2
+
+kernel:
+  name: android
+  purpose: "纯原生 Android 瘦客户端（Kotlin + Jetpack Compose Material 3，按 Q22 引入）：不内置本地执行引擎、不落盘上游模型/Git/MCP 密文，直接经已鉴权 /agent-studio-rpc/*、/agent-studio-events SSE 与域隔离预览 WebView 连接用户自有中央控制面，提供扫码配对与多控制台 Keystore 加密仓、常驻前台 SSE 通知栏一键幂等审批 + 生物识别门禁、四视图原生工作台（收件箱/看板/Muse 语音图文多模态助手/工作区 Diff·终端·端口预览）。"
+  non_goals:
+    - "不在手机内置 PRoot/Node/Docker 执行引擎，也不把上游模型/Git/MCP/代理真密文落盘到手机"
+    - "不经第三方中继服务器转发凭据或审批指令，不依赖 Google Play Services（ZXing 本地离线扫码）"
+    - "不在通知或日志回显明文 Token/API Key，不跳过确定性 op_id 幂等与生物识别门禁"
+  status: confirmed
+  date: "2026-12-31"
+  acceptance: app/src/test/java/
+
+scenario:
+  S1:
+    title: 扫码/深链配对与多控制台 Keystore 接入
+    def: 扫描二维码、解析 agentstudio://pair 或粘贴 login.url，经 GET /?token=... 握手验证后加密保存至 Android Keystore
+    actor: owner
+    steps: [pairConsole]
+    outcome: 非法协议/缺 Token 立拒，凭据仅存 AES256-GCM Keystore 且 Cookie 严格按 origin 隔离
+    examples: [E39]
+    source: human
+  S2:
+    title: 常驻 SSE 通知栏一键审批与生物识别门禁
+    def: 前台服务保活 /agent-studio-events SSE 推送脱敏审批通知，通知栏按钮与应用内经确定性 op_id 与生物识别门禁提交决策
+    actor: owner
+    steps: [syncSseStream, decideApproval]
+    outcome: 通知零密文、重复点击幂等、断线自动退避重连
+    examples: [E40, E42]
+    source: human
+  S3:
+    title: 移动任务看板、语音图文助手对话与工作区巡检
+    def: 在四视图原生工作台管理 Multica 看板任务、发起语音/拍照/相册多模态会话与巡检 Git Diff/远端终端/零打洞端口预览
+    actor: owner
+    steps: [manageWorkTask, sendChatPrompt, inspectWorkspace]
+    outcome: 全链路直连中央控制面且零上游密文落盘，401 自动单次重握并严格按 origin 隔离 Cookie
+    examples: [E41, E43, E44]
+    source: human
+
+value:
+  MainTabKind:
+    def: 底部四视图导航枚举
+    base: enum
+    values: [INBOX, TASKS, ASSISTANT, WORKSPACES]
+    anchor: app/src/main/java/ai/agentstudio/android/ui/StudioRootScreen.kt::MainTab
+    source: human
+
+object:
+  ConsoleProfile:
+    term: 控制面配对档案
+    def: 存储在 Android Keystore EncryptedSharedPreferences 中的用户自有中央控制面地址与访问令牌
+    module: android_data
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      owner_id: { type: string, immutable: true }
+      name: { type: string }
+      origin: { type: string }
+      token: { type: string }
+      sse_state: SseConnectionMachine
+    persisted: true
+    lifecycle: { retain: "Keystore 加密保存直到用户手动移除控制台", delete: hard }
+    owner: owner_id
+    readers: [owner]
+    anchor: app/src/main/java/ai/agentstudio/android/data/ConsoleStore.kt::ConsoleProfile
+    source: human
+  PendingApproval:
+    term: 移动端待审批项
+    def: 由中央 SSE/RPC 同步的沙箱待审批命令摘要及其确定性幂等 op_id
+    module: android_data
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      run_id: { type: string, immutable: true }
+      op_id: { type: string }
+      decided: { type: bool }
+    persisted: false
+    anchor: app/src/main/java/ai/agentstudio/android/data/StudioModels.kt::PendingApprovalDto
+    source: human
+  MobileWorkspaceView:
+    term: 移动工作区视图态
+    def: 移动端当前巡检的远端工作区与功能视图上下文（Diff/终端/域隔离预览）
+    module: android_data
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      tab: MainTabKind
+    persisted: false
+    anchor: app/src/main/java/ai/agentstudio/android/data/StudioModels.kt::WorkspaceDto
+    source: human
+
+link:
+  console_approval:
+    from: PendingApproval
+    to: ConsoleProfile
+    card: "n:1"
+    via: run_id
+    def: 待审批项归属当前激活的控制面配对档案
+    source: human
+
+module:
+  android_data:
+    def: 配对解析、确定性 op_id、Keystore 加密仓、域隔离 HTTP/SSE 传输与仓库层
+    kind: kernel
+    paths: [app/src/main/java/ai/agentstudio/android/data/]
+    depends_on: []
+    source: human
+  android_util:
+    def: 生物识别门禁、多模态图片压缩编码与 Material 3 主题令牌
+    kind: branch
+    paths: [app/src/main/java/ai/agentstudio/android/util/, app/src/main/java/ai/agentstudio/android/ui/theme/]
+    depends_on: [android_data]
+    source: human
+  android_screens:
+    def: 配对/离线扫码、收件箱审批、看板任务、Muse 多模态聊天与工作区 Diff/终端/预览页面
+    kind: branch
+    paths:
+      - app/src/main/java/ai/agentstudio/android/ui/pairing/
+      - app/src/main/java/ai/agentstudio/android/ui/inbox/
+      - app/src/main/java/ai/agentstudio/android/ui/tasks/
+      - app/src/main/java/ai/agentstudio/android/ui/assistant/
+      - app/src/main/java/ai/agentstudio/android/ui/workspaces/
+    depends_on: [android_data, android_util]
+    source: human
+  android_shell:
+    def: Application 容器、MainActivity 深链入口、根导航框架与前台 SSE/通知栏审批服务
+    kind: branch
+    paths:
+      - app/src/main/java/ai/agentstudio/android/StudioApp.kt
+      - app/src/main/java/ai/agentstudio/android/MainActivity.kt
+      - app/src/main/java/ai/agentstudio/android/ui/StudioRootScreen.kt
+      - app/src/main/java/ai/agentstudio/android/service/
+    depends_on: [android_data, android_util, android_screens]
+    source: human
+
+machine:
+  SseConnectionMachine:
+    object: ConsoleProfile
+    field: sse_state
+    states:
+      IDLE: 未连接或服务未运行
+      CONNECTING: 握手与建连 SSE 中
+      CONNECTED: SSE 实时长连在线
+      RECONNECTING: 断线指数退避重连中
+      ERROR: 认证或网络失败待重试
+    initial: IDLE
+    transitions:
+      - { from: IDLE, to: CONNECTING, by: syncSseStream }
+      - { from: CONNECTING, to: CONNECTED, by: syncSseStream }
+      - { from: CONNECTING, to: RECONNECTING, by: syncSseStream }
+      - { from: CONNECTING, to: ERROR, by: syncSseStream }
+      - { from: CONNECTED, to: RECONNECTING, by: syncSseStream }
+      - { from: CONNECTED, to: IDLE, by: syncSseStream }
+      - { from: RECONNECTING, to: CONNECTING, by: syncSseStream }
+      - { from: RECONNECTING, to: IDLE, by: syncSseStream }
+      - { from: ERROR, to: CONNECTING, by: syncSseStream }
+      - { from: ERROR, to: IDLE, by: syncSseStream }
+    writes_in:
+      - app/src/main/java/ai/agentstudio/android/service/StudioEventsService.kt
+      - app/src/main/java/ai/agentstudio/android/StudioApp.kt
+    scope:
+      - app/src/main/java/ai/agentstudio/android/service/StudioEventsService.kt
+      - app/src/main/java/ai/agentstudio/android/StudioApp.kt
+    anchor: app/src/main/java/ai/agentstudio/android/StudioApp.kt::SseConnectionState
+    source: human
+
+action:
+  pairConsole:
+    term: 配对并保存控制面档案
+    def: 解析扫码/深链/粘贴输入并验证协议安全，握手验证后加密写入 Keystore 凭据仓
+    module: android_data
+    on: [ConsoleProfile]
+    creates: [ConsoleProfile]
+    writes: [ConsoleProfile.origin, ConsoleProfile.token]
+    calls: [owner_rpc]
+    actors: [owner]
+    atomic: true
+    idempotent_by: natural
+    concurrency: none
+    anchor: app/src/main/java/ai/agentstudio/android/data/PairingParser.kt::PairingParser
+    source: human
+  syncSseStream:
+    term: 保活前台 SSE 实时事件流
+    def: 经前台服务订阅 /agent-studio-events，解析待审批快照并发出脱敏系统通知与退避重连
+    module: android_shell
+    on: [ConsoleProfile, PendingApproval]
+    calls: [owner_rpc]
+    actors: [owner]
+    atomic: false
+    idempotent_by: natural
+    concurrency: none
+    anchor: app/src/main/java/ai/agentstudio/android/service/StudioEventsService.kt::StudioEventsService
+    source: human
+  decideApproval:
+    term: 提交幂等审批决策
+    def: 通过通知栏动作或生物识别门禁生成确定性 SHA-256 op_id 并调用中央 agent.approve
+    module: android_shell
+    params: { op_id: string }
+    on: [PendingApproval]
+    writes: [PendingApproval.op_id, PendingApproval.decided]
+    calls: [owner_rpc]
+    actors: [owner]
+    atomic: true
+    idempotent_by: op_id
+    concurrency: none
+    anchor: app/src/main/java/ai/agentstudio/android/service/ApprovalActionReceiver.kt::ApprovalActionReceiver
+    source: human
+  manageWorkTask:
+    term: 移动端管理任务看板
+    def: 创建、筛选、推进状态及查看 Multica 任务详情与评论
+    module: android_data
+    on: [ConsoleProfile]
+    calls: [owner_rpc]
+    actors: [owner]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: app/src/main/java/ai/agentstudio/android/data/StudioRepository.kt::StudioRepository
+    source: human
+  sendChatPrompt:
+    term: 发送多模态助手对话
+    def: 经 owner-only session.chat.* 桥接拉取历史、提交文字/语音转写与压缩图片并支持中止回合
+    module: android_data
+    on: [ConsoleProfile]
+    calls: [owner_rpc]
+    actors: [owner]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: app/src/main/java/ai/agentstudio/android/data/StudioRepository.kt::StudioRepository
+    source: human
+  inspectWorkspace:
+    term: 巡检工作区 Diff、终端与端口预览
+    def: 经已鉴权 RPC 获取 Git 状态/Diff、执行受控终端命令并在 origin 锁定的 WebView 打开零打洞预览
+    module: android_data
+    on: [MobileWorkspaceView]
+    calls: [owner_rpc]
+    actors: [owner]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::StudioRpcClient
+    source: human
+
+rule:
+  I22:
+    def: 瘦客户端与域隔离：零本地执行引擎、零上游模型/Git/MCP 密文落盘；配对仅接受 http/https 且禁 userinfo；ScopedCookieJar 严格按 scheme+host+port 隔离会话 Cookie，401 自动重握单次重试
+    kind: invariant
+    on: [ConsoleProfile.origin, MobileWorkspaceView.tab]
+    enforced_by:
+      - app/src/main/java/ai/agentstudio/android/data/PairingParser.kt::PairingParser
+      - app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::ScopedCookieJar
+      - app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::StudioRpcClient
+    why: 防止手机端泄露会话 Cookie 或成为高危密钥与执行面扩张点
+    source: human
+  I23:
+    def: Keystore 加密凭据仓与通知零密文脱敏：访问令牌仅加密存于 Android Keystore AES256-GCM EncryptedSharedPreferences；URL 展示与前台 SSE 通知载荷强制脱敏，严禁泄露 Token/Bearer/API Key
+    kind: invariant
+    on: [ConsoleProfile.token]
+    enforced_by:
+      - app/src/main/java/ai/agentstudio/android/data/ConsoleStore.kt::ConsoleStore
+      - app/src/main/java/ai/agentstudio/android/data/ApprovalOpId.kt::ApprovalOpId
+      - app/src/main/java/ai/agentstudio/android/service/StudioEventsService.kt::StudioEventsService
+    why: 守住与 I17 同等级的移动锁屏零密文底线与本地静态凭据保护
+    source: human
+  I24:
+    def: 确定性幂等审批与生物识别门禁：通知栏与应用内审批均使用基于 run_id/approval_id/decision 的 SHA-256 确定性 op_id 防重放，应用内审批在硬件支持时强制经 BiometricPrompt 验证
+    kind: invariant
+    on: [PendingApproval.op_id]
+    enforced_by:
+      - app/src/main/java/ai/agentstudio/android/data/ApprovalOpId.kt::ApprovalOpId
+      - app/src/main/java/ai/agentstudio/android/util/BiometricGate.kt::BiometricGate
+      - app/src/main/java/ai/agentstudio/android/service/ApprovalActionReceiver.kt::ApprovalActionReceiver
+    why: 消除通知栏误触/重试双批风险并保护高危审批决策
+    source: human
+
+role:
+  owner:
+    term: 移动端所有者
+    def: 持有手机并经配对令牌与生物识别验证操作自有控制面的人类所有者
+    kind: human
+    anchor: app/src/main/java/ai/agentstudio/android/MainActivity.kt::MainActivity
+    source: human
+
+failure:
+  F16:
+    def: 配对 URI 非法、Token 失效（401）或控制面网络不可达
+    during: [pairConsole, manageWorkTask, sendChatPrompt, inspectWorkspace]
+    cause: rejected
+    rule: I22
+    dependency: owner_rpc
+    response: fail
+    leaves: SseConnectionMachine.ERROR
+    user_sees: 非法配对链接 / 认证失败 / 控制台不可达
+    source: human
+  F17:
+    def: 前台 SSE 长连断开或通知栏审批超时/已被处理
+    during: [syncSseStream, decideApproval]
+    cause: unavailable
+    rule: I24
+    dependency: owner_rpc
+    response: retry
+    leaves: SseConnectionMachine.RECONNECTING
+    user_sees: SSE 自动重连 / 幂等审批结果提示
+    source: human
+
+contract:
+  owner_events_in:
+    def: 订阅 control_plane 的 /agent-studio-events 实时 SSE 快照与审批通知
+    kind: event
+    direction: in
+    from: control_plane.owner_events
+    exposes: [syncSseStream, decideApproval]
+    spec: app/src/main/java/ai/agentstudio/android/service/StudioEventsService.kt
+    compat: additive
+    source: human
+
+dependency:
+  owner_rpc:
+    def: 中央控制面 /agent-studio-rpc/* 与 session.chat.* owner-only RPC
+    kind: service
+    provided_by: control_plane.owner_rpc
+    port: [app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt]
+    assumes: GET /?token=... Cookie 握手 + JSON-RPC 200 信封 + 401 过期语义
+    replaceable: hard
+    why: 瘦客户端零本地执行引擎，所有状态与动作经自有控制面完成
+    source: human
+
+quality:
+  N1:
+    def: 零 GMS 强依赖（ZXing 本地离线扫码）与 GitHub Actions CI 自动执行 Kotlin 单元测试及 Debug APK 构建
+    metric: JUnit 单元测试与 Debug APK 构建结果
+    threshold: "gradle testDebugUnitTest 与 assembleDebug 100% 通过"
+    measured_by: [app/src/test/java/ai/agentstudio/android/StudioRpcClientTest.kt]
+    source: human
+
+example:
+  E39:
+    given: 用户扫码或粘贴 login.url / agentstudio://pair 深链（或非法 javascript:/带 userinfo URL）
+    when: pairConsole
+    then: 合法输入解析出 origin 与 token 并脱敏展示；非法协议/userinfo/缺 token 立拒（I22, I23）
+    verifies: [I22, I23]
+    source: human
+  E40:
+    given: 同一待审批项多次点击允许/拒绝，且原始命令含 Bearer/sk-/token= 敏感串
+    when: decideApproval
+    then: 同一决策生成完全一致的确定性 op_id、不同决策隔离，通知文案抹除全部敏感串（I23, I24）
+    verifies: [I23, I24]
+    source: human
+  E41:
+    given: RPC 请求遇到 401 会话过期或同一主机存在不同端口/协议的两个控制台
+    when: inspectWorkspace
+    then: ScopedCookieJar 严格按 scheme+host+port 隔离 Cookie，401 自动重新握手并单次重试映射领域错误（I22）
+    verifies: [I22]
+    source: human
+  E42:
+    given: 已配对控制台开启 /agent-studio-events 实时 SSE 快照流
+    when: syncSseStream
+    then: 附带配对 origin 会话 Cookie 建立 SSE 订阅并接收待审批快照，断线自动退避重连（I22, I23）
+    ends_in: SseConnectionMachine.CONNECTED
+    verifies: [I22, I23]
+    source: human
+  E43:
+    given: 移动端在看板创建任务、推进状态并刷新列表
+    when: manageWorkTask
+    then: 通过已鉴权 /agent-studio-rpc/task.* 持久化并同步最新看板状态（I22）
+    verifies: [I22]
+    source: human
+  E44:
+    given: 移动端向助手会话发送语音转写文本与压缩图片并拉取历史记录
+    when: sendChatPrompt
+    then: 经 owner-only /agent-studio-rpc/session.chat.* 发送多模态内容并渲染历史消息（I22）
+    verifies: [I22]
+    source: human
+
+check:
+  view: compact
+  ignore:
+    - build.gradle.kts
+    - settings.gradle.kts
+    - app/build.gradle.kts
+    - gradle/
+    - app/build/
+    - .gradle/
+  limits:
+    max_file_lines: 450
+  guards:
+    forbid: [弱化类型, 吞掉异常, 跳过测试]
+  acceptance_cmd:
+    name: android-acceptance
+    run: gradle testDebugUnitTest --stacktrace
+    when: ci
