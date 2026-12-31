@@ -421,7 +421,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       h(Button, { label: `📁 ${t.wsSubWorkspaces ?? t.workspaces}`, small: true, pressed: subView === 'workspaces', onClick: () => setSubView('workspaces'), testId: 'ws-sub-workspaces' }),
       h(Button, { label: `🗂️ ${t.wsSubProjects ?? 'Projects & Budgets'}`, small: true, pressed: subView === 'projects', onClick: () => setSubView('projects'), testId: 'ws-sub-projects' }));
     if (subView === 'projects') {
-      return h('div', { className: 'as-section' }, subSwitch, h(ProjectsPanel, { t, workspaces: data.workspaces ?? [], run, busy }));
+      return h('div', { className: 'as-section' }, subSwitch, h(ProjectsPanel, { t, workspaces: data.workspaces ?? [], run, busy, onDataMutated: load }));
     }
     return h('div', { className: 'as-section' },
       subSwitch,

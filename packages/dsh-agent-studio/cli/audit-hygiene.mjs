@@ -31,6 +31,7 @@ export const AUTH_DENIED_CODES = Object.freeze(new Set([
   'memory-compact-owner-only',
   'triage-session-relay-forbidden',
   'host-tag-forbidden',
+  'project-secret-rejected',
   'task-secret-rejected',
   'memory-secret-forbidden',
   'subagent-mutation-forbidden',

@@ -54,6 +54,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     const [error, setError] = useState(null);
     const alive = useRef(true);
     const loadSeqRef = useRef(0);
+    const lastTickRef = useRef(eventTick);
 
     const loadInbox = async (silent = false) => {
       const seq = ++loadSeqRef.current;
@@ -93,6 +94,8 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     }, [refreshTick]);
 
     useEffect(() => {
+      if (eventTick === lastTickRef.current) return undefined;
+      lastTickRef.current = eventTick;
       if (!eventTick) return undefined;
       const timer = setTimeout(() => { void loadInbox(true); }, 180);
       timer.unref?.();

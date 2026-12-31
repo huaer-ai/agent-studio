@@ -59,9 +59,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
     const eventsModeRef = useRef(events.mode ?? 'idle');
     eventsModeRef.current = events.mode ?? 'idle';
-    const cockpitTopicTick = events.topicAt
+    const rawCockpitTick = events.topicAt
       ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.host ?? 0, events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0)
       : (events.lastEventAt ?? 0);
+    const cockpitTopicTick = rawCockpitTick + (events.resyncSeq ?? 0);
     const isTurnBusy = Boolean(dshTurnOpen || cockpit?.data?.active_run);
     usePromptQueueAutoDrain({ React, call, sessionId, isBusy: isTurnBusy, sendDshPrompt });
 

@@ -92,7 +92,7 @@ _（无）_
 | sleeping_awaiting_human → cancelled | `parkAndResumeCheckpoint` | owner, assistant_action | — |
 | sleeping_awaiting_human → expired | `parkAndResumeCheckpoint` | owner, assistant_action | — |
 
-**`TaskStatus`**（`AssistantTask.status`）：todo（待开始）；in_progress（进行中）；waiting_human（待人工）；blocked（受阻）；done（已完成）；cancelled（已取消）。初始 todo；终止 done, cancelled。状态只能在 `l1/assistant-tasks.mjs` 里写入；其余迁移一律非法。锚点 `schema.mjs::TaskStatus`
+**`TaskStatus`**（`AssistantTask.status`）：todo（待开始）；in_progress（进行中）；waiting_human（待人工）；blocked（受阻）；done（已完成）；cancelled（已取消）。初始 todo；终止 —。状态只能在 `l1/assistant-tasks.mjs` 里写入；其余迁移一律非法。锚点 `schema.mjs::TaskStatus`
 
 | 迁移 | 由动作 | 谁能触发 | 前置规则 |
 | --- | --- | --- | --- |
@@ -101,18 +101,24 @@ _（无）_
 | todo → blocked | `manageAssistantTask` | owner, assistant_action | — |
 | todo → done | `manageAssistantTask` | owner, assistant_action | — |
 | todo → cancelled | `manageAssistantTask` | owner, assistant_action | — |
+| in_progress → todo | `manageAssistantTask` | owner, assistant_action | — |
 | in_progress → waiting_human | `manageAssistantTask` | owner, assistant_action | — |
 | in_progress → blocked | `manageAssistantTask` | owner, assistant_action | — |
 | in_progress → done | `manageAssistantTask` | owner, assistant_action | — |
 | in_progress → cancelled | `manageAssistantTask` | owner, assistant_action | — |
+| waiting_human → todo | `manageAssistantTask` | owner, assistant_action | — |
 | waiting_human → in_progress | `manageAssistantTask` | owner, assistant_action | — |
 | waiting_human → blocked | `manageAssistantTask` | owner, assistant_action | — |
 | waiting_human → done | `manageAssistantTask` | owner, assistant_action | — |
 | waiting_human → cancelled | `manageAssistantTask` | owner, assistant_action | — |
+| blocked → todo | `manageAssistantTask` | owner, assistant_action | — |
 | blocked → in_progress | `manageAssistantTask` | owner, assistant_action | — |
 | blocked → waiting_human | `manageAssistantTask` | owner, assistant_action | — |
 | blocked → done | `manageAssistantTask` | owner, assistant_action | — |
 | blocked → cancelled | `manageAssistantTask` | owner, assistant_action | — |
+| done → todo | `manageAssistantTask` | owner, assistant_action | — |
+| done → in_progress | `manageAssistantTask` | owner, assistant_action | — |
+| cancelled → todo | `manageAssistantTask` | owner, assistant_action | — |
 
 **`WorkflowStatus`**（`WorkflowRun.workflow_status`）：queued（排队）；running（运行中）；sleeping_awaiting_human（停泊待人工）；completed（完成）；failed（失败）；cancelled（已取消）。初始 queued；终止 completed, failed, cancelled。状态只能在 `l2/workflow-engine.mjs`, `l2/workflow-helpers.mjs` 里写入；其余迁移一律非法。锚点 `schema.mjs::WorkflowStatus`
 
@@ -133,7 +139,7 @@ _（无）_
 | 动作 | 做什么 | 作用于 | 效果 | 前置 | 调用 | 模块 | 锚点 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `manageAssistantMemory()` | 写入、提议草稿、确认、归档、压缩与删除分层记忆，拒明文密钥与分诊态写入 | AssistantMemory | 创建 AssistantMemory；改 AssistantMemory.confirmed, AssistantMemory.mem_key | — | — | personal_assistant | `l1/assistant-memory.mjs::AssistantMemoryService` |
-| `manageAssistantTask()` | 创建、推进、关联环境/会话/编排与删除目标任务，禁分诊态写与明文密钥 | AssistantTask | TaskStatus: todo→in_progress；TaskStatus: todo→waiting_human；TaskStatus: todo→blocked；TaskStatus: todo→done；TaskStatus: todo→cancelled；TaskStatus: in_progress→waiting_human；TaskStatus: in_progress→blocked；TaskStatus: in_progress→done；TaskStatus: in_progress→cancelled；TaskStatus: waiting_human→in_progress；TaskStatus: waiting_human→blocked；TaskStatus: waiting_human→done；TaskStatus: waiting_human→cancelled；TaskStatus: blocked→in_progress；TaskStatus: blocked→waiting_human；TaskStatus: blocked→done；TaskStatus: blocked→cancelled；创建 AssistantTask；改 AssistantTask.title, AssistantTask.priority | — | — | personal_assistant | `l1/assistant-tasks.mjs::AssistantTaskService` |
+| `manageAssistantTask()` | 创建、推进、关联环境/会话/编排与删除目标任务，禁分诊态写与明文密钥 | AssistantTask | TaskStatus: todo→in_progress；TaskStatus: todo→waiting_human；TaskStatus: todo→blocked；TaskStatus: todo→done；TaskStatus: todo→cancelled；TaskStatus: in_progress→todo；TaskStatus: in_progress→waiting_human；TaskStatus: in_progress→blocked；TaskStatus: in_progress→done；TaskStatus: in_progress→cancelled；TaskStatus: waiting_human→todo；TaskStatus: waiting_human→in_progress；TaskStatus: waiting_human→blocked；TaskStatus: waiting_human→done；TaskStatus: waiting_human→cancelled；TaskStatus: blocked→todo；TaskStatus: blocked→in_progress；TaskStatus: blocked→waiting_human；TaskStatus: blocked→done；TaskStatus: blocked→cancelled；TaskStatus: done→todo；TaskStatus: done→in_progress；TaskStatus: cancelled→todo；创建 AssistantTask；改 AssistantTask.title, AssistantTask.priority | — | — | personal_assistant | `l1/assistant-tasks.mjs::AssistantTaskService` |
 | `ingestTriageEvent()` | 清洗归并外部高频事件、落库分诊建议并按 owner 指令解决或升级 | TriageItem | TriageState: open→dismissed；TriageState: open→promoted；创建 TriageItem；改 TriageItem.priority | — | — | personal_assistant | `l1/assistant-triage.mjs::AssistantTriageService` |
 | `parkAndResumeCheckpoint()` | 在阶段边界零进程停泊并持久化 git_ref/expected_head_sha，唤醒强核验 HEAD 防 TOCTOU | HumanCheckpoint | HumanCheckpointState: sleeping_awaiting_human→resumed；HumanCheckpointState: sleeping_awaiting_human→cancelled；HumanCheckpointState: sleeping_awaiting_human→expired；创建 HumanCheckpoint；改 HumanCheckpoint.expected_head_sha | — | — | personal_assistant | `l1/assistant-checkpoints.mjs::parkHumanCheckpoint` |
 | `managePlaybook()` | 校验零 eval 声明式编排配置包、导入导出并与 Project 策略交集裁剪 | Playbook | 创建 Playbook；改 Playbook.name, Playbook.stages_count | — | — | workflow_shell | `l2/playbook-registry.mjs::PlaybookRegistry` |
@@ -143,7 +149,7 @@ _（无）_
 
 | 编号 | 类型 | 规则 | 约束 | 为什么 | 由什么强制 |
 | --- | --- | --- | --- | --- | --- |
-| I18 | 不变量 | 记忆与任务安全边界：分诊态禁写记忆/任务，明文密钥立拒，草稿确认与硬删除仅 owner | AssistantMemory.confirmed, AssistantTask.title | 阻断外源注入投毒长期记忆与任务表（Q16） | `l1/assistant-memory.mjs::containsPlaintextSecret`, `l1/assistant-memory.mjs::AssistantMemoryService`, `l1/assistant-tasks.mjs::AssistantTaskService` |
+| I18 | 不变量 | 记忆与任务安全边界：分诊态禁写记忆/任务，明文密钥立拒，草稿确认、硬删除及终态任务重开（复检开放上限）仅 owner（Q21） | AssistantMemory.confirmed, AssistantTask.title | 阻断外源注入投毒长期记忆与任务表（Q16） | `l1/assistant-memory.mjs::containsPlaintextSecret`, `l1/assistant-memory.mjs::AssistantMemoryService`, `l1/assistant-tasks.mjs::AssistantTaskService` |
 | I19 | 不变量 | 无工具只读分诊与零进程检查点：外源建议数据信封隔离，过夜唤醒校验 HEAD 防 TOCTOU | TriageItem.priority, HumanCheckpoint.expected_head_sha | 防止外源提示注入劫持主助手及晨醒代码漂移错跑（Q14/Q17） | `l1/assistant-triage.mjs::wrapUntrustedTriageItems`, `l1/assistant-checkpoints.mjs::parkHumanCheckpoint`, `l1/assistant-checkpoints.mjs::resumeHumanCheckpoint` |
 | I20 | 不变量 | 纯声明式零 eval Playbook 与权限只减不增：禁代码键与越权字段，按 Project 策略交集裁剪 | Playbook.name | 杜绝第三方可执行代码进入中控并守住最小权限（Q15） | `l2/playbook-registry.mjs::validatePlaybookSpec`, `l2/playbook-registry.mjs::intersectPlaybookWithPolicy` |
 | I21 | 不变量 | 分离异步编排幂等续跑：op_id 幂等且重放核验参数一致，阶段级确定性 op_id 跨重启续接 | WorkflowRun.op_id, WorkflowRun.current_stage_id | 消除同步重启即死与重复派发风险（Q15） | `l2/workflow-helpers.mjs::deterministicStageOpId`, `l2/workflow-engine.mjs::WorkflowEngine` |

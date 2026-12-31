@@ -225,6 +225,7 @@ const ORCHESTRATOR_SPECS = Object.freeze([
         name: { type: 'string' },
         kind: { type: 'string', enum: ['host', 'sandbox'] },
         image: { type: 'string' },
+        project_id: { type: 'string' },
         worktree: { oneOf: [{ type: 'boolean' }, { type: 'object', additionalProperties: false, properties: { branch: { type: 'string' }, base_ref: { type: 'string' }, mode: { type: 'string', enum: ['sandbox-clone', 'host-worktree'] } } }] },
       },
     },

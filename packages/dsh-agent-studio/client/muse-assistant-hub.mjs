@@ -3,7 +3,8 @@
 // Top-level identifiers use `mh` / `MH_` prefix.
 
 const MH_TABS = Object.freeze(['tasks', 'approvals', 'identity', 'inbox']);
-const MH_APPROVAL_RE = /approval|checkpoint|permission|gate|triage\.promote|policy/i;
+const MH_APPROVAL_RE = /^(?:im\.callback\.|autopilot\.release$|checkpoint\.(?:park|resume|cancel)$|workflow\.resume$|triage\.promote$)/i;
+export const MH_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified']);
 const MH_ICO_PATHS = Object.freeze({
   tasks: 'M4 5.5h1M8 5.5h8M4 10h1M8 10h8M4 14.5h1M8 14.5h8',
   approvals: 'M10 2.5l6 2.3v4.7c0 3.7-2.6 6.7-6 8-3.4-1.3-6-4.3-6-8V4.8l6-2.3zM7.6 10.2l1.7 1.7 3.3-3.5',
@@ -22,7 +23,7 @@ const MH_ICO_PATHS = Object.freeze({
   gear: 'M10 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0-4v1.8M10 15.2V17M3 10h1.8M15.2 10H17M5 5l1.3 1.3M13.7 13.7L15 15M15 5l-1.3 1.3M6.3 13.7L5 15',
 });
 
-function mhIsZh(t) {
+export function mhIsZh(t) {
   return typeof t?.title === 'string' && /[\u4e00-\u9fff]/.test(t.title);
 }
 
@@ -32,11 +33,11 @@ function mhShortCardDate(iso) {
   if (Number.isNaN(d.getTime())) return '—';
   return `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}.${String(d.getFullYear()).slice(-2)}`;
 }
-function mhTimeOfDay(iso) {
+export function mhTimeOfDay(iso) {
   const d = iso ? new Date(iso) : null;
   return d && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
 }
-function mhRelativeAge(iso, zh) {
+export function mhRelativeAge(iso, zh) {
   const ts = iso ? Date.parse(iso) : NaN;
   if (!Number.isFinite(ts)) return '';
   const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
@@ -98,30 +99,32 @@ export function mhBuildScheduledItems({ patrol, digestSched, autopilots = [], t 
   }
   for (const r of (Array.isArray(autopilots) ? autopilots : [])) {
     if (!r) continue;
-    const sched = r.trigger_kind === 'cron' && r.cron_expr ? r.cron_expr : (r.trigger_kind || 'rule');
+    const expr = r.schedule_expr || r.cron_expr || '';
+    const sched = r.trigger_kind === 'cron' && expr ? expr : (r.trigger_kind || 'rule');
+    const enabled = r.state ? r.state === 'enabled' : r.enabled === true;
     items.push({
       id: `ap:${r.rule_id || r.name}`, kind: 'autopilot', icon: r.trigger_kind === 'cron' ? 'calendar' : 'clock',
-      ruleId: r.rule_id, title: r.name || r.rule_id,
-      enabled: r.enabled === true,
-      primarySub: r.enabled ? sched : (t.whMusePaused ?? 'Paused'),
-      secondarySub: r.enabled ? (r.repo || r.branch || (t.whMuseActive ?? 'Active')) : sched,
+      ruleId: r.rule_id, title: r.name || r.rule_id, enabled,
+      primarySub: enabled ? sched : (t.whMusePaused ?? 'Paused'),
+      secondarySub: enabled ? (r.target_repo_root || r.target_env_id || r.repo || r.branch || (t.whMuseActive ?? 'Active')) : sched,
     });
   }
   return items;
 }
 
-export function mhExtractAssistantIdentity(memories = [], t) {
+export function mhExtractAssistantIdentity(memories = [], t, serverIdentity = null) {
   const list = Array.isArray(memories) ? memories : [];
-  const nameEntry = list.find(m => m?.scope === 'global' && m?.key === 'assistant_name');
-  const soulEntry = list.find(m => m?.scope === 'global' && m?.key === 'assistant_soul');
-  const newestMemAt = list.reduce((acc, m) => {
-    const ts = m?.updated_at || m?.created_at || '';
-    return ts > acc ? ts : acc;
-  }, '');
+  const confirmedGlobal = key => list.find(m => m?.scope === 'global' && m?.confirmed !== false && !m?.archived && String(m?.key || '').toLowerCase() === key);
+  const nameEntry = confirmedGlobal('assistant_name');
+  const soulEntry = confirmedGlobal('assistant_soul');
+  const newestMemAt = list.reduce((acc, m) => { const ts = m?.updated_at || m?.created_at || ''; return ts > acc ? ts : acc; }, '');
+  const resolvedName = (serverIdentity?.name || nameEntry?.value || '').trim();
+  const resolvedSoul = (serverIdentity?.soul || soulEntry?.value || '').trim();
   return {
-    name: (nameEntry?.value || '').trim() || (t.whMuseDefaultName ?? 'Studio Assistant'),
-    soul: (soulEntry?.value || '').trim(),
-    soulUpdatedAt: soulEntry?.updated_at || soulEntry?.created_at || '',
+    name: resolvedName || (t.whMuseDefaultName ?? 'Studio Assistant'),
+    soul: resolvedSoul,
+    soulMemoryId: serverIdentity?.soul_memory_id ?? soulEntry?.memory_id ?? null,
+    soulUpdatedAt: serverIdentity?.soul_updated_at || soulEntry?.updated_at || soulEntry?.created_at || '',
     memUpdatedAt: newestMemAt,
     memCount: list.length,
     draftCount: list.filter(m => m?.confirmed === false).length,
@@ -153,8 +156,8 @@ export function createMuseAssistantChrome({ React }) {
       ev.preventDefault();
       const clean = draft.trim();
       if (!clean || !onSaveName) return;
-      await onSaveName(clean);
-      setEditing(false);
+      const res = await onSaveName(clean);
+      if (res !== false && res?.ok !== false) setEditing(false);
     };
 
     return h('div', { className: `as-muse-hero${compact ? ' is-compact' : ''}`, 'data-testid': 'muse-hero' },
@@ -234,7 +237,13 @@ export function createMuseAssistantChrome({ React }) {
   function MuseApprovalsHistory({ t, events = [] }) {
     const [expandedId, setExpandedId] = useState(null);
     const zh = mhIsZh(t);
-    const filtered = (Array.isArray(events) ? events : []).filter(e => MH_APPROVAL_RE.test(String(e?.action ?? ''))).slice(0, 20);
+    const isApprovalEvent = e => {
+      const act = String(e?.action ?? '');
+      if (MH_APPROVAL_RE.test(act)) return true;
+      if (act === 'agent.control' && (e?.details?.command === 'approve' || e?.outcome === 'approved' || e?.outcome === 'denied')) return true;
+      return false;
+    };
+    const filtered = (Array.isArray(events) ? events : []).filter(isApprovalEvent).slice(0, 20);
     return h('div', { className: 'as-muse-section', 'data-testid': 'muse-approvals-history' },
       h('div', { className: 'as-muse-sec-head is-static' }, h('span', { className: 'as-muse-sec-title' }, t.whMuseApprovalsHistory ?? 'Approvals history')),
       filtered.length === 0
@@ -257,7 +266,12 @@ export function createMuseAssistantChrome({ React }) {
   function MuseSoulMemoryCards({ t, identity, busy = false, onSaveSoul, onOpenMemory }) {
     const [soulOpen, setSoulOpen] = useState(false);
     const [soulDraft, setSoulDraft] = useState(identity.soul);
-    const submitSoul = async ev => { ev.preventDefault(); if (!onSaveSoul) return; await onSaveSoul(soulDraft.trim()); setSoulOpen(false); };
+    const submitSoul = async ev => {
+      ev.preventDefault();
+      if (!onSaveSoul) return;
+      const res = await onSaveSoul(soulDraft.trim());
+      if (res !== false && res?.ok !== false) setSoulOpen(false);
+    };
     return h('div', { className: 'as-muse-section', 'data-testid': 'muse-identity-section' },
       h('div', { className: 'as-muse-cards-grid' },
         h('button', { type: 'button', className: 'as-muse-vault-card is-soul', 'data-testid': 'muse-card-soul', onClick: () => { setSoulDraft(identity.soul); setSoulOpen(v => !v); } },
@@ -284,179 +298,4 @@ export function createMuseAssistantChrome({ React }) {
   }
 
   return { MhIco, RowIcon, MuseHeader, MuseTabBar, MuseScheduledList, MuseApprovalsHistory, MuseSoulMemoryCards };
-}
-
-export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
-  const h = React.createElement;
-  const { useState, useEffect, useRef } = React;
-  const { MhIco, RowIcon, MuseHeader, MuseTabBar, MuseScheduledList, MuseApprovalsHistory, MuseSoulMemoryCards } = createMuseAssistantChrome({ React });
-
-  return function MuseAssistantDrawer({ t, eventTick = 0, refreshTick = 0, onOpenSession, onOpenAssistant, onOpenRuns, onOpenPrTab, onSendPrompt }) {
-    const [tab, setTab] = useState('tasks');
-    const [data, setData] = useState({ patrol: null, digestSched: null, autopilots: [], tasks: [], inbox: null, checkpoints: [], audit: [], memories: [], triage: [] });
-    const [quickTitle, setQuickTitle] = useState('');
-    const [addingTask, setAddingTask] = useState(false);
-    const [showMemList, setShowMemList] = useState(false);
-    const [busy, setBusy] = useState(false);
-    const [loaded, setLoaded] = useState(false);
-    const [error, setError] = useState(null);
-    const alive = useRef(true);
-    const seqRef = useRef(0);
-    const lastTickRef = useRef(eventTick);
-
-    const loadAll = async () => {
-      const seq = ++seqRef.current;
-      try {
-        const res = await Promise.allSettled([
-          call('assistant.patrol.status', {}), call('assistant.digest_schedule.get', {}), call('autopilot.list', {}),
-          call('task.list', { include_closed: true, limit: 40 }), call('inbox.summary', {}), call('checkpoint.list', { state: 'sleeping_awaiting_human', limit: 30 }),
-          call('audit.list', { limit: 40 }), call('memory.list', { limit: 80 }), call('triage.list', { state: 'open', limit: 30 }),
-        ]);
-        if (!alive.current || seqRef.current !== seq) return;
-        const val = i => (res[i].status === 'fulfilled' ? res[i].value : null);
-        setData({
-          patrol: val(0)?.patrol ?? null, digestSched: val(1)?.schedule ?? null,
-          autopilots: Array.isArray(val(2)?.rules) ? val(2).rules : (Array.isArray(val(2)?.autopilots) ? val(2).autopilots : []),
-          tasks: Array.isArray(val(3)?.tasks) ? val(3).tasks : [], inbox: val(4) ?? null,
-          checkpoints: Array.isArray(val(5)?.checkpoints) ? val(5).checkpoints : [], audit: Array.isArray(val(6)?.events) ? val(6).events : [],
-          memories: Array.isArray(val(7)?.entries) ? val(7).entries : [], triage: Array.isArray(val(8)?.items) ? val(8).items : [],
-        });
-        setLoaded(true);
-        setError(null);
-      } catch (err) { if (alive.current && seqRef.current === seq) { setLoaded(true); setError(err); } }
-    };
-
-    useEffect(() => { alive.current = true; void loadAll(); return () => { alive.current = false; }; }, []);
-    useEffect(() => { if (refreshTick > 0) void loadAll(); }, [refreshTick]);
-    useEffect(() => {
-      if (eventTick === lastTickRef.current) return undefined;
-      lastTickRef.current = eventTick;
-      if (!eventTick) return undefined;
-      const tm = setTimeout(() => { void loadAll(); }, 220);
-      tm.unref?.();
-      return () => clearTimeout(tm);
-    }, [eventTick]);
-
-    const act = async fn => {
-      if (busy) return;
-      setBusy(true); setError(null);
-      try { await fn(); if (alive.current) await loadAll(); }
-      catch (err) { if (alive.current) setError(err); }
-      finally { if (alive.current) setBusy(false); }
-    };
-
-    const zh = mhIsZh(t);
-    const identity = mhExtractAssistantIdentity(data.memories, t);
-    const scheduled = mhBuildScheduledItems({ patrol: data.patrol, digestSched: data.digestSched, autopilots: data.autopilots, t });
-    const pendingApprovals = Array.isArray(data.inbox?.approvals) ? data.inbox.approvals : [];
-    const unreadRuns = Array.isArray(data.inbox?.unread) ? data.inbox.unread : [];
-    const badges = {
-      tasks: data.tasks.filter(x => x.status === 'waiting_human' || x.status === 'blocked').length,
-      approvals: pendingApprovals.length + data.checkpoints.length,
-      identity: identity.draftCount,
-      inbox: data.triage.length + unreadRuns.length,
-    };
-
-    const addQuickTask = ev => {
-      ev.preventDefault();
-      if (!quickTitle.trim()) return;
-      void act(async () => {
-        await call('task.create', { title: quickTitle.trim(), priority: 'normal', status: 'todo' });
-        setQuickTitle(''); setAddingTask(false);
-      });
-    };
-
-    return h('div', { className: 'as-muse-drawer', 'data-testid': 'muse-sidebar-drawer' },
-      error ? h(Problem, { t, error, testId: 'muse-drawer-error' }) : null,
-      h(MuseHeader, {
-        t, identity, patrol: data.patrol, compact: true, busy,
-        onSaveName: name => act(() => call('memory.put', { scope: 'global', category: 'preference', key: 'assistant_name', value: name })),
-      }),
-      h(MuseTabBar, { t, activeTab: tab, onSelect: setTab, badges }),
-      tab === 'tasks' ? h('div', { className: 'as-muse-pane', 'data-testid': 'muse-drawer-pane-tasks', 'data-loaded': String(loaded) },
-        !loaded ? h('div', { className: 'as-muted', style: { fontSize: '12.5px', padding: '6px 2px' } }, t.loading ?? 'Loading…') : null,
-        loaded ? h(MuseScheduledList, {
-          t, items: scheduled, patrolMins: data.patrol?.interval_minutes || 15, busy,
-          onTogglePatrol: enabled => act(() => call('assistant.patrol.set', { enabled, interval_minutes: data.patrol?.interval_minutes || 15 })),
-          onPatrolInterval: mins => act(() => call('assistant.patrol.set', { enabled: data.patrol?.enabled === true, interval_minutes: mins })),
-          onRunPatrol: onSendPrompt ? () => onSendPrompt(zh ? '请立即执行一次跨工作区多目标巡检并汇报进展。' : 'Run a cross-workspace multi-goal patrol now.', 'queue') : null,
-          onToggleDigest: enabled => act(() => call('assistant.digest_schedule.set', { enabled, hour_utc: data.digestSched?.hour_utc ?? 1, minute_utc: data.digestSched?.minute_utc ?? 0 })),
-        }) : null,
-        loaded ? h('div', { className: 'as-muse-section' },
-          h('div', { className: 'as-muse-sec-head is-static' },
-            h('span', { className: 'as-muse-sec-title' }, t.whMuseTodayTitle ?? 'Today & Active'),
-            h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: () => setAddingTask(v => !v), 'data-testid': 'muse-drawer-add-task' }, t.whMuseQuickAddTask ?? '+ New task')),
-          addingTask ? h('form', { className: 'as-row', onSubmit: addQuickTask },
-            h('input', { className: 'as-input as-grow', value: quickTitle, placeholder: t.agFormTitle ?? 'Goal title', onChange: e => setQuickTitle(e.target.value), 'data-testid': 'muse-drawer-task-input' }),
-            h(Button, { label: t.save ?? 'Save', small: true, variant: 'primary', submit: true, disabled: busy || !quickTitle.trim() })) : null,
-          data.tasks.length === 0 ? h('div', { className: 'as-muted', style: { fontSize: '12.5px' } }, t.whMuseTodayEmpty)
-            : h('div', { className: 'as-muse-list' },
-                ...data.tasks.slice(0, 10).map(task => {
-                  const done = task.status === 'done';
-                  return h('div', { key: task.task_id, className: 'as-muse-row', 'data-testid': 'muse-drawer-task-row' },
-                    h('button', {
-                      type: 'button', className: `as-muse-check${done ? ' is-done' : ''}`, disabled: busy,
-                      title: done ? 'Reopen' : 'Complete',
-                      onClick: () => act(() => call('task.update', { task_id: task.task_id, status: done ? 'in_progress' : 'done' })),
-                    }, h(MhIco, { name: done ? 'check' : 'circle', size: 17, sw: 1.5 })),
-                    h('div', { className: 'as-muse-row-body' },
-                      h('div', { className: 'as-muse-row-title' }, task.title),
-                      (task.progress_note || task.next_step) ? h('div', { className: 'as-muse-row-sub' }, task.progress_note || task.next_step) : null,
-                      h('div', { className: 'as-muse-row-meta' }, mhTimeOfDay(task.updated_at) || mhRelativeAge(task.updated_at, zh))),
-                    task.session_id && onOpenSession ? h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: () => onOpenSession(task.session_id) }, '↗') : null);
-                }))) : null) : null,
-      tab === 'approvals' ? h('div', { className: 'as-muse-pane', 'data-testid': 'muse-drawer-pane-approvals' },
-        pendingApprovals.length > 0 ? h('div', { className: 'as-muse-section' },
-          h('div', { className: 'as-muse-sec-head is-static' },
-            h('span', { className: 'as-muse-sec-title' }, t.whMuseApprovalsPending ? t.whMuseApprovalsPending(pendingApprovals.length) : `Pending (${pendingApprovals.length})`)),
-          ...pendingApprovals.map(a => h('div', { key: a.run_id || a.approval_id, className: 'as-muse-row', 'data-tone': 'bad' },
-            h(RowIcon, { kind: 'alert' }),
-            h('div', { className: 'as-muse-row-body' },
-              h('div', { className: 'as-muse-row-title' }, a.title || a.tool || a.backend || a.run_id),
-              h('div', { className: 'as-muse-row-sub' }, a.workspace_name || a.environment_id || '')),
-            h(Button, { label: t.open ?? 'Open', small: true, variant: 'primary', onClick: () => (a.session_id && onOpenSession ? onOpenSession(a.session_id) : onOpenRuns?.()) })))) : null,
-        data.checkpoints.length > 0 ? h('div', { className: 'as-muse-section' },
-          ...data.checkpoints.map(cp => h('div', { key: cp.checkpoint_id, className: 'as-muse-row' },
-            h(RowIcon, { kind: 'moon' }),
-            h('div', { className: 'as-muse-row-body' },
-              h('div', { className: 'as-muse-row-title' }, cp.title),
-              cp.summary ? h('div', { className: 'as-muse-row-sub' }, cp.summary) : null),
-            h(Button, { label: t.as1ResumeBtn ?? 'Resume', small: true, variant: 'primary', disabled: busy, onClick: () => act(() => call('checkpoint.resume', { checkpoint_id: cp.checkpoint_id })) })))) : null,
-        h(MuseApprovalsHistory, { t, events: data.audit })) : null,
-      tab === 'identity' ? h('div', { className: 'as-muse-pane', 'data-testid': 'muse-drawer-pane-identity' },
-        h(MuseSoulMemoryCards, {
-          t, identity, busy,
-          onSaveSoul: val => act(() => call('memory.put', { scope: 'global', category: 'preference', key: 'assistant_soul', value: val || 'Default helpful personal assistant.' })),
-          onOpenMemory: () => setShowMemList(v => !v),
-        }),
-        showMemList ? h('div', { className: 'as-muse-list', style: { marginTop: '6px' } },
-          ...data.memories.slice(0, 15).map(m => h('div', { key: m.memory_id, className: 'as-muse-row' },
-            h('div', { className: 'as-muse-row-body' },
-              h('div', { className: 'as-muse-row-title as-mono' }, m.key),
-              h('div', { className: 'as-muse-row-sub' }, m.value)),
-            m.confirmed === false ? h(Button, { label: t.as1ConfirmBtn ?? 'Confirm', small: true, variant: 'primary', disabled: busy, onClick: () => act(() => call('memory.confirm', { memory_id: m.memory_id })) }) : null))) : null) : null,
-      tab === 'inbox' ? h('div', { className: 'as-muse-pane', 'data-testid': 'muse-drawer-pane-inbox' },
-        h('div', { className: 'as-muse-sec-head is-static' },
-          h('span', { className: 'as-muse-sec-title' }, t.whMuseInboxTitle ?? 'Inbox'),
-          onOpenAssistant ? h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', title: t.whMuseInboxSettings, 'aria-label': t.whMuseInboxSettings, onClick: () => onOpenAssistant() }, h(MhIco, { name: 'gear', size: 15, sw: 1.5 })) : null),
-        data.triage.length === 0 && unreadRuns.length === 0
-          ? h('div', { className: 'as-muted', style: { fontSize: '12.5px' } }, t.whMuseInboxEmpty)
-          : h('div', { className: 'as-muse-list' },
-              ...data.triage.map(item => h('div', { key: item.triage_id, className: 'as-muse-row', 'data-testid': 'muse-drawer-triage-row' },
-                h('div', { className: 'as-muse-row-body' },
-                  h('div', { className: 'as-row' },
-                    h('span', { className: 'as-muse-row-meta' }, `↗ ${item.source_kind}`),
-                    h('span', { className: 'as-grow' }),
-                    h('span', { className: 'as-muse-row-meta' }, mhRelativeAge(item.created_at, zh))),
-                  h('div', { className: 'as-muse-row-title' }, item.title),
-                  item.summary ? h('div', { className: 'as-muse-row-sub' }, item.summary) : null,
-                  h('div', { className: 'as-actions', style: { marginTop: '4px' } },
-                    h(Button, { label: t.as1PromoteAssistantBtn ?? 'Send to Assistant', small: true, variant: 'primary', disabled: busy, onClick: () => act(() => call('triage.promote', { triage_id: item.triage_id, mode: 'assistant' })) }),
-                    h(Button, { label: t.as1DismissBtn ?? 'Dismiss', small: true, variant: 'ghost', disabled: busy, onClick: () => act(() => call('triage.resolve', { triage_id: item.triage_id, state: 'dismissed' })) }))))),
-              ...unreadRuns.slice(0, 8).map(r => h('div', { key: r.run_id, className: 'as-muse-row' },
-                h('div', { className: 'as-muse-row-body' },
-                  h('div', { className: 'as-muse-row-title' }, `${r.backend || 'agent'} · ${r.workspace_name || r.environment_id || r.run_id}`),
-                  r.summary ? h('div', { className: 'as-muse-row-sub' }, r.summary) : null),
-                h(Button, { label: '✓', small: true, variant: 'ghost', disabled: busy, onClick: () => act(() => call('inbox.settle', { run_ids: [r.run_id] })) })))) ) : null);
-  };
 }

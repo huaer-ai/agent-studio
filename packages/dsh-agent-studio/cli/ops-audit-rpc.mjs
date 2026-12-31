@@ -66,14 +66,18 @@ function parseDetailsJson(raw) {
   try { return redactDetails(JSON.parse(raw || '{}')); } catch { return {}; }
 }
 
+const APPROVAL_CATEGORY_SQL = "(action IN ('im.callback.approved','im.callback.denied','im.callback.failed','autopilot.release','checkpoint.park','checkpoint.resume','checkpoint.cancel','workflow.resume','triage.promote') OR (action = 'agent.control' AND (outcome IN ('approved','denied') OR details_json LIKE '%\"command\":\"approve\"%')))";
+
 export function listAuditEvents(principal, input, { store }) {
-  fields(input ?? {}, ['action', 'outcome', 'query', 'limit', 'before_created_at'], []);
+  fields(input ?? {}, ['action', 'outcome', 'query', 'category', 'limit', 'before_created_at'], []);
   requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
 
   const rawLimit = input?.limit === undefined ? 50 : Number(input.limit);
   requireThat(Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= MAX_AUDIT_LIMIT, 'invalid-input', `limit must be 1..${MAX_AUDIT_LIMIT}`);
   const action = input?.action !== undefined && String(input.action).trim() !== '' ? text(input.action, 'action', 120).trim() : null;
   const outcome = input?.outcome !== undefined && String(input.outcome).trim() !== '' ? text(input.outcome, 'outcome', 64).trim() : null;
+  const category = input?.category !== undefined && String(input.category).trim() !== '' ? text(input.category, 'category', 32).trim() : null;
+  requireThat(!category || category === 'approvals', 'invalid-input', 'category must be "approvals"');
   const query = input?.query !== undefined && String(input.query).trim() !== '' ? text(input.query, 'query', 160).trim() : null;
   const before = input?.before_created_at !== undefined && String(input.before_created_at).trim() !== ''
     ? text(input.before_created_at, 'before_created_at', 64).trim()
@@ -81,6 +85,7 @@ export function listAuditEvents(principal, input, { store }) {
 
   const where = ['principal_id = ?'];
   const params = [principal];
+  if (category === 'approvals') where.push(APPROVAL_CATEGORY_SQL);
   if (action) {
     if (action.endsWith('.*')) { where.push("action LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(action.slice(0, -1))}%`); }
     else { where.push('action = ?'); params.push(action); }

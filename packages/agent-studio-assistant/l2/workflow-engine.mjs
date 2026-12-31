@@ -3,7 +3,7 @@
 // - Crash-safe deterministic `op_id` reuse delegated to `workflow-stage-runner.mjs`.
 // - Atomic CAS + AbortController on cancelWorkflow / resumeWorkflow / #driveRun (zero resurrection or orphan runs).
 // - Enforces `depends_on`, `allowed_host_tags`, `effective_max_budget_usd`, and zero-process `sleeping_awaiting_human`.
-import { fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { StudioError, fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { DEFAULT_PLAYBOOK_ID, StageFailurePolicy, StageKind, intersectPlaybookWithPolicy, validatePlaybookSpec } from './playbook-registry.mjs';
 import {
   StageStatus, TERMINAL_WORKFLOW_STATUSES, WorkflowStatus, applyWorkflowResumeCas,
@@ -107,10 +107,14 @@ export class WorkflowEngine {
       return { workflow: this.getRun(principal, existing.workflow_run_id), idempotent_replay: true };
     }
 
-    const playbook = input.ephemeral_spec
+    const isEphemeral = Boolean(input.ephemeral_spec);
+    const playbook = isEphemeral
       ? validatePlaybookSpec(input.ephemeral_spec)
       : this.#playbooks.get(principal, input.playbook_id ? text(input.playbook_id, 'playbook_id', 64) : DEFAULT_PLAYBOOK_ID);
     const playbookId = playbook.playbook_id;
+    if (isEphemeral && (playbookId === DEFAULT_PLAYBOOK_ID || this.#playbooks?.has?.(principal, playbookId))) {
+      throw new StudioError('playbook-privilege-escalation', `ephemeral_spec cannot spoof registered playbook_id "${playbookId}"`);
+    }
     requireThat(typeof input.goal === 'string' && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(input.goal), 'invalid-input', 'goal must be a valid string');
     const goal = sanitizeOutputText(input.goal.trim(), 4000);
     requireThat(goal.length >= 1 && goal.length <= 4000, 'invalid-input', 'goal must be 1..4000 chars');
@@ -122,7 +126,7 @@ export class WorkflowEngine {
     const resolvedCtx = (await this.#resolveContext?.(principal, { project_id: input.project_id ?? null, environment_id: envId })) ?? {};
     const project = resolvedCtx.project ?? null;
     const projectId = project?.project_id ?? (input.project_id ? text(input.project_id, 'project_id', 128) : null);
-    const policy = intersectPlaybookWithPolicy(playbook, { project, profileBackends: resolvedCtx.profileBackends ?? null, profileMcpNames: resolvedCtx.profileMcpNames ?? null });
+    const policy = intersectPlaybookWithPolicy(playbook, { project, profileBackends: resolvedCtx.profileBackends ?? null, profileMcpNames: resolvedCtx.profileMcpNames ?? null, isEphemeral });
     assertHostTagsAllowed(policy.allowed_host_tags, resolvedCtx.hostTags);
 
     const startHold = this.#budgetGuard?.checkAndReserve?.({

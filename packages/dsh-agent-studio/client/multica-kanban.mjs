@@ -25,26 +25,50 @@ function mkIsOverdue(iso, status) {
   return Number.isFinite(ts) && ts < Date.now() - 86_400_000;
 }
 
+const MK_DONE_CAP = 12;
+
 export function createMulticaKanban({ React }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect = () => {} } = React;
 
   return function MulticaKanban({
-    t, tasks = [], showProject = true, projName, busy = false, zh = false,
+    t, tasks = [], showProject = true, projName, busy = false, zh = false, search = '',
     onSelectTask, onMoveTask, onQuickCreate,
   }) {
     const [dragTaskId, setDragTaskId] = useState(null);
     const [dragOverCol, setDragOverCol] = useState(null);
     const [addingCol, setAddingCol] = useState(null);
     const [draftTitle, setDraftTitle] = useState('');
+    const [pendingMoves, setPendingMoves] = useState({});
+    const [showAllDone, setShowAllDone] = useState(false);
 
-    const submitQuick = (ev, col) => {
+    useEffect(() => { setPendingMoves({}); }, [tasks]);
+
+    const effectiveTasks = tasks.map(x => (x && pendingMoves[x.task_id] ? { ...x, status: pendingMoves[x.task_id] } : x));
+
+    const moveCard = async (taskId, targetStatus) => {
+      if (!taskId || !onMoveTask) return;
+      setPendingMoves(prev => ({ ...prev, [taskId]: targetStatus }));
+      try {
+        const res = await onMoveTask(taskId, targetStatus);
+        if (res && res.ok === false) {
+          setPendingMoves(prev => { const n = { ...prev }; delete n[taskId]; return n; });
+        }
+      } catch (err) {
+        void err;
+        setPendingMoves(prev => { const n = { ...prev }; delete n[taskId]; return n; });
+      }
+    };
+
+    const submitQuick = async (ev, col) => {
       ev.preventDefault();
       const title = draftTitle.trim();
       if (!title || busy || !onQuickCreate) return;
-      setDraftTitle('');
-      setAddingCol(null);
-      void onQuickCreate(col.targetStatus, title);
+      const res = await onQuickCreate(col.targetStatus, title);
+      if (!res || res.ok !== false) {
+        setDraftTitle('');
+        setAddingCol(null);
+      }
     };
 
     const handleDrop = (ev, col) => {
@@ -53,27 +77,34 @@ export function createMulticaKanban({ React }) {
       setDragOverCol(null);
       setDragTaskId(null);
       if (!tid || busy || !onMoveTask) return;
-      const item = tasks.find(x => x.task_id === tid);
+      const item = effectiveTasks.find(x => x.task_id === tid);
       if (!item || col.statuses.includes(item.status)) return;
-      void onMoveTask(tid, col.targetStatus);
+      void moveCard(tid, col.targetStatus);
     };
 
     return h('div', { className: 'as-kb-board', 'data-testid': 'mc-kanban-board' },
       ...MK_COLUMNS.map((col, colIdx) => {
-        const colTasks = tasks.filter(x => x && col.statuses.includes(x.status));
+        let colTasks = effectiveTasks.filter(x => x && col.statuses.includes(x.status));
+        if (col.id === 'done') {
+          colTasks = [...colTasks].sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+        }
+        const totalInCol = colTasks.length;
+        const visibleTasks = col.id === 'done' && !showAllDone && colTasks.length > MK_DONE_CAP
+          ? colTasks.slice(0, MK_DONE_CAP)
+          : colTasks;
         const isOver = dragOverCol === col.id;
         return h('section', {
           key: col.id, className: 'as-kb-col', 'data-col': col.id,
           'data-drag-over': isOver ? 'true' : undefined,
           'data-testid': `kb-col-${col.id}`,
           onDragOver: ev => { ev.preventDefault(); if (dragOverCol !== col.id) setDragOverCol(col.id); },
-          onDragLeave: ev => { if (!ev.currentTarget?.contains?.(ev.relatedTarget)) setDragOverCol(null); },
+          onDragLeave: ev => { if (!ev.currentTarget?.contains?.(ev.relatedTarget)) setDragOverCol(cur => (cur === col.id ? null : cur)); },
           onDrop: ev => handleDrop(ev, col),
         },
           h('header', { className: 'as-kb-col-head' },
             h('span', { className: 'as-dot', 'data-tone': col.tone }),
             h('span', { className: 'as-kb-col-title' }, t[col.titleKey] ?? col.fallback),
-            h('span', { className: 'as-kb-col-count' }, String(colTasks.length)),
+            h('span', { className: 'as-kb-col-count' }, String(totalInCol)),
             h('span', { className: 'as-grow' }),
             onQuickCreate ? h('button', {
               type: 'button', className: 'as-ms-plus-btn',
@@ -85,7 +116,7 @@ export function createMulticaKanban({ React }) {
 
           addingCol === col.id ? h('form', {
             className: 'as-kb-quick-form', 'data-testid': `kb-quick-form-${col.id}`,
-            onSubmit: ev => submitQuick(ev, col),
+            onSubmit: ev => void submitQuick(ev, col),
             onKeyDown: ev => { if (ev.key === 'Escape') { ev.stopPropagation(); setAddingCol(null); } },
           },
             h('input', {
@@ -99,16 +130,16 @@ export function createMulticaKanban({ React }) {
               h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: () => setAddingCol(null) }, t.cancel ?? 'Cancel'))) : null,
 
           h('div', { className: 'as-kb-col-body' },
-            colTasks.length === 0
-              ? h('div', { className: 'as-kb-empty' }, t.whBoardEmptyCol ?? 'No tasks')
-              : colTasks.map(task => {
+            visibleTasks.length === 0
+              ? h('div', { className: 'as-kb-empty' }, search ? (zh ? '无匹配任务' : 'No matches') : (t.whBoardEmptyCol ?? 'No tasks'))
+              : visibleTasks.map(task => {
                   const prevCol = colIdx > 0 ? MK_COLUMNS[colIdx - 1] : null;
                   const nextCol = colIdx < MK_COLUMNS.length - 1 ? MK_COLUMNS[colIdx + 1] : null;
                   const sub = task.progress_note || task.next_step || '';
                   const due = mkShortDue(task.due_at);
                   const overdue = mkIsOverdue(task.due_at, task.status);
                   return h('article', {
-                    key: task.task_id, className: 'as-kb-card',
+                    key: task.task_id, className: `as-kb-card${col.id === 'done' ? ' is-done' : ''}`,
                     draggable: !busy, tabIndex: 0, role: 'button',
                     'data-testid': `kb-card-${task.task_id}`,
                     'data-dragging': dragTaskId === task.task_id ? 'true' : undefined,
@@ -136,22 +167,25 @@ export function createMulticaKanban({ React }) {
                         showProject && task.project_id && projName ? h('span', { className: 'as-kb-tag' }, projName(task.project_id)) : null,
                         task.workspace_name ? h('span', { className: 'as-kb-tag' }, task.workspace_name) : null,
                         due ? h('span', { className: `as-kb-tag as-mono${overdue ? ' is-overdue' : ''}` }, due) : null),
-                      h('div', { className: 'as-kb-card-move', onClick: ev => ev.stopPropagation() },
+                      h('div', { className: 'as-kb-card-move', onClick: ev => ev.stopPropagation(), onKeyDown: ev => ev.stopPropagation() },
                         prevCol ? h('button', {
                           type: 'button', className: 'as-kb-move-btn', disabled: busy,
                           title: `${t.whBoardMovePrev ?? 'Move back'} · ${t[prevCol.titleKey] ?? prevCol.fallback}`,
                           'aria-label': `${t.whBoardMovePrev ?? 'Move back'} ${task.title}`,
                           'data-testid': `kb-move-prev-${task.task_id}`,
-                          onClick: () => onMoveTask?.(task.task_id, prevCol.targetStatus),
+                          onClick: () => void moveCard(task.task_id, prevCol.targetStatus),
                         }, '←') : null,
                         nextCol ? h('button', {
                           type: 'button', className: 'as-kb-move-btn', disabled: busy,
                           title: `${t.whBoardMoveNext ?? 'Advance'} · ${t[nextCol.titleKey] ?? nextCol.fallback}`,
                           'aria-label': `${t.whBoardMoveNext ?? 'Advance'} ${task.title}`,
                           'data-testid': `kb-move-next-${task.task_id}`,
-                          onClick: () => onMoveTask?.(task.task_id, nextCol.targetStatus),
+                          onClick: () => void moveCard(task.task_id, nextCol.targetStatus),
                         }, '→') : null)));
-                })));
+                }),
+            col.id === 'done' && !showAllDone && totalInCol > MK_DONE_CAP
+              ? h('button', { type: 'button', className: 'as-muse-see-all', 'data-testid': 'kb-done-show-all', onClick: () => setShowAllDone(true) },
+                  zh ? `展开全部已完成 (${totalInCol})` : `Show all ${totalInCol} done`) : null));
       }));
   };
 }

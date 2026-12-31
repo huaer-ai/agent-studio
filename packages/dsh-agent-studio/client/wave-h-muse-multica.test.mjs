@@ -291,13 +291,14 @@ test('Wave H: Multica WorkHubTab scopes by Project, opens Task Detail, updates r
     calls.push([method, payload]);
     if (method === 'task.list') return { tasks };
     if (method === 'task.update') { Object.assign(tasks[0], payload); return { task: tasks[0] }; }
-    if (method === 'workflow.list') return { workflows: [{ workflow_run_id: 'wfr-1', playbook_id: 'default-general', project_id: 'prj-auto', status: 'running', goal: 'Migrate', stages: [{ stage_id: 'implement', kind: 'agent', status: 'completed', run_id: 'run-1', output_summary: 'automate-spec.md v5' }] }] };
+    if (method === 'workflow.list') return { workflows: [{ workflow_run_id: 'wfr-1', playbook_id: 'default-general', project_id: 'prj-auto', status: 'running', goal: 'Migrate', artifacts: { spec_doc: 'automate-spec.md v5' }, stages: [{ stage_id: 'implement', kind: 'agent', status: 'completed', remote_run_id: 'run-1', output_summary: 'automate-spec.md v5' }] }] };
     if (method === 'playbook.list') return { playbooks: [{ playbook_id: 'default-general', name: 'Default General' }] };
     if (method === 'inbox.summary') return { approvals: [], unread: [] };
     if (method === 'triage.list') return { items: [] };
     if (method === 'checkpoint.list') return { checkpoints: [] };
     if (method === 'budget.ledger.status') return { today_usd: 1.45, month_usd: 68.64 };
-    if (method === 'agent.events') return { events: [{ kind: 'tool', text: 'Ran unit tests: PASS' }] };
+    if (method === 'agent.history') return { runs: [] };
+    if (method === 'agent.replay') return { events: [{ seq: 1, kind: 'tool', data: { text: 'Ran unit tests: PASS' } }] };
     if (method === 'session.create_managed') return { session_id: 'sess-new' };
     if (method === 'workflow.start') return { workflow: { workflow_run_id: 'wfr-2', status: 'running' } };
     return { ok: true };
@@ -313,8 +314,8 @@ test('Wave H: Multica WorkHubTab scopes by Project, opens Task Detail, updates r
         { workspace_id: 'ws-2', name: 'extra-repo', dsh_workspace_id: 'dws-2', state: 'ready', connection: { state: 'connected' } },
       ],
       runs: [
-        { run_id: 'run-1', backend: 'claude-code', state: 'failed', session_id: 'sess-1', environment_id: 'ws-1', summary: 'Verification retry needed', usage: { cost_usd: 0.47 }, started_at: '2026-12-30T10:00:00Z', finished_at: '2026-12-30T10:08:49Z' },
-        { run_id: 'run-2', backend: 'codex', state: 'completed', session_id: 'sess-1', environment_id: 'ws-1', summary: 'All checks passed', usage: { cost_usd: 0.57 }, started_at: '2026-12-30T11:00:00Z', finished_at: '2026-12-30T11:02:00Z' },
+        { run_id: 'run-1', backend: 'claude-code', state: 'failed', session_id: 'sess-1', environment_id: 'ws-1', label: 'Verification retry needed', usage_summary: { cost_usd: 0.47 }, started_at: '2026-12-30T10:00:00Z', finished_at: '2026-12-30T10:08:49Z' },
+        { run_id: 'run-2', backend: 'codex', state: 'completed', session_id: 'sess-1', environment_id: 'ws-1', label: 'All checks passed', usage_summary: { cost_usd: 0.57 }, started_at: '2026-12-30T11:00:00Z', finished_at: '2026-12-30T11:02:00Z' },
       ],
     },
     run: async (_n, fn) => fn(), busy: null, go: () => {},
@@ -354,12 +355,11 @@ test('Wave H: Multica WorkHubTab scopes by Project, opens Task Detail, updates r
   assert.deepEqual(openedSessions, ['sess-new']);
   tree = h.render(h.React.createElement(WorkHub, props));
 
-  // Launch workflow from task detail
+  // Launch workflow from task detail (links task_id atomically on workflow.start)
   byId(tree, 'mc-launch-wf-toggle').props.onClick();
   tree = h.render(h.React.createElement(WorkHub, props));
   await byId(tree, 'mc-launch-wf-form').props.onSubmit({ preventDefault() {} });
-  assert.ok(calls.some(([m, p]) => m === 'workflow.start' && p.environment_id === 'ws-1' && p.project_id === 'prj-auto'));
-  assert.ok(calls.some(([m, p]) => m === 'task.update' && p.workflow_run_id === 'wfr-2'));
+  assert.ok(calls.some(([m, p]) => m === 'workflow.start' && p.environment_id === 'ws-1' && p.project_id === 'prj-auto' && p.task_id === 'task-eos21'));
 });
 
 test('Wave H3: Multica Kanban Board switches List/Board, groups 4 columns, supports quick-move, DnD drop & inline column create', async () => {

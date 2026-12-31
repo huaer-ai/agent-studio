@@ -381,8 +381,8 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
   },
   {
     name: 'studio_workflow_start',
-    description: 'Launch a detached async persistent Layer 2 WorkflowRun from a declarative Playbook; returns workflow_run_id immediately and survives restarts.',
-    parameters: { required: ['goal'], properties: { op_id: { type: 'string' }, playbook_id: { type: 'string' }, project_id: { type: 'string' }, environment_id: { type: 'string' }, goal: { type: 'string' }, inputs: { type: 'object', additionalProperties: true } } },
+    description: 'Launch a detached async persistent Layer 2 WorkflowRun from a declarative Playbook; returns workflow_run_id immediately and survives restarts (pass optional task_id to link it to a Goal Board task).',
+    parameters: { required: ['goal'], properties: { op_id: { type: 'string' }, playbook_id: { type: 'string' }, project_id: { type: 'string' }, environment_id: { type: 'string' }, task_id: { type: 'string' }, goal: { type: 'string' }, inputs: { type: 'object', additionalProperties: true } } },
     method: 'workflow.start',
   },
   {

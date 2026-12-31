@@ -516,7 +516,7 @@ button.as-mc-artifact-row,button.as-mc-log-row{cursor:pointer}
 button.as-mc-artifact-row:hover,button.as-mc-log-row:hover{background:var(--as-hover)}
 .as-mc-log-text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @container (max-width:860px){.as-mc-detail-grid{grid-template-columns:minmax(0,1fr);gap:18px}.as-mc-rail{position:static;border-left:0;border-top:1px solid var(--as-soft);padding:14px 0 0}}
-@container (max-width:820px){.as-tabs.as-ms-sidebar{border-right:0;border-bottom:1px solid var(--as-soft);padding:0 0 8px}.as-ms-group-head,.as-ms-divider,.as-ms-more-link{display:none}}
+@container (max-width:820px){.as-tabs.as-ms-sidebar{border-right:0;border-bottom:1px solid var(--as-soft);padding:0 0 8px}.as-ms-divider{display:none}.as-ms-group-head{padding:2px 4px;flex:none}.as-ms-more-link{padding:4px 8px;flex:none}}
 /* Wave H3: Multica Kanban Board & List/Board View Switcher */
 .as-kb-view-seg{display:inline-flex;align-items:center;padding:2px;border-radius:8px;background:color-mix(in srgb,var(--as-hover) 58%,transparent);gap:2px}
 .as-kb-view-btn{display:inline-flex;align-items:center;gap:5px;border:0;border-radius:6px;background:transparent;color:var(--as-muted);font:inherit;font-size:12px;font-weight:500;padding:4px 9px;cursor:pointer;transition:background .12s,color .12s,box-shadow .12s}

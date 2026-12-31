@@ -1,7 +1,7 @@
 // Layer 1 Proactive Multi-Goal Patrol backed by DSH 0.4 native `dsh-schedule` (Q14, Q16, I3).
 // Reuses DSH's durable scheduler targeting strictly the verified Resident Personal Assistant session
 // (`target: { kind: 'session', sessionId }`) — zero reinvented scheduler, zero raw untrusted injection.
-import { fields, now, requireThat } from '../store.mjs';
+import { fields, now, requireThat, text } from '../store.mjs';
 import { assertResidentTargetSafeAsync, ensureResidentAssistantHome } from './assistant-home.mjs';
 
 const PATROL_KV_PREFIX = 'studio_assistant_patrol';
@@ -115,12 +115,17 @@ export async function configureAssistantPatrol(principal, input, { ctx, store, w
   const sched = getScheduleService(ctx);
   requireThat(Boolean(sched && typeof sched.create === 'function' && typeof sched.edit === 'function'), 'schedule-unavailable', 'dsh-schedule service is not mounted');
 
-  let targetSessionId = typeof input?.session_id === 'string' && input.session_id.trim() ? input.session_id.trim() : null;
+  let targetSessionId = input?.session_id !== undefined && input?.session_id !== null && input?.session_id !== ''
+    ? text(input.session_id, 'session_id', 160)
+    : null;
   if (!targetSessionId && enabled) {
     const home = await ensureResidentAssistantHome(principal, { ctx, workspaces, store, getSessionPersistence });
     targetSessionId = home.session_id ?? null;
   }
   if (targetSessionId) {
+    const registry = typeof ctx?.get === 'function' ? (ctx.get('workspaceRegistry') ?? ctx.workspaceRegistry) : ctx?.workspaceRegistry;
+    const archived = Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds : [];
+    requireThat(!archived.includes(targetSessionId), 'session-archived', `session "${targetSessionId}" is archived and cannot be used for patrol`);
     await assertResidentTargetSafeAsync(ctx, targetSessionId, { sessionPersistence: getSessionPersistence });
   }
   if (enabled) {

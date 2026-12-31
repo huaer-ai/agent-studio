@@ -11,18 +11,8 @@ import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
 import { extractConciseStderrError } from './dsh-llm-bridge-format.mjs';
 
 export const WORKFLOW_RPC_METHODS = Object.freeze([
-  'playbook.list',
-  'playbook.get',
-  'playbook.register',
-  'playbook.export',
-  'playbook.import',
-  'playbook.remove',
-  'workflow.start',
-  'workflow.list',
-  'workflow.get',
-  'workflow.resume',
-  'workflow.cancel',
-  'workflow.reconcile',
+  'playbook.list', 'playbook.get', 'playbook.register', 'playbook.export', 'playbook.import', 'playbook.remove',
+  'workflow.start', 'workflow.list', 'workflow.get', 'workflow.resume', 'workflow.cancel', 'workflow.reconcile',
 ]);
 
 const WORKFLOW_METHOD_SET = new Set(WORKFLOW_RPC_METHODS);
@@ -353,7 +343,7 @@ export function createWorkflowEnginePorts({
 }
 
 export async function dispatchWorkflowRpc(method, input, signal, principal, {
-  playbooks, workflowEngine, workspaces, git, via = null,
+  playbooks, workflowEngine, workspaces, git, assistantTasks = null, via = null,
 } = {}) {
   const requireOwnerActor = opName => {
     requireThat(
@@ -363,48 +353,51 @@ export async function dispatchWorkflowRpc(method, input, signal, principal, {
     );
   };
   switch (method) {
-    case 'playbook.list': {
+    case 'playbook.list':
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, []);
       return { playbooks: playbooks.list(principal) };
-    }
-    case 'playbook.get': {
+    case 'playbook.get':
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, ['playbook_id'], ['playbook_id']);
       return { playbook: playbooks.get(principal, text(input.playbook_id, 'playbook_id', 64)) };
-    }
-    case 'playbook.register': {
+    case 'playbook.register':
       requireOwnerActor('playbook.register');
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, ['spec'], ['spec']);
       return { playbook: playbooks.register(principal, input.spec) };
-    }
-    case 'playbook.export': {
+    case 'playbook.export':
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, ['playbook_id', 'include_builtin']);
-      return playbooks.exportBundle(principal, {
-        playbook_id: input.playbook_id ? text(input.playbook_id, 'playbook_id', 64) : null,
-        include_builtin: input.include_builtin === true,
-      });
-    }
-    case 'playbook.import': {
+      return playbooks.exportBundle(principal, { playbook_id: input.playbook_id ? text(input.playbook_id, 'playbook_id', 64) : null, include_builtin: input.include_builtin === true });
+    case 'playbook.import':
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, ['bundle', 'overwrite', 'dry_run'], ['bundle']);
       if (input.dry_run !== true) requireOwnerActor('playbook.import');
-      return playbooks.importBundle(principal, input.bundle, {
-        overwrite: input.overwrite === true,
-        dry_run: input.dry_run === true,
-      });
-    }
-    case 'playbook.remove': {
+      return playbooks.importBundle(principal, input.bundle, { overwrite: input.overwrite === true, dry_run: input.dry_run === true });
+    case 'playbook.remove':
       requireOwnerActor('playbook.remove');
       requireThat(Boolean(playbooks), 'playbook-registry-unavailable', 'playbook registry is not mounted');
       fields(input, ['playbook_id'], ['playbook_id']);
       return playbooks.remove(principal, text(input.playbook_id, 'playbook_id', 64));
-    }
     case 'workflow.start': {
       requireThat(Boolean(workflowEngine), 'workflow-engine-unavailable', 'workflow engine is not mounted');
-      return workflowEngine.startWorkflow(principal, input);
+      fields(input ?? {}, ['op_id', 'playbook_id', 'project_id', 'environment_id', 'goal', 'inputs', 'task_id'], ['goal']);
+      const taskId = input?.task_id ? text(input.task_id, 'task_id', 128) : null;
+      const { task_id: _tid, ...wfInput } = input ?? {};
+      const existingTask = taskId ? (requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted'), assistantTasks.get(principal, taskId)) : null;
+      if (existingTask) {
+        requireThat(existingTask.status !== 'done' && existingTask.status !== 'cancelled', 'invalid-state', `task "${taskId}" is closed`);
+        const reqPid = wfInput.project_id ? text(wfInput.project_id, 'project_id', 128) : null;
+        requireThat(!existingTask.project_id || !reqPid || existingTask.project_id === reqPid, 'cross-project-forbidden', `task "${taskId}" belongs to another project (Q16)`);
+        if (existingTask.project_id && !reqPid) wfInput.project_id = existingTask.project_id;
+      }
+      const started = await workflowEngine.startWorkflow(principal, wfInput);
+      if (existingTask && started?.workflow?.workflow_run_id) {
+        const actor = (via === 'mcp' || via === 'orchestrator') ? 'assistant_action' : 'owner';
+        assistantTasks.update(principal, taskId, { workflow_run_id: started.workflow.workflow_run_id, ...(started.workflow.environment_id ? { environment_id: started.workflow.environment_id } : {}), ...(existingTask.status === 'todo' ? { status: 'in_progress' } : {}) }, { actor, triageMode: false });
+      }
+      return started;
     }
     case 'workflow.list': {
       requireThat(Boolean(workflowEngine), 'workflow-engine-unavailable', 'workflow engine is not mounted');

@@ -398,7 +398,7 @@ export const AUTOMATION_TEXT = {
     wbTabPr: 'PR',
     wbTabScripts: '脚本',
     wbTabPreview: '预览',
-    wbTabRuns: '任务',
+    wbTabRuns: '运行',
     wbTabWorktree: '工作树',
     wbTabVerify: ':ro 验证',
     previewDetectedLabel: '活动端口:',

@@ -122,7 +122,7 @@ export function createProjectsPanel({ React, call, Badge, Button, Field, TextInp
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'project-save' }))));
   }
 
-  return function ProjectsPanel({ t, workspaces = [], run, busy }) {
+  return function ProjectsPanel({ t, workspaces = [], run, busy, onDataMutated }) {
     const [projects, setProjects] = useState([]);
     const [spendById, setSpendById] = useState({});
     const [showArchived, setShowArchived] = useState(false);
@@ -191,6 +191,7 @@ export function createProjectsPanel({ React, call, Badge, Button, Field, TextInp
           if (!alive.current) return;
           setEditing(null);
           await refresh(showArchived);
+          onDataMutated?.();
         }),
       }) : null,
       loaded && projects.length === 0 && !editing ? h(Empty, { text: t.pjEmpty ?? 'No projects yet.' }) : null,
@@ -219,7 +220,7 @@ export function createProjectsPanel({ React, call, Badge, Button, Field, TextInp
                   h(Button, {
                     label: t.pjArchiveConfirm ?? 'Confirm archive', small: true, variant: 'danger', disabled: busy !== null,
                     testId: `project-archive-confirm-${proj.project_id}`,
-                    onClick: () => { setConfirmArchiveId(null); return run(`project-archive:${proj.project_id}`, async () => { await call('project.archive', { project_id: proj.project_id }); if (alive.current) await refresh(showArchived); }); },
+                    onClick: () => { setConfirmArchiveId(null); return run(`project-archive:${proj.project_id}`, async () => { await call('project.archive', { project_id: proj.project_id }); if (alive.current) { await refresh(showArchived); onDataMutated?.(); } }); },
                   }),
                   h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setConfirmArchiveId(null), testId: `project-archive-cancel-${proj.project_id}` }))) : null),
           proj.description ? h('div', { className: 'as-muted', style: { marginTop: '4px', fontSize: '12px' } }, proj.description) : null,
@@ -235,7 +236,7 @@ export function createProjectsPanel({ React, call, Badge, Button, Field, TextInp
                 label: '×', small: true, variant: 'ghost', disabled: busy !== null,
                 title: t.pjUnbindBtn ?? 'Unbind', ariaLabel: `${t.pjUnbindBtn ?? 'Unbind'} ${wsName(wid)}`,
                 testId: `project-unbind-${proj.project_id}-${wid}`,
-                onClick: () => run(`project-unbind:${wid}`, async () => { await call('project.unbind_workspace', { workspace_id: wid }); if (alive.current) await refresh(showArchived); }),
+                onClick: () => run(`project-unbind:${wid}`, async () => { await call('project.unbind_workspace', { workspace_id: wid }); if (alive.current) { await refresh(showArchived); onDataMutated?.(); } }),
               }) : null)),
             !isArchived && availableWs.length > 0 ? h(React.Fragment, null,
               h('select', {
@@ -254,6 +255,7 @@ export function createProjectsPanel({ React, call, Badge, Button, Field, TextInp
                   if (!alive.current) return;
                   setBindDraft(prev => ({ ...prev, [proj.project_id]: '' }));
                   await refresh(showArchived);
+                  onDataMutated?.();
                 }),
               })) : null));
       }));

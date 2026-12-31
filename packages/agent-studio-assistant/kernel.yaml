@@ -266,25 +266,31 @@ machine:
     field: status
     states: { todo: 待开始, in_progress: 进行中, waiting_human: 待人工, blocked: 受阻, done: 已完成, cancelled: 已取消 }
     initial: todo
-    terminal: [done, cancelled]
+    terminal: []
     transitions:
       - { from: todo, to: in_progress, by: manageAssistantTask }
       - { from: todo, to: waiting_human, by: manageAssistantTask }
       - { from: todo, to: blocked, by: manageAssistantTask }
       - { from: todo, to: done, by: manageAssistantTask }
       - { from: todo, to: cancelled, by: manageAssistantTask }
+      - { from: in_progress, to: todo, by: manageAssistantTask }
       - { from: in_progress, to: waiting_human, by: manageAssistantTask }
       - { from: in_progress, to: blocked, by: manageAssistantTask }
       - { from: in_progress, to: done, by: manageAssistantTask }
       - { from: in_progress, to: cancelled, by: manageAssistantTask }
+      - { from: waiting_human, to: todo, by: manageAssistantTask }
       - { from: waiting_human, to: in_progress, by: manageAssistantTask }
       - { from: waiting_human, to: blocked, by: manageAssistantTask }
       - { from: waiting_human, to: done, by: manageAssistantTask }
       - { from: waiting_human, to: cancelled, by: manageAssistantTask }
+      - { from: blocked, to: todo, by: manageAssistantTask }
       - { from: blocked, to: in_progress, by: manageAssistantTask }
       - { from: blocked, to: waiting_human, by: manageAssistantTask }
       - { from: blocked, to: done, by: manageAssistantTask }
       - { from: blocked, to: cancelled, by: manageAssistantTask }
+      - { from: done, to: todo, by: manageAssistantTask }
+      - { from: done, to: in_progress, by: manageAssistantTask }
+      - { from: cancelled, to: todo, by: manageAssistantTask }
     writes_in: [l1/assistant-tasks.mjs]
     scope: [l1/assistant-tasks.mjs]
     anchor: schema.mjs::TaskStatus
@@ -394,7 +400,7 @@ action:
 
 rule:
   I18:
-    def: 记忆与任务安全边界：分诊态禁写记忆/任务，明文密钥立拒，草稿确认与硬删除仅 owner
+    def: 记忆与任务安全边界：分诊态禁写记忆/任务，明文密钥立拒，草稿确认、硬删除及终态任务重开（复检开放上限）仅 owner（Q21）
     kind: invariant
     on: [AssistantMemory.confirmed, AssistantTask.title]
     enforced_by: [l1/assistant-memory.mjs::containsPlaintextSecret, l1/assistant-memory.mjs::AssistantMemoryService, l1/assistant-tasks.mjs::AssistantTaskService]
