@@ -159,6 +159,14 @@ decision:
     why: "消除热备与迁移盲区，同时在不拆库不拆插件前提下解除 control_plane 80/80 与 extensions 74/80 视界上限并实现 L1/L2 100% 内核级契约与不变量守护"
     deviates: "仅在内核文档与纯 Node 包层面解耦 L1/L2，运行时维持单库单插件单面板"
     source: human
+  Q20:
+    question: "内核保护区深度优化（Schema v22 复合索引、嵌套 SAVEPOINT 事务、Go ringbuf 环形队列、router/agent-run 拆解与 DDL 去重对齐）如何落地？"
+    options:
+      A: "① SQLite 升至 Schema v22 为 approval_nonces/audit_events/autopilot_runs/studio_triage_items/budget_ledger_entries 补齐 10 条复合二级索引；② Store.transaction() 用 SAVEPOINT 支持嵌套事务与局部回滚；③ Go ringbuf.Buffer 改 O(1) 环形数组 + O(log N) 二分 + 锁外 JSON 序列化并补齐 role_guard/attach Go 单测；④ router/agent-run.mjs 拆出 agent-run-reconcile.mjs 保持全锚点与 writes_in；⑤ control_plane 与 assistant 内部单真源复用 DDL、extensions-port 注册 Phase B 迁移并以 CI 结构比对测试杜绝跨包 DDL 漂移"
+      B: "维持 Schema v21 无复合索引、裸 BEGIN/COMMIT 与 O(N) ringbuf copy"
+    chosen: A
+    why: "消除热表全表扫描、嵌套事务崩溃、高吞吐事件流写锁抖动与 445/450 行贴边风险，同时严格遵守 KC-01/N1 单向无环边界"
+    source: human
 
 log:
   - date: "2026-12-04"
@@ -189,6 +197,10 @@ log:
     change: 锁定 Q19：SQLite 升至 Schema v21 正式纳入 studio_assistant_tasks 与热备校验，并按 Q13 拆分第四纯 Node 子系统内核 assistant（建模 L1/L2 全部对象、状态机、I18–I21 与 E32–E38 实测验收，维持单库单插件单面板无环 DAG）
     why: 消除跨工作区目标表的迁移与热备盲区，并解除 80 元素/24 KB 内核视界上限以实现 L1/L2 完整契约守护
     affected: [control_plane, extensions, assistant]
+  - date: "2026-12-31"
+    change: 锁定 Q20：落地 5 项内核保护区优化（Schema v22 复合索引、Store SAVEPOINT 嵌套事务、Go ringbuf O(1) 环形数组与锁外序列化 + Go 单测补齐、router/agent-run-reconcile.mjs 拆解及单真源 DDL 对齐）
+    why: 消除高负载下的查询全扫、嵌套事务报错、ringbuf O(N) 写锁卡顿与 router 450 行上限贴边风险
+    affected: [daemon, control_plane, extensions, assistant]
 
 check:
   view: compact

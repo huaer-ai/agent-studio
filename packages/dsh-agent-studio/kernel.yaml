@@ -172,7 +172,7 @@ link:
 
 module:
   store:
-    def: SQLite 内核与 v21 迁移
+    def: SQLite 内核与 v22 迁移（SAVEPOINT + 复合索引）
     kind: kernel
     paths: [store.mjs, store-migrations.mjs]
     depends_on: []
@@ -631,7 +631,7 @@ contract:
     consumers: [Sidebar]
     source: human
   sqlite_schema:
-    def: 单一 SQLite（Schema v21：L1–L3 10 表含目标任务与 hosts.transport）
+    def: 单一 SQLite（Schema v22：L1–L3 10 表含复合索引、SAVEPOINT 与 hosts.transport）
     kind: db
     exposes: [Host, Profile, Environment]
     spec: store.mjs

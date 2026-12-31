@@ -14,14 +14,30 @@ import { switchSessionModel } from '../cli/orchestrator-tools.mjs';
 import { relativePath } from '../transfer/file-transfer.mjs';
 import { parseStatus, unsafeConfigKeys } from '../git/git-parse.mjs';
 
-test('E1, E2, E3, E4: ProfileService, HostProvider, WorkspaceProvider & SessionRouter enforce I1-I6, I9-I10 across Schema v21', async t => {
+test('E1, E2, E3, E4: ProfileService, HostProvider, WorkspaceProvider & SessionRouter enforce I1-I6, I9-I10 across Schema v22', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'as-core-acc-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(dir);
   t.after(() => store.close());
-  assert.equal(CURRENT_SCHEMA_VERSION, 21);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 21);
+  assert.equal(CURRENT_SCHEMA_VERSION, 22);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 22);
   assert.ok(store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='studio_assistant_tasks'").get());
+  for (const idx of ['approval_nonces_approval_unused', 'audit_events_principal_created', 'autopilot_runs_principal_created', 'studio_triage_dedupe_created', 'budget_ledger_principal_created']) {
+    assert.ok(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(idx), `missing Schema v22 index ${idx}`);
+  }
+  store.transaction(() => {
+    store.db.prepare('INSERT INTO deployment VALUES(?,?)').run('acc_sp_outer', '1');
+    assert.throws(() => store.transaction(() => {
+      store.db.prepare('INSERT INTO deployment VALUES(?,?)').run('acc_sp_inner_fail', '1');
+      throw new Error('inner-rollback');
+    }), /inner-rollback/);
+    store.transaction(() => {
+      store.db.prepare('INSERT INTO deployment VALUES(?,?)').run('acc_sp_inner_ok', '1');
+    });
+  });
+  assert.equal(store.db.prepare('SELECT value FROM deployment WHERE key=?').get('acc_sp_outer')?.value, '1');
+  assert.equal(store.db.prepare('SELECT value FROM deployment WHERE key=?').get('acc_sp_inner_ok')?.value, '1');
+  assert.equal(store.db.prepare('SELECT value FROM deployment WHERE key=?').get('acc_sp_inner_fail'), undefined);
 
   // E1: ProfileService rejects plaintext secrets (I2) & incompatible bindings (I9), updates in-place (Q9=A).
   const profiles = new ProfileService({ store, credentials: () => ({ describe: async () => [], resolve: async () => null }) });

@@ -6,7 +6,7 @@ import { StudioError, fields, id, now, requireThat, text } from '../../dsh-agent
 import { redactForgeSecrets, stripUnsafeText } from '../sanitize.mjs';
 import { containsPlaintextSecret } from './assistant-memory.mjs';
 
-import { TaskPriority, TaskStatus } from '../schema.mjs';
+import { ASSISTANT_DDL, TaskPriority, TaskStatus } from '../schema.mjs';
 export { TaskPriority, TaskStatus };
 
 const VALID_STATUSES = new Set(Object.values(TaskStatus));
@@ -71,31 +71,7 @@ function assertTaskMutationAllowed({ actor = 'owner', triageMode = false } = {})
 
 export function ensureAssistantTasksTable(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS studio_assistant_tasks(
-      task_id TEXT PRIMARY KEY,
-      principal_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      notes TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'todo' CHECK(status IN ('todo','in_progress','waiting_human','blocked','done','cancelled')),
-      priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('high','normal','low')),
-      project_id TEXT,
-      environment_id TEXT,
-      session_id TEXT,
-      workflow_run_id TEXT,
-      run_id TEXT,
-      pr_binding_id TEXT,
-      next_step TEXT NOT NULL DEFAULT '',
-      progress_note TEXT NOT NULL DEFAULT '',
-      due_at TEXT,
-      created_by TEXT NOT NULL DEFAULT 'owner',
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      completed_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS studio_tasks_principal_status ON studio_assistant_tasks(principal_id, status, updated_at);
-    CREATE INDEX IF NOT EXISTS studio_tasks_principal_env ON studio_assistant_tasks(principal_id, environment_id);
-  `);
+  store.db.exec(ASSISTANT_DDL.tasks);
   return true;
 }
 

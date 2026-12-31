@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { applyPhaseBMigrations, applyControlPlaneMigrations } from './store-migrations.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 21;
+export const CURRENT_SCHEMA_VERSION = 22;
 
 export const HostState = Object.freeze({
   registering: 'registering',
@@ -199,6 +199,9 @@ export function migrateLegacyOpFingerprintsDb(db) {
 }
 
 export class Store {
+  #txDepth = 0;
+  #spSeq = 0;
+
   constructor(root) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     chmodSync(root, 0o700);
@@ -372,9 +375,34 @@ export class Store {
   close() { this.db.close(); }
 
   transaction(fn) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try { const result = fn(); this.db.exec('COMMIT'); return result; }
-    catch (error) { try { this.db.exec('ROLLBACK'); } catch (rbErr) { void rbErr; } throw error; }
+    const nested = this.#txDepth > 0 || this.db.isTransaction === true;
+    if (!nested) {
+      this.db.exec('BEGIN IMMEDIATE');
+      this.#txDepth = 1;
+      try {
+        const result = fn();
+        this.db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try { this.db.exec('ROLLBACK'); } catch (rbErr) { void rbErr; }
+        throw error;
+      } finally {
+        this.#txDepth = 0;
+      }
+    }
+    const sp = `sp_${++this.#spSeq}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    this.#txDepth += 1;
+    try {
+      const result = fn();
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (error) {
+      try { this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`); } catch (rbErr) { void rbErr; }
+      throw error;
+    } finally {
+      this.#txDepth -= 1;
+    }
   }
 
   audit(principal, action, resource, outcome, details = {}) {

@@ -2,6 +2,7 @@
 // remote run aggregation (no LIMIT 1000 cap, includes estimated_cost_usd & fail-closed floor) +
 // global & per-Project hard caps with pre-flight concurrency reservation holds.
 import { StudioError, id } from '../store.mjs';
+import { BUDGET_LEDGER_DDL } from '../store-migrations.mjs';
 import { estimateBudgetCostUsd, summarizeRunUsage } from './run-usage.mjs';
 import {
   createSessionEnvScopeResolver, createSessionProjectResolver, effectiveRunCostUsd, formatBudgetExceededMessage,
@@ -20,31 +21,7 @@ const RESERVATION_STALE_MS = 30 * 60_000;
 
 export function ensureBudgetLedgerTable(store) {
   if (!store?.db || typeof store.db.exec !== 'function') return false;
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS budget_ledger_entries(
-      entry_id TEXT PRIMARY KEY,
-      principal_id TEXT NOT NULL,
-      project_id TEXT,
-      source TEXT NOT NULL,
-      ref_id TEXT,
-      provider TEXT,
-      model TEXT,
-      input_tokens INTEGER NOT NULL DEFAULT 0,
-      output_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-      cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-      reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-      cost_usd REAL NOT NULL DEFAULT 0,
-      estimated INTEGER NOT NULL DEFAULT 0,
-      day_key TEXT NOT NULL,
-      month_key TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS budget_ledger_principal_day ON budget_ledger_entries(principal_id, day_key);
-    CREATE INDEX IF NOT EXISTS budget_ledger_principal_month ON budget_ledger_entries(principal_id, month_key);
-    CREATE INDEX IF NOT EXISTS budget_ledger_project_day ON budget_ledger_entries(project_id, day_key);
-    CREATE INDEX IF NOT EXISTS budget_ledger_project_month ON budget_ledger_entries(project_id, month_key);
-  `);
+  store.db.exec(BUDGET_LEDGER_DDL);
   return true;
 }
 

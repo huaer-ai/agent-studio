@@ -1,5 +1,6 @@
 // Exported assembly surface of packages/agent-studio-assistant (listed in systems.assistant.exports).
 export {
+  ASSISTANT_DDL,
   ASSISTANT_LIMITS,
   ASSISTANT_TABLES,
   DEFAULT_PLAYBOOK_ID,

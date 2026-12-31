@@ -16,13 +16,16 @@ func TestR5RingBufferByteCapEvictionAndZeroing(t *testing.T) {
 	}
 
 	b.mu.RLock()
-	retained := len(b.items)
+	retained := b.count
 	totalBytes := b.totalBytes
-	backing := b.items[:cap(b.items)]
-	for i := retained; i < len(backing); i++ {
-		if backing[i].ev.Data != nil || backing[i].bytes != 0 {
+	active := make(map[int]bool, b.count)
+	for i := 0; i < b.count; i++ {
+		active[(b.head+i)%len(b.ring)] = true
+	}
+	for i := range b.ring {
+		if !active[i] && (b.ring[i].ev.Data != nil || b.ring[i].bytes != 0) {
 			b.mu.RUnlock()
-			t.Fatalf("evicted backing slot %d was not zeroed for GC: %+v", i, backing[i])
+			t.Fatalf("evicted circular ring slot %d was not zeroed for GC: %+v", i, b.ring[i])
 		}
 	}
 	b.mu.RUnlock()

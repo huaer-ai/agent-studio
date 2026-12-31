@@ -50,14 +50,14 @@ test('KC-01 & KC-02: single extensions-port boundary, zero store->extensions/ass
   assert.doesNotMatch(fleetSrc, /UPDATE\s+workspaces\s+SET/i);
 });
 
-test('KC-05 & KC-09 & Q19: Schema v21 includes all 10 L1/L2/L3 tables (incl. studio_assistant_tasks), hosts.transport=daemon, and backup/verify validation', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'as-r7-v21-'));
+test('KC-05 & KC-09 & Q19 & Q20: Schema v22 includes all 10 L1/L2/L3 tables, composite indexes, hosts.transport=daemon, and backup/verify validation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'as-r7-v22-'));
   const backupDir = join(dir, 'backup');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new Store(join(dir, 'state'));
   t.after(() => store.close());
-  assert.equal(CURRENT_SCHEMA_VERSION, 21);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 21);
+  assert.equal(CURRENT_SCHEMA_VERSION, 22);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 22);
 
   const hosts = new HostProvider({ store });
   const h = await hosts.registerBootstrapped(store.principal, {
@@ -68,12 +68,12 @@ test('KC-05 & KC-09 & Q19: Schema v21 includes all 10 L1/L2/L3 tables (incl. stu
   assert.equal(rawTransport, 'daemon');
 
   const backed = backupState({ state: join(dir, 'state'), out: backupDir });
-  assert.equal(backed.schema_version, 21);
+  assert.equal(backed.schema_version, 22);
   assert.equal(backed.rows.studio_projects, 0);
   assert.equal(backed.rows.studio_assistant_tasks, 0);
   assert.equal(backed.rows.studio_workflow_runs, 0);
   const verified = verifyBackup(backupDir);
-  assert.equal(verified.manifest.schema_version, 21);
+  assert.equal(verified.manifest.schema_version, 22);
 
   // Drop one L2 table from a tampered backup snapshot -> verifyBackup must fail closed on Schema v21.
   const tamperedDir = join(dir, 'tampered');
