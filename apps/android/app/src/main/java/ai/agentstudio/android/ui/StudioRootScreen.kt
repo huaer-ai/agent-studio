@@ -17,6 +17,7 @@ import ai.agentstudio.android.ui.workspaces.BudgetAnalyticsDialog
 import ai.agentstudio.android.ui.workspaces.DiffViewerScreen
 import ai.agentstudio.android.ui.workspaces.PrCenterScreen
 import ai.agentstudio.android.ui.workspaces.PreviewWebScreen
+import ai.agentstudio.android.ui.workspaces.RaceAndVerifyScreen
 import ai.agentstudio.android.ui.workspaces.TerminalScreen
 import ai.agentstudio.android.ui.workspaces.WorkspacesScreen
 import androidx.compose.foundation.background
@@ -46,6 +47,7 @@ private sealed interface OverlayRoute {
     data class Chat(val sessionId: String, val title: String) : OverlayRoute
     data class Diff(val workspace: WorkspaceDto) : OverlayRoute
     data class PrCenter(val workspace: WorkspaceDto) : OverlayRoute
+    data class RaceVerify(val workspace: WorkspaceDto) : OverlayRoute
     data class Terminal(val workspace: WorkspaceDto) : OverlayRoute
     data class Preview(val workspace: WorkspaceDto) : OverlayRoute
 }
@@ -198,6 +200,17 @@ fun StudioRootScreen(
             return
         }
 
+        is OverlayRoute.RaceVerify -> {
+            val profile = activeProfile ?: return
+            RaceAndVerifyScreen(
+                profile = profile,
+                repository = app.repository,
+                workspace = route.workspace,
+                onBack = { overlay = OverlayRoute.None },
+            )
+            return
+        }
+
         is OverlayRoute.Terminal -> {
             val profile = activeProfile ?: return
             TerminalScreen(
@@ -316,6 +329,7 @@ fun StudioRootScreen(
                     refreshSignal = refreshSignal,
                     onOpenDiff = { ws -> overlay = OverlayRoute.Diff(ws) },
                     onOpenPr = { ws -> overlay = OverlayRoute.PrCenter(ws) },
+                    onOpenRaceVerify = { ws -> overlay = OverlayRoute.RaceVerify(ws) },
                     onOpenTerminal = { ws -> overlay = OverlayRoute.Terminal(ws) },
                     onOpenPreview = { ws -> overlay = OverlayRoute.Preview(ws) },
                     onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
