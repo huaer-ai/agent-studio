@@ -452,7 +452,8 @@ describe('Wave D — Live feedback fixes (HTML preview, model memory, proactive 
     try {
       for (const [file, marker] of [
         ['workspaces-tab.mjs', 'super-agent-patrol-toggle'],
-        ['profiles-tab.mjs', 'as1-patrol-card'],
+        ['hosts-tab.mjs', 'muse-toggle-patrol'],
+        ['profiles-tab.mjs', 'assistant.patrol.set'],
       ]) {
         const handler = ws.exact.get(`/agent-studio-assets/${file}`)?.handler;
         assert.ok(handler, `${file} route registered`);
