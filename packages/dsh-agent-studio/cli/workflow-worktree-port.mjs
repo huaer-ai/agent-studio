@@ -91,8 +91,10 @@ export function createWorkflowWorktreePorts({ workspaces, git, getGit } = {}) {
           return null;
         });
         const baseOid = String(baseHead?.stdout ?? '').trim();
+        let appliedCommits = 0;
+        let hitConflict = false;
         for (const tw of task_workspaces) {
-          if (!tw?.branch) continue;
+          if (!tw?.branch || hitConflict) continue;
           const revRange = baseOid ? `${baseOid}..${tw.branch}` : tw.branch;
           const revList = await baseGit.run(['rev-list', '--reverse', revRange]).catch(err => {
             console.warn('agent-studio: workflow rev-list skipped:', err?.message ?? err);
@@ -106,9 +108,16 @@ export function createWorkflowWorktreePorts({ workspaces, git, getGit } = {}) {
                 console.warn('agent-studio: workflow cherry-pick --abort skipped:', err?.message ?? err);
               });
               conflicts.push(`${tw.task_id}@${sha.slice(0, 10)}`);
+              hitConflict = true;
               break;
             }
+            appliedCommits += 1;
           }
+        }
+        if (hitConflict && appliedCommits > 0 && baseOid) {
+          await baseGit.run(['reset', '--hard', baseOid]).catch(err => {
+            console.warn('agent-studio: workflow cherry-pick rollback reset skipped:', err?.message ?? err);
+          });
         }
       }
     }

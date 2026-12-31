@@ -255,18 +255,27 @@ export function installCentralBudgetGuard(scope, {
         throw makeBudgetExceededError(resolvedLlmError, msg);
       }
       const holder = { hold, claimed: false };
+      const onPreIterAbort = () => { if (!holder.claimed) hold.release?.(); };
+      if (options?.signal?.aborted) {
+        onPreIterAbort();
+      } else {
+        options?.signal?.addEventListener?.('abort', onPreIterAbort, { once: true });
+      }
       let inner;
       try {
         inner = remoteHoldStorage.run(holder, () => next(options));
       } catch (err) {
+        options?.signal?.removeEventListener?.('abort', onPreIterAbort);
         if (!holder.claimed) hold.release?.();
         throw err;
       }
       if (!inner || typeof inner[Symbol.asyncIterator] !== 'function') {
+        options?.signal?.removeEventListener?.('abort', onPreIterAbort);
         if (!holder.claimed) hold.release?.();
         return inner;
       }
       return (async function* reservedRemoteStream() {
+        options?.signal?.removeEventListener?.('abort', onPreIterAbort);
         try {
           const it = inner[Symbol.asyncIterator]();
           while (true) {

@@ -106,7 +106,7 @@ export async function diffFilesSinceBase(targetGit, baseSha, targetRef = 'HEAD')
   if (endRef !== 'HEAD' && !SAFE_COMMIT_SHA_RE.test(endRef)) return ['.github/workflows/_invalid-target-sha-fail-closed'];
   try {
     const res = await targetGit.run([
-      targetGit.git, ...BASE_CONFIG, '-c', 'core.quotePath=false', 'diff', '--name-only', '--no-ext-diff', '--no-textconv', '-z', `${sha}..${endRef}`, '--',
+      targetGit.git, ...BASE_CONFIG, '-c', 'core.quotePath=false', '-c', 'diff.renames=false', 'diff', '--name-only', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', `${sha}..${endRef}`, '--',
     ], {
       cwd: targetGit.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: LIMITS.output,
     });

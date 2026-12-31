@@ -144,15 +144,16 @@ export async function apply(ctx, config = {}) {
   // Zero-SSH primary transport: Go Host Daemons dial OUT to /agent-studio/daemon-ws (Q12); SSH stays an optional fallback.
   daemonHub = new DaemonHub({
     root, store, daemons, logger: ctx.logger,
-    onHostOnline: async host_id => {
+    onHostOnline: async (host_id, client) => {
       if (disposed) return;
+      const isCurrent = () => !disposed && (!client || daemons.getClient(host_id) === client);
       daemons.clearHostReconciled(host_id);
       ownerEvents?.publish({ topic: 'host', action: 'online', resource_id: host_id, detail: { host_id } });
       await syncBoundHosts([host_id], { reconnect: false });
-      if (disposed) return;
+      if (!isCurrent()) return;
       await workspaces?.reconnectSuspendedOnHost(host_id);
-      if (disposed) return;
-      daemons.markHostReconciled(host_id);
+      if (!isCurrent()) return;
+      daemons.markHostReconciled(host_id, client);
       ownerEvents?.publish({ topic: 'host', action: 'synced', resource_id: host_id, detail: { host_id } });
       void triggerAutoPrewarmForHost(store.principal, host_id, { hosts, profiles, daemons, store }, execDaemonCommand);
     },
@@ -453,7 +454,6 @@ export async function apply(ctx, config = {}) {
 
   void ctx.loader.await().then(() => {
     if (disposed) return;
-    threeLayer.enableWorkflowReconciliation({ hub: ownerEvents });
     const origin = ctx.webServer.getOrigin();
     const loginFile = join(root, 'login.url');
     const loginTemp = join(root, 'login.url.tmp');

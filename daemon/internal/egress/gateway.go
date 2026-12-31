@@ -36,10 +36,11 @@ type Gateway struct {
 	loopbackToken string
 	sseSessions   map[string]*sseRouteSession
 	sseRouteGen   uint64
-	activeTunnels map[*activeTunnel]struct{}
-	closing       bool
-	transport     *http.Transport
-	authRoot      string
+	activeTunnels      map[*activeTunnel]struct{}
+	closing            bool
+	transport          *http.Transport
+	upstreamTransports map[*CompiledRule]*http.Transport
+	authRoot           string
 	subUpstreams  map[string]string
 	subTokens     map[string]proto.SubscriptionTokenProjection
 	deniedCount   atomic.Int64
@@ -73,10 +74,13 @@ func (g *Gateway) UpdatePolicyAndTokens(policy *Policy, tokens map[string]proto.
 }
 
 func (g *Gateway) updatePolicyInternal(policy *Policy, subTokens map[string]proto.SubscriptionTokenProjection, replaceTokens bool) {
+	newUpstreamTrs := buildUpstreamTransports(policy)
 	g.mu.Lock()
 	oldTr := g.transport
+	oldUpstreamTrs := g.upstreamTransports
 	g.policy = policy
 	g.transport = newPolicyTransport(policy)
+	g.upstreamTransports = newUpstreamTrs
 	if replaceTokens {
 		g.subTokens = subTokens
 	}
@@ -86,6 +90,7 @@ func (g *Gateway) updatePolicyInternal(policy *Policy, subTokens map[string]prot
 	if oldTr != nil {
 		oldTr.CloseIdleConnections()
 	}
+	closeUpstreamTransports(oldUpstreamTrs)
 	for _, cancel := range evictedSSE {
 		cancel()
 	}
@@ -177,15 +182,6 @@ func (g *Gateway) Start() error {
 	return nil
 }
 
-func removeSocketIfSame(path string, ownInfo os.FileInfo) {
-	if ownInfo == nil {
-		return
-	}
-	if curInfo, err := os.Lstat(path); err == nil && os.SameFile(ownInfo, curInfo) {
-		_ = os.Remove(path)
-	}
-}
-
 // Close shuts down the listener, active tunnels/SSE sessions, and removes the socket file
 // only if its inode still matches this gateway instance (#215).
 func (g *Gateway) Close(ctx context.Context) error {
@@ -196,6 +192,8 @@ func (g *Gateway) Close(ctx context.Context) error {
 	g.listener = nil
 	g.socketInfo = nil
 	curTr := g.transport
+	curUpstreamTrs := g.upstreamTransports
+	g.upstreamTransports = nil
 	allTunnels := g.closeAllTunnelsLocked()
 	allSSE := g.cancelAllSSESessionsLocked()
 	g.mu.Unlock()
@@ -222,6 +220,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 	if curTr != nil {
 		curTr.CloseIdleConnections()
 	}
+	closeUpstreamTransports(curUpstreamTrs)
 	removeSocketIfSame(g.socketPath, ownInfo)
 	return err
 }
@@ -357,12 +356,14 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 				g.writeDialError(w, target.Host, err, "upstream error")
 				return
 			}
-			pt := newUpstreamProxyTransport(rule)
+			pt, ephemeral := g.upstreamTransportFor(rule)
 			if rule.ProxyAuthHdr != "" && strings.EqualFold(target.Scheme, "http") {
 				outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
 			}
 			tr = pt
-			defer pt.CloseIdleConnections()
+			if ephemeral {
+				defer pt.CloseIdleConnections()
+			}
 		}
 	}
 
@@ -432,13 +433,16 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 			g.writeDialError(w, targetHost, err, "proxy upstream error")
 			return
 		}
-		tr = newUpstreamProxyTransport(rule)
+		pt, ephemeral := g.upstreamTransportFor(rule)
+		tr = pt
 		// #51: NEVER attach Proxy-Authorization to outReq for https:// URLs — Go's Transport sends
 		// ProxyConnectHeader on CONNECT and would otherwise leak outReq headers into the end-to-end TLS stream!
 		if rule.ProxyAuthHdr != "" && strings.EqualFold(outURL.Scheme, "http") {
 			outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
 		}
-		defer tr.CloseIdleConnections()
+		if ephemeral {
+			defer pt.CloseIdleConnections()
+		}
 	} else {
 		tr = directTr
 	}

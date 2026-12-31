@@ -4,12 +4,13 @@
 // - Atomic CAS + AbortController on cancelWorkflow / resumeWorkflow / #driveRun (zero resurrection or orphan runs).
 // - Enforces `depends_on`, `allowed_host_tags`, `effective_max_budget_usd`, and zero-process `sleeping_awaiting_human`.
 import { fields, id, now, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
-import { DEFAULT_PLAYBOOK_ID, StageFailurePolicy, StageKind, intersectPlaybookWithPolicy } from './playbook-registry.mjs';
+import { DEFAULT_PLAYBOOK_ID, StageFailurePolicy, StageKind, intersectPlaybookWithPolicy, validatePlaybookSpec } from './playbook-registry.mjs';
 import {
   StageStatus, TERMINAL_WORKFLOW_STATUSES, WorkflowStatus, applyWorkflowResumeCas,
   assertHostTagsAllowed, assertOpIdReplayConsistent, collectCancellableRunIds,
-  computeEffectiveLivePolicy, ensureWorkflowTables, expireWorkflowOnCheckpoint,
-  formatWorkflowRow, renderStageTemplate, safeJsonParse, sanitizeOutputText, validateWorkflowInputs,
+  collectIsolatedTaskWorkspaces, computeEffectiveLivePolicy, ensureWorkflowTables,
+  expireWorkflowOnCheckpoint, failWorkflowRunCas, formatWorkflowRow, persistParkWorkflowCas,
+  renderStageTemplate, safeJsonParse, sanitizeOutputText, stagesByWorkflowIds, validateWorkflowInputs,
 } from './workflow-helpers.mjs';
 import { executeWorkflowStage } from './workflow-stage-runner.mjs';
 import { applyRevisionLoopback, extractStageArtifacts, mergeBlackboardArtifacts } from './workflow-blackboard.mjs';
@@ -89,15 +90,16 @@ export class WorkflowEngine {
     if (project_id) { clauses.push('project_id=?'); params.push(project_id); }
     if (statusFilter && statusFilter !== 'all') { clauses.push('workflow_status=?'); params.push(statusFilter); }
     const safeLimit = Math.max(1, Math.min(200, Math.round(Number(limit) || 50)));
-    return this.#store.db
+    const rows = this.#store.db
       .prepare(`SELECT * FROM studio_workflow_runs WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`)
-      .all(...params, safeLimit)
-      .map(r => formatWorkflowRow(r, this.#stagesFor(r.workflow_run_id)));
+      .all(...params, safeLimit);
+    const stagesMap = stagesByWorkflowIds(this.#store, rows.map(r => r.workflow_run_id));
+    return rows.map(r => formatWorkflowRow(r, stagesMap.get(r.workflow_run_id) ?? []));
   }
 
   async startWorkflow(principal, input = {}) {
     this.#ensure();
-    fields(input, ['op_id', 'playbook_id', 'project_id', 'environment_id', 'goal', 'inputs'], ['goal']);
+    fields(input, ['op_id', 'playbook_id', 'ephemeral_spec', 'project_id', 'environment_id', 'goal', 'inputs'], ['goal']);
     const opId = input.op_id ? text(input.op_id, 'op_id', 160) : id('wfop');
     const existing = this.#store.db.prepare('SELECT * FROM studio_workflow_runs WHERE principal_id=? AND op_id=?').get(principal, opId);
     if (existing?.workflow_run_id) {
@@ -105,8 +107,10 @@ export class WorkflowEngine {
       return { workflow: this.getRun(principal, existing.workflow_run_id), idempotent_replay: true };
     }
 
-    const playbookId = input.playbook_id ? text(input.playbook_id, 'playbook_id', 64) : DEFAULT_PLAYBOOK_ID;
-    const playbook = this.#playbooks.get(principal, playbookId);
+    const playbook = input.ephemeral_spec
+      ? validatePlaybookSpec(input.ephemeral_spec)
+      : this.#playbooks.get(principal, input.playbook_id ? text(input.playbook_id, 'playbook_id', 64) : DEFAULT_PLAYBOOK_ID);
+    const playbookId = playbook.playbook_id;
     requireThat(typeof input.goal === 'string' && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(input.goal), 'invalid-input', 'goal must be a valid string');
     const goal = sanitizeOutputText(input.goal.trim(), 4000);
     requireThat(goal.length >= 1 && goal.length <= 4000, 'invalid-input', 'goal must be 1..4000 chars');
@@ -191,7 +195,7 @@ export class WorkflowEngine {
     const effectiveGitRef = currentGitRef ?? liveCtx?.gitRef ?? null;
     const expireWorkflow = (_cp, ts) => expireWorkflowOnCheckpoint(this.#store, principal, row.workflow_run_id, ts);
     const applyWorkflowCas = ts => applyWorkflowResumeCas(
-      this.#store, principal, row.workflow_run_id, this.#stagesFor(row.workflow_run_id), ts, { humanGateKind: StageKind.humanGate },
+      this.#store, principal, row.workflow_run_id, this.#stagesFor(row.workflow_run_id), ts, { humanGateKind: StageKind.humanGate, currentStageId: row.current_stage_id },
     );
     let resumeHold = null;
     if (row.checkpoint_id && this.#checkpoints?.resume) {
@@ -222,22 +226,30 @@ export class WorkflowEngine {
     if (TERMINAL_WORKFLOW_STATUSES.has(row.workflow_status)) return { workflow: this.getRun(principal, row.workflow_run_id) };
     const ts = now();
     const stages = this.#stagesFor(row.workflow_run_id);
-    this.#store.db.prepare(
-      "UPDATE studio_workflow_runs SET workflow_status='cancelled', finished_at=?, updated_at=? WHERE workflow_run_id=? AND principal_id=? AND workflow_status NOT IN ('completed','failed','cancelled')",
-    ).run(ts, ts, row.workflow_run_id, principal);
-    this.#store.db.prepare(
-      "UPDATE studio_workflow_stages SET stage_status='cancelled', finished_at=?, updated_at=? WHERE workflow_run_id=? AND stage_status IN ('pending','running','sleeping_awaiting_human')",
-    ).run(ts, ts, row.workflow_run_id);
+    const applyCancel = () => {
+      this.#store.db.prepare(
+        "UPDATE studio_workflow_runs SET workflow_status='cancelled', finished_at=?, updated_at=? WHERE workflow_run_id=? AND principal_id=? AND workflow_status NOT IN ('completed','failed','cancelled')",
+      ).run(ts, ts, row.workflow_run_id, principal);
+      this.#store.db.prepare(
+        "UPDATE studio_workflow_stages SET stage_status='cancelled', finished_at=?, updated_at=? WHERE workflow_run_id=? AND stage_status IN ('pending','running','sleeping_awaiting_human')",
+      ).run(ts, ts, row.workflow_run_id);
+    };
+    if (typeof this.#store.transaction === 'function') this.#store.transaction(applyCancel); else applyCancel();
     this.#activeDrivers.get(row.workflow_run_id)?.controller?.abort();
     if (row.checkpoint_id && this.#checkpoints?.cancel) {
       try { this.#checkpoints.cancel(principal, row.checkpoint_id); }
       catch (err) { console.warn('agent-studio: workflow cancel checkpoint skipped:', err?.message ?? err); }
     }
-    const toCancel = collectCancellableRunIds(stages);
     if (this.#cancelRun) {
-      for (const rid of toCancel) {
+      for (const rid of collectCancellableRunIds(stages)) {
         try { await this.#cancelRun(principal, rid); }
         catch (err) { console.warn('agent-studio: workflow cancel remote run skipped:', err?.message ?? err); }
+      }
+    }
+    if (typeof this.#worktreePorts.cleanupTaskWorkspace === 'function') {
+      for (const ent of collectIsolatedTaskWorkspaces(stages)) {
+        try { await this.#worktreePorts.cleanupTaskWorkspace(principal, { workflow_run_id: row.workflow_run_id, ...ent }); }
+        catch (err) { console.warn('agent-studio: workflow cancel worktree cleanup skipped:', err?.message ?? err); }
       }
     }
     this.#store.audit?.(principal, 'workflow.cancel', row.workflow_run_id, WorkflowStatus.cancelled, {});
@@ -266,7 +278,13 @@ export class WorkflowEngine {
     const entry = { promise: null, controller };
     entry.promise = Promise.resolve()
       .then(() => this.#driveRun(principal, workflowRunId, controller.signal, initialHold, entry))
-      .catch(err => { console.warn('agent-studio: workflow driver unexpected failure:', err?.message ?? err); })
+      .catch(err => {
+        console.warn('agent-studio: workflow driver unexpected failure:', err?.message ?? err);
+        if (!this.#disposed && !controller.signal.aborted) {
+          try { this.#failWorkflowCas(principal, workflowRunId, null, { errorCode: err?.code || 'workflow-driver-error', error: err?.message ?? String(err) }); }
+          catch (failErr) { console.warn('agent-studio: workflow driver fail-cas skipped:', failErr?.message ?? failErr); }
+        }
+      })
       .finally(() => {
         initialHold?.release?.();
         if (this.#activeDrivers.get(workflowRunId) === entry) this.#activeDrivers.delete(workflowRunId);
@@ -274,21 +292,10 @@ export class WorkflowEngine {
     this.#activeDrivers.set(workflowRunId, entry);
   }
 
-  #failWorkflowCas(principal, workflowRunId, stageRow, { errorCode, error, summary, verdict }) {
+  #failWorkflowCas(principal, workflowRunId, stageRow, detail) {
     if (!this.#isStillRunning(workflowRunId)) return;
-    const ts = now();
-    const changes = this.#store.db.prepare(
-      "UPDATE studio_workflow_runs SET workflow_status='failed', error_code=?, error_message=?, finished_at=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'",
-    ).run(errorCode || 'workflow-stage-failed', sanitizeOutputText(error ?? 'stage failed', 500), ts, ts, workflowRunId).changes;
-    if (changes !== 1) return;
-    if (stageRow) {
-      this.#store.db.prepare(
-        "UPDATE studio_workflow_stages SET stage_status='failed', output_summary=?, verdict=?, error_message=?, finished_at=?, updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')",
-      ).run(sanitizeOutputText(summary ?? ''), verdict ?? 'fail', sanitizeOutputText(error ?? 'stage failed', 500), ts, ts, stageRow.stage_exec_id);
-    }
-    this.#store.audit?.(principal, 'workflow.failed', workflowRunId, WorkflowStatus.failed, { stage_id: stageRow?.stage_id ?? null, error_code: errorCode || 'workflow-stage-failed' });
-    const meta = this.#store.db.prepare('SELECT project_id, environment_id FROM studio_workflow_runs WHERE workflow_run_id=?').get(workflowRunId);
-    this.#emit({ type: 'workflow_failed', workflow_run_id: workflowRunId, project_id: meta?.project_id ?? null, environment_id: meta?.environment_id ?? null, stage_id: stageRow?.stage_id ?? null, error_code: errorCode || 'workflow-stage-failed', error: sanitizeOutputText(error ?? 'stage failed', 300) });
+    const ev = failWorkflowRunCas(this.#store, principal, workflowRunId, stageRow, detail, now());
+    if (ev) this.#emit(ev);
   }
 
   #stageRunnerCtx() {
@@ -449,17 +456,11 @@ export class WorkflowEngine {
       });
       cpId = cp?.checkpoint_id ?? null;
     }
-    const changes = this.#store.db.prepare(
-      "UPDATE studio_workflow_runs SET workflow_status='sleeping_awaiting_human', checkpoint_id=?, updated_at=? WHERE workflow_run_id=? AND workflow_status='running'",
-    ).run(cpId, ts, row.workflow_run_id).changes;
-    if (changes !== 1) {
+    const gateSummary = sanitizeOutputText(summary || resumePrompt || 'Awaiting human review before advancing workflow', 2000);
+    if (!persistParkWorkflowCas(this.#store, row.workflow_run_id, stageRow.stage_exec_id, cpId, gateSummary, ts)) {
       if (cpId && this.#checkpoints?.cancel) this.#checkpoints.cancel(principal, cpId);
       return;
     }
-    const gateSummary = sanitizeOutputText(summary || resumePrompt || 'Awaiting human review before advancing workflow', 2000);
-    this.#store.db.prepare(
-      "UPDATE studio_workflow_stages SET stage_status='sleeping_awaiting_human', output_summary=CASE WHEN output_summary IS NULL OR output_summary='' THEN ? ELSE output_summary END, started_at=COALESCE(started_at, ?), updated_at=? WHERE stage_exec_id=? AND stage_status IN ('pending','running')",
-    ).run(gateSummary, ts, ts, stageRow.stage_exec_id);
     // Release activeDrivers slot BEFORE emitting workflow_sleeping so an immediate resumeWorkflow() from a listener never stalls.
     if (driverEntry && this.#activeDrivers.get(row.workflow_run_id) === driverEntry) {
       this.#activeDrivers.delete(row.workflow_run_id);

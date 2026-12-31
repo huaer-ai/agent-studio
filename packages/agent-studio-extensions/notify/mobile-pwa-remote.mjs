@@ -344,7 +344,7 @@ function renderRunsPane(runs, wsNames) {
     const wsLbl = wsNames.get(r.environment_id)
       || (r.diff_summary && r.diff_summary.branch ? String(r.diff_summary.branch) : '')
       || (r.environment_id ? String(r.environment_id).slice(0, 11) : '');
-    const runTag = r.label ? (' · ' + String(r.label).slice(0, 36)) : '';
+    const runTag = r.label ? (' · ' + esc(String(r.label).slice(0, 36))) : '';
     const stLbl = (c.state && c.state[r.state]) || r.state || '';
     const activeCls = remoteState.selectedRunId === r.run_id ? ' data-selected="1"' : '';
     return '<div class="run-item run-clickable"' + activeCls + ' data-run-id="' + esc(r.run_id) + '">'

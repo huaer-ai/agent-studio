@@ -130,7 +130,7 @@ function checkFleetBudget({ limits, collectMetrics, store, principal }) {
  */
 export function createSandboxReviewLoopTool({
   ctx, limits, router, acts, anchorsRoot, store, principal, workspaces, hosts, invoke,
-  collectMetrics, slotTracker, coordinator, playbooks = null, workflowEngine = null, providerName = 'studio-sandbox', missionTracker = sharedMissionTracker,
+  collectMetrics, slotTracker, coordinator, playbooks = null, workflowEngine = null, guard = null, providerName = 'studio-sandbox', missionTracker = sharedMissionTracker,
 }) {
   return {
     name: STUDIO_SANDBOX_REVIEW_LOOP_TOOL,
@@ -196,7 +196,7 @@ export function createSandboxReviewLoopTool({
       const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(1, Number.isInteger(args?.max_rounds) ? args.max_rounds : 2));
       if (args.detached === true) {
         const spec = compileReviewLoopToPlaybook({ coder: coderSpec, reviewer: reviewerSpec, maxRounds, verifyPrompt: args.verify_prompt, maxBudgetUsd: limits?.hardCostUsd });
-        return launchDetachedWorkflow({ workflowEngine, playbooks, principal, workspaces, environmentCandidate: args.workspace, projectId: args.project_id, opId: args.op_id, goal: coderSpec.prompt, playbookSpec: spec });
+        return launchDetachedWorkflow({ workflowEngine, playbooks, principal, workspaces, environmentCandidate: args.workspace, projectId: args.project_id, opId: args.op_id, goal: coderSpec.prompt, playbookSpec: spec, guard, exec });
       }
       const subagents = ctx?.get?.('subagents') ?? ctx?.subagents;
       requireThat(Boolean(subagents && typeof subagents.startActivation === 'function'),

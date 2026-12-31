@@ -20,6 +20,7 @@ export class AutopilotService {
   #deniedAuditAt = new Map();
   #cronTimer = null;
   #pruneTimer = null;
+  #wfUnsub = null;
   #maxGlobalConcurrent;
   #tickMs;
   #cronTickInFlight = false;
@@ -45,6 +46,7 @@ export class AutopilotService {
     this.#dispatchRun = typeof dispatchRun === 'function' ? dispatchRun : null;
     this.#assertHostAllowed = typeof assertHostAllowed === 'function' ? assertHostAllowed : null;
     this.#workflowEngine = workflowEngine ?? null;
+    this.#wfUnsub = null;
     this.#maxGlobalConcurrent = Math.min(Math.max(1, Number(maxGlobalConcurrent) || AUTOPILOT_LIMITS.defaultGlobalConcurrent), AUTOPILOT_LIMITS.maxGlobalConcurrent);
     this.#tickMs = Math.max(1000, Number(tickMs) || 15_000);
   }
@@ -77,6 +79,14 @@ export class AutopilotService {
     runPrune();
     try { this.recoverOrphanedRuns(); }
     catch (err) { this.#logger?.warn?.('autopilot recoverOrphanedRuns failed: %s', err?.message ?? err); }
+    if (typeof this.#workflowEngine?.onEvent === 'function' && !this.#wfUnsub) {
+      this.#wfUnsub = this.#workflowEngine.onEvent(ev => {
+        if (ev?.type === 'workflow_completed' || ev?.type === 'workflow_failed' || ev?.type === 'workflow_cancelled' || ev?.type === 'workflow_sleeping') {
+          try { this.recoverOrphanedRuns(); }
+          catch (err) { this.#logger?.warn?.('autopilot workflow settle failed: %s', err?.message ?? err); }
+        }
+      });
+    }
     this.#pruneTimer = setInterval(runPrune, 6 * 3_600_000);
     this.#pruneTimer.unref?.();
     void this.tickCron(Date.now()).catch(onErr);
@@ -86,6 +96,7 @@ export class AutopilotService {
 
   stop() {
     this.#disposed = true;
+    if (this.#wfUnsub) { try { this.#wfUnsub(); } catch { /* ignore */ } this.#wfUnsub = null; }
     if (this.#cronTimer) { clearInterval(this.#cronTimer); this.#cronTimer = null; }
     if (this.#pruneTimer) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
     for (const ctrl of this.#activeTasks.values()) { try { ctrl.abort(); } catch { /* ignore */ } }
@@ -250,6 +261,10 @@ export class AutopilotService {
   }
 
   #insertRunAtomic(rule, opts) {
+    if (this.#workflowEngine) {
+      try { this.recoverOrphanedRuns(); }
+      catch (err) { this.#logger?.warn?.('autopilot pre-quota sync failed: %s', err?.message ?? err); }
+    }
     return insertAutopilotRunAtomic({
       store: this.#store, rule, maxGlobalConcurrent: this.#maxGlobalConcurrent, idFn: id, ...opts,
     });

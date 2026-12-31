@@ -33,6 +33,9 @@ func resolveArgvWithSub(p proto.AgentStartParams, backend proto.BackendName, man
 	if err := validateStartArgValues(p); err != nil {
 		return nil, err
 	}
+	if err := validateRoleGuardSupport(backend, p.Env); err != nil {
+		return nil, err
+	}
 	if proto.IsHarnessBackend(backend) || p.Harness != nil {
 		return resolveHarnessArgv(p, backend)
 	}
@@ -41,7 +44,7 @@ func resolveArgvWithSub(p proto.AgentStartParams, backend proto.BackendName, man
 	case proto.BackendClaudeCode:
 		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose.
 		args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose"}
-		managedFlags, _, _, err := claudeManagedFlags(managedDir, p.ContainerID != "", hostGW)
+		managedFlags, _, _, err := claudeManagedFlags(managedDir, p.ContainerID != "", hostGW, parseRoleAllowlist(p.Env, envRoleAllowedMCP))
 		if err != nil {
 			return nil, err
 		}

@@ -378,7 +378,7 @@ export function installSuperAgentLayer(ctx, {
     });
     const delegationDeps = {
       ctx: scope, limits: resolvedLimits, router, acts, anchorsRoot, store, principal,
-      workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator, playbooks, workflowEngine,
+      workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator, playbooks, workflowEngine, guard: superGuard,
     };
     const disposeDelegate = scope.tools.register(createSandboxDelegateTool(delegationDeps));
     const disposeBatch = scope.tools.register(createSandboxBatchTool(delegationDeps));

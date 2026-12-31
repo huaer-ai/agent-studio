@@ -58,8 +58,11 @@ export async function ensureTaskWorktree(ctx, { principal, row, spec, tk, role, 
  * - `diff_summary`: collect git diff summaries & branches into blackboard artifacts
  * - `cherry_pick`: cleanly integrate commits onto base workspace; fail closed with conflict details on conflict
  */
-export async function finalizeParallelWorktrees(ctx, { principal, row, spec, taskState, allSucceeded }) {
+export async function finalizeParallelWorktrees(ctx, { principal, row, spec, taskState, saveTaskState = null, allSucceeded }) {
   if (spec?.isolation !== ParallelIsolation.worktree) return { ok: true, artifacts: {}, summaryNote: '' };
+  if (taskState.__finalized && typeof taskState.__finalized === 'object') {
+    return taskState.__finalized;
+  }
   const isolatedEntries = [];
   for (const tk of spec.tasks ?? []) {
     const st = taskState[tk.id];
@@ -99,6 +102,7 @@ export async function finalizeParallelWorktrees(ctx, { principal, row, spec, tas
           task_id: ent.task_id,
           environment_id: ent.environment_id,
         }).catch(err => console.warn('workflow parallel worktree cleanup skipped:', err?.message ?? err));
+        if (taskState[ent.task_id]) delete taskState[ent.task_id].task_env_id;
       }
     }
   }
@@ -125,5 +129,10 @@ export async function finalizeParallelWorktrees(ctx, { principal, row, spec, tas
   const summaryNote = integration.diff_summary
     ? `[worktree-integration:${strategy}] (${branchNote})\n${integration.diff_summary}`
     : `[worktree-isolation:${strategy}] (${branchNote})`;
-  return { ok: true, artifacts, summaryNote };
+  const result = { ok: true, artifacts, summaryNote };
+  if (allSucceeded) {
+    taskState.__finalized = result;
+    saveTaskState?.();
+  }
+  return result;
 }

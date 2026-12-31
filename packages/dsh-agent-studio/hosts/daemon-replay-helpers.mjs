@@ -128,3 +128,32 @@ export function prepareReattachCommit(sub) {
   resetSubBatch(sub);
   return { ordered, onAttachedHooks, onFlushedHooks };
 }
+
+export function getOrCreateSubState(subState, run_id) {
+  let sub = subState.get(run_id);
+  if (!sub) {
+    sub = createSubState();
+    subState.set(run_id, sub);
+    if (subState.size > 1024) {
+      for (const [k, s] of subState) {
+        if (k !== run_id && s.active === 0 && s.holdback.size === 0) { clearSubGapTimer(s); subState.delete(k); if (subState.size <= 768) break; }
+      }
+      if (subState.size > 1024) {
+        for (const [k, s] of subState) {
+          if (k !== run_id && s.active === 0) { clearSubGapTimer(s); subState.delete(k); if (subState.size <= 768) break; }
+        }
+      }
+    }
+  }
+  return sub;
+}
+
+export function setBoundedLastSeq(lastSeqByRun, subState, run_id, seq) {
+  if (seq <= (lastSeqByRun.get(run_id) ?? 0)) return;
+  lastSeqByRun.set(run_id, seq);
+  if (lastSeqByRun.size > 2048) {
+    for (const k of lastSeqByRun.keys()) {
+      if (k !== run_id && !subState.has(k)) { lastSeqByRun.delete(k); if (lastSeqByRun.size <= 1536) break; }
+    }
+  }
+}

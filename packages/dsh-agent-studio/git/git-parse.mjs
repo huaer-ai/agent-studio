@@ -241,7 +241,8 @@ export function parseConfigList(text) {
   return entries;
 }
 
-const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^diff\..+\.(?:command|textconv|driver)$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$|^submodule\.recurse$|^submodule\..+\.update$|^alias\..+$/s;
+const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^diff\..+\.(?:command|textconv|driver)$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$|^submodule\.recurse$|^submodule\..+\.update$|^alias\..+$|^lfs\..+$/s;
+const EXTENSIONS_KEY = /^extensions\..+$/s;
 const NETWORK_KEYS = /^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs|proxy)$|^credential\.(?:.+\.)?helper$|^protocol\.(?:.+\.)?allow$|^http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslkey|sslcert|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects)$|^url\..+\.(?:push)?insteadof$/s;
 const UNSAFE_KEY_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
 const FILTER_KEY = /^filter\..+\.(?:clean|smudge|process)$/s;
@@ -251,7 +252,13 @@ export function unsafeConfigKeys(entries, { network = false } = {}) {
   for (const { scope, key, value } of entries) {
     if (scope !== 'local' && scope !== 'worktree') continue;
     if (UNSAFE_KEY_CHARS.test(key)) { bad.push(key.replace(UNSAFE_KEY_CHARS, '?')); continue; }
-    if (FILTER_KEY.test(key)) { if (!LFS_FILTERS.has(value.trim())) bad.push(key); }
+    const valTrim = String(value ?? '').trim();
+    if (key === 'core.repositoryformatversion') {
+      if (valTrim !== '0' && valTrim !== '1') bad.push(key);
+    } else if (EXTENSIONS_KEY.test(key)) {
+      const valLower = valTrim.toLowerCase();
+      if (key !== 'extensions.objectformat' || (valLower !== 'sha1' && valLower !== 'sha256')) bad.push(key);
+    } else if (FILTER_KEY.test(key)) { if (!LFS_FILTERS.has(valTrim)) bad.push(key); }
     else if (ALWAYS_UNSAFE_KEYS.test(key)) bad.push(key);
     else if (network && NETWORK_KEYS.test(key)) bad.push(key);
   }

@@ -9,6 +9,7 @@ import { withDshModelSyncProfiles } from './dsh-model-sync-helpers.mjs';
 import { SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
 import { isSuperAgentSession } from './super-agent-cockpit.mjs';
 import { deriveBackendFromProvider, deriveProviderFromPolicy } from './workspace-model-memory.mjs';
+import { wrapUntrustedTriageItems } from './extensions-port.mjs';
 
 const STUDIO_GOALS_CONTEXT_NAME = 'studio-assistant-goals';
 const STUDIO_GOALS_CONTEXT_ORDER = 235;
@@ -47,21 +48,51 @@ export function enrichTasksWithLiveState(principal, tasks, {
 } = {}) {
   const list = Array.isArray(tasks) ? tasks : [];
   if (list.length === 0) return [];
-  const wsRows = typeof workspaces?.list === 'function' ? (workspaces.list(principal, { include_failed: true }) ?? []) : [];
-  const hostRows = typeof hosts?.list === 'function' ? (hosts.list(principal) ?? []) : [];
-  const wsById = new Map(wsRows.map(w => [w.workspace_id, w]));
-  const hostNameById = new Map(hostRows.map(h => [h.host_id, h.name || h.host_id]));
+  const envIds = new Set(list.map(t => t.environment_id).filter(Boolean));
+  const wfIds = new Set(list.map(t => t.workflow_run_id).filter(Boolean));
+  const prIds = new Set(list.map(t => t.pr_binding_id).filter(Boolean));
+  const needRuns = list.some(t => Boolean(t.run_id || t.session_id));
 
-  const runs = typeof coordinator?.list === 'function' ? (coordinator.list(principal) ?? []) : [];
-  const runById = new Map(runs.map(r => [r.run_id, r]));
-  const activeRunBySess = new Map();
-  for (const r of runs) {
-    if (r?.session_id && r.state === 'running') activeRunBySess.set(r.session_id, r);
+  const wsById = new Map();
+  if (envIds.size > 0) {
+    if (envIds.size <= 3 && typeof workspaces?.get === 'function') {
+      for (const eid of envIds) { try { const w = workspaces.get(principal, eid); if (w) wsById.set(w.workspace_id, w); } catch { /* ignore */ } }
+    } else if (typeof workspaces?.list === 'function') {
+      for (const w of workspaces.list(principal, { include_failed: true }) ?? []) wsById.set(w.workspace_id, w);
+    }
   }
-  const wfs = typeof workflowEngine?.listRuns === 'function' ? (workflowEngine.listRuns(principal, { limit: 60 }) ?? []) : [];
-  const wfById = new Map(wfs.map(w => [w.workflow_run_id, w]));
-  const prs = typeof prReactions?.list === 'function' ? (prReactions.list(principal, { include_closed: true }) ?? []) : [];
-  const prById = new Map(prs.map(p => [p.binding_id, p]));
+  const hostNameById = new Map();
+  const hostIds = new Set([...wsById.values()].map(w => w?.host_id).filter(Boolean));
+  if (hostIds.size > 0) {
+    if (hostIds.size <= 3 && typeof hosts?.get === 'function') {
+      for (const hid of hostIds) { try { const h = hosts.get(principal, hid); if (h) hostNameById.set(h.host_id, h.name || h.host_id); } catch { /* ignore */ } }
+    } else if (typeof hosts?.list === 'function') {
+      for (const h of hosts.list(principal) ?? []) hostNameById.set(h.host_id, h.name || h.host_id);
+    }
+  }
+  const runById = new Map(), activeRunBySess = new Map();
+  if (needRuns && typeof coordinator?.list === 'function') {
+    for (const r of coordinator.list(principal) ?? []) {
+      runById.set(r.run_id, r);
+      if (r?.session_id && r.state === 'running') activeRunBySess.set(r.session_id, r);
+    }
+  }
+  const wfById = new Map();
+  if (wfIds.size > 0) {
+    if (wfIds.size <= 4 && typeof workflowEngine?.getRun === 'function') {
+      for (const wid of wfIds) { try { const w = workflowEngine.getRun(principal, wid); if (w) wfById.set(w.workflow_run_id, w); } catch { /* ignore */ } }
+    } else if (typeof workflowEngine?.listRuns === 'function') {
+      for (const w of workflowEngine.listRuns(principal, { limit: 60 }) ?? []) wfById.set(w.workflow_run_id, w);
+    }
+  }
+  const prById = new Map();
+  if (prIds.size > 0) {
+    if (prIds.size <= 4 && typeof prReactions?.get === 'function') {
+      for (const pid of prIds) { try { const p = prReactions.get(principal, pid); if (p) prById.set(p.binding_id, p); } catch { /* ignore */ } }
+    } else if (typeof prReactions?.list === 'function') {
+      for (const p of prReactions.list(principal, { include_closed: true }) ?? []) prById.set(p.binding_id, p);
+    }
+  }
 
   return list.map(t => {
     const ws = t.environment_id ? wsById.get(t.environment_id) : null;
@@ -76,16 +107,10 @@ export function enrichTasksWithLiveState(principal, tasks, {
     const pr = t.pr_binding_id ? prById.get(t.pr_binding_id) : null;
     const connected = Boolean(ws && !ws.tombstone && ws.state === EnvironmentState.ready && !ws.error_code && ws.connection?.state === ChannelState.connected);
     return {
-      ...t,
-      workspace_name: ws?.name ?? null,
-      host_name: ws ? (hostNameById.get(ws.host_id) ?? null) : null,
-      dsh_workspace_id: ws?.dsh_workspace_id ?? null,
-      workspace_connected: ws ? connected : null,
-      live_run_state: run?.state ?? null,
-      live_pending_approval: Boolean(run?.state === 'running' && run?.pending_approval_id),
-      live_workflow_status: wf?.status ?? wf?.workflow_status ?? null,
-      live_pr_state: pr?.state ?? null,
-      live_pr_ci: pr?.ci_state ?? null,
+      ...t, workspace_name: ws?.name ?? null, host_name: ws ? (hostNameById.get(ws.host_id) ?? null) : null,
+      dsh_workspace_id: ws?.dsh_workspace_id ?? null, workspace_connected: ws ? connected : null,
+      live_run_state: run?.state ?? null, live_pending_approval: Boolean(run?.state === 'running' && run?.pending_approval_id),
+      live_workflow_status: wf?.status ?? wf?.workflow_status ?? null, live_pr_state: pr?.state ?? null, live_pr_ci: pr?.ci_state ?? null,
     };
   });
 }
@@ -146,7 +171,7 @@ async function handleCreateManagedSession(principal, input, signal, {
     if (typeof budgetLedger?.checkAndReserve === 'function') {
       const verdict = budgetLedger.checkAndReserve(principal, { project_id: projectId, environment_id: envId, dryRun: true });
       if (verdict?.blocked) {
-        throw new StudioError('budget-exceeded', `budget cap reached (${verdict.period || 'budget'}); refusing to start managed session prompt`);
+        throw new StudioError('budget-limit-exceeded', `budget cap reached (${verdict.period || 'budget'}); refusing to start managed session prompt`);
       }
     }
   }
@@ -294,7 +319,7 @@ async function handleCreateManagedSession(principal, input, signal, {
 }
 
 function handleAssistantBriefingGet(principal, input, {
-  assistantTasks, assistantTriage, assistantMemory, workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions,
+  assistantTasks, assistantTriage, assistantMemory, workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions, via = null,
 } = {}) {
   fields(input ?? {}, ['project_id', 'task_limit', 'triage_limit']);
   const projectId = input?.project_id ? text(input.project_id, 'project_id', 128) : null;
@@ -313,17 +338,15 @@ function handleAssistantBriefingGet(principal, input, {
   const checkpoints = assistantTriage ? assistantTriage.listCheckpoints(principal, { project_id: projectId, state: 'sleeping_awaiting_human', limit: 6 }) : [];
   const tCounts = assistantTriage?.getAttentionCounts?.(principal, { project_id: projectId }) ?? { urgent_triage: 0, action_triage: 0, open_triage: 0, sleeping_checkpoints: 0 };
   const taskCounts = assistantTasks?.getActiveCounts?.(principal, { project_id: projectId }) ?? { open_tasks: 0, high_priority: 0, waiting_human: 0, blocked: 0 };
+  const isAgentCaller = via === 'mcp' || via === 'orchestrator';
+  const wrapped = isAgentCaller ? wrapUntrustedTriageItems(triage, { tag: 'untrusted_triage_briefing' }) : null;
 
   return {
     tasks,
-    triage,
+    ...(isAgentCaller ? { untrusted_triage_envelope: wrapped.envelope } : { triage }),
     memory_drafts: memoryDrafts,
     checkpoints,
-    counts: {
-      ...tCounts,
-      ...taskCounts,
-      pending_memory_drafts: pendingDraftCount,
-    },
+    counts: { ...tCounts, ...taskCounts, pending_memory_drafts: pendingDraftCount },
   };
 }
 

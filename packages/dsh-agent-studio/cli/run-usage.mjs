@@ -27,13 +27,23 @@ const MODEL_PRICE_RULES = Object.freeze([
 // non-free/non-local model is not listed in MODEL_PRICE_RULES (Q16: never meter unknown paid models as $0).
 export const FALLBACK_UNKNOWN_MODEL_RATE = Object.freeze([1.0, 4.0, 0.25]);
 
+/** Return true only for explicitly local/free model specs (never paid routes whose proxy name contains "local"/"free", F7). */
+function isExplicitFreeOrLocalModel(model) {
+  const m = typeof model === 'string' ? model.trim() : '';
+  if (!m) return false;
+  if (/^(?:ollama|local)[:/]/i.test(m) || /^(?:free|local|ollama)$/i.test(m)) return true;
+  const slash = m.lastIndexOf('/');
+  const leaf = slash >= 0 ? m.slice(slash + 1) : m;
+  return /(?:^|[-_:])(?:free|local|ollama)$/i.test(leaf);
+}
+
 /** Estimate reference USD cost from token counts + model name when a backend omits cost_usd. */
 export function estimateTokenCostUsd({
   model, input_tokens = 0, output_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0,
   reasoning_tokens = 0, total_tokens = 0, fallbackRate = null,
 } = {}) {
   const m = typeof model === 'string' ? model.trim() : '';
-  if (!m || /(?:^|[-_:/])(?:free|local|ollama)(?:$|\b)/i.test(m)) return 0;
+  if (!m || isExplicitFreeOrLocalModel(m)) return 0;
   const matched = MODEL_PRICE_RULES.find(([re]) => re.test(m));
   const rate = matched ? matched[1] : (Array.isArray(fallbackRate) && fallbackRate.length === 3 ? fallbackRate : null);
   if (!rate) return 0;

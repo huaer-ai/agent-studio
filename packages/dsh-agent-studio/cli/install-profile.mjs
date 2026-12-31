@@ -197,41 +197,58 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
     }
     symlinkSync(target, file, 'dir');
   }
-  const swapDirAtomic = (srcDir, dstDir) => {
-    const stage = `${dstDir}.staging-${process.pid}`;
-    const prev = `${dstDir}.prev-${process.pid}`;
-    if (stat(stage)) rmSync(stage, { recursive: true, force: true });
-    if (stat(prev)) rmSync(prev, { recursive: true, force: true });
-    try {
-      // Exclude local node_modules and test/acceptance fixtures from production profiles (KC-10).
-      cpSync(srcDir, stage, {
-        recursive: true,
-        filter: path => {
-          const name = basename(path);
-          return name !== 'node_modules' && name !== 'acceptance' && name !== 'test-fixtures'
-            && name !== 'panel-browser.mjs' && name !== 'ext-test-sdk.mjs' && !name.endsWith('.test.mjs');
-        },
-      });
-      const hadExisting = Boolean(stat(dstDir));
-      if (hadExisting) renameSync(dstDir, prev);
-      try {
-        renameSync(stage, dstDir);
-      } catch (err) {
-        if (hadExisting && stat(prev) && !stat(dstDir)) renameSync(prev, dstDir);
-        throw err;
-      }
-      if (stat(prev)) rmSync(prev, { recursive: true, force: true });
-    } catch (err) {
-      if (stat(stage)) rmSync(stage, { recursive: true, force: true });
-      throw err;
-    }
+  const writeFileAtomic = (targetPath, content) => {
+    const tmp = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, content);
+    renameSync(tmp, targetPath);
   };
-  swapDirAtomic(source, studio);
-  if (hasExt) swapDirAtomic(extSrc, extDst);
-  if (hasAst) swapDirAtomic(astSrc, astDst);
+  // Transactional multi-package swap: stage all targets first, swap with cross-dir rollback on error, then prune backups (R3).
+  const swapTargets = [[source, studio]];
+  if (hasExt) swapTargets.push([extSrc, extDst]);
+  if (hasAst) swapTargets.push([astSrc, astDst]);
+  const nonce = `${process.pid}-${Date.now()}`;
+  const prepared = [];
+  const swapped = [];
+  const copyFilter = path => {
+    const name = basename(path);
+    return name !== 'node_modules' && name !== 'acceptance' && name !== 'test-fixtures'
+      && name !== 'panel-browser.mjs' && name !== 'ext-test-sdk.mjs' && !name.endsWith('.test.mjs');
+  };
+  try {
+    for (const [srcDir, dstDir] of swapTargets) {
+      const stage = `${dstDir}.staging-${nonce}`;
+      const prev = `${dstDir}.prev-${nonce}`;
+      if (stat(stage)) rmSync(stage, { recursive: true, force: true });
+      if (stat(prev)) rmSync(prev, { recursive: true, force: true });
+      cpSync(srcDir, stage, { recursive: true, filter: copyFilter });
+      prepared.push({ dstDir, stage, prev, hadExisting: Boolean(stat(dstDir)) });
+    }
+    for (const item of prepared) {
+      if (item.hadExisting) renameSync(item.dstDir, item.prev);
+      renameSync(item.stage, item.dstDir);
+      swapped.push(item);
+    }
+    for (const item of swapped) {
+      if (stat(item.prev)) rmSync(item.prev, { recursive: true, force: true });
+    }
+  } catch (err) {
+    for (const item of [...swapped].reverse()) {
+      try {
+        if (stat(item.dstDir)) rmSync(item.dstDir, { recursive: true, force: true });
+        if (item.hadExisting && stat(item.prev)) renameSync(item.prev, item.dstDir);
+      } catch { /* best-effort rollback */ }
+    }
+    for (const item of prepared) {
+      if (stat(item.stage)) rmSync(item.stage, { recursive: true, force: true });
+      if (item.hadExisting && stat(item.prev) && !stat(item.dstDir)) {
+        try { renameSync(item.prev, item.dstDir); } catch { /* ignore */ }
+      }
+    }
+    throw err;
+  }
   if (hasExt || hasAst) {
     mkdirSync(sdkShimDir, { recursive: true, mode: 0o700 });
-    writeFileSync(sdkShimFile, "export * from '../studio/ext-sdk.mjs';\n");
+    writeFileAtomic(sdkShimFile, "export * from '../studio/ext-sdk.mjs';\n");
   }
   if (!stat(cli)) symlinkSync(entry, cli);
   // JSON is valid YAML, including paths containing quotes and spaces.
@@ -242,13 +259,13 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
     existingEntries = parsePatchEntries(rawPatch, root);
     if (!existingEntries && rawPatch.trim()) {
       const backup = `${patch}.bak-${Date.now()}`;
-      writeFileSync(backup, rawPatch);
+      writeFileAtomic(backup, rawPatch);
       console.warn(`agent-studio: existing cordis.patch.yml could not be parsed; saved backup to ${backup}`);
     }
   }
   const mergedOverlay = mergePatchOverlay(existingEntries, managedTop, insert, { documentsDirectory });
-  writeFileSync(pkg, JSON.stringify(profile, null, 2) + '\n');
-  writeFileSync(patch, JSON.stringify(mergedOverlay, null, 2) + '\n');
+  writeFileAtomic(pkg, JSON.stringify(profile, null, 2) + '\n');
+  writeFileAtomic(patch, JSON.stringify(mergedOverlay, null, 2) + '\n');
   return { dir, root, version };
 }
 
