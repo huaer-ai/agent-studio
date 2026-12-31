@@ -201,7 +201,7 @@ test('#123/#124: keyboard users can navigate the panel, recover focus and hear a
   const focused = async id => assert.equal(await ui(id).evaluate(el => el === document.activeElement), true, id);
   const panel = ui('agent-studio-panel');
   try {
-    await panel.getByRole('status').filter({hasText:'Loading hosts'}).waitFor({timeout:5000});
+    await panel.getByRole('status').filter({hasText:'Loading Studio'}).waitFor({timeout:5000});
     assert.equal(await panel.getAttribute('aria-busy'), 'true');
   } finally { moduleGate.resolve(); }
   await ui('workspace-menu').waitFor();
