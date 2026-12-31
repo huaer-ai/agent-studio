@@ -12,10 +12,11 @@ import { createCockpitInboxDrawer } from './cockpit-inbox-drawer.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
+import { createMuseAssistantDrawer } from './hosts-tab.mjs';
 
 export const WB_TAB_ID = 'agent-studio:workbench';
 export const WB_TAB_KIND = 'agent-studio-workbench';
-export const WB_SECTIONS = Object.freeze(['inbox', 'diff', 'pr', 'terminal', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
+export const WB_SECTIONS = Object.freeze(['assistant', 'inbox', 'diff', 'pr', 'terminal', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
 
 let wbActiveSidebar = null;
 // With Better Sidebar installed its bottom workbench already offers a terminal (routed to the same host/sandbox),
@@ -94,7 +95,7 @@ function wbCreateMiniPrimitives(React) {
   return { WbButton, WbProblem };
 }
 
-const WB_SECTION_TITLE_KEYS = { inbox: ['wbTabInbox', 'Inbox'], diff: ['wbTabGit', 'Git'], pr: ['wbTabPr', 'PR'], terminal: ['wbTabShell', 'Shell'], scripts: ['wbTabScripts', 'Scripts'], preview: ['wbTabPreview', 'Preview'], runs: ['wbTabRuns', 'Runs'], race: ['wbTabRace', 'Race'], worktree: ['wbTabWorktree', 'Worktree'], verify: ['wbTabVerify', 'Verify :ro'] };
+const WB_SECTION_TITLE_KEYS = { assistant: ['whWbTabAssistant', 'Assistant'], inbox: ['wbTabInbox', 'Inbox'], diff: ['wbTabGit', 'Git'], pr: ['wbTabPr', 'PR'], terminal: ['wbTabShell', 'Shell'], scripts: ['wbTabScripts', 'Scripts'], preview: ['wbTabPreview', 'Preview'], runs: ['wbTabRuns', 'Runs'], race: ['wbTabRace', 'Race'], worktree: ['wbTabWorktree', 'Worktree'], verify: ['wbTabVerify', 'Verify :ro'] };
 function wbSectionTitle(t, section) {
   const hit = WB_SECTION_TITLE_KEYS[section];
   return hit ? (t[hit[0]] ?? hit[1]) : (t.wbTitle ?? 'Studio');
@@ -113,15 +114,13 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
+  const MuseAssistantDrawer = createMuseAssistantDrawer({ React, call, Button, Problem });
 
   return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, refreshTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInspectRun, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onOpenAssistant, onSpawnedSession, onClose }) {
     if (!section) return null;
-    if (section === 'inbox') {
-      return h(CockpitInboxDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenAssistant, onOpenWorkspace: onSpawnedSession, onOpenRuns, onInspectRun, onOpenPrTab, onCounts: onInboxCounts, onClose });
-    }
-    if (section === 'runs') {
-      return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, fleet: rich?.fleet ?? null, eventTick: eventTick + refreshTick, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: (refreshDiff = false) => onChanged?.(Boolean(refreshDiff)), onOpenRuns, onOpenSession, onOpenWorkspace: onSpawnedSession, onClose });
-    }
+    if (section === 'assistant') return h(MuseAssistantDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenAssistant, onOpenRuns, onOpenPrTab, onSendPrompt });
+    if (section === 'inbox') return h(CockpitInboxDrawer, { t, eventTick, refreshTick, onOpenSession, onOpenAssistant, onOpenWorkspace: onSpawnedSession, onOpenRuns, onInspectRun, onOpenPrTab, onCounts: onInboxCounts, onClose });
+    if (section === 'runs') return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, fleet: rich?.fleet ?? null, eventTick: eventTick + refreshTick, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: (refreshDiff = false) => onChanged?.(Boolean(refreshDiff)), onOpenRuns, onOpenSession, onOpenWorkspace: onSpawnedSession, onClose });
     if (!ws) return null;
     if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, refreshTick, onSendPrompt, onOpenPrTab, onChanged: () => onChanged?.(true), onClose });
     if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, refreshTick, onSendPrompt, onSpawnedSession, onChanged: () => onChanged?.(false), onClose });
@@ -242,7 +241,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         const res = await call('session.cockpit.status', { session_id: sessionId, ...(refreshDiff ? { refresh_diff: true } : {}) }, { timeoutMs: readTimeoutMs });
         if (!aliveRef.current || statusSeqRef.current !== seq) return;
         setRich(res ?? null); setError(null);
-        if (res?.central_orchestrator && !res?.workspace) setSection(cur => (cur === 'inbox' ? 'inbox' : 'runs'));
+        if (res?.central_orchestrator && !res?.workspace) setSection(cur => (cur === 'inbox' || cur === 'runs' ? cur : 'assistant'));
         void loadInboxBadge();
       } catch (err) { if (aliveRef.current && statusSeqRef.current === seq) setError(err); }
       finally { if (aliveRef.current && statusSeqRef.current === seq) setLoading(false); }
@@ -339,11 +338,12 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       title: inboxTipParts.length > 0 ? inboxTipParts.join(' · ') : undefined,
       warn: globalApprovals > 0 || inboxUrgent > 0 || inboxFailedUnread > 0,
     };
+    const assistantTab = { id: 'assistant', label: `✨ ${t.whWbTabAssistant ?? 'Assistant'}` };
     const terminalTab = { id: 'terminal', label: `>_ ${t.wbTabShell ?? 'Shell'}` };
     const primaryTabs = isOrchOnly
-      ? [inboxTab, { id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
+      ? [assistantTab, inboxTab, { id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
       : !ws
-        ? [inboxTab]
+        ? [assistantTab, inboxTab]
         : [
             inboxTab,
             { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
@@ -353,6 +353,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
             { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
           ];
     const secondaryTabs = !ws || isOrchOnly ? [] : [
+      assistantTab,
       ...(terminalDemoted ? [terminalTab] : []),
       { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
       { id: 'race', label: `🏁 ${t.wbTabRace ?? 'Race'}` },
@@ -434,8 +435,8 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         })),
       h('div', { className: 'as-wb-body' },
         error ? h(WbProblem, { t, error, testId: 'wb-error' }) : null,
-        loading && !rich && effectiveSection !== 'inbox' ? h('div', { className: 'as-muted', style: { padding: '12px' } }, t.loading ?? 'Loading…')
-          : !ws && !isOrchOnly && effectiveSection !== 'inbox' ? h('div', { className: 'as-muted', style: { padding: '12px' }, 'data-testid': 'wb-empty' },
+        loading && !rich && effectiveSection !== 'inbox' && effectiveSection !== 'assistant' ? h('div', { className: 'as-muted', style: { padding: '12px' } }, t.loading ?? 'Loading…')
+          : !ws && !isOrchOnly && effectiveSection !== 'inbox' && effectiveSection !== 'assistant' ? h('div', { className: 'as-muted', style: { padding: '12px' }, 'data-testid': 'wb-empty' },
               t.wbNoWorkspace ?? 'Open a registered Agent Studio workspace session to inspect Git, PR/CI, Preview, Runs & Worktrees here.')
           : h(WorkbenchSectionView, {
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,

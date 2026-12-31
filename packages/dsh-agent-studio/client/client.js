@@ -11,9 +11,7 @@ const POLL_MS=3000;
 const LIVE_SAFETY_POLL_MS=9000;
 const EVENT_REFRESH_DEBOUNCE_MS=80;
 const READ_TIMEOUT_MS=5000;
-const TABS=[`workspaces`,`hosts`,`agents`,`profiles`,`runs`,`workflows`,`autopilot`,`assistant`,`notify`];
-const NAV_GROUPS=[[`navGroupLayer3`,[`workspaces`,`hosts`,`agents`,`profiles`,`runs`]],[`navGroupLayer2`,[`workflows`,`autopilot`]],[`navGroupLayer1`,[`assistant`,`notify`]]];
-const TAB_GLYPH={workspaces:`📁`,hosts:`🖥️`,agents:`🤖`,profiles:`🔑`,runs:`⚡`,workflows:`🧩`,autopilot:`🔁`,assistant:`🧠`,notify:`📱`};
+const TABS=[`workspaces`,`hosts`,`agents`,`profiles`,`runs`,`workflows`,`autopilot`,`assistant`,`notify`,`work`];
 const resolveTabTarget=(name,nextIntent)=>(name===`notify`&&nextIntent?.view===`assistant`?{tab:`assistant`,intent:null}:name===`autopilot`&&nextIntent?.view===`workflows`?{tab:`workflows`,intent:null}:{tab:name,intent:nextIntent??null});
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,resumed:`ok`,promoted:`ok`,info:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,sleeping_awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,action:`warn`,archived:`warn`,dismissed:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`,expired:`bad`,urgent:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
@@ -113,6 +111,7 @@ function loadModules() {
           dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
           triggerCommandPalette:workspacesMod.triggerCommandPalette,openQuickModelSetup:workspacesMod.openQuickModelSetup,
           HostsTab:hostsMod.createHostsTab(deps),WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
+          MulticaSidebar:hostsMod.createMulticaSidebar?.(deps)??(()=>null),WorkHubTab:hostsMod.createWorkHubTab?.(deps)??(()=>null),
           RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),ProfilesTab:profilesMod.createProfilesTab(deps),
           AgentsTab:profilesMod.createAgentsTab?.(deps)??(()=>null),AutopilotTab:profilesMod.createAutopilotTab?.(deps)??(()=>null),NotifyTab:profilesMod.createNotifyTab?.(deps)??(()=>null),
           WorkflowsTab:profilesMod.createWorkflowsPanel?.(deps)??(()=>null),AssistantTab:profilesMod.createAssistantPanel?.(deps)??(()=>null),
@@ -126,7 +125,7 @@ function Panel({useWorkspaces}={}) {
   // Keep hook order stable (states[2]=data, states[4]=loadError, effects[0]=loadModules, effects[1]=load+poll).
   const [mods,setMods]=useState(null);
   const [modError,setModError]=useState(null);
-  const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],runs:[],egress:{},checks:{},stale:{runs:false,egress:{},checks:{}},loaded:false});
+  const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],runs:[],projects:[],tasks:[],egress:{},checks:{},stale:{runs:false,egress:{},checks:{}},loaded:false});
   // Count only registered Studio workspaces, including sessions opened through dsh's sidebar.
   const hasSessions=useWorkspaces?.(state=>state.items.some(item=>item.sessionIds.length>0&&data.workspaces.some(ws=>ws.dsh_workspace_id===item.workspaceId)));
   // F-P1-2: select stable state.items reference (never allocate fresh arrays inside useSyncExternalStore selector).
@@ -147,6 +146,7 @@ function Panel({useWorkspaces}={}) {
   const [workspaceDraft,setWorkspaceDraft]=useState(null);
   const [hostDraft,setHostDraft]=useState(null);
   const [profileDrafts,setProfileDrafts]=useState({});
+  const [workScope,setWorkScope]=useState({view:`all`,projectId:null});
   const alive=useRef(true);
   const loadSeq=useRef(0);
   const appliedSeq=useRef(0);
@@ -174,9 +174,7 @@ function Panel({useWorkspaces}={}) {
     const readOpts={timeoutMs:READ_TIMEOUT_MS,signal:unmountCtrl.current?.signal??null};
     try {
       const [hosts,workspaces,profiles,runsOutcome]=await Promise.all([
-        call(`host.list`,{},readOpts),
-        call(`workspace.list`,{include_failed:true},readOpts),
-        call(`profile.list`,{},readOpts),
+        call(`host.list`,{},readOpts), call(`workspace.list`,{include_failed:true},readOpts), call(`profile.list`,{},readOpts),
         call(`agent.list`,{},readOpts).then(value=>({ok:true,value}),err=>({ok:false,error:err})),
       ]);
       if(!alive.current||seq<=appliedSeq.current) return;
@@ -208,6 +206,7 @@ function Panel({useWorkspaces}={}) {
           return {
             hosts,workspaces,profiles,
             runs:runsOutcome.ok?(runsOutcome.value?.runs??[]):prev.runs,
+            projects:prev.projects,tasks:prev.tasks,
             egress:nextEgress,checks:nextChecks,
             stale:{runs:!runsOutcome.ok,egress:staleEgress,checks:staleChecks},
             loaded:true,
@@ -215,6 +214,8 @@ function Panel({useWorkspaces}={}) {
         });
         hasLoadError.current=Boolean(partialError);
         setLoadError(partialError);
+        Promise.allSettled([call(`project.list`,{},readOpts),call(`task.list`,{include_closed:false,limit:150},readOpts)])
+          .then(([pS,tS])=>{if(!alive.current) return;const pRes=pS.status===`fulfilled`?pS.value:null,tRes=tS.status===`fulfilled`?tS.value:null;if(pRes||tRes) setData(prev=>({...prev,projects:Array.isArray(pRes?.projects)?pRes.projects:prev.projects,tasks:Array.isArray(tRes?.tasks)?tRes.tasks:prev.tasks}));});
       }
     } catch(failure) {
       if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; hasLoadError.current=true; setLoadError(failure); }
@@ -325,7 +326,10 @@ function Panel({useWorkspaces}={}) {
   const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length,autopilot:eventsState.summary?.autopilots?.enabled,assistant:asAttn>0?asAttn:undefined};
   const problem=error??loadError;
   const common={t,data,run,busy,load,go,intent,consumeIntent};
-  const tabLabel=name=>t[name]??(name===`workflows`?t.tabWorkflows:name===`assistant`?t.tabAssistant:name);
+  const tabLabel=name=>t[name]??(name===`workflows`?t.tabWorkflows:name===`assistant`?t.tabAssistant:name===`work`?t.whTabWork:name);
+  const selectWork=(view,projectId=null)=>{setWorkScope({view,projectId});go(`work`);};
+  const runningCount=(data.runs??[]).filter(r=>r?.state===`running`).length;
+  const inboxBadgeCount=pendingApprovalsCount+asAttn;
 
   return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},
     cssLink,
@@ -347,24 +351,18 @@ function Panel({useWorkspaces}={}) {
         h(Problem,{t,error:problem,testId:`error`,className:`as-grow`}),
         h(Button,{label:t.dismiss,small:true,variant:`ghost`,onClick:()=>{setError(null);setLoadError(null);},testId:`error-dismiss`})):null,
       h(`div`,{className:`as-shell-grid`},
-        h(`div`,{className:`as-tabs`,role:`tablist`,'aria-label':t.title,onKeyDown:onTabKeyDown},
-          ...NAV_GROUPS.flatMap(([gKey,items])=>[
-            h(`div`,{key:gKey,className:`as-nav-group-label`,role:`presentation`},t[gKey]??gKey),
-            ...items.map(name=>h(`button`,{key:name,ref:el=>{tabRefs.current[name]=el;},type:`button`,role:`tab`,id:`${tabId}-tab-${name}`,'aria-controls':`${tabId}-panel-${name}`,tabIndex:tab===name?0:-1,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
-              h(`span`,{className:`as-tab-glyph`,'aria-hidden':true},TAB_GLYPH[name]),
-              h(`span`,{className:`as-tab-label`},tabLabel(name)),
-              counts[name]===undefined?null:h(`span`,{className:`as-count`},String(counts[name])))),
-          ])),
+        h(mods.MulticaSidebar,{t,tab,tabId,tabRefs,counts,projects:data.projects??[],tasks:data.tasks??[],workspaces:data.workspaces??[],workView:workScope.view,activeProjectId:workScope.projectId,runningCount,inboxCount:inboxBadgeCount,onGo:go,onSelectWork:selectWork,onTabKeyDown,onProjectCreated:()=>load(),tabLabel}),
         h(`div`,{className:`as-shell-main`},
           ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
             hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
-            tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
+            tab===`work`?h(mods.WorkHubTab,{t,data,run,busy,go,view:workScope.view,projectId:workScope.projectId,projects:data.projects??[],onProjectsChanged:load,openSession,openRunSession,onOpenAssistant:startSuperAgentSession,onSendPrompt:sendDshPrompt,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.run??0}:${eventsState.resyncSeq??0}`})
+            :tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
             :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,onQuickSetup:mods.openQuickModelSetup,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
             :tab===`agents`?h(mods.AgentsTab,{...common,onOpenQuickSetup:mods.openQuickModelSetup})
             :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
             :tab===`workflows`?h(mods.WorkflowsTab,{t,workspaces:data.workspaces,run,busy,eventTick:`${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
             :tab===`autopilot`?h(mods.AutopilotTab,{...common,eventTick:`${eventsState.topicAt?.autopilot??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.workspace??0}:${eventsState.resyncSeq??0}`})
-            :tab===`assistant`?h(mods.AssistantTab,{t,run,busy,workspaces:data.workspaces,onOpenAssistant:startSuperAgentSession,onOpenWorkflows:()=>go(`workflows`),onOpenWorkspace:dshWsId=>uiWorkspace?.openWorkspace?.(dshWsId),onOpenSession:sid=>uiWorkspace?.openSession?.(sid),eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.resyncSeq??0}`})
+            :tab===`assistant`?h(mods.AssistantTab,{t,run,busy,workspaces:data.workspaces,onOpenAssistant:startSuperAgentSession,onOpenWorkflows:()=>go(`workflows`),onOpenAutopilot:()=>go(`autopilot`),onOpenWorkspace:dshWsId=>uiWorkspace?.openWorkspace?.(dshWsId),onOpenSession:sid=>uiWorkspace?.openSession?.(sid),eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.resyncSeq??0}`})
             :tab===`notify`?h(mods.NotifyTab,{...common,onOpenAssistant:startSuperAgentSession,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.notify??0}:${eventsState.resyncSeq??0}`})
             :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))))));
 }

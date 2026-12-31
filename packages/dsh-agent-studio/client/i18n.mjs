@@ -10,6 +10,7 @@ export { AUTOMATION_TEXT };
 import { INBOX_TEXT } from './inbox-text.mjs';
 export { INBOX_TEXT };
 import { THREE_LAYER_TEXT, THREE_LAYER_ERRORS } from './three-layer-text.mjs';
+import { WAVE_H_TEXT } from './wave-h-text.mjs';
 
 const refreshStatus = { en: 'Refresh status', zh: '刷新并恢复' };
 
@@ -46,10 +47,7 @@ export const TEXT = {
     reconcile: refreshStatus.en, reconcileHint: 'If the status looks wrong, check the host and restore available connections.', reconciling: 'Checking status…', sandboxImage: 'Sandbox image',
     sandboxImageRequired: 'Sandbox image (required)', sandboxImageHint: 'Enter an image or set sandbox_spec.image in the host profile.',
     sandboxImageDefault: image => `Leave blank to use the profile image: ${image}`,
-    ...RUN_TEXT.en,
-    ...AUTOMATION_TEXT.en,
-    ...INBOX_TEXT.en,
-    ...THREE_LAYER_TEXT.en,
+    ...RUN_TEXT.en, ...AUTOMATION_TEXT.en, ...INBOX_TEXT.en, ...THREE_LAYER_TEXT.en, ...WAVE_H_TEXT.en,
     refresh: 'Refresh', remove: 'Remove', saveTags: 'Save tags', editTags: 'Edit tags', cancel: 'Cancel',
     addWorkspace: 'Open a directory as a workspace', host: 'Host', root: 'Directory on the host (absolute path)', workspaceName: 'Workspace name',
     open: 'Open', opening: 'Opening…', reconnect: 'Reconnect', confirmRemoveHost: name => `Remove host “${name}”?`,
@@ -262,10 +260,7 @@ export const TEXT = {
     reconcile: refreshStatus.zh, reconcileHint: '当状态不符时，向主机重新核实并恢复可用连接。', reconciling: '正在核实…', sandboxImage: '沙箱镜像',
     sandboxImageRequired: '沙箱镜像（必填）', sandboxImageHint: '请填写镜像，或在主机绑定的档案中配置 sandbox_spec.image。',
     sandboxImageDefault: image => `留空将使用档案中的镜像：${image}`,
-    ...RUN_TEXT.zh,
-    ...AUTOMATION_TEXT.zh,
-    ...INBOX_TEXT.zh,
-    ...THREE_LAYER_TEXT.zh,
+    ...RUN_TEXT.zh, ...AUTOMATION_TEXT.zh, ...INBOX_TEXT.zh, ...THREE_LAYER_TEXT.zh, ...WAVE_H_TEXT.zh,
     refresh: '刷新', remove: '移除', saveTags: '保存标签', editTags: '编辑标签', cancel: '取消',
     addWorkspace: '把目录打开为工作区', host: '主机', root: '主机上的目录（绝对路径）', workspaceName: '工作区名称',
     open: '打开', opening: '正在打开…', reconnect: '重新连接', confirmRemoveHost: name => `移除主机「${name}」？`,
