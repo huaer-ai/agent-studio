@@ -66,7 +66,7 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
 
   // The plugin's entry sits in dsh's own sidebar and opens the panel in the main column.
-  await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+  await page.getByText('Studio',{exact:true}).first().click({timeout:15000});
   const panel=page.getByTestId('agent-studio-panel');
   await panel.waitFor({timeout:15000});
   // With nothing yet, the first page says what to do in order and offers the first step.
@@ -202,7 +202,7 @@ test('the panel shows why a host could not be registered and offers a way forwar
   await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
   // On a phone the sidebar is a drawer behind the top-left toggle.
   await page.mouse.click(26,25);
-  await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+  await page.getByText('Studio',{exact:true}).first().click({timeout:15000});
   await page.getByTestId('agent-studio-panel').waitFor({timeout:15000});
   await page.getByTestId('tab-hosts').click();
   await page.getByTestId('register-host-open').click();
@@ -250,7 +250,7 @@ test('the Profiles section: create a profile, give a host the profile, set and c
   try {
     await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
     await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
-    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    await page.getByText('Studio',{exact:true}).first().click({timeout:15000});
     const tab=name=>page.getByTestId(`tab-${name}`).click();
     await tab('hosts');
     await page.locator('[data-testid=host][data-host=profile-host]').waitFor({timeout:30000});
@@ -350,7 +350,7 @@ test('profiles as a document in the page: export downloads a file, import previe
   try {
     await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
     await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
-    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    await page.getByText('Studio',{exact:true}).first().click({timeout:15000});
     await page.getByTestId('tab-profiles').click();
     await page.locator('[data-testid=profile][data-profile=doc-one]').waitFor({timeout:30000});
 
@@ -415,7 +415,7 @@ test('scenario shortcuts: a host card opens the form for that host, workspaces f
   try {
     await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
     await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
-    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    await page.getByText('Studio',{exact:true}).first().click({timeout:15000});
     const one=page.locator('[data-testid=workspace][data-workspace=ws-one]'),two=page.locator('[data-testid=workspace][data-workspace=ws-two]');
     await one.waitFor({timeout:60000});await two.waitFor({timeout:60000});
 
@@ -473,7 +473,7 @@ test('a host that goes away: the workspace says why and offers Reconnect, and it
   try {
     await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
     await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
-    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    await page.getByText('Studio',{exact:true}).first().click({timeout:15000});
     const row=page.locator('[data-testid=workspace][data-workspace=outage-ui]');
     await row.locator('[data-state=connected]').waitFor({timeout:60000});
     assert.equal(await row.getByTestId('workspace-note').count(),0,'a healthy workspace has no warning');
