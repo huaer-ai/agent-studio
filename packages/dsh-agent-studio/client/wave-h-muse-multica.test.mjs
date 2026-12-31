@@ -166,6 +166,13 @@ test('Wave H: Muse.ai 4-Icon Assistant Panel switches panes, edits assistant nam
   assert.equal(byId(tree, 'muse-pane-identity').props.hidden, true);
   assert.equal(byId(tree, 'muse-pane-inbox').props.hidden, true);
   assert.match(textOf(byId(tree, 'muse-scheduled-section')), /3 个定时任务/);
+  // Wave H2: explicit Pause/Enable verbs (never status text), inline interval selector, zero duplicate patrol card
+  assert.equal(textOf(byId(tree, 'muse-toggle-patrol')), '暂停');
+  assert.equal(byId(tree, 'as1-patrol-card'), null, 'must not render duplicate patrol card below MuseScheduledList');
+  const intervalSel = find(byId(tree, 'muse-sched-patrol'), n => n.type === 'select');
+  assert.ok(intervalSel, 'patrol row must include inline interval select');
+  await intervalSel.props.onChange({ target: { value: '30' } });
+  assert.ok(calls.some(([m, p]) => m === 'assistant.patrol.set' && p.interval_minutes === 30));
 
   // Switch to Approvals tab -> reveals checkpoints + audit approval history
   byId(tree, 'muse-tab-approvals').props.onClick();
@@ -255,6 +262,7 @@ test('Wave H: MulticaSidebar organizes Work, inline-creatable Projects, and Infr
   assert.ok(byId(tree, 'nav-work-running'));
   assert.ok(byId(tree, 'nav-project-none'));
   assert.ok(byId(tree, 'nav-project-prj-auto'));
+  assert.ok(findAll(tree, n => n.type === 'svg' && n.props?.className === 'as-ms-ico').length >= 10, 'MulticaSidebar must use monochrome vector SVG icons');
 
   byId(tree, 'nav-project-prj-auto').props.onClick();
   assert.deepEqual(selected.at(-1), ['work', 'project', 'prj-auto']);

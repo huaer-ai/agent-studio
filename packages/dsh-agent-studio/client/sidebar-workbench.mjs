@@ -334,31 +334,31 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     if (inboxTotalUnread > inboxFailedUnread) inboxTipParts.push(`${t.inboxFilterUnread ?? 'Unread'}: ${inboxTotalUnread - inboxFailedUnread}`);
     const inboxTab = {
       id: 'inbox',
-      label: `📥 ${t.wbTabInbox ?? 'Inbox'}${inboxBadgeNum > 0 ? ` (${inboxBadgeNum})` : (inboxUnreadOnly ? ` (${inboxTotalUnread})` : '')}`,
+      label: `${t.wbTabInbox ?? 'Inbox'}${inboxBadgeNum > 0 ? ` (${inboxBadgeNum})` : (inboxUnreadOnly ? ` (${inboxTotalUnread})` : '')}`,
       title: inboxTipParts.length > 0 ? inboxTipParts.join(' · ') : undefined,
       warn: globalApprovals > 0 || inboxUrgent > 0 || inboxFailedUnread > 0,
     };
-    const assistantTab = { id: 'assistant', label: `✨ ${t.whWbTabAssistant ?? 'Assistant'}` };
-    const terminalTab = { id: 'terminal', label: `>_ ${t.wbTabShell ?? 'Shell'}` };
+    const assistantTab = { id: 'assistant', label: t.whWbTabAssistant ?? 'Assistant' };
+    const terminalTab = { id: 'terminal', label: t.wbTabShell ?? 'Shell' };
     const primaryTabs = isOrchOnly
-      ? [assistantTab, inboxTab, { id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
+      ? [assistantTab, inboxTab, { id: 'runs', label: `${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
       : !ws
         ? [assistantTab, inboxTab]
         : [
             inboxTab,
-            { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
-            { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' || prBinding?.ci_state === 'failing' },
+            { id: 'diff', label: `${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
+            { id: 'pr', label: prBinding ? `PR #${prBinding.pr_number}` : (t.wbTabPr ?? 'PR'), warn: prBinding?.ci_state === 'failed' || prBinding?.ci_state === 'failing' },
             ...(terminalDemoted ? [] : [terminalTab]),
-            { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
-            { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
+            { id: 'preview', label: `${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
+            { id: 'runs', label: `${pendingRuns > 0 ? '!' : ''}${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
           ];
     const secondaryTabs = !ws || isOrchOnly ? [] : [
       assistantTab,
       ...(terminalDemoted ? [terminalTab] : []),
-      { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
-      { id: 'race', label: `🏁 ${t.wbTabRace ?? 'Race'}` },
-      { id: 'worktree', label: `🌿 ${ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree')}` },
-      ...(ws?.kind === 'sandbox' ? [{ id: 'verify', label: `🛡️ ${t.wbTabVerify ?? 'Verify :ro'}` }] : []),
+      { id: 'scripts', label: t.wbTabScripts ?? 'Scripts' },
+      { id: 'race', label: t.wbTabRace ?? 'Race' },
+      { id: 'worktree', label: ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree') },
+      ...(ws?.kind === 'sandbox' ? [{ id: 'verify', label: t.wbTabVerify ?? 'Verify :ro' }] : []),
     ];
     const allTabs = [...primaryTabs, ...secondaryTabs];
     const effectiveSection = allTabs.some(it => it.id === section) ? section : (ws ? 'diff' : primaryTabs[0].id);

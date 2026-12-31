@@ -206,19 +206,19 @@ export function createSuperAgentBriefing({ React, call, isZh, readTimeoutMs, sen
           type: 'button', className: 'as-cockpit-link', 'data-testid': 'sab-tab-tasks',
           'data-active': String(tab === 'tasks'), style: pillStyle(tab === 'tasks'),
           onClick: () => toggleTab('tasks'),
-        }, openTaskCount > 0 ? tr(`🎯 目标 (${openTaskCount})`, `🎯 Goals (${openTaskCount})`) : tr('🎯 目标', '🎯 Goals')),
+        }, openTaskCount > 0 ? tr(`目标 (${openTaskCount})`, `Goals (${openTaskCount})`) : tr('目标', 'Goals')),
         triageTotal > 0 ? h('button', {
           type: 'button', className: 'as-cockpit-link', 'data-testid': 'sab-tab-triage',
           'data-active': String(tab === 'triage'), 'data-warn': hasUrgent ? 'true' : undefined,
           style: { ...pillStyle(tab === 'triage'), ...(hasUrgent ? { color: 'var(--as-warn, #d19a1e)', fontWeight: 600 } : {}) },
           onClick: () => toggleTab('triage'),
-        }, tr(`📬 动态 (${triageTotal})`, `📬 Feed (${triageTotal})`)) : null,
+        }, tr(`动态 (${triageTotal})`, `Feed (${triageTotal})`)) : null,
         pendingDraftCount > 0 ? h('button', {
           type: 'button', className: 'as-cockpit-link', 'data-testid': 'sab-tab-drafts',
           'data-active': String(tab === 'drafts'),
           style: { ...pillStyle(tab === 'drafts'), color: 'var(--dsw-alias-state-business-primary,#3b82c4)', fontWeight: 600 },
           onClick: () => toggleTab('drafts'),
-        }, tr(`🧠 待记偏好 (${pendingDraftCount})`, `🧠 Memory drafts (${pendingDraftCount})`)) : null,
+        }, tr(`待记偏好 (${pendingDraftCount})`, `Memory drafts (${pendingDraftCount})`)) : null,
         !tab && topDraft ? h('span', {
           'data-testid': 'sab-quick-draft',
           style: { display: 'inline-flex', alignItems: 'center', gap: '4px', maxWidth: '420px', minWidth: 0, overflow: 'hidden' },
