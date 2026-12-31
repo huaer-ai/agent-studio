@@ -31,7 +31,7 @@ data class AssistantSnapshot(
 )
 
 /**
- * High-level repository mapping every Agent Studio mobile screen to real `/agent-studio-rpc/*` endpoints.
+ * High-level repository mapping every Agent Studio mobile screen to real `/agent-studio-rpc/<method>` endpoints.
  */
 class StudioRepository(val rpc: StudioRpcClient) {
     suspend fun verifyConnection(profile: ConsoleProfile): List<HostDto> {

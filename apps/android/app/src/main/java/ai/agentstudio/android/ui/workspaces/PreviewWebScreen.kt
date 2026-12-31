@@ -26,7 +26,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.launch
 
 /**
- * Zero-hole Port Preview via `/agent-studio-preview/*`.
+ * Zero-hole Port Preview via `/agent-studio-preview/<id>`.
  * Scopes WebView navigation & synced session cookies strictly to `profile.origin`.
  */
 @OptIn(ExperimentalMaterial3Api::class)
