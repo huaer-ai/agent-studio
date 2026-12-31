@@ -268,8 +268,10 @@ export function createMuseAssistantChrome({ React }) {
         h('button', { type: 'button', className: 'as-muse-vault-card is-memory', 'data-testid': 'muse-card-memory', onClick: () => onOpenMemory?.() },
           h('div', { className: 'as-muse-vault-top' },
             h('div', { className: 'as-muse-vault-title' }, t.whMuseMemoryTitle ?? 'MEMORY'),
-            h('div', { className: 'as-muse-vault-sub' }, `${t.whMuseAccessCare ?? 'ACCESS WITH CARE'} · ${t.whMuseMemoryCount ? t.whMuseMemoryCount(identity.memCount) : identity.memCount}`)),
-          h('div', { className: 'as-muse-vault-foot' }, h('span', null, mhShortCardDate(identity.memUpdatedAt)), h(HeartIco, null)))),
+            h('div', { className: 'as-muse-vault-sub' }, t.whMuseAccessCare ?? 'ACCESS WITH CARE')),
+          h('div', { className: 'as-muse-vault-foot' },
+            h('span', null, `${mhShortCardDate(identity.memUpdatedAt)} · ${identity.memCount}`),
+            h(HeartIco, null)))),
       soulOpen ? h('form', { className: 'as-card', onSubmit: submitSoul, 'data-testid': 'muse-soul-form' },
         h('strong', null, `${t.whMuseSoulTitle ?? 'SOUL'} · ${identity.name}`),
         h('div', { className: 'as-muted' }, t.whMuseSoulHint),
@@ -296,9 +298,11 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
     const [addingTask, setAddingTask] = useState(false);
     const [showMemList, setShowMemList] = useState(false);
     const [busy, setBusy] = useState(false);
+    const [loaded, setLoaded] = useState(false);
     const [error, setError] = useState(null);
     const alive = useRef(true);
     const seqRef = useRef(0);
+    const lastTickRef = useRef(eventTick);
 
     const loadAll = async () => {
       const seq = ++seqRef.current;
@@ -317,13 +321,21 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
           checkpoints: Array.isArray(val(5)?.checkpoints) ? val(5).checkpoints : [], audit: Array.isArray(val(6)?.events) ? val(6).events : [],
           memories: Array.isArray(val(7)?.entries) ? val(7).entries : [], triage: Array.isArray(val(8)?.items) ? val(8).items : [],
         });
+        setLoaded(true);
         setError(null);
-      } catch (err) { if (alive.current && seqRef.current === seq) setError(err); }
+      } catch (err) { if (alive.current && seqRef.current === seq) { setLoaded(true); setError(err); } }
     };
 
     useEffect(() => { alive.current = true; void loadAll(); return () => { alive.current = false; }; }, []);
     useEffect(() => { if (refreshTick > 0) void loadAll(); }, [refreshTick]);
-    useEffect(() => { if (!eventTick) return undefined; const tm = setTimeout(() => { void loadAll(); }, 220); tm.unref?.(); return () => clearTimeout(tm); }, [eventTick]);
+    useEffect(() => {
+      if (eventTick === lastTickRef.current) return undefined;
+      lastTickRef.current = eventTick;
+      if (!eventTick) return undefined;
+      const tm = setTimeout(() => { void loadAll(); }, 220);
+      tm.unref?.();
+      return () => clearTimeout(tm);
+    }, [eventTick]);
 
     const act = async fn => {
       if (busy) return;
@@ -361,15 +373,16 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
         onSaveName: name => act(() => call('memory.put', { scope: 'global', category: 'preference', key: 'assistant_name', value: name })),
       }),
       h(MuseTabBar, { t, activeTab: tab, onSelect: setTab, badges }),
-      tab === 'tasks' ? h('div', { className: 'as-muse-pane', 'data-testid': 'muse-drawer-pane-tasks' },
-        h(MuseScheduledList, {
+      tab === 'tasks' ? h('div', { className: 'as-muse-pane', 'data-testid': 'muse-drawer-pane-tasks', 'data-loaded': String(loaded) },
+        !loaded ? h('div', { className: 'as-muted', style: { fontSize: '12.5px', padding: '6px 2px' } }, t.loading ?? 'Loading…') : null,
+        loaded ? h(MuseScheduledList, {
           t, items: scheduled, patrolMins: data.patrol?.interval_minutes || 15, busy,
           onTogglePatrol: enabled => act(() => call('assistant.patrol.set', { enabled, interval_minutes: data.patrol?.interval_minutes || 15 })),
           onPatrolInterval: mins => act(() => call('assistant.patrol.set', { enabled: data.patrol?.enabled === true, interval_minutes: mins })),
           onRunPatrol: onSendPrompt ? () => onSendPrompt(zh ? '请立即执行一次跨工作区多目标巡检并汇报进展。' : 'Run a cross-workspace multi-goal patrol now.', 'queue') : null,
           onToggleDigest: enabled => act(() => call('assistant.digest_schedule.set', { enabled, hour_utc: data.digestSched?.hour_utc ?? 1, minute_utc: data.digestSched?.minute_utc ?? 0 })),
-        }),
-        h('div', { className: 'as-muse-section' },
+        }) : null,
+        loaded ? h('div', { className: 'as-muse-section' },
           h('div', { className: 'as-muse-sec-head is-static' },
             h('span', { className: 'as-muse-sec-title' }, t.whMuseTodayTitle ?? 'Today & Active'),
             h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: () => setAddingTask(v => !v), 'data-testid': 'muse-drawer-add-task' }, t.whMuseQuickAddTask ?? '+ New task')),
@@ -391,7 +404,7 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
                       (task.progress_note || task.next_step) ? h('div', { className: 'as-muse-row-sub' }, task.progress_note || task.next_step) : null,
                       h('div', { className: 'as-muse-row-meta' }, mhTimeOfDay(task.updated_at) || mhRelativeAge(task.updated_at, zh))),
                     task.session_id && onOpenSession ? h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: () => onOpenSession(task.session_id) }, '↗') : null);
-                })))) : null,
+                }))) : null) : null,
       tab === 'approvals' ? h('div', { className: 'as-muse-pane', 'data-testid': 'muse-drawer-pane-approvals' },
         pendingApprovals.length > 0 ? h('div', { className: 'as-muse-section' },
           h('div', { className: 'as-muse-sec-head is-static' },
