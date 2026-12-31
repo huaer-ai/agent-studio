@@ -3,6 +3,7 @@
 export { buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, MUTATING_RPC_TOPIC, publishMutatingRpcEvent, wireOwnerEvents } from './owner-events-wire.mjs';
 import { installTerminalStreamRoute, sharedTerminalManager } from './workspace-terminal.mjs';
 import { installTerminalWsRoute } from './terminal-ws.mjs';
+import { installChatStreamRoute } from './mobile-chat-stream.mjs';
 
 export const EVENT_SCHEMA_VERSION = 1;
 export const OWNER_EVENTS_PATH = '/agent-studio-events';
@@ -379,7 +380,7 @@ export class OwnerEventHub {
   }
 }
 
-export function installOwnerEvents({ webServer, admit, hub, path = OWNER_EVENTS_PATH }) {
+export function installOwnerEvents({ webServer, admit, hub, ctx, path = OWNER_EVENTS_PATH }) {
   const disposeRoute = webServer.register({
     kind: 'exact',
     path,
@@ -388,5 +389,6 @@ export function installOwnerEvents({ webServer, admit, hub, path = OWNER_EVENTS_
   });
   const disposeTerminal = installTerminalStreamRoute({ webServer, admit });
   const disposeTerminalWs = installTerminalWsRoute({ webServer, admit });
-  return () => { disposeTerminalWs?.(); disposeTerminal?.(); sharedTerminalManager.dispose(); disposeRoute?.(); hub.dispose(); };
+  const disposeChatStream = ctx ? installChatStreamRoute({ webServer, admit, ctx, isTrustedOrigin: isTrustedEventOrigin }) : null;
+  return () => { disposeChatStream?.(); disposeTerminalWs?.(); disposeTerminal?.(); sharedTerminalManager.dispose(); disposeRoute?.(); hub.dispose(); };
 }

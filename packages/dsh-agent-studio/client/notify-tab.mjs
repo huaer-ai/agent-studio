@@ -2,6 +2,7 @@
 // Inlined into /agent-studio-assets/profiles-tab.mjs by assets.mjs; keep top-level names prefixed with `nt`.
 import { SI_REF_RE, createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
 import { createAssistantPanel } from './assistant-panel.mjs';
+import { createMobileQrCard } from './mobile-qr-card.mjs';
 
 const NT_KINDS = [
   ['feishu', 'Feishu / Lark'],
@@ -107,6 +108,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
 
   const SecretRefInput = createSecretRefInput({ React, call, Button });
   const AssistantPanel = createAssistantPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead });
+  const MobileQrCard = createMobileQrCard({ React, call, Button, TextInput, Problem });
 
   function ChannelForm({ t, initial, busy, onCancel, onSubmit }) {
     const [form, setForm] = useState(() => initial ? ntFormFromChannel(initial) : ntEmptyChannel());
@@ -355,6 +357,9 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
           })),
         h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.notifyMobileDesc),
         h('div', { className: 'as-mono as-muted', style: { marginTop: '4px' } }, pwaUrl)),
+
+      // Native Android QR Pairing card (Wave L / Q22)
+      h(MobileQrCard, { t, onCopy: ntCopyText }),
 
       // Push subscriptions
       h(SectionHead, { title: t.notifyPushTitle, count: subs.length }),
