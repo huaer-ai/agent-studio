@@ -366,10 +366,18 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
         }),
         h(Button, {
           label: t.as1MemoryAddBtn ?? 'Add memory', small: true, variant: 'primary', disabled: busy !== null, testId: 'as1-mem-add',
-          onClick: () => { setEditingMemId(null); setMemForm(as1EmptyMem()); setAddingMem(v => !v); },
+          onClick: () => {
+            const wasEditing = Boolean(editingMemId);
+            setEditingMemId(null);
+            setMemForm(as1EmptyMem());
+            setAddingMem(v => (wasEditing ? true : !v));
+          },
         })),
       h('div', { className: 'as-muted', style: { fontSize: '12px' } }, t.as1MemoryHint),
-      addingMem ? h('form', { className: 'as-card', 'data-testid': 'as1-mem-form', onSubmit: saveMemory },
+      addingMem ? h('form', {
+        className: 'as-card', 'data-testid': 'as1-mem-form', onSubmit: saveMemory,
+        onKeyDown: e => { if (e.key === 'Escape') { e.stopPropagation(); setEditingMemId(null); setMemForm(as1EmptyMem()); setAddingMem(false); } },
+      },
         h('div', { className: 'as-grid-2' },
           h(Field, { label: t.as1MemoryScope ?? 'Scope' },
             h('select', { className: 'as-input', value: memForm.scope, disabled: Boolean(editingMemId), 'data-testid': 'as1-mem-scope', onChange: e => setMemForm(prev => ({ ...prev, scope: e.target.value })) },

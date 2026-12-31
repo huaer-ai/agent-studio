@@ -368,6 +368,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const [viewMode, setViewMode] = useState('split');
     const [telemetryByHost, setTelemetryByHost] = useState({});
     const [telemetryLoading, setTelemetryLoading] = useState(false);
+    const [telemetryErr, setTelemetryErr] = useState(null);
     const aliveRef = useRef(true);
     const adding = setHostDraft ? Boolean(hostDraft?.adding ?? addingLocal) : addingLocal;
     const setAdding = next => {
@@ -378,10 +379,13 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const refreshTelemetry = async () => {
       if (!data.loaded || data.hosts.length === 0) return;
       setTelemetryLoading(true);
+      setTelemetryErr(null);
       try {
         const res = await call('fleet.telemetry', {});
         if (aliveRef.current && res?.hosts) setTelemetryByHost(res.hosts);
-      } catch { /* non-blocking telemetry */ }
+      } catch (err) {
+        if (aliveRef.current) setTelemetryErr(err?.message || String(err));
+      }
       finally { if (aliveRef.current) setTelemetryLoading(false); }
     };
     useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
@@ -398,6 +402,9 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
           onClick: () => void refreshTelemetry(), testId: 'fleet-telemetry-refresh',
         }) : null,
         adding || empty ? null : open),
+      telemetryErr ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'fleet-telemetry-err', style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+        h('span', { className: 'as-grow' }, telemetryErr),
+        h(Button, { label: t.dismiss ?? 'Dismiss', small: true, variant: 'ghost', onClick: () => setTelemetryErr(null) })) : null,
       regSync && !regSync.all_synced ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'register-sync-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
         h('span', { className: 'as-grow' }, `${t.profileSync?.centralSaved ?? ''} (${(regSync.hosts ?? []).map(e => {
           const label = data.hosts.find(item => item.host_id === e.host_id)?.name || e.host_id;

@@ -9,6 +9,7 @@ const workflowState = {
   expandedId: '',
   cancelConfirmWf: '',
   busy: false,
+  driftWfId: '',
   draftPb: 'default-general',
   draftEnv: '',
   draftGoal: '',
@@ -55,6 +56,10 @@ function getMobileWfDraftOpId(pbId, envId, goal) {
 
 function jumpToWorkflowCheckpoint(wf) {
   if (!wf) return;
+  if (workflowState.driftWfId && workflowState.driftWfId === wf.workflow_run_id) {
+    void resumeWorkflowDirect(wf.workflow_run_id, true);
+    return;
+  }
   if (wf.checkpoint_id) {
     remoteState.tab = 'assistant';
     const vals = [...remoteState.runsCache.values()];
@@ -69,24 +74,31 @@ function jumpToWorkflowCheckpoint(wf) {
   void resumeWorkflowDirect(wf.workflow_run_id);
 }
 
-async function resumeWorkflowDirect(wfId) {
+async function resumeWorkflowDirect(wfId, allowDrift = false) {
   if (workflowState.busy) return;
   workflowState.busy = true;
+  renderWorkflowsPane();
   const c = tr();
   try {
-    await rpc('workflow.resume', { workflow_run_id: wfId });
+    await rpc('workflow.resume', { workflow_run_id: wfId, ...(allowDrift ? { allow_head_drift: true } : {}) });
+    workflowState.driftWfId = '';
     statusEl.textContent = c.wfResumed(wfId.slice(0, 12));
     await load();
   } catch (err) {
+    if (err?.code === 'checkpoint-head-drift' || err?.code === 'checkpoint-branch-drift') {
+      workflowState.driftWfId = wfId;
+    }
     if (sseMode !== 'unauthorized') statusEl.textContent = c.errPrefix(err.message);
   } finally {
     workflowState.busy = false;
+    renderWorkflowsPane();
   }
 }
 
 async function cancelMobileWorkflow(wfId) {
   if (workflowState.busy) return;
   workflowState.busy = true;
+  renderWorkflowsPane();
   const c = tr();
   try {
     await rpc('workflow.cancel', { workflow_run_id: wfId });
@@ -97,6 +109,7 @@ async function cancelMobileWorkflow(wfId) {
     if (sseMode !== 'unauthorized') statusEl.textContent = c.errPrefix(err.message);
   } finally {
     workflowState.busy = false;
+    renderWorkflowsPane();
   }
 }
 
@@ -157,6 +170,8 @@ function renderWorkflowsPane() {
     '<option value="' + esc(w.workspace_id) + '"' + (w.workspace_id === workflowState.draftEnv ? ' selected' : '') + '>' + esc(w.name || w.workspace_id.slice(0, 11)) + '</option>'
   ).join('');
 
+  const formFocused = Boolean(startEl.contains(document.activeElement));
+  if (!formFocused) {
   startEl.innerHTML = '<h2>' + esc(c.wfStartTitle) + '</h2>'
     + '<form class="card wf-form" id="mobile-wf-form" data-testid="mobile-wf-form">'
     + '<label class="meta" for="mobile-wf-pb">' + esc(c.wfPlaybookLbl) + '</label>'
@@ -181,6 +196,7 @@ function renderWorkflowsPane() {
     if (btn) btn.disabled = workflowState.busy || !workflowState.draftGoal.trim();
   };
   if (form) form.onsubmit = startMobileWorkflow;
+  }
 
   const wfs = workflowState.workflows;
   const wfTitle = '<h2>' + esc(c.wfRunsTitle) + ' (' + wfs.length + ')</h2>';
@@ -222,8 +238,8 @@ function renderWorkflowsPane() {
       + stageHtml
       + '<div class="row">'
       + '<button type="button" data-wf-toggle="' + esc(wid) + '">' + esc(expanded ? c.wfHideStages : c.wfStages + ' (' + stages.length + ')') + '</button>'
-      + (w.status === 'sleeping_awaiting_human' ? '<button type="button" class="allow" data-wf-review="' + esc(wid) + '">' + esc(c.wfReviewGate) + '</button>' : '')
-      + (canCancel ? '<button type="button" class="' + (confirming ? 'warn-confirm' : 'deny') + '" data-wf-cancel="' + esc(wid) + '">' + esc(confirming ? c.asCpConfirmCancel : c.wfCancel) + '</button>' : '')
+      + (w.status === 'sleeping_awaiting_human' ? '<button type="button" class="allow" data-wf-review="' + esc(wid) + '"' + (workflowState.busy ? ' disabled' : '') + '>' + esc(workflowState.driftWfId === wid ? (c.wfForceResume || 'Force Resume') : c.wfReviewGate) + '</button>' : '')
+      + (canCancel ? '<button type="button" class="' + (confirming ? 'warn-confirm' : 'deny') + '" data-wf-cancel="' + esc(wid) + '"' + (workflowState.busy ? ' disabled' : '') + '>' + esc(confirming ? c.asCpConfirmCancel : c.wfCancel) + '</button>' : '')
       + '</div></section>';
   }).join('');
 

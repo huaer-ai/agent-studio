@@ -224,6 +224,7 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
     const timelineRef = useRef(null);
     const aliveRef = useRef(true);
     const patchSeqRef = useRef(0);
+    const diffSeqRef = useRef(0);
     const loadedRunIdRef = useRef(null);
     const retryOpIdsRef = useRef(new Map());
     const isLive = run?.state === 'running' || run?.state === 'starting';
@@ -239,7 +240,9 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
       if (isNewRun) {
         loadedRunIdRef.current = run.run_id;
         lastSeqRef.current = 0;
-        setEvents([]); setDiffData(null); setExpandedFile(null); setFilePatch(null);
+        diffSeqRef.current += 1;
+        patchSeqRef.current += 1;
+        setEvents([]); setDiffData(null); setDiffLoading(false); setExpandedFile(null); setFilePatch(null); setPatchLoading(false);
         setError(null); setNotice(null); setLoading(true);
       }
       const fetchEvents = async initial => {
@@ -263,20 +266,21 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
         finally { inFlight = false; if (alive && initial) setLoading(false); }
       };
       void fetchEvents(isNewRun);
-      if (isLive) { timer = setInterval(() => { void fetchEvents(false); }, RI_POLL_MS); timer.unref?.(); }
+      if (isLive) { timer = setInterval(() => { if (!document.hidden) void fetchEvents(false); }, RI_POLL_MS); timer.unref?.(); }
       return () => { alive = false; if (timer !== null) clearInterval(timer); };
     }, [run.run_id, isLive]);
 
     const loadDiff = async (refresh = false) => {
+      const seq = ++diffSeqRef.current;
       setDiffLoading(true); setError(null);
       try {
         const res = await call('agent.diff', { run_id: run.run_id, ...(refresh ? { refresh: true } : {}) });
-        if (aliveRef.current) setDiffData(res?.diff_summary ?? null);
-      } catch (err) { if (aliveRef.current) setError(err); }
-      finally { if (aliveRef.current) setDiffLoading(false); }
+        if (aliveRef.current && diffSeqRef.current === seq) setDiffData(res?.diff_summary ?? null);
+      } catch (err) { if (aliveRef.current && diffSeqRef.current === seq) setError(err); }
+      finally { if (aliveRef.current && diffSeqRef.current === seq) setDiffLoading(false); }
     };
 
-    useEffect(() => { if (tab === 'diff' && !diffData && !diffLoading) void loadDiff(false); }, [tab, run.run_id]);
+    useEffect(() => { if (tab === 'diff' && !diffData) void loadDiff(false); }, [tab, run.run_id]);
     useEffect(() => {
       if (tab !== 'timeline' || !follow || !timelineRef.current) return;
       timelineRef.current.scrollTop = timelineRef.current.scrollHeight;
@@ -379,9 +383,9 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
                 setUndoConfirm(false); setBusy('undo'); setError(null);
                 try {
                   await call('git.checkpoint.restore', { workspace_id: workspaceId || run.environment_id, checkpoint_id: run.checkpoint_id, confirm: true });
-                  setNotice(t.cockpitCheckpointRestored ? t.cockpitCheckpointRestored(run.label || run.backend) : 'Restored pre-turn checkpoint (backup saved).');
+                  if (aliveRef.current) setNotice(t.cockpitCheckpointRestored ? t.cockpitCheckpointRestored(run.label || run.backend) : 'Restored pre-turn checkpoint (backup saved).');
                   await onActionDone?.(true);
-                } catch (err) { setError(err); } finally { setBusy(null); }
+                } catch (err) { if (aliveRef.current) setError(err); } finally { if (aliveRef.current) setBusy(null); }
               },
             }),
             h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setUndoConfirm(false) })) : null,

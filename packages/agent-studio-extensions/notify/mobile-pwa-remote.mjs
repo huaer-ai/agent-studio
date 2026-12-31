@@ -155,6 +155,7 @@ const remoteState = {
   diff: null,
   detailErr: '',
   steerMsg: '',
+  steerDraft: '',
 };
 
 function readDeepLinkParams() {
@@ -221,11 +222,16 @@ function renderRemoteDrawer() {
     : '<div class="muted" style="font-size:12px;margin:6px 0;">' + esc(remoteState.loadingDetail ? c.loadingTail : c.noDiff) + '</div>';
   const tailText = remoteState.tail.length > 0 ? remoteState.tail.join('\\n') : (remoteState.loadingDetail ? c.loadingTail : c.noTail);
   const steerBlocked = Boolean(run.pending_approval_id);
+  const prevInp = drawer.querySelector('#mobile-steer-input');
+  const keepFocus = Boolean(prevInp && document.activeElement === prevInp);
+  const selStart = keepFocus ? prevInp.selectionStart : null;
+  const selEnd = keepFocus ? prevInp.selectionEnd : null;
+  if (prevInp) remoteState.steerDraft = prevInp.value;
   const controlsHtml = isRunning
     ? (steerBlocked
         ? '<div class="run-err" style="margin-top:8px;">' + esc(c.steerBlockedApproval) + '</div>'
         : '<form id="mobile-steer-form" class="steer-form" data-testid="mobile-steer-form">'
-          + '<input id="mobile-steer-input" type="text" placeholder="' + esc(c.steerPlaceholder) + '" ' + (remoteState.sendingSteer ? 'disabled' : '') + ' />'
+          + '<input id="mobile-steer-input" type="text" placeholder="' + esc(c.steerPlaceholder) + '" value="' + esc(remoteState.steerDraft) + '" ' + (remoteState.sendingSteer ? 'disabled' : '') + ' />'
           + '<button type="submit" class="allow" ' + (remoteState.sendingSteer ? 'disabled' : '') + '>' + esc(c.steerSend) + '</button>'
           + '<button type="button" id="mobile-interrupt-btn" class="deny" ' + (remoteState.sendingSteer ? 'disabled' : '') + '>' + esc(c.interrupt) + '</button>'
           + '</form>')
@@ -241,19 +247,30 @@ function renderRemoteDrawer() {
     + controlsHtml + '</div>';
 
   const clsBtn = drawer.querySelector('#close-drawer-btn');
-  if (clsBtn) clsBtn.onclick = () => { remoteState.selectedRunId = ''; renderRemoteDrawer(); };
+  if (clsBtn) clsBtn.onclick = () => { remoteState.selectedRunId = ''; remoteState.steerDraft = ''; renderRemoteDrawer(); };
+  const newInp = drawer.querySelector('#mobile-steer-input');
+  if (newInp) {
+    newInp.oninput = e => { remoteState.steerDraft = e.target.value; };
+    if (keepFocus && !remoteState.sendingSteer) {
+      newInp.focus();
+      if (typeof selStart === 'number' && typeof selEnd === 'number') {
+        try { newInp.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+      }
+    }
+  }
   const form = drawer.querySelector('#mobile-steer-form');
   if (form) {
     form.onsubmit = async ev => {
       ev.preventDefault();
       const inp = drawer.querySelector('#mobile-steer-input');
-      const txt = String(inp?.value || '').trim();
+      const txt = String(inp?.value || remoteState.steerDraft || '').trim();
       if (!txt || remoteState.sendingSteer) return;
       remoteState.sendingSteer = true; remoteState.detailErr = ''; remoteState.steerMsg = '';
       renderRemoteDrawer();
       try {
         const opId = 'mobile-steer:' + rid + ':' + Date.now().toString(36);
         await rpc('agent.control', { op_id: opId, run_id: rid, command: 'input', text: txt });
+        remoteState.steerDraft = '';
         remoteState.steerMsg = c.steerSent;
         void openRemoteRun(rid, { switchTab: false });
       } catch (err) {
@@ -286,6 +303,7 @@ function renderRemoteDrawer() {
 
 async function openRemoteRun(runId, { switchTab = true } = {}) {
   if (!runId) return;
+  if (remoteState.selectedRunId !== runId) remoteState.steerDraft = '';
   remoteState.selectedRunId = runId;
   if (switchTab) {
     remoteState.tab = 'runs';

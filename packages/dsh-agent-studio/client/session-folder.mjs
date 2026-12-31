@@ -1,5 +1,19 @@
 // The native directory projection is an identity for file and terminal actions,
 // not a display path. Resolve the session on the server before rendering any path.
+const sfInflightByCall = new WeakMap();
+function sfFetchFolder(call, sessionId, timeoutMs) {
+  let bySession = sfInflightByCall.get(call);
+  if (!bySession) { bySession = new Map(); sfInflightByCall.set(call, bySession); }
+  let p = bySession.get(sessionId);
+  if (!p) {
+    p = call('session.folder.get', { session_id: sessionId }, { timeoutMs }).finally(() => {
+      if (bySession.get(sessionId) === p) bySession.delete(sessionId);
+    });
+    bySession.set(sessionId, p);
+  }
+  return p;
+}
+
 export function createSessionFolder({ React, call, isZh, timeoutMs, pollMs }) {
   const { createElement: h, useState, useEffect } = React;
   return function Project({ sessionId, useProjection, useSessions, useWorkspaces, useHost, useContextMenu, renderFactorySlot, t }) {
@@ -19,9 +33,9 @@ export function createSessionFolder({ React, call, isZh, timeoutMs, pollMs }) {
         clearTimeout(timer);
         pending = true;
         try {
-          const folder = await call('session.folder.get', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs });
+          const folder = await sfFetchFolder(call, sessionId, timeoutMs);
           if (ctrl.signal.aborted) return;
-          stopped = folder.local || folder.removed;
+          stopped = Boolean(folder.local || folder.removed);
           setResult({ sessionId, path, folder });
         } catch (error) {
           if (ctrl.signal.aborted) return;
@@ -85,7 +99,7 @@ export function createSessionEnvironmentRow({ React, call, timeoutMs, pollMs }) 
         clearTimeout(timer);
         pending = true;
         try {
-          const folder = await call('session.folder.get', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs });
+          const folder = await sfFetchFolder(call, sessionId, timeoutMs);
           if (ctrl.signal.aborted) return;
           stopped = Boolean(folder.local || folder.removed || folder.name);
           setResult({ sessionId, local: folder.local === true });

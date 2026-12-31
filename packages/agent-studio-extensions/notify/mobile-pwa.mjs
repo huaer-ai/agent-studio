@@ -68,13 +68,18 @@ function applyChromeCopy() {
   renderSsePill();
 }
 
-async function rpc(method, payload = {}) {
+async function rpc(method, payload = {}, timeoutMs = 12000) {
   const rpcId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)).replace(/-/g, '').slice(0, 32);
-  const res = await fetch('/agent-studio-rpc/' + method, {
-    method: 'POST', credentials: 'same-origin',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'client-request', rpcId, method, payload }),
-  });
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  let res;
+  try {
+    res = await fetch('/agent-studio-rpc/' + method, {
+      method: 'POST', credentials: 'same-origin', signal: ctrl?.signal,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId, method, payload }),
+    });
+  } finally { if (timer) clearTimeout(timer); }
   if (res.status === 401 || res.status === 403) { markUnauthorized(); throw new Error(tr().authExpired); }
   const text = await res.text();
   let json = null;

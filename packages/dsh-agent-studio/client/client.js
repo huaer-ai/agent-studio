@@ -243,6 +243,7 @@ function Panel({useWorkspaces}={}) {
     const onSnap=next=>{eventsModeRef.current=next.mode;setEventsState(next);};
     const onChange=(kind,ev)=>{
       if(!alive.current||kind===`auth_revoked`) return;
+      if(ev?.payload?.topic===`run`&&ev?.payload?.action===`step`) return;
       const d=ev?.payload?.detail;
       const delay=d?.state===`connecting`?600:d?.code===`channel-disconnected`?400:EVENT_REFRESH_DEBOUNCE_MS;
       if(refreshTimer!==null) clearTimeout(refreshTimer);
