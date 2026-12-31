@@ -359,8 +359,8 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const viewToggle = h('div', { className: 'as-actions as-seg', role: 'group', 'aria-label': 'Runs view' },
       h(Button, { label: t.runsViewList ?? 'List', small: true, pressed: viewMode === 'list', onClick: () => switchView('list'), testId: 'runs-view-list' }),
       h(Button, { label: t.runsViewBoard ?? 'Kanban board', small: true, pressed: viewMode === 'board', onClick: () => switchView('board'), testId: 'runs-view-board' }),
-      h(Button, { label: `🌳 ${t.runsViewTree ?? 'Tree'}`, small: true, pressed: viewMode === 'tree', onClick: () => switchView('tree'), testId: 'runs-view-tree' }),
-      h(Button, { label: `📊 ${t.runsViewAnalytics ?? 'Analytics'}`, small: true, pressed: viewMode === 'analytics', onClick: () => switchView('analytics'), testId: 'runs-view-analytics' }));
+      h(Button, { label: `${t.runsViewTree ?? 'Tree'}`, small: true, pressed: viewMode === 'tree', onClick: () => switchView('tree'), testId: 'runs-view-tree' }),
+      h(Button, { label: `${t.runsViewAnalytics ?? 'Analytics'}`, small: true, pressed: viewMode === 'analytics', onClick: () => switchView('analytics'), testId: 'runs-view-analytics' }));
 
     const profileModels = [...new Set((data.profiles ?? []).flatMap(p =>
       Object.values(p?.content?.model_config?.providers ?? {}).flatMap(s =>

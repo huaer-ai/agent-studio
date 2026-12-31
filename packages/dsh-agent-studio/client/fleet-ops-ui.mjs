@@ -65,11 +65,11 @@ export function createHostTelemetryBar({ React, Button }) {
         foRenderMeter(h, t.fleetCpuLabel ?? 'CPU', telemetry.cpu_pct, cpuDetail, `host-cpu-${host.name}`),
         foRenderMeter(h, t.fleetRamLabel ?? 'RAM', telemetry.mem_pct, memDetail, `host-ram-${host.name}`),
         h('div', { className: 'as-chips', style: { alignItems: 'center' } },
-          diskText ? h('span', { className: 'as-chip as-mono', 'data-testid': `host-disk-${host.name}` }, `💾 ${diskText} ${t.fleetDiskFree ?? 'free'}`) : null,
+          diskText ? h('span', { className: 'as-chip as-mono', 'data-testid': `host-disk-${host.name}` }, `${diskText} ${t.fleetDiskFree ?? 'free'}`) : null,
           telemetry.docker_ready ? h('span', {
             className: 'as-chip as-mono', 'data-tone': telemetry.running_sandboxes > 0 ? 'ok' : undefined,
             'data-testid': `host-sandboxes-count-${host.name}`,
-          }, `📦 ${telemetry.running_sandboxes} ${t.fleetSandboxesRunning ?? 'running'}${telemetry.stopped_sandboxes > 0 ? ` · ${telemetry.stopped_sandboxes} ${t.fleetSandboxesStopped ?? 'stopped'}` : ''}`) : null,
+          }, `${telemetry.running_sandboxes} ${t.fleetSandboxesRunning ?? 'running'}${telemetry.stopped_sandboxes > 0 ? ` · ${telemetry.stopped_sandboxes} ${t.fleetSandboxesStopped ?? 'stopped'}` : ''}`) : null,
           telemetry.update_available
             ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': `host-daemon-outdated-${host.name}` },
                 `⬆ ${t.fleetDaemonUpdateAvail ?? 'Daemon update available'} (${verLabel})`)
@@ -179,7 +179,7 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
     },
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } },
-          `🛠 ${t.sandboxOpsTitle ?? 'Sandbox container lifecycle'} · ${workspace.name}`),
+          `${t.sandboxOpsTitle ?? 'Sandbox container lifecycle'} · ${workspace.name}`),
         h(Button, { label: t.close ?? '✕', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'sandbox-ops-close' })),
       h('div', { className: 'as-muted', style: { fontSize: '12px' } },
         t.sandboxOpsPreservesNote
@@ -206,7 +206,7 @@ export function createSandboxRebuildDrawer({ React, call, Button, Problem }) {
         }) : null,
         !confirmRebuild
           ? h(Button, {
-              label: busy === 'rebuild' ? (t.sandboxRebuilding ?? 'Rebuilding…') : `🛠 ${t.sandboxRebuildBtn ?? 'Rebuild container'}`,
+              label: busy === 'rebuild' ? (t.sandboxRebuilding ?? 'Rebuilding…') : `${t.sandboxRebuildBtn ?? 'Rebuild container'}`,
               small: true, variant: 'primary', submit: true,
               disabled: Boolean(busy) || !image.trim(), testId: 'sandbox-ops-rebuild',
             })

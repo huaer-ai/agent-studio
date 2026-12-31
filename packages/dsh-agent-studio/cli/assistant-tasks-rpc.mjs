@@ -19,6 +19,33 @@ export const ASSISTANT_TASK_RPC_METHODS = Object.freeze([
   'session.create_managed',
 ]);
 
+/** Validate and link a newly created PR binding or AgentRun to an AssistantTask while enforcing project boundaries (Q16). */
+export function validateTaskArtifactLink(principal, { taskId, environmentId, assistantTasks, projects, workspaces } = {}) {
+  if (!taskId) return null;
+  requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted');
+  const tid = text(taskId, 'task_id', 128);
+  const existing = assistantTasks.get(principal, tid);
+  if (existing.project_id && environmentId && projects?.assertSameProject) {
+    projects.assertSameProject(principal, { sourceProjectId: existing.project_id, targetWorkspaceId: environmentId, workspaces });
+  }
+  return existing;
+}
+
+export function attachTaskArtifact(principal, { taskId, field, value, environmentId, assistantTasks, projects, workspaces, via = null } = {}) {
+  if (!taskId || !value || !assistantTasks) return null;
+  const existing = validateTaskArtifactLink(principal, { taskId, environmentId, assistantTasks, projects, workspaces });
+  const envProj = environmentId && projects?.resolveForWorkspace ? projects.resolveForWorkspace(principal, environmentId, { workspaces })?.project_id ?? null : null;
+  const patch = {
+    [field]: value,
+    ...(!existing.environment_id && environmentId ? { environment_id: environmentId } : {}),
+    ...(!existing.project_id && envProj ? { project_id: envProj } : {}),
+  };
+  return assistantTasks.update(principal, existing.task_id, patch, {
+    actor: (via === 'mcp' || via === 'orchestrator') ? 'assistant_action' : 'owner',
+    triageMode: false,
+  });
+}
+
 export function enrichTasksWithLiveState(principal, tasks, {
   workspaces = null, hosts = null, coordinator = null, runLineage = null, workflowEngine = null, prReactions = null,
 } = {}) {

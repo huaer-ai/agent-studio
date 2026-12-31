@@ -228,12 +228,12 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       { id: 'actionable', label: `! ${t.inboxFilterActionable ?? 'Needs action'} (${actionableItems.length})`, warn: actionableItems.length > 0 },
       { id: 'all', label: `${t.inboxFilterAll ?? 'All'} (${approvals.length + checkpoints.length + taskItems.length + triageItems.length + autopilotItems.length + prs.length + running.length + unread.length})` },
       { id: 'approvals', label: `! ${t.inboxFilterApprovals ?? 'Approvals'} (${counts.approvals})`, warn: counts.approvals > 0 },
-      ...(checkpoints.length > 0 ? [{ id: 'checkpoints', label: `🌙 ${t.as1InboxCheckpoints ?? 'Checkpoints'} (${checkpoints.length})`, warn: true }] : []),
-      ...(taskItems.length > 0 ? [{ id: 'tasks', label: `🎯 ${t.as1InboxTasks ?? (typeof t?.inboxTitle === 'string' && /[\u4e00-\u9fff]/.test(t.inboxTitle) ? '待拍板目标' : 'Goals')} (${taskItems.length})`, warn: true }] : []),
-      ...(triageItems.length > 0 ? [{ id: 'triage', label: `🧠 ${t.as1InboxTriage ?? 'Triage'} (${triageItems.length})`, warn: urgentTriage.length > 0 }] : []),
-      ...(autopilotItems.length > 0 ? [{ id: 'autopilot', label: `🤖 ${t.autopilot ?? 'Autopilot'} (${autopilotItems.length})`, warn: true }] : []),
-      { id: 'prs', label: `🔀 ${t.inboxFilterPrs ?? 'PRs'} (${counts.prs})`, warn: prs.some(p => p.ci_state === 'failing' || p.ci_state === 'failed') },
-      { id: 'running', label: `⚡ ${t.inboxFilterRunning ?? 'Running'} (${counts.running})` },
+      ...(checkpoints.length > 0 ? [{ id: 'checkpoints', label: `${t.as1InboxCheckpoints ?? 'Checkpoints'} (${checkpoints.length})`, warn: true }] : []),
+      ...(taskItems.length > 0 ? [{ id: 'tasks', label: `${t.as1InboxTasks ?? (typeof t?.inboxTitle === 'string' && /[\u4e00-\u9fff]/.test(t.inboxTitle) ? '待处理目标' : 'Goals')} (${taskItems.length})`, warn: true }] : []),
+      ...(triageItems.length > 0 ? [{ id: 'triage', label: `${t.as1InboxTriage ?? 'Triage'} (${triageItems.length})`, warn: urgentTriage.length > 0 }] : []),
+      ...(autopilotItems.length > 0 ? [{ id: 'autopilot', label: `${t.autopilot ?? 'Autopilot'} (${autopilotItems.length})`, warn: true }] : []),
+      { id: 'prs', label: `${t.inboxFilterPrs ?? 'PRs'} (${counts.prs})`, warn: prs.some(p => p.ci_state === 'failing' || p.ci_state === 'failed') },
+      { id: 'running', label: `${t.inboxFilterRunning ?? 'Running'} (${counts.running})` },
       { id: 'unread', label: `✓ ${t.inboxFilterUnread ?? 'Unread'} (${counts.unread})` },
     ];
     const effectiveFilter = filters.some(f => f.id === filter) ? filter : 'all';
@@ -264,7 +264,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         const statusTxt = item.status === 'blocked' ? (isZh ? '阻塞' : 'Blocked') : (isZh ? '待你拍板' : 'Needs you');
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': 'warn', 'data-testid': `inbox-item-${item.id}` },
           h('div', { className: 'as-head' },
-            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🎯 ${item.title}`),
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `${item.title}`),
             h('span', { className: 'as-chip', 'data-tone': 'warn' }, statusTxt),
             ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
           (item.next_step || item.progress_note) ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.next_step || item.progress_note).slice(0, 140)) : null,
@@ -278,7 +278,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         const driftErr = driftByCp[item.checkpoint_id] ?? null;
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': 'warn', 'data-testid': `inbox-item-${item.id}` },
           h('div', { className: 'as-head' },
-            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🌙 ${item.title}`),
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `${item.title}`),
             item.git_ref ? h('code', { className: 'as-chip as-mono', style: { fontSize: '11px' } }, `⎇ ${item.git_ref}`) : null,
             ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
           item.summary ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.summary).slice(0, 140)) : null,
@@ -300,7 +300,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         const tone = item.priority === 'urgent' ? 'bad' : (item.priority === 'action' ? 'warn' : 'ok');
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': tone, 'data-testid': `inbox-item-${item.id}` },
           h('div', { className: 'as-head' },
-            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🧠 ${item.title}`),
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `${item.title}`),
             h('span', { className: 'as-chip', 'data-tone': tone }, t.as1Priorities?.[item.priority] ?? item.priority),
             item.triage_model === 'deterministic-fallback' ? h('span', { className: 'as-chip', 'data-tone': 'warn', style: { fontSize: '10.5px' } }, t.as1FallbackBadge ?? 'regex fallback') : null,
             ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
@@ -320,7 +320,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         const held = item.state === 'awaiting_human';
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': held ? 'warn' : 'bad', 'data-testid': `inbox-item-${item.id}` },
           h('div', { className: 'as-head' },
-            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🤖 ${item.ap_run_id}${item.trigger_kind ? ` · ${t.apTriggers?.[item.trigger_kind] ?? item.trigger_kind}` : ''}`),
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `${item.ap_run_id}${item.trigger_kind ? ` · ${t.apTriggers?.[item.trigger_kind] ?? item.trigger_kind}` : ''}`),
             h('span', { className: 'as-chip', 'data-tone': held ? 'warn' : 'bad' }, t.apStates?.[item.state] ?? item.state),
             ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
           item.summary ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.summary).slice(0, 140)) : null,
@@ -339,7 +339,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         const failing = item.ci_state === 'failing' || item.ci_state === 'failed';
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': failing ? 'bad' : 'ok', 'data-testid': `inbox-item-${item.id}` },
           h('div', { className: 'as-head' },
-            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🔀 PR #${item.pr_number}${item.repo ? ` · ${item.repo}` : ''}`),
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `PR #${item.pr_number}${item.repo ? ` · ${item.repo}` : ''}`),
             h('span', { className: 'as-chip', 'data-tone': failing ? 'bad' : 'ok' }, failing ? `CI: ${t.cockpitPrCiStates?.[item.ci_state] ?? item.ci_state}` : (t.cockpitPrStates?.[item.state] ?? item.state)),
             ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
           h('div', { className: 'as-row', style: { justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
@@ -357,7 +357,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': tone, 'data-testid': `inbox-item-${item.id}` },
         h('div', { className: 'as-head' },
           h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-            `${isApproval ? '! ' : isRunning ? '⚡ ' : ''}${item.session_title || item.label || item.workspace_name || item.backend || 'agent'}`),
+            `${isApproval ? '! ' : ''}${item.session_title || item.label || item.workspace_name || item.backend || 'agent'}`),
           h('span', { className: 'as-chip', 'data-tone': tone }, isApproval ? (t.inboxFilterApprovals ?? 'Approval') : (t.state?.[item.state] ?? item.state)),
           ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
         // What was asked, or failing that why this run is here — never just "provider · model".
@@ -366,7 +366,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         h('div', { className: 'as-chips as-mono', style: { fontSize: '11px' } },
           where ? h('span', { className: 'as-chip' }, where) : null,
           item.backend ? h('span', { className: 'as-chip' }, `${item.backend}${item.model ? ` · ${item.model.split('/').pop()}` : ''}`) : null,
-          usage ? h('span', { className: 'as-chip' }, `🪙 ${usage}`) : null,
+          usage ? h('span', { className: 'as-chip as-mono' }, `${usage}`) : null,
           (adds > 0 || dels > 0) ? h('span', { className: 'as-chip' },
             h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${adds}`), ' ',
             h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${dels}`)) : null),
@@ -389,9 +389,9 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' }, 'data-testid': 'cockpit-inbox-drawer' },
       h('div', { className: 'as-head', style: { flexWrap: 'wrap', gap: '6px' } },
-        h('strong', { className: 'as-title as-grow' }, `📥 ${t.inboxTitle ?? 'Fleet Attention Inbox'}`),
+        h('strong', { className: 'as-title as-grow' }, `${t.inboxTitle ?? 'Fleet Attention Inbox'}`),
         h(Button, {
-          label: chimeOn ? '🔔' : '🔕', small: true, variant: 'ghost', pressed: chimeOn,
+          label: chimeOn ? '♪' : '✕', small: true, variant: 'ghost', pressed: chimeOn,
           title: t.inboxChimeToggle ?? 'Toggle subtle sound chime on background alerts',
           ariaLabel: t.inboxChimeToggle ?? 'Toggle subtle sound chime on background alerts',
           onClick: () => { const next = !chimeOn; setChimeOn(next); ibxSaveChime(next); },

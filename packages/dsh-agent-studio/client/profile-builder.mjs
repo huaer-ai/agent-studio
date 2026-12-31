@@ -4,7 +4,7 @@
 import { PB_PROVIDERS } from './quick-setup-card.mjs';
 import { createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
 import { pbeRenderGitMcp, pbeRenderPlugins, pbeRenderSandbox } from './profile-builder-extras.mjs';
-import { edApplyEgressRule, edCanQuickAllow, edDetectProfileProxy } from './egress-denied-card.mjs';
+import { edApplyEgressRule, edCanQuickAllow, edDetectProfileProxy } from './egress-helpers.mjs';
 
 const PB_BACKEND_COMPAT = Object.freeze({
   'claude-code': ['anthropic-messages'],

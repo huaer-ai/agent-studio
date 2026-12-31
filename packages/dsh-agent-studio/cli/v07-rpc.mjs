@@ -384,8 +384,8 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       return { workspace_id: ws.workspace_id, ...(await draftPullRequest(git.for(ws.anchor_path), { ws, store, signal })) };
     }
     case 'pr.create': {
-      fields(input, ['workspace_id', 'environment_id', 'title', 'body', 'base', 'branch', 'draft', 'push'], []);
-      return createPullRequest(principal, input, { workspaces, profiles, git, prReactions: deps.prReactions, getCredentialProvider: deps.getCredentialProvider, store, fetchImpl: deps.fetchImpl, signal });
+      fields(input, ['workspace_id', 'environment_id', 'task_id', 'title', 'body', 'base', 'branch', 'draft', 'push'], []);
+      return createPullRequest(principal, input, { workspaces, profiles, git, prReactions: deps.prReactions, assistantTasks: deps.assistantTasks, projects: deps.projects, getCredentialProvider: deps.getCredentialProvider, store, fetchImpl: deps.fetchImpl, signal });
     }
     case 'pr.ci_logs': {
       fields(input, ['binding_id'], ['binding_id']);

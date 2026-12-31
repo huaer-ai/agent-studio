@@ -2,12 +2,12 @@
 // Inlined into /agent-studio-assets/hosts-tab.mjs; top-level identifiers use `mw` / `MW_` prefix.
 import { createMulticaTaskDetail } from './multica-task-detail.mjs';
 import { createMulticaKanban } from './multica-kanban.mjs';
-import { createMulticaWorkInbox } from './multica-work-inbox.mjs';
+import { createMulticaProjectBar, createMulticaWorkInbox } from './multica-work-inbox.mjs';
 
 const MW_OPEN_SET = new Set(['todo', 'in_progress', 'waiting_human', 'blocked']);
 const MW_WAIT_SET = new Set(['waiting_human', 'blocked']);
 const MW_DONE_SET = new Set(['done', 'cancelled']);
-const MW_STATUS_ZH = Object.freeze({ todo: '待办', in_progress: '进行中', waiting_human: '待你拍板', blocked: '阻塞', done: '已完成', cancelled: '已取消' });
+const MW_STATUS_ZH = Object.freeze({ todo: '待办', in_progress: '进行中', waiting_human: '待你处理', blocked: '阻塞', done: '已完成', cancelled: '已取消' });
 const MW_STATUS_EN = Object.freeze({ todo: 'To-do', in_progress: 'In progress', waiting_human: 'Needs you', blocked: 'Blocked', done: 'Done', cancelled: 'Cancelled' });
 const MW_PRIO_ZH = Object.freeze({ high: '高', normal: '中', low: '低' });
 const MW_PRIO_EN = Object.freeze({ high: 'High', normal: 'Med', low: 'Low' });
@@ -34,7 +34,8 @@ function mwRelAge(iso, zh) {
 
 function mwTone(status) {
   if (status === 'waiting_human' || status === 'blocked') return 'warn';
-  if (status === 'in_progress' || status === 'done') return 'ok';
+  if (status === 'in_progress') return 'accent';
+  if (status === 'done') return 'ok';
   return undefined;
 }
 
@@ -50,6 +51,7 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
   const MulticaTaskDetail = createMulticaTaskDetail({ React, call, Badge, Button });
   const MulticaKanban = createMulticaKanban({ React });
   const MulticaWorkInbox = createMulticaWorkInbox({ React, Badge, Button, Empty });
+  const MulticaProjectBar = createMulticaProjectBar({ React, Button });
   const readDisplayMode = () => {
     try { return globalThis.sessionStorage?.getItem?.('agent-studio-work-display') === 'board' ? 'board' : 'list'; }
     catch (err) { void err; return 'list'; }
@@ -67,6 +69,7 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
     const [checkpoints, setCheckpoints] = useState([]);
     const [driftByCp, setDriftByCp] = useState({});
     const [budget, setBudget] = useState(null);
+    const [projectSessions, setProjectSessions] = useState([]);
     const [statusFilter, setStatusFilter] = useState('active'); // 'all' | 'active' | 'waiting' | 'done'
     const [displayMode, setDisplayMode] = useState(readDisplayMode); // 'list' | 'board'
     const [search, setSearch] = useState('');
@@ -93,6 +96,9 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
         projectId && projectId !== '__none__'
           ? call('budget.ledger.status', { project_id: projectId })
           : Promise.resolve(null),
+        view === 'project'
+          ? call('session.search', { project_id: projectId || '__none__', limit: 15 })
+          : Promise.resolve(null),
       ]);
       if (!alive.current || seqRef.current !== seq) return;
       const coreCount = 6;
@@ -110,9 +116,10 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
       if (val(4) !== undefined) setTriage(Array.isArray(val(4)?.items) ? val(4).items : []);
       if (val(5) !== undefined) setCheckpoints(Array.isArray(val(5)?.checkpoints) ? val(5).checkpoints : []);
       if (val(6) !== undefined) setBudget(val(6) ?? null);
+      if (val(7) !== undefined) setProjectSessions(Array.isArray(val(7)?.sessions) ? val(7).sessions : []);
       setLoaded(true);
       setLocalError(null);
-    }, [projectId]);
+    }, [view, projectId]);
 
     useEffect(() => { alive.current = true; void refresh(); return () => { alive.current = false; }; }, [refresh]);
     useEffect(() => {
@@ -312,35 +319,13 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
         h('span', { className: 'as-grow' }, notice),
         h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => setNotice(null) })) : null,
 
-      // Project header card (Budget + Bound Workspaces & Sessions)
-      view === 'project' ? h('div', { className: 'as-card as-mc-project-card', 'data-testid': 'mc-project-header' },
-        activeProject?.description ? h('div', { className: 'as-muted' }, activeProject.description) : null,
-        budget ? h('div', { className: 'as-row' },
-          h('span', { className: 'as-chip as-mono', 'data-testid': 'mc-project-budget' },
-            t.whHubBudgetLabel ? t.whHubBudgetLabel((Number(budget.today_usd) || 0).toFixed(2), (Number(budget.month_usd) || 0).toFixed(2)) : `Today $${(Number(budget.today_usd) || 0).toFixed(2)}`),
-          activeProject?.budget?.daily_usd > 0 ? h('span', { className: 'as-muted as-mono' }, `/ $${activeProject.budget.daily_usd} day`) : null) : null,
-        h('div', { className: 'as-row' },
-          h('strong', { style: { fontSize: '12.5px' } }, `${t.whHubProjectWorkspaces ?? 'Workspaces & Sessions'} (${scopedWorkspaces.length})`),
-          h('span', { className: 'as-grow' }),
-          activeProject && unboundForProject.length > 0 ? h('div', { className: 'as-row', style: { gap: '6px' } },
-            h('select', { className: 'as-input', style: { fontSize: '12px', padding: '3px 6px' }, value: bindWsId, onChange: e => setBindWsId(e.target.value), 'data-testid': 'mc-bind-ws-select' },
-              h('option', { value: '' }, `${t.whHubBindWorkspace ?? 'Bind workspace'}…`),
-              ...unboundForProject.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, w.name))),
-            h(Button, { label: '+', small: true, disabled: busy !== null || !bindWsId, onClick: bindWorkspaceToProject, testId: 'mc-bind-ws-btn' })) : null),
-        scopedWorkspaces.length === 0
-          ? h('div', { className: 'as-muted', style: { fontSize: '12px' } }, t.whHubNoWorkspacesBound)
-          : h('div', { className: 'as-mc-ws-strip' },
-              ...scopedWorkspaces.map(w => {
-                const conn = w.state === 'ready' && w.connection?.state === 'connected';
-                return h('button', {
-                  key: w.workspace_id, type: 'button', className: 'as-mc-ws-pill', 'data-testid': `mc-ws-pill-${w.workspace_id}`,
-                  disabled: !conn || !openSession,
-                  onClick: () => openSession && void run(`open-ws:${w.workspace_id}`, () => openSession(w)),
-                },
-                  h('span', { className: 'as-dot', 'data-tone': conn ? 'ok' : 'warn' }),
-                  h('span', null, w.name),
-                  h('span', { className: 'as-muted', style: { fontSize: '11px' } }, '↗'));
-              }))) : null,
+      // Compact 36px Project Bar + Expandable Project Sessions List
+      view === 'project' ? h(MulticaProjectBar, {
+        t, activeProject, budget, scopedWorkspaces, unboundForProject, projectSessions,
+        bindWsId, setBindWsId, busy: busy !== null, onBindWorkspace: bindWorkspaceToProject,
+        openSession: openSession ? w => void run(`open-ws:${w.workspace_id}`, () => openSession(w)) : null,
+        openRunSession, relAge: iso => mwRelAge(iso, zh),
+      }) : null,
 
       // Unified Work Inbox view (deduped inbox.summary buckets)
       view === 'inbox' ? h(MulticaWorkInbox, {
@@ -427,6 +412,7 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
           onSelectTask: setSelectedTaskId,
           onMoveTask: (taskId, status) => updateTask(taskId, { status }),
           onQuickCreate: quickCreateInColumn,
+          onOpenSession: openRunSession ? sid => openRunSession({ session_id: sid }) : null,
         })
           : loaded && scopedTasks.length === 0 && view !== 'running'
           ? h(Empty, { text: t.whHubTasksEmpty ?? 'No tasks match this view.' })
@@ -442,6 +428,8 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
                 h('span', { className: 'as-mc-task-title' }, task.title),
                 task.live_run_state === 'running' ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, zh ? '运行中' : 'Running') : null,
                 task.live_pending_approval ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, zh ? '待审批' : 'Approval') : null,
+                task.live_pr_state ? h('span', { className: 'as-chip', 'data-tone': task.live_pr_ci === 'failed' || task.live_pr_ci === 'failing' ? 'bad' : (task.live_pr_ci === 'passed' || task.live_pr_ci === 'passing' ? 'ok' : undefined) }, `PR${task.live_pr_ci ? ` · ${task.live_pr_ci}` : ''}`) : null,
+                task.live_workflow_status ? h('span', { className: 'as-chip' }, `WF · ${task.live_workflow_status}`) : null,
                 task.workspace_name ? h('span', { className: 'as-chip' }, task.workspace_name) : null,
                 view !== 'project' && task.project_id ? h('span', { className: 'as-chip' }, projName(task.project_id)) : null,
                 task.priority === 'high' ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, prioLabel('high')) : null,

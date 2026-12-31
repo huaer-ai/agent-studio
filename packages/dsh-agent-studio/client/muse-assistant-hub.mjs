@@ -75,7 +75,7 @@ function mhAuditHeadline(ev, zh) {
   return `${act}${ev?.resource_id ? ` · ${ev.resource_id}` : ''}`;
 }
 
-export function mhBuildScheduledItems({ patrol, digestSched, autopilots = [], t }) {
+export function mhBuildScheduledItems({ patrol, digestSched, autopilots = [], customSchedules = [], t }) {
   const items = [];
   if (patrol && patrol.available !== false) {
     const mins = patrol.interval_minutes || 15;
@@ -95,6 +95,18 @@ export function mhBuildScheduledItems({ patrol, digestSched, autopilots = [], t 
       enabled: digestSched.enabled === true,
       primarySub: digestSched.enabled ? (t.whMuseDailyAt ? t.whMuseDailyAt(timeStr) : `Daily · ${timeStr}`) : (t.whMusePaused ?? 'Paused'),
       secondarySub: digestSched.enabled ? `${String(digestSched.hour_utc).padStart(2, '0')}:${String(digestSched.minute_utc).padStart(2, '0')} UTC` : (t.whMuseDailyAt ? t.whMuseDailyAt(timeStr) : `Daily · ${timeStr}`),
+    });
+  }
+  for (const s of (Array.isArray(customSchedules) ? customSchedules : [])) {
+    if (!s || !s.schedule_id) continue;
+    const enabled = s.active === true || s.status === 'active';
+    const schedLabel = s.schedule_label || s.kind || 'Schedule';
+    items.push({
+      id: `cs:${s.schedule_id}`, kind: 'custom', scheduleId: s.schedule_id,
+      icon: s.kind === 'daily' || s.kind === 'cron' || s.kind === 'weekly' ? 'calendar' : 'clock',
+      title: s.title || s.schedule_id, enabled,
+      primarySub: enabled ? schedLabel : (t.whMusePaused ?? 'Paused'),
+      secondarySub: s.prompt ? String(s.prompt).slice(0, 96) : schedLabel,
     });
   }
   for (const r of (Array.isArray(autopilots) ? autopilots : [])) {
@@ -175,9 +187,9 @@ export function createMuseAssistantChrome({ React }) {
           h('svg', { width: 9, height: 9, viewBox: '0 0 12 12', fill: 'currentColor' }, h('path', { d: 'M6.8 1L2.5 6.8h3l-.3 4.2 4.3-5.8h-3L6.8 1z' }))),
         h('span', null, statusText)),
       !compact && onOpenChat ? h('button', {
-        type: 'button', className: 'as-btn as-btn-small as-btn-primary', style: { marginTop: '4px' },
+        type: 'button', className: 'as-btn as-btn-small as-btn-ghost', style: { marginTop: '2px' },
         'data-testid': 'muse-open-chat', disabled: busy, onClick: onOpenChat,
-      }, t.as1OpenAssistantBtn ?? 'Open Assistant') : null,
+      }, t.whMuseOpenChatShort ?? t.as1OpenAssistantBtn ?? 'Open chat ↗') : null,
       editing ? h('form', { className: 'as-muse-inline-edit', onSubmit: submitName, 'data-testid': 'muse-name-form' },
         h('input', { className: 'as-input', value: draft, placeholder: t.whMuseNamePlaceholder ?? 'Assistant name', 'data-testid': 'muse-name-input', onChange: e => setDraft(e.target.value) }),
         h('button', { type: 'submit', className: 'as-btn as-btn-small as-btn-primary', disabled: busy || !draft.trim(), 'data-testid': 'muse-name-save' }, t.save ?? 'Save'),
@@ -200,20 +212,68 @@ export function createMuseAssistantChrome({ React }) {
           tabIndex: active ? 0 : -1, className: 'as-muse-seg-btn', 'data-active': String(active),
           title: labels[id], 'aria-label': labels[id], 'data-testid': `muse-tab-${id}`, onClick: () => onSelect(id),
         },
-          h(MhIco, { name: id, size: 17, sw: 1.5 }),
-          count > 0 ? h('span', { className: 'as-muse-seg-dot', 'data-testid': `muse-badge-${id}` }, count > 9 ? '9+' : String(count)) : null);
+          h('span', { className: 'as-muse-seg-ico-wrap' },
+            h(MhIco, { name: id, size: 17, sw: 1.5 }),
+            count > 0 ? h('span', { className: 'as-muse-seg-dot', 'data-testid': `muse-badge-${id}` }, count > 9 ? '9+' : String(count)) : null));
       }));
   }
 
-  function MuseScheduledList({ t, items = [], patrolMins = 15, busy = false, onTogglePatrol, onPatrolInterval, onRunPatrol, onToggleDigest, onManageAll }) {
+  function MuseScheduledList({
+    t, items = [], patrolMins = 15, busy = false,
+    onTogglePatrol, onPatrolInterval, onRunPatrol, onToggleDigest, onManageAll,
+    onCreateSchedule, onToggleSchedule, onDeleteSchedule,
+  }) {
     const [open, setOpen] = useState(true);
     const [showAll, setShowAll] = useState(false);
-    const shown = showAll ? items : items.slice(0, 3);
+    const [adding, setAdding] = useState(false);
+    const [form, setForm] = useState({ title: '', kind: 'daily', time: '09:00', interval_minutes: '60', cron: '0 9 * * *', prompt: '' });
+    const shown = showAll ? items : items.slice(0, 4);
     const pauseLbl = t.whMuseBtnPause ?? 'Pause', enableLbl = t.whMuseBtnEnable ?? 'Enable';
+    const localTz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (err) { void err; return 'UTC'; } })();
+
+    const submitCreate = async ev => {
+      ev.preventDefault();
+      if (!form.title.trim() || !form.prompt.trim() || !onCreateSchedule) return;
+      const payload = {
+        title: form.title.trim(),
+        prompt: form.prompt.trim(),
+        kind: form.kind,
+        ...(form.kind === 'every' ? { interval_minutes: Number(form.interval_minutes) || 60 } : {}),
+        ...(form.kind === 'daily' ? { time: form.time || '09:00', time_zone: localTz } : {}),
+        ...(form.kind === 'cron' ? { cron: form.cron.trim(), time_zone: localTz } : {}),
+      };
+      const res = await onCreateSchedule(payload);
+      if (res !== false && res?.ok !== false) {
+        setForm({ title: '', kind: 'daily', time: '09:00', interval_minutes: '60', cron: '0 9 * * *', prompt: '' });
+        setAdding(false);
+      }
+    };
+
     return h('div', { className: 'as-muse-section', 'data-testid': 'muse-scheduled-section' },
-      h('button', { type: 'button', className: 'as-muse-sec-head', onClick: () => setOpen(v => !v), 'aria-expanded': String(open) },
-        h('span', { className: 'as-muse-sec-title' }, t.whMuseScheduledTitle ? t.whMuseScheduledTitle(items.length) : `${items.length} scheduled tasks`),
-        h('span', { className: 'as-muse-chevron', 'data-open': String(open) }, h(MhIco, { name: 'chevron', size: 15, sw: 1.6 }))),
+      h('div', { className: 'as-muse-sec-head is-static' },
+        h('button', { type: 'button', className: 'as-muse-sec-toggle', onClick: () => setOpen(v => !v), 'aria-expanded': String(open) },
+          h('span', { className: 'as-muse-sec-title' }, t.whMuseScheduledTitle ? t.whMuseScheduledTitle(items.length) : `${items.length} scheduled tasks`),
+          h('span', { className: 'as-muse-chevron', 'data-open': String(open) }, h(MhIco, { name: 'chevron', size: 15, sw: 1.6 }))),
+        onCreateSchedule ? h('button', {
+          type: 'button', className: 'as-btn as-btn-small as-btn-ghost', disabled: busy,
+          'data-testid': 'muse-add-schedule-btn', onClick: () => { setOpen(true); setAdding(v => !v); },
+        }, t.whMuseNewSched ?? '+ New schedule') : null),
+      open && adding ? h('form', { className: 'as-card', onSubmit: submitCreate, 'data-testid': 'muse-new-schedule-form' },
+        h('input', { className: 'as-input', value: form.title, placeholder: t.whMuseSchedTitlePh ?? 'Schedule title', 'data-testid': 'muse-sched-title-input', onChange: e => setForm(p => ({ ...p, title: e.target.value })) }),
+        h('div', { className: 'as-row' },
+          h('select', { className: 'as-input', value: form.kind, 'data-testid': 'muse-sched-kind-select', onChange: e => setForm(p => ({ ...p, kind: e.target.value })) },
+            h('option', { value: 'daily' }, t.whMuseSchedDaily ?? 'Daily (HH:mm)'),
+            h('option', { value: 'every' }, t.whMuseSchedEvery ?? 'Interval (min)'),
+            h('option', { value: 'cron' }, t.whMuseSchedCron ?? 'Cron (5-field)')),
+          form.kind === 'daily'
+            ? h('input', { type: 'time', className: 'as-input as-mono', style: { width: '110px' }, value: form.time, 'data-testid': 'muse-sched-time-input', onChange: e => setForm(p => ({ ...p, time: e.target.value })) })
+            : form.kind === 'every'
+              ? h('input', { type: 'number', min: 5, max: 10080, className: 'as-input as-mono', style: { width: '96px' }, value: form.interval_minutes, 'data-testid': 'muse-sched-interval-input', onChange: e => setForm(p => ({ ...p, interval_minutes: e.target.value })) })
+              : h('input', { className: 'as-input as-mono as-grow', value: form.cron, placeholder: '0 9 * * *', 'data-testid': 'muse-sched-cron-input', onChange: e => setForm(p => ({ ...p, cron: e.target.value })) })),
+        h('textarea', { className: 'as-input', rows: 2, value: form.prompt, placeholder: t.whMuseSchedPromptPh ?? 'Instruction…', 'data-testid': 'muse-sched-prompt-input', onChange: e => setForm(p => ({ ...p, prompt: e.target.value })) }),
+        h('div', { className: 'as-actions' },
+          h('button', { type: 'submit', className: 'as-btn as-btn-small as-btn-primary', disabled: busy || !form.title.trim() || !form.prompt.trim(), 'data-testid': 'muse-sched-submit' }, t.save ?? 'Save'),
+          h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: () => setAdding(false) }, t.cancel ?? 'Cancel'))) : null,
       open ? (items.length === 0
         ? h('div', { className: 'as-muted', style: { fontSize: '12.5px', padding: '4px 2px' } }, t.whMuseScheduledEmpty ?? 'No scheduled tasks.')
         : h('div', { className: 'as-muse-list' },
@@ -229,8 +289,11 @@ export function createMuseAssistantChrome({ React }) {
                 onRunPatrol ? h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', disabled: busy, onClick: onRunPatrol }, t.whMuseRunNow ?? 'Run now') : null,
                 h('button', { type: 'button', className: 'as-btn as-btn-small', disabled: busy, onClick: () => onTogglePatrol(!it.enabled), 'data-testid': 'muse-toggle-patrol' }, it.enabled ? pauseLbl : enableLbl))
                 : it.kind === 'digest' && onToggleDigest ? h('button', { type: 'button', className: 'as-btn as-btn-small', disabled: busy, onClick: () => onToggleDigest(!it.enabled), 'data-testid': 'muse-toggle-digest' }, it.enabled ? pauseLbl : enableLbl)
-                  : null)),
-            items.length > 3 && !showAll ? h('button', { type: 'button', className: 'as-muse-see-all', onClick: () => setShowAll(true) }, t.whMuseSeeAllScheduled ?? 'See all scheduled tasks')
+                  : it.kind === 'custom' && (onToggleSchedule || onDeleteSchedule) ? h('div', { className: 'as-actions' },
+                      onToggleSchedule ? h('button', { type: 'button', className: 'as-btn as-btn-small', disabled: busy, 'data-testid': `muse-sched-toggle-${it.scheduleId}`, onClick: () => onToggleSchedule(it.scheduleId, !it.enabled) }, it.enabled ? pauseLbl : enableLbl) : null,
+                      onDeleteSchedule ? h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-danger-ghost', disabled: busy, title: t.whMuseSchedDelete ?? 'Delete', 'aria-label': t.whMuseSchedDelete ?? 'Delete', 'data-testid': `muse-sched-del-${it.scheduleId}`, onClick: () => onDeleteSchedule(it.scheduleId) }, '×') : null)
+                    : null)),
+            items.length > 4 && !showAll ? h('button', { type: 'button', className: 'as-muse-see-all', onClick: () => setShowAll(true) }, t.whMuseSeeAllScheduled ?? 'See all scheduled tasks')
               : onManageAll ? h('button', { type: 'button', className: 'as-muse-see-all', onClick: onManageAll }, t.whMuseSeeAllScheduled ?? 'Manage automation & schedules') : null)) : null);
   }
 
@@ -266,6 +329,11 @@ export function createMuseAssistantChrome({ React }) {
   function MuseSoulMemoryCards({ t, identity, busy = false, onSaveSoul, onOpenMemory }) {
     const [soulOpen, setSoulOpen] = useState(false);
     const [soulDraft, setSoulDraft] = useState(identity.soul);
+    const zh = mhIsZh(t);
+    const soulFoot = identity.soulUpdatedAt ? mhShortCardDate(identity.soulUpdatedAt) : (identity.soul ? '—' : (zh ? '未设置' : 'Not set'));
+    const memFoot = identity.memUpdatedAt
+      ? `${mhShortCardDate(identity.memUpdatedAt)} · ${identity.memCount}`
+      : (t.whMuseMemoryCount ? t.whMuseMemoryCount(identity.memCount) : `${identity.memCount}`);
     const submitSoul = async ev => {
       ev.preventDefault();
       if (!onSaveSoul) return;
@@ -278,13 +346,13 @@ export function createMuseAssistantChrome({ React }) {
           h('div', { className: 'as-muse-vault-top' },
             h('div', { className: 'as-muse-vault-title' }, t.whMuseSoulTitle ?? 'SOUL'),
             h('div', { className: 'as-muse-vault-sub' }, t.whMuseAccessCare ?? 'ACCESS WITH CARE')),
-          h('div', { className: 'as-muse-vault-foot' }, h('span', null, mhShortCardDate(identity.soulUpdatedAt)), h(HeartIco, null))),
+          h('div', { className: 'as-muse-vault-foot' }, h('span', null, soulFoot), h(HeartIco, null))),
         h('button', { type: 'button', className: 'as-muse-vault-card is-memory', 'data-testid': 'muse-card-memory', onClick: () => onOpenMemory?.() },
           h('div', { className: 'as-muse-vault-top' },
             h('div', { className: 'as-muse-vault-title' }, t.whMuseMemoryTitle ?? 'MEMORY'),
             h('div', { className: 'as-muse-vault-sub' }, t.whMuseAccessCare ?? 'ACCESS WITH CARE')),
           h('div', { className: 'as-muse-vault-foot' },
-            h('span', null, `${mhShortCardDate(identity.memUpdatedAt)} · ${identity.memCount}`),
+            h('span', null, memFoot),
             h(HeartIco, null)))),
       soulOpen ? h('form', { className: 'as-card', onSubmit: submitSoul, 'data-testid': 'muse-soul-form' },
         h('strong', null, `${t.whMuseSoulTitle ?? 'SOUL'} · ${identity.name}`),

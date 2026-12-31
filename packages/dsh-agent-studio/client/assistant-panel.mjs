@@ -27,6 +27,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
     const [museTab, setMuseTab] = useState('tasks');
     const [patrol, setPatrol] = useState(null);
     const [autopilots, setAutopilots] = useState([]);
+    const [customSchedules, setCustomSchedules] = useState([]);
     const [auditEvents, setAuditEvents] = useState([]);
     const [pendingApprovals, setPendingApprovals] = useState([]);
     const [serverIdentity, setServerIdentity] = useState(null);
@@ -72,26 +73,20 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
           call('checkpoint.list', { state: 'sleeping_awaiting_human', limit: 50 }, opts),
           call('memory.list', { limit: 100 }, opts),
           Promise.allSettled([
-            call('project.list', {}, opts),
-            call('triage.status', {}, opts),
-            call('dsh.models.list', { refresh: false }, opts),
-            call('assistant.digest_schedule.get', {}, opts),
-            call('task.list', { include_closed: true, limit: 100 }, opts),
-            call('assistant.patrol.status', {}, opts),
-            call('autopilot.list', {}, opts),
-            call('audit.list', { category: 'approvals', limit: 40 }, opts),
-            call('inbox.summary', {}, opts),
+            call('project.list', {}, opts), call('triage.status', {}, opts), call('dsh.models.list', { refresh: false }, opts),
+            call('assistant.digest_schedule.get', {}, opts), call('task.list', { include_closed: true, limit: 100 }, opts),
+            call('assistant.patrol.status', {}, opts), call('autopilot.list', {}, opts), call('audit.list', { category: 'approvals', limit: 40 }, opts),
+            call('inbox.summary', {}, opts), call('assistant.schedule.list', {}, opts),
           ]),
         ]);
-        const [prjS, stS, modS, schedS, taskS, patS, apS, audS, ibxS] = optSettled;
+        const [prjS, stS, modS, schedS, taskS, patS, apS, audS, ibxS, csS] = optSettled;
         const ok = s => (s.status === 'fulfilled' ? s.value : null);
         const prjRes = ok(prjS) ?? { projects: [] }, stRes = ok(stS), modRes = ok(modS) ?? { providers: [] };
-        const schedRes = ok(schedS), taskRes = ok(taskS) ?? { tasks: [] }, patRes = ok(patS), apRes = ok(apS), audRes = ok(audS), ibxRes = ok(ibxS);
+        const schedRes = ok(schedS), taskRes = ok(taskS) ?? { tasks: [] }, patRes = ok(patS), apRes = ok(apS), audRes = ok(audS), ibxRes = ok(ibxS), csRes = ok(csS);
         if (!alive.current || seqRef.current !== seq) return;
-        setDigest(digRes ?? null);
-        setTasks(Array.isArray(taskRes?.tasks) ? taskRes.tasks : []);
-        setPatrol(patRes?.patrol ?? null);
+        setDigest(digRes ?? null); setTasks(Array.isArray(taskRes?.tasks) ? taskRes.tasks : []); setPatrol(patRes?.patrol ?? null);
         setAutopilots(Array.isArray(apRes) ? apRes : (Array.isArray(apRes?.rules) ? apRes.rules : []));
+        setCustomSchedules(Array.isArray(csRes?.schedules) ? csRes.schedules : []);
         setAuditEvents(Array.isArray(audRes?.events) ? audRes.events : []);
         setPendingApprovals(Array.isArray(ibxRes?.approvals) ? ibxRes.approvals : []);
         setTriage(Array.isArray(trgRes?.items) ? trgRes.items : []);
@@ -229,7 +224,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
     const memCanSave = Boolean(memForm.key.trim() && memForm.value.trim() && (memForm.scope !== 'project' || memForm.project_id));
     const triageDegraded = triageStatus ? Boolean(triageStatus.degraded_to_regex) : false;
     const identity = mhExtractAssistantIdentity(memories, t, serverIdentity);
-    const scheduled = mhBuildScheduledItems({ patrol, digestSched, autopilots, t });
+    const scheduled = mhBuildScheduledItems({ patrol, digestSched, autopilots, customSchedules, t });
     const museBadges = {
       tasks: tasks.filter(x => x.status === 'waiting_human' || x.status === 'blocked').length,
       approvals: pendingApprovals.length + checkpoints.length,
@@ -253,7 +248,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
 
     return h('div', { className: 'as-muse-panel', 'data-testid': 'assistant-panel' },
       h('div', { className: 'as-row', style: { justifyContent: 'flex-end' } },
-        onOpenAssistant ? h(Button, { label: t.as1OpenAssistantBtn ?? 'Open Assistant', small: true, variant: 'primary', disabled: busy !== null, onClick: onOpenAssistant, testId: 'as1-open-assistant' }) : null,
+        onOpenAssistant ? h(Button, { label: t.whMuseOpenChatShort ?? t.as1OpenAssistantBtn ?? 'Open chat ↗', small: true, variant: 'ghost', disabled: busy !== null, onClick: onOpenAssistant, testId: 'as1-open-assistant' }) : null,
         h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: () => void refresh(triageFilter), testId: 'as1-refresh' })),
       h(MuseHeader, { t, identity, patrol, busy: busy !== null, onSaveName: name => saveIdentityMem('assistant_name', name) }),
       h(MuseTabBar, { t, activeTab: museTab, onSelect: setMuseTab, badges: museBadges }),
@@ -262,7 +257,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
         h('span', { className: 'as-grow' }, notice),
         h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => setNotice(null), testId: 'as1-notice-dismiss' })) : null,
 
-      // Muse Tab 1: Tasks & Schedules (Scheduled Patrol/Digest/Autopilots + Today/Goals)
+      // Muse Tab 1: Tasks & Schedules (Scheduled Patrol/Digest/Custom/Autopilots + Today/Goals)
       h('div', { className: 'as-muse-pane', role: 'tabpanel', hidden: museTab !== 'tasks', 'data-testid': 'muse-pane-tasks' },
         h(MuseScheduledList, {
           t, items: scheduled, patrolMins: patrol?.interval_minutes || 15, busy: busy !== null,
@@ -270,6 +265,9 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
           onPatrolInterval: mins => run('patrol-interval', async () => { await call('assistant.patrol.set', { enabled: patrol?.enabled === true, interval_minutes: mins }); if (alive.current) await refresh(triageFilter); }),
           onRunPatrol: runPatrolNow,
           onToggleDigest: enabled => saveDigestSched({ enabled, hour_utc: digestSched?.hour_utc ?? 1, minute_utc: digestSched?.minute_utc ?? 0 }),
+          onCreateSchedule: spec => run('sched-create', async () => { await call('assistant.schedule.create', spec); if (alive.current) await refresh(triageFilter); }),
+          onToggleSchedule: (schedule_id, active) => run(`sched-tog:${schedule_id}`, async () => { await call('assistant.schedule.update', { schedule_id, active }); if (alive.current) await refresh(triageFilter); }),
+          onDeleteSchedule: schedule_id => run(`sched-del:${schedule_id}`, async () => { await call('assistant.schedule.delete', { schedule_id }); if (alive.current) await refresh(triageFilter); }),
           onManageAll: onOpenAutopilot,
         }),
         h(AssistantGoalsSection, { t, run, busy, tasks, workspaces, loaded, onRefresh: async () => { await refresh(triageFilter); onDataMutated?.(); }, onNotice: msg => setNotice(msg), onOpenWorkspace, onOpenSession, onOpenWorkflows })),
@@ -457,7 +455,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
             h(Button, { label: t.as1EditBtn ?? t.edit ?? 'Edit', small: true, variant: 'ghost', disabled: busy !== null, testId: `as1-mem-edit-${mem.memory_id}`, onClick: () => { setEditingMemId(mem.memory_id); setMemForm({ scope: mem.scope || 'global', project_id: mem.project_id || '', category: mem.category || 'preference', key: mem.key || '', value: mem.value || '' }); setAddingMem(true); } }),
             h(Button, { label: t.as1ArchiveBtn ?? 'Archive', small: true, variant: 'ghost', disabled: busy !== null, testId: `as1-mem-archive-${mem.memory_id}`, onClick: () => run(`mem-archive:${mem.memory_id}`, async () => { await call('memory.archive', { memory_id: mem.memory_id }); if (alive.current) await refresh(triageFilter); }) }),
             !confirming
-              ? h(Button, { label: t.remove, small: true, variant: 'danger', disabled: busy !== null, testId: `as1-mem-remove-${mem.memory_id}`, onClick: () => setConfirmMemId(mem.memory_id) })
+              ? h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-danger-ghost', disabled: busy !== null, 'data-testid': `as1-mem-remove-${mem.memory_id}`, onClick: () => setConfirmMemId(mem.memory_id) }, t.remove)
               : h(React.Fragment, null,
                   h(Button, { label: t.notifyConfirmRemoveBtn ?? 'Confirm remove', small: true, variant: 'danger', disabled: busy !== null, testId: `as1-mem-remove-confirm-${mem.memory_id}`, onClick: () => { setConfirmMemId(null); return run(`mem-remove:${mem.memory_id}`, async () => { await call('memory.remove', { memory_id: mem.memory_id }); if (alive.current) await refresh(triageFilter); }); } }),
                   h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: () => setConfirmMemId(null) }))),

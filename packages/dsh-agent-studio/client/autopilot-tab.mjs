@@ -187,7 +187,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         h(Field, { label: t.autopilotTargetWorkspace, wide: true },
           h('select', { className: 'as-input', value: form.target_env_id, 'data-testid': 'autopilot-target-env', onChange: e => set('target_env_id', e.target.value) },
             h('option', { value: '' }, t.autopilotTargetNone),
-            ...readyWorkspaces.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name} (${w.remote_root})`)))),
+            ...readyWorkspaces.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.kind === 'sandbox' ? '[SBX] ' : ''}${w.name} (${w.remote_root})`)))),
         hostRoMismatch ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'autopilot-host-ro-warn' },
           t.apHostRoWarn ?? 'Read-only :ro Verifier requires a Docker --network none sandbox workspace.') : null,
         form.template_kind !== 'verifier_only' ? h('div', { className: 'as-grid-2' },
@@ -424,7 +424,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             ruleName(item.rule_id) ? h('strong', { style: { fontSize: '12.5px' }, 'data-testid': `autopilot-run-rule-${item.ap_run_id}` }, ruleName(item.rule_id)) : null,
             h(Badge, { state: item.state, label: t.apStates?.[item.state] ?? item.state }),
             item.verdict ? h('span', { className: 'as-chip', 'data-tone': item.verdict === 'pass' ? 'ok' : item.verdict === 'fail' ? 'bad' : 'warn' }, t.verifierVerdicts?.[item.verdict] ?? item.verdict) : null,
-            item.workflow_run_id ? h(Button, { label: `🧩 ${item.workflow_run_id.slice(0, 12)} ↗`, small: true, variant: 'ghost', testId: `autopilot-wf-link-${item.ap_run_id}`, onClick: () => (go ? go('workflows') : setSubView('workflows')) }) : null,
+            item.workflow_run_id ? h(Button, { label: `${item.workflow_run_id.slice(0, 12)} ↗`, small: true, variant: 'ghost', testId: `autopilot-wf-link-${item.ap_run_id}`, onClick: () => (go ? go('workflows') : setSubView('workflows')) }) : null,
             h('span', { className: 'as-muted' }, `${t.apTriggers?.[item.trigger_kind] ?? item.trigger_kind} · ${item.trigger_key}`),
             h('span', { className: 'as-grow' }),
             held ? h(Button, {
@@ -437,7 +437,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
               }),
             }) : null,
             (item.coder_run_id || item.verifier_run_id) ? h(Button, {
-              label: logOpenId === item.ap_run_id ? (t.runHideLogs ?? 'Hide') : `🔍 ${t.autopilotLogsBtn ?? 'Logs'}`,
+              label: logOpenId === item.ap_run_id ? (t.runHideLogs ?? 'Hide') : `${t.autopilotLogsBtn ?? 'Logs'}`,
               small: true, variant: 'ghost', onClick: () => void toggleRunLog(item), testId: `autopilot-log-${item.ap_run_id}`,
             }) : null,
             active ? h(Button, {

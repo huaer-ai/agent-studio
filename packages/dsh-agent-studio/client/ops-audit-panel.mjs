@@ -264,15 +264,15 @@ export function createOpsAuditPanel({ React, call, Button }) {
 
     return h('div', { className: 'as-card', style: { minWidth: 0 }, 'data-testid': 'ops-audit-panel' },
       h('div', { className: 'as-head', style: { flexWrap: 'wrap', gap: '8px', minWidth: 0 } },
-        h('span', { className: 'as-title' }, `🛡️ ${t.opsPanelTitle ?? 'Control Plane Operations'}`),
+        h('span', { className: 'as-title' }, `${t.opsPanelTitle ?? 'Control Plane Operations'}`),
         h('span', { className: 'as-muted', style: { fontSize: '12px', flex: '1 1 180px', minWidth: 0 } }, t.opsPanelHint ?? 'Principal-scoped audit trail and verified online SQLite backups.'),
         h('div', { className: 'as-actions', style: { flexWrap: 'wrap' } },
           h(Button, {
-            label: `📜 ${t.opsTabAudit ?? 'Audit Log'}${auditData.total_count > 0 ? ` (${auditData.total_count})` : ''}`,
+            label: `${t.opsTabAudit ?? 'Audit Log'}${auditData.total_count > 0 ? ` (${auditData.total_count})` : ''}`,
             small: true, pressed: openTab === 'audit', onClick: () => openSection('audit'), testId: 'ops-tab-audit',
           }),
           h(Button, {
-            label: `💾 ${t.opsTabBackups ?? 'SQLite Backups'}${backups.length > 0 ? ` (${backups.length})` : ''}`,
+            label: `${t.opsTabBackups ?? 'SQLite Backups'}${backups.length > 0 ? ` (${backups.length})` : ''}`,
             small: true, pressed: openTab === 'backups', onClick: () => openSection('backups'), testId: 'ops-tab-backups',
           }))),
 
@@ -372,7 +372,7 @@ export function createOpsAuditPanel({ React, call, Button }) {
             onChange: ev => setBackupLabel(ev.target.value), 'data-testid': 'ops-backup-label',
           }),
           h(Button, {
-            label: busy === 'backup-run' ? (t.loading ?? 'Backing up…') : `💾 ${t.opsBackupRunBtn ?? 'Backup & Verify Now'}`,
+            label: busy === 'backup-run' ? (t.loading ?? 'Backing up…') : `${t.opsBackupRunBtn ?? 'Backup & Verify Now'}`,
             small: true, variant: 'primary', submit: true, disabled: Boolean(busy), testId: 'ops-backup-run',
           }),
           h(Button, { label: backupsLoading ? '…' : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: backupsLoading, onClick: () => void loadBackups(), testId: 'ops-backup-refresh' })),

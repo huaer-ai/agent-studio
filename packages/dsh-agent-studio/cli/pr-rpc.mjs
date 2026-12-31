@@ -1,5 +1,6 @@
 // Owner RPC & Layer 2 orchestrator handlers for Phase B M4 PR / CI / Review Comment Reactions (`pr.*`).
 import { StudioError, fields, requireThat, text } from '../store.mjs';
+import { attachTaskArtifact, validateTaskArtifactLink } from './assistant-tasks-rpc.mjs';
 
 const CONTROL_ALIASES = new Map([
   ['pr.pause', 'pause'],
@@ -10,14 +11,16 @@ const CONTROL_ALIASES = new Map([
   ['pr.unbind', 'unbind'],
 ]);
 
-export async function dispatchPrRpc(method, input, signal, principal, { prReactions }) {
+export async function dispatchPrRpc(method, input, signal, principal, { prReactions, assistantTasks, projects, workspaces, via = null }) {
   if (!method.startsWith('pr.')) return undefined;
   requireThat(Boolean(prReactions), 'pr-reactions-unavailable', 'PR reaction service is not mounted');
 
   if (method === 'pr.bind') {
-    fields(input, ['environment_id', 'workspace_id', 'provider', 'host', 'repo', 'pr_number', 'pr_url', 'branch', 'policy'], []);
+    fields(input, ['environment_id', 'workspace_id', 'task_id', 'provider', 'host', 'repo', 'pr_number', 'pr_url', 'branch', 'policy'], []);
     const envId = text(input.environment_id ?? input.workspace_id, 'environment_id');
-    return prReactions.bind(principal, {
+    const taskId = input.task_id ? text(input.task_id, 'task_id', 128) : null;
+    if (taskId) validateTaskArtifactLink(principal, { taskId, environmentId: envId, assistantTasks, projects, workspaces });
+    const bound = await prReactions.bind(principal, {
       environment_id: envId,
       ...(input.provider !== undefined ? { provider: text(input.provider, 'provider', 20) } : {}),
       ...(input.host !== undefined ? { host: text(input.host, 'host', 256) } : {}),
@@ -27,6 +30,10 @@ export async function dispatchPrRpc(method, input, signal, principal, { prReacti
       ...(input.branch !== undefined ? { branch: text(input.branch, 'branch', 200) } : {}),
       ...(input.policy !== undefined ? { policy: input.policy } : {}),
     }, { signal });
+    if (taskId && bound?.binding_id) {
+      attachTaskArtifact(principal, { taskId, field: 'pr_binding_id', value: bound.binding_id, environmentId: envId, assistantTasks, projects, workspaces, via });
+    }
+    return bound;
   }
 
   if (method === 'pr.list') {

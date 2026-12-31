@@ -7,6 +7,7 @@ import {
   saveResidentAssistantSession, saveTriageModelOverride,
 } from './assistant-home.mjs';
 import { configureAssistantPatrol, readAssistantPatrolStatus } from './assistant-patrol.mjs';
+import { ASSISTANT_SCHEDULE_RPC_METHODS, dispatchAssistantScheduleRpc } from './assistant-schedule-rpc.mjs';
 import { readSuperAgentModelMemory } from './workspace-model-memory.mjs';
 import { dispatchCheckpointRpc } from './phase2-checkpoint-rpc.mjs';
 import { ASSISTANT_TASK_RPC_METHODS, dispatchAssistantTaskRpc } from './assistant-tasks-rpc.mjs';
@@ -19,6 +20,7 @@ export const ASSISTANT_RPC_METHODS = Object.freeze([
   'assistant.patrol.set',
   'assistant.digest_schedule.get',
   'assistant.digest_schedule.set',
+  ...ASSISTANT_SCHEDULE_RPC_METHODS,
   'memory.list',
   'memory.get',
   'memory.put',
@@ -120,6 +122,13 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
       requireOwnerActor('assistant.digest_schedule.set');
       return { schedule: saveDigestSchedule(store, principal, input ?? {}) };
     }
+    case 'assistant.schedule.list':
+    case 'assistant.schedule.create':
+    case 'assistant.schedule.update':
+    case 'assistant.schedule.delete':
+      return dispatchAssistantScheduleRpc(method, input, principal, {
+        ctx, store, workspaces, getSessionPersistence, requireOwnerActor,
+      });
     case 'memory.list': {
       requireThat(Boolean(assistantMemory), 'assistant-memory-unavailable', 'assistant memory service is not mounted');
       fields(input, ['project_id', 'scope', 'category', 'query', 'include_archived', 'limit']);

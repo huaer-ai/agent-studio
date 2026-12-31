@@ -1,95 +1,19 @@
-// Multica-style 2-Column Task Detail & Right Properties/Artifacts/Cost Inspector (Wave H).
+// Multica-style 2-Column Task Detail & Right Properties/Artifacts/Cost Inspector (Wave H/J).
 // Inlined into /agent-studio-assets/hosts-tab.mjs via multica-work-hub.mjs; top-level prefix `md` / `MD_`.
+import {
+  mdCollectWorkflowRunIds, mdDateInputVal, mdFmtCost, mdFmtDuration, mdFmtShortDate,
+  mdFormatTraceLine, mdIsOverdue, mdRunCost, mdRunLabel, mdRunTone, mdShortKey,
+} from './multica-work-inbox.mjs';
 
 const MD_STATUSES = Object.freeze(['todo', 'in_progress', 'waiting_human', 'blocked', 'done', 'cancelled']);
 const MD_PRIORITIES = Object.freeze(['high', 'normal', 'low']);
-const MD_STATUS_ZH = Object.freeze({ todo: '待办', in_progress: '进行中', waiting_human: '待你拍板', blocked: '阻塞', done: '已完成', cancelled: '已取消' });
+const MD_STATUS_ZH = Object.freeze({ todo: '待办', in_progress: '进行中', waiting_human: '待你处理', blocked: '阻塞', done: '已完成', cancelled: '已取消' });
 const MD_STATUS_EN = Object.freeze({ todo: 'To-do', in_progress: 'In progress', waiting_human: 'Needs you', blocked: 'Blocked', done: 'Done', cancelled: 'Cancelled' });
 const MD_PRIO_ZH = Object.freeze({ high: '高优先', normal: '普通', low: '低优先' });
 const MD_PRIO_EN = Object.freeze({ high: 'High', normal: 'Normal', low: 'Low' });
 
 function mdIsZh(t) {
   return typeof t?.title === 'string' && /[\u4e00-\u9fff]/.test(t.title);
-}
-
-function mdShortKey(taskId) {
-  const raw = String(taskId ?? '').replace(/^task[_-]?/i, '');
-  return `T-${raw.slice(0, 6).toUpperCase() || 'NEW'}`;
-}
-
-function mdFmtCost(usd) {
-  const n = Number(usd) || 0;
-  if (n <= 0) return '';
-  return `$${n.toFixed(n < 0.01 ? 4 : 2)}`;
-}
-
-function mdFmtDuration(startIso, endIso) {
-  const s = Date.parse(startIso || '');
-  if (!Number.isFinite(s)) return '';
-  const e = Number.isFinite(Date.parse(endIso || '')) ? Date.parse(endIso) : Date.now();
-  const sec = Math.max(0, Math.round((e - s) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const m = Math.floor(sec / 60);
-  const rem = sec % 60;
-  return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
-}
-
-function mdFmtShortDate(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? String(iso).slice(0, 10) : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-}
-
-function mdDateInputVal(iso) {
-  if (!iso) return '';
-  const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(iso));
-  return m ? m[1] : '';
-}
-
-function mdIsOverdue(iso, status) {
-  if (!iso || status === 'done' || status === 'cancelled') return false;
-  const ts = Date.parse(iso);
-  return Number.isFinite(ts) && ts < Date.now() - 86_400_000;
-}
-
-function mdRunTone(state) {
-  if (state === 'completed') return 'ok';
-  if (state === 'failed' || state === 'interrupted' || state === 'cancelled') return 'bad';
-  if (state === 'running') return 'warn';
-  return undefined;
-}
-
-function mdRunCost(r) {
-  return Number(r?.usage_summary?.cost_usd ?? r?.usage?.cost_usd ?? 0) || 0;
-}
-
-function mdRunLabel(r) {
-  return r?.label || r?.error || r?.summary || `${r?.backend || 'agent'} · ${String(r?.run_id || '').slice(0, 8)}`;
-}
-
-function mdFormatTraceLine(ev) {
-  if (!ev || typeof ev !== 'object') return '';
-  const d = ev.data;
-  const body = typeof d === 'string'
-    ? d
-    : (d?.text ?? d?.delta ?? d?.error ?? d?.message ?? d?.tool_name ?? d?.summary ?? ev.text ?? ev.summary ?? '');
-  const txt = String(body || '').replace(/\s+/g, ' ').trim();
-  return txt ? `[${ev.kind || 'ev'}] ${txt.slice(0, 220)}` : '';
-}
-
-function mdCollectWorkflowRunIds(wf) {
-  const ids = new Set();
-  for (const st of (Array.isArray(wf?.stages) ? wf.stages : [])) {
-    if (st?.remote_run_id) ids.add(st.remote_run_id);
-    if (st?.run_id) ids.add(st.run_id);
-    if (st?.tasks && typeof st.tasks === 'object') {
-      for (const tk of Object.values(st.tasks)) {
-        if (tk?.remote_run_id) ids.add(tk.remote_run_id);
-        if (tk?.run_id) ids.add(tk.run_id);
-      }
-    }
-  }
-  return ids;
 }
 
 export function createMulticaTaskDetail({ React, call, Badge, Button }) {
@@ -106,6 +30,9 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
     const [replyText, setReplyText] = useState('');
     const [sessionFormOpen, setSessionFormOpen] = useState(false);
     const [sessPrompt, setSessPrompt] = useState('');
+    const [attachOpen, setAttachOpen] = useState(false);
+    const [attachList, setAttachList] = useState([]);
+    const [attachPick, setAttachPick] = useState('');
     const [wfFormOpen, setWfFormOpen] = useState(false);
     const [wfPlaybookId, setWfPlaybookId] = useState(playbooks[0]?.playbook_id || 'default-general');
     const [expandedRunId, setExpandedRunId] = useState(null);
@@ -246,6 +173,26 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
       });
     };
 
+    const openAttachPicker = async () => {
+      if (attachOpen) { setAttachOpen(false); return; }
+      setSessionFormOpen(false); setWfFormOpen(false); setAttachOpen(true);
+      try {
+        const q = { ...(task.environment_id ? { workspace_id: task.environment_id } : (task.project_id ? { project_id: task.project_id } : {})), limit: 20 };
+        const res = await call('session.search', q);
+        setAttachList(Array.isArray(res?.sessions) ? res.sessions : []);
+      } catch (err) { setLocalErr(err?.message || String(err)); }
+    };
+    const submitAttachSession = ev => {
+      ev.preventDefault();
+      if (!attachPick) return undefined;
+      return runAction(async () => {
+        const picked = attachList.find(s => s.session_id === attachPick);
+        const res = await onUpdate(task.task_id, { session_id: attachPick, ...(!task.environment_id && picked?.workspace_id ? { environment_id: picked.workspace_id } : {}) });
+        if (res && res.ok === false) return res;
+        setAttachPick(''); setAttachOpen(false); return res;
+      });
+    };
+
     const launchManagedSession = ev => {
       ev.preventDefault();
       if (!task.environment_id) return undefined;
@@ -297,7 +244,7 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
           h('span', { className: 'as-grow' }),
           task.session_id && onOpenSession ? h(Button, { label: `${t.whHubOpenSession ?? 'Open session'} ↗`, small: true, variant: 'primary', onClick: () => onOpenSession(task.session_id), testId: 'mc-detail-open-session' }) : null,
           !confirmDel
-            ? h(Button, { label: t.remove ?? 'Remove', small: true, variant: 'danger', disabled: isBusy, onClick: () => setConfirmDel(true), testId: 'mc-detail-remove' })
+            ? h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-danger-ghost', disabled: isBusy, onClick: () => setConfirmDel(true), 'data-testid': 'mc-detail-remove' }, t.remove ?? 'Remove')
             : h(React.Fragment, null,
                 h(Button, { label: t.confirm ?? 'Confirm', small: true, variant: 'danger', disabled: isBusy, onClick: () => void runAction(() => onRemove(task.task_id)), testId: 'mc-detail-remove-confirm' }),
                 h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmDel(false) }))),
@@ -319,11 +266,21 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
               task.notes ? h('div', { className: 'as-mc-spec-body' }, task.notes) : null,
               task.next_step ? h('div', { className: 'as-note', style: { fontSize: '12.5px' } }, `${zh ? '→ 下一步：' : '→ Next: '}${task.next_step}`) : null),
 
-        // Sub-actions: New bound session / Start Playbook workflow
+        // Sub-actions: New bound session / Attach existing session / Start Playbook workflow
         h('div', { className: 'as-mc-subactions' },
-          h(Button, { label: t.whHubNewSession ?? '+ New session', small: true, variant: 'ghost', disabled: isBusy || !wsConnected, title: wsConnected ? '' : t.whHubNoConnectedWs, onClick: () => { setWfFormOpen(false); setSessionFormOpen(v => !v); }, testId: 'mc-launch-session-toggle' }),
-          h(Button, { label: t.whHubStartWorkflow ?? '+ Start workflow', small: true, variant: 'ghost', disabled: isBusy || !wsConnected, title: wsConnected ? '' : t.whHubNoConnectedWs, onClick: () => { setSessionFormOpen(false); setWfFormOpen(v => !v); }, testId: 'mc-launch-wf-toggle' }),
+          h(Button, { label: t.whHubNewSession ?? '+ New session', small: true, variant: 'ghost', disabled: isBusy || !wsConnected, title: wsConnected ? '' : t.whHubNoConnectedWs, onClick: () => { setWfFormOpen(false); setAttachOpen(false); setSessionFormOpen(v => !v); }, testId: 'mc-launch-session-toggle' }),
+          h(Button, { label: t.whHubAttachSession ?? 'Attach session', small: true, variant: 'ghost', disabled: isBusy, onClick: () => void openAttachPicker(), testId: 'mc-attach-session-toggle' }),
+          task.session_id ? h(Button, { label: t.whHubDetachSession ?? 'Unlink', small: true, variant: 'ghost', disabled: isBusy, onClick: () => void runAction(() => onUpdate(task.task_id, { session_id: null })), testId: 'mc-detach-session-btn' }) : null,
+          h(Button, { label: t.whHubStartWorkflow ?? '+ Start workflow', small: true, variant: 'ghost', disabled: isBusy || !wsConnected, title: wsConnected ? '' : t.whHubNoConnectedWs, onClick: () => { setSessionFormOpen(false); setAttachOpen(false); setWfFormOpen(v => !v); }, testId: 'mc-launch-wf-toggle' }),
           !wsConnected ? h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.whHubNoConnectedWs) : null),
+
+        attachOpen ? h('form', { className: 'as-card', onSubmit: submitAttachSession, 'data-testid': 'mc-attach-session-form' },
+          h('div', { className: 'as-row' },
+            h('select', { className: 'as-input as-grow', value: attachPick, onChange: e => setAttachPick(e.target.value), 'data-testid': 'mc-attach-session-select' },
+              h('option', { value: '' }, attachList.length === 0 ? (t.whHubAttachEmpty ?? 'No sessions found.') : (t.whHubAttachPlaceholder ?? 'Pick a session…')),
+              ...attachList.map(s => h('option', { key: s.session_id, value: s.session_id }, `${s.title || s.session_id}${s.workspace_name ? ` · ${s.workspace_name}` : ''}`))),
+            h(Button, { label: t.save ?? 'Save', small: true, variant: 'primary', submit: true, disabled: isBusy || !attachPick, testId: 'mc-attach-session-submit' }),
+            h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setAttachOpen(false) }))) : null,
 
         sessionFormOpen ? h('form', { className: 'as-card', onSubmit: launchManagedSession, 'data-testid': 'mc-launch-session-form' },
           h('div', { className: 'as-muted' }, `${zh ? '将在工作区新建并绑定会话：' : 'Create & bind session in workspace: '}${ws?.name || task.environment_id}`),
@@ -408,7 +365,7 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
           h('label', { className: 'as-mc-prop-row' },
             h('span', { className: 'as-mc-prop-key' }, t.whHubPropStatus ?? 'Status'),
             h('span', { className: 'as-mc-prop-dotwrap' },
-              h('span', { className: 'as-dot', 'data-tone': task.status === 'waiting_human' || task.status === 'blocked' ? 'warn' : (task.status === 'in_progress' || task.status === 'done' ? 'ok' : undefined) }),
+              h('span', { className: 'as-dot', 'data-tone': task.status === 'waiting_human' || task.status === 'blocked' ? 'warn' : (task.status === 'in_progress' ? 'accent' : (task.status === 'done' ? 'ok' : undefined)) }),
               h('select', { className: 'as-input as-mc-prop-val', value: task.status, disabled: isBusy, 'data-testid': 'mc-prop-status', onChange: e => runAction(() => onUpdate(task.task_id, { status: e.target.value })) },
                 ...MD_STATUSES.map(s => h('option', { key: s, value: s }, statusLabel(s)))))),
           h('label', { className: 'as-mc-prop-row' },

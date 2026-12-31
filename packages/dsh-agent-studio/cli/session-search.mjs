@@ -163,12 +163,14 @@ function extractSessionTitle(snap, liveSess) {
 }
 
 export async function searchCrossHostSessions(principal, input, {
-  ctx, router, hosts, workspaces, coordinator, runLineage, store, getSessionPersistence,
+  ctx, router, hosts, workspaces, coordinator, runLineage, store, projects, getSessionPersistence,
 }) {
-  fields(input, ['query', 'host_id', 'workspace_id', 'pinned_only', 'limit'], []);
+  fields(input, ['query', 'host_id', 'workspace_id', 'environment_id', 'project_id', 'pinned_only', 'limit'], []);
   const query = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
   const filterHostId = input.host_id ? text(input.host_id, 'host_id') : '';
-  const filterWsId = input.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
+  const rawWsId = input.workspace_id ?? input.environment_id;
+  const filterWsId = rawWsId ? text(rawWsId, 'workspace_id') : '';
+  const filterProjectId = input.project_id ? text(input.project_id, 'project_id', 128) : '';
   const pinnedOnly = input.pinned_only === true;
   const limit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, Number(input.limit) || 25));
 
@@ -179,6 +181,13 @@ export async function searchCrossHostSessions(principal, input, {
   const wsList = workspaces?.list ? workspaces.list(principal, { includeRemoved: false }) : [];
   const wsById = new Map(wsList.map(w => [w.workspace_id, w]));
   const wsByAnchor = new Map(wsList.filter(w => w.anchor_path).map(w => [w.anchor_path, w]));
+  const projectByWsId = new Map();
+  const projList = projects?.list ? projects.list(principal, { includeArchived: true }) : [];
+  for (const p of (Array.isArray(projList) ? projList : [])) {
+    for (const wid of (Array.isArray(p?.workspace_ids) ? p.workspace_ids : [])) {
+      projectByWsId.set(wid, { project_id: p.project_id, project_name: p.name ?? p.project_id });
+    }
+  }
 
   const bySession = new Map();
   const ensureEntry = sid => {
@@ -187,6 +196,7 @@ export async function searchCrossHostSessions(principal, input, {
       e = {
         session_id: sid, title: '', pinned: pinnedSet.has(sid), cwd: null,
         workspace_id: null, dsh_workspace_id: null, workspace_name: null,
+        project_id: null, project_name: null,
         host_id: null, host_name: null, kind: null, branch: null,
         backend: null, model: null, run_state: null, run_count: 0,
         pending_approval: false, is_super_agent: false, labels: [], updated_ms: 0,
@@ -206,9 +216,12 @@ export async function searchCrossHostSessions(principal, input, {
     }
     if (!ws) return;
     const host = hostById.get(ws.host_id);
+    const proj = projectByWsId.get(ws.workspace_id) ?? null;
     entry.workspace_id = ws.workspace_id;
     entry.dsh_workspace_id = ws.dsh_workspace_id ?? null;
     entry.workspace_name = ws.name ?? null;
+    entry.project_id = proj?.project_id ?? null;
+    entry.project_name = proj?.project_name ?? null;
     entry.host_id = ws.host_id ?? null;
     entry.host_name = host?.name ?? ws.host_id ?? null;
     entry.kind = ws.kind ?? null;
@@ -321,10 +334,12 @@ export async function searchCrossHostSessions(principal, input, {
   for (const e of candidateEntries) {
     if (filterHostId && e.host_id !== filterHostId) continue;
     if (filterWsId && e.workspace_id !== filterWsId) continue;
+    if (filterProjectId === '__none__' && (e.project_id || e.is_super_agent)) continue;
+    if (filterProjectId && filterProjectId !== '__none__' && e.project_id !== filterProjectId) continue;
     if (pinnedOnly && !e.pinned) continue;
     if (tokens.length > 0) {
       const hay = [
-        e.title, e.session_id, e.workspace_name, e.host_name, e.kind, e.branch,
+        e.title, e.session_id, e.workspace_name, e.project_name, e.host_name, e.kind, e.branch,
         e.backend, e.model, e.run_state, ...e.labels, e.is_super_agent ? 'super-agent' : '',
       ].filter(Boolean).join(' ').toLowerCase();
       if (!tokens.every(tok => hay.includes(tok))) continue;
@@ -336,6 +351,8 @@ export async function searchCrossHostSessions(principal, input, {
       workspace_id: e.workspace_id,
       dsh_workspace_id: e.dsh_workspace_id,
       workspace_name: e.workspace_name,
+      project_id: e.project_id,
+      project_name: e.project_name,
       host_id: e.host_id,
       host_name: e.host_name,
       kind: e.kind,

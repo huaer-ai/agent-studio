@@ -2,11 +2,11 @@
 export const PHASE_B_TOOL_SPECS = Object.freeze([
   {
     name: 'studio_pr_bind',
-    description: 'Bind a ready workspace/worktree environment to a GitHub PR or self-hosted GitLab MR for bounded CI/review reactions (M4).',
+    description: 'Bind a ready workspace/worktree environment to a GitHub PR or self-hosted GitLab MR for bounded CI/review reactions (M4; pass optional task_id to link it to a Goal Board task).',
     parameters: {
       required: ['environment_id'],
       properties: {
-        environment_id: { type: 'string' }, pr_url: { type: 'string' }, pr_number: { type: 'integer', minimum: 1 },
+        environment_id: { type: 'string' }, task_id: { type: 'string' }, pr_url: { type: 'string' }, pr_number: { type: 'integer', minimum: 1 },
         provider: { type: 'string', enum: ['github', 'gitlab'] }, host: { type: 'string' }, repo: { type: 'string' },
         branch: { type: 'string' }, policy: { type: 'object', additionalProperties: true },
       },

@@ -117,7 +117,7 @@ export function createTopologySection({ React, call, Button, hostAvailability })
         }) : null,
         h('span', { className: 'as-grow' }),
         viewMode !== 'list' && hosts.length > 0 ? h(Button, {
-          label: probing ? (t.topoProbing ?? 'Probing…') : `📊 ${t.topoProbeBtn ?? 'Measure load'}`,
+          label: probing ? (t.topoProbing ?? 'Probing…') : `${t.topoProbeBtn ?? 'Measure load'}`,
           small: true, disabled: probing, onClick: probeResources, testId: 'topo-probe-btn',
         }) : null),
 
@@ -137,7 +137,7 @@ export function createTopologySection({ React, call, Button, hostAvailability })
                 h('span', { className: 'as-dot', 'data-tone': readyHostsCount > 0 ? 'ok' : 'warn' }),
                 h('strong', { className: 'as-title' }, t.topoCentralTitle ?? 'This server (Central dsh)')),
               h('div', { className: 'as-muted' }, `${readyHostsCount}/${hosts.length} ${t.hosts} · ${workspaces.length} ${t.workspaces}`),
-              activeRunsCount > 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `⚡ ${activeRunsCount} ${t.runsGroupRunning ?? 'Running'}`) : null)),
+              activeRunsCount > 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${activeRunsCount} ${t.runsGroupRunning ?? 'Running'}`) : null)),
 
           h('div', { className: 'as-topo-branches' },
             ...filteredHosts.map(host => {
@@ -167,9 +167,9 @@ export function createTopologySection({ React, call, Button, hostAvailability })
                     h('span', { className: 'as-grow' }),
                     avail === 'ready' && openHere ? h(Button, { label: `+ ${t.openHere}`, small: true, variant: 'ghost', onClick: () => openHere(host.host_id) }) : null),
                   h('div', { className: 'as-chips' },
-                    host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': host.docker_rootless ? 'ok' : 'warn' }, host.docker_rootless ? '🔒 Rootless Docker' : '🐳 Docker') : null,
-                    prof ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `📋 ${prof.name}`)
-                      : h('button', { type: 'button', className: 'as-chip as-topo-linkchip', 'data-tone': 'warn', onClick: () => go?.('profiles') }, `⚡ ${t.setUpModels ?? 'Set up models'}`),
+                    host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': host.docker_rootless ? 'ok' : 'warn' }, host.docker_rootless ? 'Rootless Docker' : 'Docker') : null,
+                    prof ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${prof.name}`)
+                      : h('button', { type: 'button', className: 'as-chip as-topo-linkchip', 'data-tone': 'warn', onClick: () => go?.('profiles') }, `${t.setUpModels ?? 'Set up models'}`),
                     eg ? ((eg.denied_count ?? 0) > 0 && go
                       ? h('button', {
                           type: 'button', className: 'as-chip as-mono as-topo-linkchip', 'data-tone': 'warn',
@@ -209,10 +209,10 @@ export function createTopologySection({ React, call, Button, hostAvailability })
                       'data-testid': `topo-ws-${ws.name}`,
                     },
                       h('span', { className: 'as-dot', 'data-tone': running ? 'ok' : wsOk ? 'ok' : 'warn' }),
-                      h('span', { className: 'as-mono' }, ws.kind === 'sandbox' ? '🔒' : '📁'),
+                      h('span', { className: 'as-mono as-muted', style: { fontSize: '10.5px' } }, ws.kind === 'sandbox' ? 'SBX' : 'DIR'),
                       h('span', { className: 'as-name' }, ws.name),
                       ws.worktree?.branch ? h('span', { className: 'as-muted as-mono' }, `⎇ ${ws.worktree.branch}`) : null,
-                      running ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, '⚡') : null);
+                      running ? h('span', { className: 'as-dot as-pulse', 'data-tone': 'ok' }) : null);
                   })) : null);
             }))),
 
@@ -221,7 +221,7 @@ export function createTopologySection({ React, call, Button, hostAvailability })
             h('span', { className: 'as-topo-legend' }, h('i', { 'data-wire': 'active' }), t.topoLegendActive ?? 'In use'),
             h('span', { className: 'as-topo-legend' }, h('i', { 'data-wire': 'ready' }), t.topoLegendReady ?? 'Ready'),
             h('span', { className: 'as-topo-legend' }, h('i', { 'data-wire': 'offline' }), t.topoLegendOffline ?? 'Offline'),
-            h('span', { className: 'as-topo-legend' }, '🔒 ', t.topoLegendSandbox ?? 'Sandbox (--network none)')),
+            h('span', { className: 'as-topo-legend' }, 'SBX · ', t.topoLegendSandbox ?? 'Sandbox (--network none)')),
           h('div', { className: 'as-actions' },
             h(Button, { label: '−', title: t.topoZoomOut ?? 'Zoom out', ariaLabel: t.topoZoomOut ?? 'Zoom out', small: true, variant: 'ghost', disabled: zoom <= 75, onClick: () => setZoom(z => Math.max(75, z - 15)), testId: 'topo-zoom-out' }),
             h('span', { className: 'as-muted as-mono' }, `${zoom}%`),

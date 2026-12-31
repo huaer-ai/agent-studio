@@ -3,7 +3,7 @@ import { createHostSyncFeedback } from './hosts-tab.mjs';
 import { createQuickSetupCard } from './quick-setup-card.mjs';
 export { createQuickSetupCard };
 import { createVisualProfileBuilder } from './profile-builder.mjs';
-import { edCollectProfileDenied } from './egress-denied-card.mjs';
+import { edCollectProfileDenied } from './egress-helpers.mjs';
 
 const anthropic = { api: 'anthropic-messages', baseURL: 'https://models.example.com/anthropic', apiKeyRef: 'AGENT_STUDIO_CLAUDE_TOKEN', models: ['claude-sonnet-4-6', 'claude-opus-4-6'] };
 const openai = { api: 'openai-responses', baseURL: 'https://models.example.com/openai', apiKeyRef: 'AGENT_STUDIO_CODEX_KEY', models: ['gpt-5-codex'] };
@@ -367,13 +367,13 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.profiles, count: data.profiles.length },
         h('div', { className: 'as-actions' },
-          !empty ? h(Button, { label: `⚡ ${t.quickSetupTitle ?? 'Quick Setup'}`, variant: quickOpen ? undefined : 'primary', pressed: quickOpen, onClick: () => setQuickOpen(v => !v), testId: 'quick-setup-toggle' }) : null,
+          !empty ? h(Button, { label: `${t.quickSetupTitle ?? 'Quick Setup'}`, variant: quickOpen ? undefined : 'primary', pressed: quickOpen, onClick: () => setQuickOpen(v => !v), testId: 'quick-setup-toggle' }) : null,
           h(ProfileDocuments, { t, run, busy, onDone: load, callWithFeedback }),
           adding ? null : open)),
       importFeedback,
       h('div', { className: 'as-head' },
         h('span', { className: 'as-muted as-grow', 'data-testid': 'profile-model-help' }, t.profileModelHelp),
-        go ? h(Button, { label: `🤖 ${t.agents ?? '智能体与 DSH 模型同步'}`, small: true, variant: 'ghost', onClick: () => go('agents'), testId: 'profile-open-agents' }) : null,
+        go ? h(Button, { label: `${t.agents ?? '智能体与 DSH 模型同步'}`, small: true, variant: 'ghost', onClick: () => go('agents'), testId: 'profile-open-agents' }) : null,
         h(Button, { label: `? ${t.details ?? 'Notes'}`, small: true, variant: 'ghost', pressed: notesOpen, onClick: () => setNotesOpen(v => !v), testId: 'profile-notes-toggle' })),
       notesOpen ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'token-note' },
         h('div', { className: 'as-muted', style: { marginBottom: '4px' } }, `${t.profilesHint} ${t.profilesApply}`),
