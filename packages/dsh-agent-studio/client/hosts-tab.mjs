@@ -6,6 +6,9 @@ import { createHostTelemetryBar, createSandboxRebuildDrawer } from './fleet-ops-
 import { createOpsAuditPanel } from './ops-audit-panel.mjs';
 export { createHostSyncFeedback, tmLoadPlacementPrefs, tmSavePlacementPrefs, createSandboxRebuildDrawer };
 export { createFormControls } from './form-controls.mjs';
+export { createMuseAssistantChrome, createMuseAssistantDrawer, mhBuildScheduledItems, mhExtractAssistantIdentity } from './muse-assistant-hub.mjs';
+export { createMulticaSidebar } from './multica-sidebar.mjs';
+export { createWorkHubTab } from './multica-work-hub.mjs';
 
 // Registration can remain ready after a reverse connection drops; SSH has no such prerequisite.
 // Any non-empty error_code (e.g. host-identity-changed) must surface as failed instead of green ready (#60).
