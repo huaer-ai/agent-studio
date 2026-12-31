@@ -395,6 +395,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               pinned: Boolean(rich?.pinned),
               onPinnedChange: (nextPinned, reqSid) => setCockpit(prev => (prev && (!reqSid || prev.sessionId === reqSid) ? { ...prev, data: { ...prev.data, pinned: nextPinned } } : prev)),
               onCompact: typeof sendDshPrompt === 'function' ? () => sendDshPrompt(sessionId, '/compact', 'queue') : null,
+              onOpenSession: openRunSessionById,
               onOpenUsage: () => (typeof openStudioTab === 'function' ? openStudioTab('runs', { view: 'analytics' }) : openRunsPanel?.()),
             })),
           h(CockpitModelPicker, {

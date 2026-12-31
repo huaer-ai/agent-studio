@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -20,12 +21,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WorkspacesScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     refreshSignal: Int,
     onOpenDiff: (WorkspaceDto) -> Unit,
+    onOpenPr: (WorkspaceDto) -> Unit = {},
     onOpenTerminal: (WorkspaceDto) -> Unit,
     onOpenPreview: (WorkspaceDto) -> Unit,
     onOpenChat: (sessionId: String, title: String) -> Unit = { _, _ -> },
@@ -52,12 +55,15 @@ fun WorkspacesScreen(
     val hostNameById = remember(snapshot.hosts) { snapshot.hosts.associate { it.hostId to it.name } }
 
     Column(Modifier.fillMaxSize()) {
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        PullToRefreshBox(
+            isRefreshing = loading,
+            onRefresh = { reload() },
+            modifier = Modifier.fillMaxSize(),
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
@@ -132,7 +138,8 @@ fun WorkspacesScreen(
                                     }
                                 },
                             ) { Text(if (creatingChatFor == ws.workspaceId) "创建中…" else "新建会话") }
-                            OutlinedButton(onClick = { onOpenDiff(ws) }, enabled = connected) { Text("Diff·PR") }
+                            OutlinedButton(onClick = { onOpenDiff(ws) }, enabled = connected) { Text("Diff") }
+                            OutlinedButton(onClick = { onOpenPr(ws) }, enabled = connected) { Text("PR·CI") }
                             OutlinedButton(onClick = { onOpenTerminal(ws) }, enabled = connected) { Text("终端") }
                             OutlinedButton(onClick = { onOpenPreview(ws) }, enabled = connected) { Text("预览") }
                         }
@@ -209,6 +216,7 @@ fun WorkspacesScreen(
             }
 
             item { Spacer(Modifier.height(20.dp)) }
+        }
         }
     }
 }

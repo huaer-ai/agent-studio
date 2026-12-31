@@ -13,7 +13,9 @@ import ai.agentstudio.android.ui.pairing.QrScannerScreen
 import ai.agentstudio.android.ui.tasks.TaskDetailScreen
 import ai.agentstudio.android.ui.tasks.TasksScreen
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.ui.workspaces.BudgetAnalyticsDialog
 import ai.agentstudio.android.ui.workspaces.DiffViewerScreen
+import ai.agentstudio.android.ui.workspaces.PrCenterScreen
 import ai.agentstudio.android.ui.workspaces.PreviewWebScreen
 import ai.agentstudio.android.ui.workspaces.TerminalScreen
 import ai.agentstudio.android.ui.workspaces.WorkspacesScreen
@@ -43,6 +45,7 @@ private sealed interface OverlayRoute {
     data class TaskDetail(val task: WorkTaskDto) : OverlayRoute
     data class Chat(val sessionId: String, val title: String) : OverlayRoute
     data class Diff(val workspace: WorkspaceDto) : OverlayRoute
+    data class PrCenter(val workspace: WorkspaceDto) : OverlayRoute
     data class Terminal(val workspace: WorkspaceDto) : OverlayRoute
     data class Preview(val workspace: WorkspaceDto) : OverlayRoute
 }
@@ -71,6 +74,7 @@ fun StudioRootScreen(
         mutableStateOf(MainTab.entries.firstOrNull { it.id == initialTargetTab } ?: MainTab.INBOX)
     }
     var overlay by remember { mutableStateOf<OverlayRoute>(OverlayRoute.None) }
+    var showBudgetDialog by remember { mutableStateOf(false) }
     var refreshSignal by remember { mutableIntStateOf(0) }
     var inboxBadge by remember { mutableIntStateOf(0) }
 
@@ -176,6 +180,19 @@ fun StudioRootScreen(
                 profile = profile,
                 repository = app.repository,
                 workspace = route.workspace,
+                onOpenPr = { overlay = OverlayRoute.PrCenter(route.workspace) },
+                onBack = { overlay = OverlayRoute.None },
+            )
+            return
+        }
+
+        is OverlayRoute.PrCenter -> {
+            val profile = activeProfile ?: return
+            PrCenterScreen(
+                profile = profile,
+                repository = app.repository,
+                workspace = route.workspace,
+                onOpenDiff = { overlay = OverlayRoute.Diff(route.workspace) },
                 onBack = { overlay = OverlayRoute.None },
             )
             return
@@ -239,6 +256,7 @@ fun StudioRootScreen(
                     }
                 },
                 actions = {
+                    TextButton(onClick = { showBudgetDialog = true }) { Text("费用") }
                     IconButton(onClick = { overlay = OverlayRoute.Pairing() }) {
                         Icon(Icons.Default.Settings, contentDescription = "控制台与连接设置")
                     }
@@ -297,11 +315,20 @@ fun StudioRootScreen(
                     repository = app.repository,
                     refreshSignal = refreshSignal,
                     onOpenDiff = { ws -> overlay = OverlayRoute.Diff(ws) },
+                    onOpenPr = { ws -> overlay = OverlayRoute.PrCenter(ws) },
                     onOpenTerminal = { ws -> overlay = OverlayRoute.Terminal(ws) },
                     onOpenPreview = { ws -> overlay = OverlayRoute.Preview(ws) },
                     onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
                 )
             }
         }
+    }
+
+    if (showBudgetDialog) {
+        BudgetAnalyticsDialog(
+            rpc = app.repository.rpc,
+            profile = profile,
+            onDismiss = { showBudgetDialog = false },
+        )
     }
 }

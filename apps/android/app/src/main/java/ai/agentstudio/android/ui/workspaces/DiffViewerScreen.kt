@@ -36,6 +36,7 @@ fun DiffViewerScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     workspace: WorkspaceDto,
+    onOpenPr: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -136,7 +137,12 @@ fun DiffViewerScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
-                actions = { TextButton(onClick = { reloadStatus() }, enabled = !loading) { Text("刷新") } },
+                actions = {
+                    if (onOpenPr != null) {
+                        TextButton(onClick = onOpenPr) { Text("PR 中心") }
+                    }
+                    TextButton(onClick = { reloadStatus() }, enabled = !loading) { Text("刷新") }
+                },
             )
         },
     ) { padding ->
