@@ -298,6 +298,7 @@ fun StudioRootScreen(
                     onOpenDiff = { ws -> overlay = OverlayRoute.Diff(ws) },
                     onOpenTerminal = { ws -> overlay = OverlayRoute.Terminal(ws) },
                     onOpenPreview = { ws -> overlay = OverlayRoute.Preview(ws) },
+                    onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
                 )
             }
         }

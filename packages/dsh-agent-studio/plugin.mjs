@@ -442,7 +442,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => installHealthRoutes({ webServer: ctx.webServer, store, isDisposed: () => disposed }), 'agent-studio: /healthz & /readyz probes');
   ctx.effect(() => mountOwnerRpc(ctx, '/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
   ctx.effect(() => {
-    const disposeEvents = installOwnerEvents({ webServer: ctx.webServer, admit: admitRequest, hub: ownerEvents });
+    const disposeEvents = installOwnerEvents({ webServer: ctx.webServer, admit: admitRequest, hub: ownerEvents, ctx });
     return () => { unhookEvents(); disposeEvents(); };
   }, 'agent-studio: owner events SSE');
   ctx.effect(() => installClientAssets({

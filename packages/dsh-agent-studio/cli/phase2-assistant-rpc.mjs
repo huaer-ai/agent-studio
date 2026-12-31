@@ -323,6 +323,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     case 'session.chat.history':
     case 'session.chat.send':
     case 'session.chat.cancel':
+    case 'mobile.pair.info':
       return dispatchMobileChatRpc(method, input, signal, principal, {
         ctx, store, coordinator, runLineage, via,
       });

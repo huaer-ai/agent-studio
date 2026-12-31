@@ -1,14 +1,18 @@
-// Owner-only native mobile chat RPC bridge (`session.chat.history`, `session.chat.send`, `session.chat.cancel`; Q22).
+// Owner-only native mobile chat & pairing RPC bridge (`session.chat.{history,send,cancel}`, `mobile.pair.info`; Q22).
 // Bridges authenticated mobile clients to DSH 0.4 `sessionController` without forking DSH core or exposing agent-callable prompt injection.
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { readSessionTitles } from './attention-inbox.mjs';
 import { inspectSession } from './session-inspect.mjs';
+import { encodeQrMatrix } from './qr-encoder.mjs';
 
 export const MOBILE_CHAT_RPC_METHODS = Object.freeze([
   'session.chat.history',
   'session.chat.send',
   'session.chat.cancel',
+  'mobile.pair.info',
 ]);
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -26,9 +30,10 @@ const clip = (value, max) => {
 };
 
 function extractContentParts(raw, maxText = MAX_MSG_TEXT_CHARS) {
-  if (typeof raw === 'string') return { text: clip(raw, maxText), images: [], toolCalls: [] };
-  if (!Array.isArray(raw)) return { text: '', images: [], toolCalls: [] };
+  if (typeof raw === 'string') return { text: clip(raw, maxText), reasoning: '', images: [], toolCalls: [] };
+  if (!Array.isArray(raw)) return { text: '', reasoning: '', images: [], toolCalls: [] };
   const textChunks = [];
+  const reasoningChunks = [];
   const images = [];
   const toolCalls = [];
   for (const part of raw) {
@@ -36,6 +41,8 @@ function extractContentParts(raw, maxText = MAX_MSG_TEXT_CHARS) {
     const type = String(part.type ?? '');
     if (type === 'text' && typeof part.text === 'string') {
       textChunks.push(part.text);
+    } else if ((type === 'reasoning' || type === 'thinking') && typeof (part.text ?? part.reasoning ?? part.thinking) === 'string') {
+      reasoningChunks.push(part.text ?? part.reasoning ?? part.thinking);
     } else if (type === 'image') {
       const ref = part.attachment && typeof part.attachment === 'object' ? part.attachment : part;
       images.push({
@@ -49,12 +56,13 @@ function extractContentParts(raw, maxText = MAX_MSG_TEXT_CHARS) {
   }
   return {
     text: clip(textChunks.join('\n').trim(), maxText),
+    reasoning: clip(reasoningChunks.join('\n').trim(), MAX_TOOL_TEXT_CHARS * 2),
     images,
     toolCalls,
   };
 }
 
-function normalizeHistoryRecords(records = []) {
+export function normalizeHistoryRecords(records = []) {
   const out = [];
   for (const rec of (Array.isArray(records) ? records : [])) {
     if (!rec || typeof rec !== 'object') continue;
@@ -74,10 +82,11 @@ function normalizeHistoryRecords(records = []) {
       });
     } else if (type === 'assistant/message') {
       const msg = data.message && typeof data.message === 'object' ? data.message : data;
-      const { text: body, toolCalls } = extractContentParts(msg.content ?? msg.text ?? '');
-      if (!body && toolCalls.length === 0) continue;
+      const { text: body, reasoning, toolCalls } = extractContentParts(msg.content ?? msg.text ?? '');
+      if (!body && !reasoning && toolCalls.length === 0) continue;
       out.push({
         seq, role: 'assistant', text: body,
+        ...(reasoning ? { reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls.slice(0, 12) } : {}),
         ...(data.interrupted === true ? { interrupted: true } : {}),
         timestamp_ms: ts,
@@ -231,6 +240,48 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
     requireThat(Boolean(controller && typeof controller.cancel === 'function'), 'session-controller-unavailable', 'DSH sessionController.cancel is unavailable');
     await controller.cancel({ sessionId });
     return { cancelled: true, session_id: sessionId };
+  }
+
+  if (method === 'mobile.pair.info') {
+    requireOwner('mobile.pair.info');
+    fields(input ?? {}, ['public_origin', 'label'], []);
+    const stateDir = deps.store?.path ? dirname(deps.store.path) : (process.env.AGENT_STUDIO_ROOT || '');
+    const loginFile = stateDir ? join(stateDir, 'login.url') : '';
+    requireThat(Boolean(loginFile && existsSync(loginFile)), 'pairing-unavailable', 'login.url is not available on this server yet');
+    const rawLogin = readFileSync(loginFile, 'utf8').trim();
+    let parsedLogin;
+    try { parsedLogin = new URL(rawLogin); } catch {
+      throw new StudioError('pairing-unavailable', 'stored login.url is malformed');
+    }
+    const token = parsedLogin.searchParams.get('token') ?? '';
+    requireThat(token.length > 0 && token.length <= 512, 'pairing-unavailable', 'stored login.url does not contain a pairing token');
+
+    let targetOrigin = parsedLogin.origin;
+    if (input?.public_origin !== undefined && input.public_origin !== null && String(input.public_origin).trim()) {
+      let overrideUrl;
+      try { overrideUrl = new URL(String(input.public_origin).trim()); } catch {
+        throw new StudioError('invalid-input', 'public_origin must be a valid http/https origin');
+      }
+      requireThat(
+        (overrideUrl.protocol === 'http:' || overrideUrl.protocol === 'https:') && !overrideUrl.username && !overrideUrl.password,
+        'invalid-input',
+        'public_origin must be an http/https origin without embedded credentials',
+      );
+      targetOrigin = overrideUrl.origin;
+    }
+
+    const hostLabel = new URL(targetOrigin).hostname || 'Agent Studio';
+    const label = input?.label ? text(input.label, 'label', 48) : hostLabel;
+    const loginUrl = `${targetOrigin}/?token=${encodeURIComponent(token)}`;
+    const deepLink = `agentstudio://pair?url=${encodeURIComponent(loginUrl)}&name=${encodeURIComponent(label)}`;
+    const qr = encodeQrMatrix(deepLink);
+    return {
+      origin: targetOrigin,
+      label,
+      redacted_url: `${targetOrigin}/?token=REDACTED`,
+      deep_link: deepLink,
+      qr,
+    };
   }
 
   throw new StudioError('unknown-method', `unknown mobile chat method: ${method}`);

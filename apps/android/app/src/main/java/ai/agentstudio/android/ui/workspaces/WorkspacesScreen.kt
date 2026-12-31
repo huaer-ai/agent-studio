@@ -5,9 +5,12 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.data.WorkspacesSnapshot
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.MobileGitOps
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -25,10 +28,12 @@ fun WorkspacesScreen(
     onOpenDiff: (WorkspaceDto) -> Unit,
     onOpenTerminal: (WorkspaceDto) -> Unit,
     onOpenPreview: (WorkspaceDto) -> Unit,
+    onOpenChat: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
     var snapshot by remember { mutableStateOf(WorkspacesSnapshot()) }
     var loading by remember { mutableStateOf(false) }
+    var creatingChatFor by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     fun reload() {
@@ -104,10 +109,32 @@ fun WorkspacesScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = if (connected) StudioColors.Ok else StudioColors.Warn,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { onOpenDiff(ws) }, enabled = connected) { Text("Git Diff") }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                enabled = connected && creatingChatFor == null,
+                                onClick = {
+                                    creatingChatFor = ws.workspaceId
+                                    errorMsg = null
+                                    scope.launch {
+                                        runCatching {
+                                            MobileGitOps.createManagedSession(repository.rpc, profile, ws.workspaceId, "${ws.name} 移动会话")
+                                        }.onSuccess { created ->
+                                            if (created.sessionId.isNotBlank()) {
+                                                onOpenChat(created.sessionId, created.title.ifBlank { ws.name })
+                                            } else {
+                                                errorMsg = "服务器未返回新会话 ID"
+                                            }
+                                        }.onFailure { errorMsg = it.message ?: "新建会话失败" }
+                                        creatingChatFor = null
+                                    }
+                                },
+                            ) { Text(if (creatingChatFor == ws.workspaceId) "创建中…" else "新建会话") }
+                            OutlinedButton(onClick = { onOpenDiff(ws) }, enabled = connected) { Text("Diff·PR") }
                             OutlinedButton(onClick = { onOpenTerminal(ws) }, enabled = connected) { Text("终端") }
-                            OutlinedButton(onClick = { onOpenPreview(ws) }, enabled = connected) { Text("端口预览") }
+                            OutlinedButton(onClick = { onOpenPreview(ws) }, enabled = connected) { Text("预览") }
                         }
                     }
                 }
