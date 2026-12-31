@@ -9,6 +9,7 @@ import { saveRunPromptDigest } from './collab-rpc.mjs';
 import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
 import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
 import { checkBudgetCircuitBreaker } from './usage-analytics.mjs';
+import { attachTaskArtifact, validateTaskArtifactLink } from './assistant-tasks-rpc.mjs';
 
 export const ALLOWED_WAIT_EVENTS = Object.freeze(['approval_request', 'exited']);
 const ALLOWED_EVENT_SET = new Set(ALLOWED_WAIT_EVENTS);
@@ -319,11 +320,11 @@ export async function waitForAgentRuns(principal, input, { coordinator, runLinea
   });
 }
 
-const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env', 'parent_session_id', 'parent_run_id', 'label', 'bypass_budget'];
+const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env', 'parent_session_id', 'parent_run_id', 'label', 'bypass_budget', 'task_id'];
 const CONTROL_FIELDS = ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'];
 
 /** Unified agent.* RPC dispatcher supporting D6-A/B parent-child lineage, M8 declarative harnesses, and M3 studio_agent_wait. */
-export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, hosts, workspaces, profiles, daemons, store, dshModelSync, ensureFreshSubscription, budgetLedger, projects }) {
+export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, hosts, workspaces, profiles, daemons, store, dshModelSync, ensureFreshSubscription, budgetLedger, projects, assistantTasks, via = null }) {
   switch (method) {
     case 'agent.dispatch': {
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
@@ -331,6 +332,8 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       if (input.backend === 'dsh' && !Array.isArray(input.argv)) {
         throw new StudioError('invalid-backend', 'backend "dsh" runs only in the central DSH session and cannot be dispatched as a remote/sandbox CLI; use "codex", "claude-code", "opencode", "agy", or a harness:<id>');
       }
+      const taskId = input.task_id ? text(input.task_id, 'task_id', 128) : null;
+      if (taskId) validateTaskArtifactLink(principal, { taskId, environmentId: input.environment_id, assistantTasks, projects, workspaces });
       projects?.assertWorkspaceHostAllowed?.(principal, input.environment_id, { workspaces, hosts });
       const budgetStore = store ?? runLineage?.store;
       let budgetHold = null;
@@ -419,6 +422,7 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       if (run?.run_id && run.run_id !== registeredRunId) subBinding?.recordRun?.(run.run_id);
       runLineage?.recordDispatched(principal, run, meta);
       if (run?.run_id && input?.prompt) saveRunPromptDigest(store ?? runLineage?.store, principal, run.run_id, input.prompt);
+      if (taskId && run?.run_id) attachTaskArtifact(principal, { taskId, field: 'run_id', value: run.run_id, environmentId: input.environment_id, assistantTasks, projects, workspaces, via });
       if (budgetLedger && run?.run_id && typeof budgetHold?.attachRun === 'function') {
         budgetHold.attachRun(run.run_id);
         runAttached = true;

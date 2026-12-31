@@ -91,7 +91,7 @@ export function createPlaybookBuilder({ React, Button, Field, TextInput }) {
       items.length === 0
         ? h('div', { className: 'as-muted' }, t.pbbImportEmpty ?? 'No playbooks found.')
         : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          ...items.map(it => h('div', { key: it.playbook_id, className: 'as-row', style: { fontSize: '12px', padding: '4px 6px', borderRadius: '6px', background: 'var(--as-surface-2, rgba(128,128,128,.08))' } },
+          ...items.map(it => h('div', { key: it.playbook_id, className: 'as-row', style: { fontSize: '12px', padding: '4px 6px', borderRadius: '6px', background: 'var(--as-surface-subtle, rgba(128,128,128,.08))' } },
             h('span', { className: 'as-chip', 'data-tone': actionTone(it.action) }, actionLabel(it.action)),
             h('strong', null, it.name || it.playbook_id),
             h('code', { className: 'as-chip as-mono' }, it.playbook_id),
@@ -280,7 +280,7 @@ export function createPlaybookBuilder({ React, Button, Field, TextInput }) {
           h(Button, { label: t.pbbAddRoleBtn ?? '+ Add role', small: true, variant: 'ghost', disabled, onClick: addRole, testId: 'pbb-add-role' })),
         ...roleIds.map(rid => {
           const r = doc.roles[rid] || {};
-          return h('div', { key: rid, style: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '6px', background: 'var(--as-surface-2, rgba(128,128,128,.06))' }, 'data-testid': `pbb-role-${rid}` },
+          return h('div', { key: rid, style: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '6px', background: 'var(--as-surface-subtle, rgba(128,128,128,.06))' }, 'data-testid': `pbb-role-${rid}` },
             h('div', { className: 'as-row', style: { flexWrap: 'wrap', gap: '6px' } },
               h('code', { className: 'as-chip as-mono' }, rid),
               h('select', { className: 'as-input', style: { width: '140px', fontSize: '12px' }, value: r.backend || 'claude-code', disabled, onChange: e => updateRole(rid, { backend: e.target.value }) },
@@ -317,7 +317,7 @@ export function createPlaybookBuilder({ React, Button, Field, TextInput }) {
           const earlier = doc.stages.slice(0, idx);
           const earlierWork = earlier.filter(e => e.kind === 'agent' || e.kind === 'parallel');
           const deps = Array.isArray(st.depends_on) ? st.depends_on : [];
-          return h('div', { key: `stage-${idx}`, style: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '6px', background: 'var(--as-surface-2, rgba(128,128,128,.06))' }, 'data-testid': `pbb-stage-${idx}` },
+          return h('div', { key: `stage-${idx}`, style: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '6px', background: 'var(--as-surface-subtle, rgba(128,128,128,.06))' }, 'data-testid': `pbb-stage-${idx}` },
             h('div', { className: 'as-row', style: { flexWrap: 'wrap', gap: '6px' } },
               h('span', { className: 'as-chip as-mono' }, `#${idx + 1}`),
               h('input', { className: 'as-input as-mono', style: { width: '110px', fontSize: '12px' }, value: st.id || '', placeholder: t.pbbStageIdPh ?? 'stage-id', disabled, onChange: e => updateStage(idx, { id: e.target.value.trim() }) }),

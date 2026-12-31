@@ -88,7 +88,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       onClick: () => run(key('sb-restart'), async () => { await call('workspace.sandbox.restart', { workspace_id: workspace.workspace_id }); await onDone(); }),
     } : null;
     const sandboxRebuild = canManageSandbox ? {
-      label: `🛠 ${t.sandboxRebuildMenu ?? 'Container lifecycle / Rebuild…'}`, testId: 'workspace-sandbox-ops',
+      label: `${t.sandboxRebuildMenu ?? 'Container lifecycle / Rebuild…'}`, testId: 'workspace-sandbox-ops',
       onClick: () => setSandboxOpsOpen(v => !v),
     } : null;
     const where = `${hostName ?? workspace.host_id}:${workspace.remote_root}`;
@@ -109,7 +109,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         h('span', { className: 'as-sub as-grow', title: where }, where),
         h('div', { className: 'as-actions' },
           connected ? h(Button, {
-            label: `🌿 ${t.worktreeSpawn ?? 'New worktree'}`, small: true, pressed: spawnOpen,
+            label: `${t.worktreeSpawn ?? 'New worktree'}`, small: true, pressed: spawnOpen,
             onClick: () => setSpawnOpen(v => !v), testId: 'workspace-worktree-spawn',
           }) : null,
           connected ? h(Button, {
@@ -267,7 +267,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-title as-grow' }, t.addWorkspace),
         h('div', { className: 'as-seg', role: 'group', 'aria-label': t.addWorkspace ?? 'Workspace source' },
-          h(Button, { label: `📁 ${t.wsModeExisting ?? 'Existing folder'}`, small: true, pressed: !cloneMode, onClick: () => { closePicker(); set('sourceMode')('existing'); }, testId: 'ws-mode-existing' }),
+          h(Button, { label: `${t.wsModeExisting ?? 'Existing folder'}`, small: true, pressed: !cloneMode, onClick: () => { closePicker(); set('sourceMode')('existing'); }, testId: 'ws-mode-existing' }),
           h(Button, { label: `⎇ ${t.wsModeClone ?? 'Clone Git URL'}`, small: true, pressed: cloneMode, onClick: () => { closePicker(); setForm(cur => ({ ...cur, sourceMode: 'clone', worktree: false })); }, testId: 'ws-mode-clone' })),
         h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'add-workspace-close' })),
       ready.length === 0 ? h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.noReadyHost), h(Button, { label: t.goHosts, small: true, onClick: () => go('hosts'), testId: 'go-hosts' })) : null,
@@ -418,8 +418,8 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         }) : null,
         h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null;
     const subSwitch = h('div', { className: 'as-seg', style: { marginBottom: '4px' } },
-      h(Button, { label: `📁 ${t.wsSubWorkspaces ?? t.workspaces}`, small: true, pressed: subView === 'workspaces', onClick: () => setSubView('workspaces'), testId: 'ws-sub-workspaces' }),
-      h(Button, { label: `🗂️ ${t.wsSubProjects ?? 'Projects & Budgets'}`, small: true, pressed: subView === 'projects', onClick: () => setSubView('projects'), testId: 'ws-sub-projects' }));
+      h(Button, { label: `${t.wsSubWorkspaces ?? t.workspaces}`, small: true, pressed: subView === 'workspaces', onClick: () => setSubView('workspaces'), testId: 'ws-sub-workspaces' }),
+      h(Button, { label: `${t.wsSubProjects ?? 'Projects & Budgets'}`, small: true, pressed: subView === 'projects', onClick: () => setSubView('projects'), testId: 'ws-sub-projects' }));
     if (subView === 'projects') {
       return h('div', { className: 'as-section' }, subSwitch, h(ProjectsPanel, { t, workspaces: data.workspaces ?? [], run, busy, onDataMutated: load }));
     }

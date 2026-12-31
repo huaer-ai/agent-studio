@@ -177,7 +177,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
                 onClick: () => sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' }),
                 testId: `cockpit-approve-allow-${pr.run_id}`,
               }) : h(Button, {
-                label: `🔍 ${t.cockpitApprovalReviewBtn ?? 'Review details'}`, small: true, variant: 'primary',
+                label: `${t.cockpitApprovalReviewBtn ?? 'Review details'}`, small: true, variant: 'primary',
                 onClick: () => onOpenRuns?.(), testId: `cockpit-approve-review-${pr.run_id}`,
               }),
               h(Button, {
@@ -259,9 +259,9 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
           crSafeHref(failedRun.error_url) ? h('a', {
             href: crSafeHref(failedRun.error_url), target: '_blank', rel: 'noopener noreferrer',
             className: 'as-btn as-btn-small as-btn-primary', 'data-testid': 'cockpit-recovery-link',
-          }, `🔗 ${t.cockpitRecoveryVerify ?? 'Verify / Open'} ↗`) : null,
+          }, `${t.cockpitRecoveryVerify ?? 'Verify / Open'} ↗`) : null,
           failedRun.error_kind === 'auth' && onOpenAgents ? h(Button, {
-            label: `🔑 ${t.cockpitRecoveryAgents ?? 'Re-login'}`, small: true,
+            label: `${t.cockpitRecoveryAgents ?? 'Re-login'}`, small: true,
             onClick: () => onOpenAgents(), testId: 'cockpit-recovery-agents',
           }) : null,
           onOpenPicker ? h(Button, {
@@ -269,7 +269,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
             onClick: () => onOpenPicker(), testId: 'cockpit-recovery-switch',
           }) : null,
           onInspectRun ? h(Button, {
-            label: `🔍 ${t.cockpitInspectBtn ?? 'Logs'}`, small: true, variant: 'ghost',
+            label: `${t.cockpitInspectBtn ?? 'Logs'}`, small: true, variant: 'ghost',
             onClick: () => onInspectRun(failedRun.run_id), testId: 'cockpit-recovery-logs',
           }) : null,
           h(Button, {
@@ -448,8 +448,8 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
     return h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'cockpit-runs-drawer' },
       h('div', { className: 'as-head' },
         h('div', { className: 'as-seg', role: 'group', 'aria-label': t.wbTabRuns ?? 'Runs views' },
-          h(Button, { label: `⚡ ${t.wbTabRuns ?? 'Runs'} (${runs.length})`, small: true, pressed: subTab === 'runs', onClick: () => setSubTab('runs'), testId: 'runs-subtab-runs' }),
-          h(Button, { label: `📋 ${t.queueSubTab ?? 'Queue'}${queueCount > 0 ? ` (${queueCount})` : ''}`, small: true, pressed: subTab === 'queue', onClick: () => setSubTab('queue'), testId: 'runs-subtab-queue' })),
+          h(Button, { label: `${t.wbTabRuns ?? 'Runs'} (${runs.length})`, small: true, pressed: subTab === 'runs', onClick: () => setSubTab('runs'), testId: 'runs-subtab-runs' }),
+          h(Button, { label: `${t.queueSubTab ?? 'Queue'}${queueCount > 0 ? ` (${queueCount})` : ''}`, small: true, pressed: subTab === 'queue', onClick: () => setSubTab('queue'), testId: 'runs-subtab-queue' })),
         h('span', { className: 'as-grow' }),
         subTab === 'runs' && (totalTokens > 0 || totalCost > 0 || totalEstCost > 0)
           ? h('span', {

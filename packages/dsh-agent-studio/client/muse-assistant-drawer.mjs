@@ -12,7 +12,7 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
 
   return function MuseAssistantDrawer({ t, eventTick = 0, refreshTick = 0, onOpenSession, onOpenAssistant, onOpenAssistantPanel, onOpenRuns, onSendPrompt }) {
     const [tab, setTab] = useState('tasks');
-    const [data, setData] = useState({ patrol: null, digestSched: null, autopilots: [], tasks: [], inbox: null, checkpoints: [], audit: [], memories: [], identity: null, triage: [] });
+    const [data, setData] = useState({ patrol: null, digestSched: null, autopilots: [], customSchedules: [], tasks: [], inbox: null, checkpoints: [], audit: [], memories: [], identity: null, triage: [] });
     const [quickTitle, setQuickTitle] = useState('');
     const [addingTask, setAddingTask] = useState(false);
     const [showMemList, setShowMemList] = useState(false);
@@ -30,6 +30,7 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
         call('assistant.patrol.status', {}), call('assistant.digest_schedule.get', {}), call('autopilot.list', {}),
         call('task.list', { include_closed: true, limit: 40 }), call('inbox.summary', {}), call('checkpoint.list', { state: 'sleeping_awaiting_human', limit: 30 }),
         call('audit.list', { category: 'approvals', limit: 40 }), call('memory.list', { limit: 80 }), call('triage.list', { state: 'open', limit: 30 }),
+        call('assistant.schedule.list', {}),
       ]);
       if (!alive.current || seqRef.current !== seq) return;
       const anyOk = res.some(r => r.status === 'fulfilled');
@@ -46,6 +47,7 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
         memories: val(7) !== undefined ? (Array.isArray(val(7)?.entries) ? val(7).entries : []) : prev.memories,
         identity: val(7) !== undefined ? (val(7)?.identity ?? null) : prev.identity,
         triage: val(8) !== undefined ? (Array.isArray(val(8)?.items) ? val(8).items : []) : prev.triage,
+        customSchedules: val(9) !== undefined ? (Array.isArray(val(9)?.schedules) ? val(9).schedules : []) : prev.customSchedules,
       }));
       setLoaded(true);
       setError(null);
@@ -72,7 +74,7 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
 
     const zh = mhIsZh(t);
     const identity = mhExtractAssistantIdentity(data.memories, t, data.identity);
-    const scheduled = mhBuildScheduledItems({ patrol: data.patrol, digestSched: data.digestSched, autopilots: data.autopilots, t });
+    const scheduled = mhBuildScheduledItems({ patrol: data.patrol, digestSched: data.digestSched, autopilots: data.autopilots, customSchedules: data.customSchedules, t });
     const pendingApprovals = Array.isArray(data.inbox?.approvals) ? data.inbox.approvals : [];
     const unreadRuns = Array.isArray(data.inbox?.unread) ? data.inbox.unread : [];
     const badges = {
@@ -124,6 +126,9 @@ export function createMuseAssistantDrawer({ React, call, Button, Problem }) {
           onPatrolInterval: mins => act(() => call('assistant.patrol.set', { enabled: data.patrol?.enabled === true, interval_minutes: mins })),
           onRunPatrol: onSendPrompt ? () => onSendPrompt(zh ? '请立即执行一次跨工作区多目标巡检并汇报进展。' : 'Run a cross-workspace multi-goal patrol now.', 'queue') : null,
           onToggleDigest: enabled => act(() => call('assistant.digest_schedule.set', { enabled, hour_utc: data.digestSched?.hour_utc ?? 1, minute_utc: data.digestSched?.minute_utc ?? 0 })),
+          onCreateSchedule: spec => act(() => call('assistant.schedule.create', spec)),
+          onToggleSchedule: (schedule_id, active) => act(() => call('assistant.schedule.update', { schedule_id, active })),
+          onDeleteSchedule: schedule_id => act(() => call('assistant.schedule.delete', { schedule_id })),
         }) : null,
         loaded ? h('div', { className: 'as-muse-section' },
           h('div', { className: 'as-muse-sec-head is-static' },

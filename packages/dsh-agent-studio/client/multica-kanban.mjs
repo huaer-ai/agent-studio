@@ -33,7 +33,7 @@ export function createMulticaKanban({ React }) {
 
   return function MulticaKanban({
     t, tasks = [], showProject = true, projName, busy = false, zh = false, search = '',
-    onSelectTask, onMoveTask, onQuickCreate,
+    onSelectTask, onMoveTask, onQuickCreate, onOpenSession,
   }) {
     const [dragTaskId, setDragTaskId] = useState(null);
     const [dragOverCol, setDragOverCol] = useState(null);
@@ -138,6 +138,9 @@ export function createMulticaKanban({ React }) {
                   const sub = task.progress_note || task.next_step || '';
                   const due = mkShortDue(task.due_at);
                   const overdue = mkIsOverdue(task.due_at, task.status);
+                  const prTone = task.live_pr_ci === 'failed' || task.live_pr_ci === 'failing' ? 'bad' : (task.live_pr_ci === 'passed' || task.live_pr_ci === 'passing' || task.live_pr_state === 'merged' ? 'ok' : undefined);
+                  const wfTone = task.live_workflow_status === 'failed' ? 'bad' : (task.live_workflow_status === 'running' || task.live_workflow_status === 'sleeping_awaiting_human' ? 'warn' : (task.live_workflow_status === 'completed' ? 'ok' : undefined));
+                  const hasTags = Boolean((showProject && task.project_id && projName) || task.workspace_name || due || task.session_id);
                   return h('article', {
                     key: task.task_id, className: `as-kb-card${col.id === 'done' ? ' is-done' : ''}`,
                     draggable: !busy, tabIndex: 0, role: 'button',
@@ -159,13 +162,23 @@ export function createMulticaKanban({ React }) {
                       task.priority === 'high' ? h('span', { className: 'as-kb-pill', 'data-tone': 'warn' }, zh ? '高优' : 'High') : null,
                       task.status === 'blocked' ? h('span', { className: 'as-kb-pill', 'data-tone': 'bad' }, zh ? '阻塞' : 'Blocked') : null,
                       task.live_run_state === 'running' ? h('span', { className: 'as-kb-pill', 'data-tone': 'warn' }, zh ? '运行中' : 'Live') : null,
-                      task.live_pending_approval ? h('span', { className: 'as-kb-pill', 'data-tone': 'bad' }, zh ? '待审批' : 'Approval') : null),
+                      task.live_pending_approval ? h('span', { className: 'as-kb-pill', 'data-tone': 'bad' }, zh ? '待审批' : 'Approval') : null,
+                      task.live_pr_state ? h('span', { className: 'as-kb-pill', 'data-tone': prTone, 'data-testid': `kb-pr-${task.task_id}` }, `PR${task.live_pr_ci ? ` · ${task.live_pr_ci}` : ` · ${task.live_pr_state}`}`) : null,
+                      task.live_workflow_status ? h('span', { className: 'as-kb-pill', 'data-tone': wfTone, 'data-testid': `kb-wf-${task.task_id}` }, `WF · ${task.live_workflow_status === 'sleeping_awaiting_human' ? (zh ? '待复核' : 'gate') : task.live_workflow_status}`) : null),
                     h('div', { className: 'as-kb-card-title' }, task.title),
                     sub ? h('div', { className: 'as-kb-card-sub' }, sub) : null,
-                    h('div', { className: 'as-kb-card-foot' },
+                    h('div', { className: `as-kb-card-foot${hasTags ? '' : ' is-empty'}` },
                       h('div', { className: 'as-kb-card-tags' },
                         showProject && task.project_id && projName ? h('span', { className: 'as-kb-tag' }, projName(task.project_id)) : null,
                         task.workspace_name ? h('span', { className: 'as-kb-tag' }, task.workspace_name) : null,
+                        task.session_id ? (onOpenSession
+                          ? h('button', {
+                              type: 'button', className: 'as-kb-tag is-link', 'data-testid': `kb-sess-${task.task_id}`,
+                              title: t.whHubOpenSession ?? 'Open session',
+                              onClick: ev => { ev.stopPropagation(); onOpenSession(task.session_id); },
+                              onKeyDown: ev => ev.stopPropagation(),
+                            }, zh ? '会话 ↗' : 'Session ↗')
+                          : h('span', { className: 'as-kb-tag', 'data-testid': `kb-sess-${task.task_id}` }, zh ? '已绑会话' : 'Session')) : null,
                         due ? h('span', { className: `as-kb-tag as-mono${overdue ? ' is-overdue' : ''}` }, due) : null),
                       h('div', { className: 'as-kb-card-move', onClick: ev => ev.stopPropagation(), onKeyDown: ev => ev.stopPropagation() },
                         prevCol ? h('button', {

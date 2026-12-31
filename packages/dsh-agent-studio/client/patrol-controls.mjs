@@ -97,7 +97,7 @@ export function createSuperAgentPatrolControls({ React, call, isZh, readTimeoutM
         disabled: busy, value: String(mins),
         style: {
           flex: 'none', font: 'inherit', fontSize: '11px', padding: '0 4px', borderRadius: '4px',
-          border: '1px solid var(--dsw-alias-border-subtle,rgba(128,128,128,.25))', background: 'transparent', color: 'inherit',
+          border: '1px solid var(--as-soft,rgba(128,128,128,.25))', background: 'transparent', color: 'inherit',
         },
         onChange: ev => void savePatrol({ enabled: true, interval_minutes: Number(ev.target.value) }),
       }, ...PTL_INTERVALS.map(v => h('option', { key: v, value: String(v) }, `${v}m`))) : null,

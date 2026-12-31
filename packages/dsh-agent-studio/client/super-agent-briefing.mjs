@@ -194,7 +194,7 @@ export function createSuperAgentBriefing({ React, call, isZh, readTimeoutMs, sen
       'data-testid': 'super-agent-briefing',
       style: {
         marginTop: '4px', paddingTop: '4px',
-        borderTop: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.18))',
+        borderTop: '1px solid var(--as-soft, rgba(128,128,128,.18))',
         fontSize: '11.5px',
       },
     },
@@ -300,7 +300,7 @@ export function createSuperAgentBriefing({ React, call, isZh, readTimeoutMs, sen
             placeholder: tr('新增跨工作区目标（回车添加）…', 'Add a cross-workspace goal (Enter)…'),
             style: {
               flex: '1 1 auto', minWidth: 0, font: 'inherit', fontSize: '11.5px', padding: '3px 8px',
-              borderRadius: '6px', border: '1px solid var(--dsw-alias-border-subtle,rgba(128,128,128,.28))',
+              borderRadius: '6px', border: '1px solid var(--as-soft,rgba(128,128,128,.28))',
               background: 'transparent', color: 'inherit',
             },
             onChange: ev => setNewTitle(ev.target.value),

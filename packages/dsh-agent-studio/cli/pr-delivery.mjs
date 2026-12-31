@@ -6,6 +6,7 @@ import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { suggestCommitMessage } from '../git/commit-suggest.mjs';
 import { explainHostEgressWriteError } from './forge-egress.mjs';
 import { getWorkspaceLinkedIssue } from './worktree-handoff.mjs';
+import { attachTaskArtifact, validateTaskArtifactLink } from './assistant-tasks-rpc.mjs';
 
 const MERGE_METHODS = new Set(['squash', 'merge', 'rebase']);
 const LOG_TAIL_LINES = 80;
@@ -238,9 +239,11 @@ async function forgeWriteJson({ provider, host, hostSpec, path, method, payload,
 
 /** Push branch (optional), create PR/MR via Forge API, and auto-bind to the workspace. */
 export async function createPullRequest(principal, input, {
-  workspaces, profiles, git, prReactions, getCredentialProvider, store, fetchImpl = globalThis.fetch, signal,
+  workspaces, profiles, git, prReactions, assistantTasks, projects, getCredentialProvider, store, fetchImpl = globalThis.fetch, signal,
 }) {
   const wsId = text(input.workspace_id ?? input.environment_id, 'workspace_id');
+  const taskId = input.task_id ? text(input.task_id, 'task_id', 128) : null;
+  if (taskId) validateTaskArtifactLink(principal, { taskId, environmentId: wsId, assistantTasks, projects, workspaces });
   const ws = workspaces.get(principal, wsId);
   requireThat(ws.state === EnvironmentState.ready, 'environment-unavailable', 'workspace must be ready');
   const gitSvc = git.for(ws.anchor_path);
@@ -309,7 +312,10 @@ export async function createPullRequest(principal, input, {
       }, { signal });
     } catch { /* best-effort auto-bind; PR was still created */ }
   }
-  store?.audit?.(principal, 'pr.create', `${draftInfo.repo}#${prNumber}`, 'created', { workspace_id: ws.workspace_id, branch, base });
+  if (taskId && binding?.binding_id) {
+    attachTaskArtifact(principal, { taskId, field: 'pr_binding_id', value: binding.binding_id, environmentId: ws.workspace_id, assistantTasks, projects, workspaces });
+  }
+  store?.audit?.(principal, 'pr.create', `${draftInfo.repo}#${prNumber}`, 'created', { workspace_id: ws.workspace_id, branch, base, ...(taskId ? { task_id: taskId } : {}) });
   return { created: true, pr_number: prNumber, url: prUrl ?? null, head_sha: headSha ?? null, branch, base, binding };
 }
 

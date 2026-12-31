@@ -295,8 +295,8 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   {
     name: 'studio_session_list',
-    description: 'List dsh sessions across hosts and workspaces (title, workspace, host, latest backend/model, run state, pending approval, pinned). Use it first to survey what is going on before inspecting or steering anything. query matches title, workspace, host, branch and labels.',
-    parameters: { properties: { query: { type: 'string' }, host_id: { type: 'string' }, workspace_id: { type: 'string' }, pinned_only: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 60 } } },
+    description: 'List dsh sessions across hosts and workspaces (title, workspace, project, host, latest backend/model, run state, pending approval, pinned). Use it first to survey what is going on before inspecting or steering anything. query matches title, workspace, project, host, branch and labels.',
+    parameters: { properties: { query: { type: 'string' }, host_id: { type: 'string' }, workspace_id: { type: 'string' }, project_id: { type: 'string' }, pinned_only: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 60 } } },
     method: 'session.search',
   },
   {
@@ -307,13 +307,13 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   {
     name: 'studio_agent_dispatch',
-    description: 'Dispatch a managed remote/sandbox Code Agent (claude-code/codex/agy/opencode or M8 declarative harness:<id> such as harness:grok-build, harness:muse-code, harness:cursor-cli, harness:kimi-cli, harness:pi-cli; never "dsh") on a host or sandbox with monotonic seq streaming, op_id idempotency, and optional D6-A/B parent-child lineage.',
+    description: 'Dispatch a managed remote/sandbox Code Agent (claude-code/codex/agy/opencode or M8 declarative harness:<id> such as harness:grok-build, harness:muse-code, harness:cursor-cli, harness:kimi-cli, harness:pi-cli; never "dsh") on a host or sandbox with monotonic seq streaming, op_id idempotency, optional task_id Goal Board linkage, and D6-A/B parent-child lineage.',
     parameters: {
       required: ['op_id', 'environment_id', 'session_id', 'backend'],
       properties: {
         op_id: { type: 'string' }, environment_id: { type: 'string' }, session_id: { type: 'string' },
         backend: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' },
-        prompt: { type: 'string' }, native_session_id: { type: 'string' },
+        prompt: { type: 'string' }, native_session_id: { type: 'string' }, task_id: { type: 'string' },
         parent_session_id: { type: 'string' }, parent_run_id: { type: 'string' }, label: { type: 'string' },
       },
     },

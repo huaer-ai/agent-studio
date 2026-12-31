@@ -359,7 +359,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                 },
                   hostInfo?.subscription_authenticated
                     ? (hostInfo.subscription_source === 'cluster'
-                      ? `${t.agentsSubCluster ?? '🌐 Cluster-shared'}${subExpired ? ` · ${t.agentPoolExpired ?? 'Expired'}` : (agent.cluster_auth?.ttl_sec != null ? ` · ${t.agentPoolFmtMin ? t.agentPoolFmtMin(Math.ceil(agent.cluster_auth.ttl_sec / 60)) : `${Math.ceil(agent.cluster_auth.ttl_sec / 60)}m`}` : '')}`
+                      ? `${t.agentsSubCluster ?? 'Cluster-shared'}${subExpired ? ` · ${t.agentPoolExpired ?? 'Expired'}` : (agent.cluster_auth?.ttl_sec != null ? ` · ${t.agentPoolFmtMin ? t.agentPoolFmtMin(Math.ceil(agent.cluster_auth.ttl_sec / 60)) : `${Math.ceil(agent.cluster_auth.ttl_sec / 60)}m`}` : '')}`
                       : hostInfo.subscription_source === 'managed' ? (t.agentsSubManaged ?? '✓ Signed in') : (t.agentsSubAmbient ?? '✓ Host signed in'))
                     : (t.agentsSubUnset ?? 'Not signed in')) : null,
                 hostInfo?.sandbox_proxy_ready ? h('span', {
@@ -380,8 +380,8 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                       : undefined),
                   'data-testid': `agent-proxy-chip-${agent.id}`,
                 }, agent.cluster_auth?.origin_proxy_hint === hostInfo.proxy_hint
-                  ? `🌐 ${hostInfo.proxy_hint} · ${t.agentsProxyAligned ?? 'Same proxy ✓'}`
-                  : `🌐 ${hostInfo.proxy_hint}`) : null,
+                  ? `${hostInfo.proxy_hint} · ${t.agentsProxyAligned ?? 'Same proxy ✓'}`
+                  : `${hostInfo.proxy_hint}`) : null,
                 !hostInfo?.proxy_hint && agent.cluster_auth?.origin_proxy_hint ? h('span', {
                   className: 'as-chip', 'data-tone': 'warn', 'data-testid': `agent-proxy-warn-${agent.id}`,
                   title: t.agentsProxyMismatchHint ? t.agentsProxyMismatchHint('direct', agent.cluster_auth.origin_proxy_hint) : `Refresh uses ${agent.cluster_auth.origin_proxy_hint}`,
@@ -393,12 +393,12 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                 poolInfo && poolInfo.total_slots > 1 ? h('span', {
                   className: 'as-chip', 'data-tone': poolInfo.cooldown_slots > 0 ? 'warn' : 'ok',
                   'data-testid': `agent-pool-chip-${agent.id}`,
-                }, `👥 ${poolInfo.ready_slots}/${poolInfo.total_slots}`) : null,
+                }, `${poolInfo.ready_slots}/${poolInfo.total_slots}`) : null,
                 h('span', { className: 'as-chip' }, t.agentsModelsAvailable ? t.agentsModelsAvailable(agent.models.length) : `${agent.models.length} models`)),
 
               h('div', { className: 'as-actions' },
                 agent.supports_subscription && headlessOk ? h(Button, {
-                  label: hostInfo?.subscription_authenticated ? (t.agentsReloginBtn ?? 'Re-authenticate') : (t.agentsLoginBtn ? t.agentsLoginBtn(subLabel) : `🔑 ${subLabel ?? 'Sign in'}`),
+                  label: hostInfo?.subscription_authenticated ? (t.agentsReloginBtn ?? 'Re-authenticate') : (t.agentsLoginBtn ? t.agentsLoginBtn(subLabel) : `${subLabel ?? 'Sign in'}`),
                   small: true, variant: hostInfo?.subscription_authenticated ? undefined : 'primary',
                   disabled: !canLogin, title: !canLogin ? (t.agentsLoginDisabledHint ?? '') : undefined,
                   onClick: () => setLoginAgentId(isLoggingIn ? null : agent.id),
@@ -422,7 +422,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                         h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmLogoutId(null), testId: `agent-logout-cancel-${agent.id}` }))
                     : h(Button, { label: t.agentsLogoutBtn ?? 'Sign out', small: true, variant: 'danger', disabled: Boolean(clusterBusy), onClick: () => setConfirmLogoutId(agent.id), testId: `agent-logout-btn-${agent.id}` })) : null,
                 agent.supports_subscription ? h(Button, {
-                  label: `👥 ${t.agentPoolToggleBtn ?? 'Accounts'}${poolInfo?.total_slots ? ` (${poolInfo.total_slots})` : ''}`,
+                  label: `${t.agentPoolToggleBtn ?? 'Accounts'}${poolInfo?.total_slots ? ` (${poolInfo.total_slots})` : ''}`,
                   small: true, variant: 'ghost', pressed: isPoolOpen,
                   onClick: () => setPoolAgentId(isPoolOpen ? null : agent.id),
                   testId: `agent-pool-toggle-${agent.id}`,

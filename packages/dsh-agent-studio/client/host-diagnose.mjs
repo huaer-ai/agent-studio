@@ -46,7 +46,7 @@ export function createHostDiagnoseDrawer({ React, call, Button }) {
       onKeyDown: e => { if (e.key === 'Escape') { e.stopPropagation(); onClose?.(); } },
     },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-grow' }, `🩺 ${t.hostDiagnoseTitle ?? 'Host diagnostics'} · ${host.name}`),
+        h('strong', { className: 'as-grow' }, `${t.hostDiagnoseTitle ?? 'Host diagnostics'} · ${host.name}`),
         h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: loading, onClick: runDiagnose, testId: 'host-diagnose-refresh' }),
         h(Button, { label: t.close ?? '✕', ariaLabel: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'host-diagnose-close' })),
       loading && !report ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…') : null,
@@ -79,7 +79,7 @@ export function createHostDiagnoseDrawer({ React, call, Button }) {
           h('span', { className: 'as-dot', 'data-tone': item.level }),
           h('span', { className: 'as-grow', style: { fontSize: '12.5px' } }, findingText(item)),
           item.action === 'quick_setup' && onQuickSetup ? h(Button, {
-            label: `⚡ ${t.hostDiagFixProfile ?? 'Quick setup'}`, small: true, variant: 'primary',
+            label: `${t.hostDiagFixProfile ?? 'Quick setup'}`, small: true, variant: 'primary',
             onClick: () => onQuickSetup({ hostId: host.host_id }), testId: 'host-diag-fix-quick',
           }) : null,
           item.action === 'edit_profile' && go ? h(Button, {
