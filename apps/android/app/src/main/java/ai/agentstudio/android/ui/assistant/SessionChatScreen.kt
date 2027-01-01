@@ -370,7 +370,7 @@ fun SessionChatScreen(
                 }
 
                 // Floating Jump-to-Bottom pill when scrolled up inspecting earlier messages
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = !isNearBottom && totalItems > 0,
                     enter = fadeIn() + slideInVertically { it / 2 },
                     exit = fadeOut() + slideOutVertically { it / 2 },
