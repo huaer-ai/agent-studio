@@ -9,6 +9,7 @@ import { inspectSession } from './session-inspect.mjs';
 import { encodeQrMatrix } from './qr-encoder.mjs';
 import { generateWorkspaceReviewGuide } from './pr-review-guide.mjs';
 import { handleAvailableModels, handleSessionFork } from './mobile-session-fork.mjs';
+import { listAccessChannels, normalizeChannelOrigin, pickAltOrigins, saveAccessChannels } from './mobile-channels.mjs';
 
 export const MOBILE_CHAT_RPC_METHODS = Object.freeze([
   'session.chat.history',
@@ -17,6 +18,8 @@ export const MOBILE_CHAT_RPC_METHODS = Object.freeze([
   'session.fork',
   'session.models.available',
   'mobile.pair.info',
+  'mobile.channels.list',
+  'mobile.channels.save',
   'pr.review_guide',
 ]);
 
@@ -247,9 +250,29 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
     return { cancelled: true, session_id: sessionId };
   }
 
+  if (method === 'mobile.channels.list') {
+    requireOwner('mobile.channels.list');
+    fields(input ?? {}, ['current_origin'], []);
+    const stateDir = deps.store?.path ? dirname(deps.store.path) : (process.env.AGENT_STUDIO_ROOT || '');
+    const loginFile = stateDir ? join(stateDir, 'login.url') : '';
+    let loginOrigin = '';
+    if (loginFile && existsSync(loginFile)) {
+      try { loginOrigin = new URL(readFileSync(loginFile, 'utf8').trim()).origin; } catch (err) {
+        console.warn('agent-studio: mobile.channels.list login.url parse skipped:', err?.message ?? err);
+      }
+    }
+    const currentOrigin = input?.current_origin ? normalizeChannelOrigin(input.current_origin) : '';
+    return listAccessChannels(principal, { store: deps.store, loginOrigin, currentOrigin });
+  }
+
+  if (method === 'mobile.channels.save') {
+    requireOwner('mobile.channels.save');
+    return saveAccessChannels(principal, input ?? {}, { store: deps.store });
+  }
+
   if (method === 'mobile.pair.info') {
     requireOwner('mobile.pair.info');
-    fields(input ?? {}, ['public_origin', 'label'], []);
+    fields(input ?? {}, ['public_origin', 'label', 'include_alt'], []);
     const stateDir = deps.store?.path ? dirname(deps.store.path) : (process.env.AGENT_STUDIO_ROOT || '');
     const loginFile = stateDir ? join(stateDir, 'login.url') : '';
     requireThat(Boolean(loginFile && existsSync(loginFile)), 'pairing-unavailable', 'login.url is not available on this server yet');
@@ -263,28 +286,38 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
 
     let targetOrigin = parsedLogin.origin;
     if (input?.public_origin !== undefined && input.public_origin !== null && String(input.public_origin).trim()) {
-      let overrideUrl;
-      try { overrideUrl = new URL(String(input.public_origin).trim()); } catch {
-        throw new StudioError('invalid-input', 'public_origin must be a valid http/https origin');
-      }
-      requireThat(
-        (overrideUrl.protocol === 'http:' || overrideUrl.protocol === 'https:') && !overrideUrl.username && !overrideUrl.password,
-        'invalid-input',
-        'public_origin must be an http/https origin without embedded credentials',
-      );
-      targetOrigin = overrideUrl.origin;
+      targetOrigin = normalizeChannelOrigin(input.public_origin);
     }
 
+    const { channels, custom_channels } = listAccessChannels(principal, {
+      store: deps.store,
+      loginOrigin: parsedLogin.origin,
+      currentOrigin: targetOrigin,
+    });
+    const candidateAlts = input?.include_alt === false ? [] : pickAltOrigins(channels, targetOrigin);
     const hostLabel = new URL(targetOrigin).hostname || 'Agent Studio';
     const label = input?.label ? text(input.label, 'label', 48) : hostLabel;
     const loginUrl = `${targetOrigin}/?token=${encodeURIComponent(token)}`;
-    const deepLink = `agentstudio://pair?url=${encodeURIComponent(loginUrl)}&name=${encodeURIComponent(label)}`;
+    const baseDeepLink = `agentstudio://pair?url=${encodeURIComponent(loginUrl)}&name=${encodeURIComponent(label)}`;
+    // Keep total QR payload strictly within ISO QR v10 Byte-mode ceiling (271 bytes); remaining channels sync via mobile.channels.list.
+    const altOrigins = [];
+    for (const alt of candidateAlts) {
+      const trialAlts = [...altOrigins, alt];
+      const trialLink = `${baseDeepLink}&alt=${encodeURIComponent(trialAlts.join('|'))}`;
+      if (Buffer.byteLength(trialLink, 'utf8') <= 268) altOrigins.push(alt);
+    }
+    const deepLink = altOrigins.length > 0
+      ? `${baseDeepLink}&alt=${encodeURIComponent(altOrigins.join('|'))}`
+      : baseDeepLink;
     const qr = encodeQrMatrix(deepLink);
     return {
       origin: targetOrigin,
       label,
       redacted_url: `${targetOrigin}/?token=REDACTED`,
       deep_link: deepLink,
+      alt_origins: altOrigins,
+      channels,
+      custom_channels,
       qr,
     };
   }

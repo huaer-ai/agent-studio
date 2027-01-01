@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Supports HTTPS proxies as well as private LAN / ZeroTier / Tailscale HTTP consoles (matching T3 Code LAN mode). -->
+<!-- Supports HTTPS reverse proxies as well as private LAN / VPN HTTP consoles. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>

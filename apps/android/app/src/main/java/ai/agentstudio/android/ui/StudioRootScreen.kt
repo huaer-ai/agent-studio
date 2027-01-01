@@ -10,6 +10,7 @@ import ai.agentstudio.android.ui.assistant.SessionChatScreen
 import ai.agentstudio.android.ui.inbox.InboxScreen
 import ai.agentstudio.android.ui.pairing.PairingScreen
 import ai.agentstudio.android.ui.pairing.QrScannerScreen
+import ai.agentstudio.android.ui.pairing.ServerChannelSwitcherSheet
 import ai.agentstudio.android.ui.tasks.TaskDetailScreen
 import ai.agentstudio.android.ui.tasks.TasksScreen
 import ai.agentstudio.android.ui.theme.StudioColors
@@ -21,6 +22,7 @@ import ai.agentstudio.android.ui.workspaces.RaceAndVerifyScreen
 import ai.agentstudio.android.ui.workspaces.TerminalScreen
 import ai.agentstudio.android.ui.workspaces.WorkspacesScreen
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -69,6 +72,7 @@ fun StudioRootScreen(
 ) {
     val context = LocalContext.current
     val storeState by app.consoleStore.state.collectAsState()
+    val channelConfigs by app.channelStore.configs.collectAsState()
     val sseState by app.sseState.collectAsState()
     val activeProfile = storeState.activeProfile
 
@@ -77,6 +81,7 @@ fun StudioRootScreen(
     }
     var overlay by remember { mutableStateOf<OverlayRoute>(OverlayRoute.None) }
     var showBudgetDialog by remember { mutableStateOf(false) }
+    var showSwitcherSheet by remember { mutableStateOf(false) }
     var refreshSignal by remember { mutableIntStateOf(0) }
     var inboxBadge by remember { mutableIntStateOf(0) }
 
@@ -91,11 +96,15 @@ fun StudioRootScreen(
         }
     }
 
-    LaunchedEffect(activeProfile?.id, storeState.backgroundMonitorEnabled) {
+    LaunchedEffect(activeProfile?.id, activeProfile?.origin, storeState.backgroundMonitorEnabled) {
         if (activeProfile != null && storeState.backgroundMonitorEnabled) {
             StudioEventsService.start(context)
         } else {
             StudioEventsService.stop(context)
+        }
+        if (activeProfile != null) {
+            refreshSignal += 1
+            runCatching { app.channelStore.syncFromServer(app.rpcClient, activeProfile) }
         }
     }
 
@@ -123,6 +132,7 @@ fun StudioRootScreen(
         is OverlayRoute.Pairing -> {
             PairingScreen(
                 consoleStore = app.consoleStore,
+                channelStore = app.channelStore,
                 repository = app.repository,
                 prefillPairingUrl = route.prefillUrl,
                 canGoBack = activeProfile != null,
@@ -237,12 +247,24 @@ fun StudioRootScreen(
     }
 
     val profile = activeProfile ?: return
+    val activeChannelLabel = remember(profile, channelConfigs) {
+        app.channelStore.labelForActiveOrigin(profile)
+    }
+    val channelCount = remember(profile, channelConfigs) {
+        app.channelStore.channelsFor(profile).size
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .clickable { showSwitcherSheet = true }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         val dotColor = when (sseState) {
                             SseConnectionState.LIVE -> StudioColors.Ok
                             SseConnectionState.UNAUTHORIZED -> StudioColors.Danger
@@ -251,19 +273,33 @@ fun StudioRootScreen(
                         }
                         Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
                         Column {
-                            Text(profile.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(profile.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                Icon(
+                                    Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "切换服务或通道",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             Text(
-                                "${if (profile.isCleartext) "LAN/VPN" else "HTTPS"} · ${
-                                    when (sseState) {
-                                        SseConnectionState.LIVE -> "实时在线"
-                                        SseConnectionState.CONNECTING -> "连接中"
-                                        SseConnectionState.RECONNECTING -> "重连中"
-                                        SseConnectionState.UNAUTHORIZED -> "令牌需刷新"
-                                        SseConnectionState.IDLE -> "按需刷新"
-                                    }
-                                }",
+                                buildString {
+                                    append(activeChannelLabel)
+                                    if (storeState.profiles.size > 1) append(" · ${storeState.profiles.size}服务")
+                                    append(" · ")
+                                    append(
+                                        when (sseState) {
+                                            SseConnectionState.LIVE -> "在线"
+                                            SseConnectionState.CONNECTING -> "连接中"
+                                            SseConnectionState.RECONNECTING -> "重连中"
+                                            SseConnectionState.UNAUTHORIZED -> "需重新配对"
+                                            SseConnectionState.IDLE -> "按需刷新"
+                                        },
+                                    )
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
                             )
                         }
                     }
@@ -303,39 +339,73 @@ fun StudioRootScreen(
             }
         },
     ) { innerPadding ->
-        Box(Modifier.fillMaxSize().padding(innerPadding)) {
-            when (currentTab) {
-                MainTab.INBOX -> InboxScreen(
-                    profile = profile,
-                    repository = app.repository,
-                    refreshSignal = refreshSignal,
-                    onBadgeCountChanged = { inboxBadge = it },
-                )
-                MainTab.TASKS -> TasksScreen(
-                    profile = profile,
-                    repository = app.repository,
-                    refreshSignal = refreshSignal,
-                    onOpenTask = { task -> overlay = OverlayRoute.TaskDetail(task) },
-                )
-                MainTab.ASSISTANT -> AssistantScreen(
-                    profile = profile,
-                    repository = app.repository,
-                    refreshSignal = refreshSignal,
-                    onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
-                )
-                MainTab.WORKSPACES -> WorkspacesScreen(
-                    profile = profile,
-                    repository = app.repository,
-                    refreshSignal = refreshSignal,
-                    onOpenDiff = { ws -> overlay = OverlayRoute.Diff(ws) },
-                    onOpenPr = { ws -> overlay = OverlayRoute.PrCenter(ws) },
-                    onOpenRaceVerify = { ws -> overlay = OverlayRoute.RaceVerify(ws) },
-                    onOpenTerminal = { ws -> overlay = OverlayRoute.Terminal(ws) },
-                    onOpenPreview = { ws -> overlay = OverlayRoute.Preview(ws) },
-                    onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
-                )
+        Column(Modifier.fillMaxSize().padding(innerPadding)) {
+            if (sseState == SseConnectionState.RECONNECTING && channelCount > 1) {
+                Surface(
+                    color = StudioColors.Warn.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth().clickable { showSwitcherSheet = true },
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("当前通道连接波动（共 $channelCount 条通道）", style = MaterialTheme.typography.labelSmall, color = StudioColors.Warn)
+                        Text("切换通道 →", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = StudioColors.Warn)
+                    }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                when (currentTab) {
+                    MainTab.INBOX -> InboxScreen(
+                        profile = profile,
+                        repository = app.repository,
+                        refreshSignal = refreshSignal,
+                        onBadgeCountChanged = { inboxBadge = it },
+                    )
+                    MainTab.TASKS -> TasksScreen(
+                        profile = profile,
+                        repository = app.repository,
+                        refreshSignal = refreshSignal,
+                        onOpenTask = { task -> overlay = OverlayRoute.TaskDetail(task) },
+                    )
+                    MainTab.ASSISTANT -> AssistantScreen(
+                        profile = profile,
+                        repository = app.repository,
+                        refreshSignal = refreshSignal,
+                        onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                    )
+                    MainTab.WORKSPACES -> WorkspacesScreen(
+                        profile = profile,
+                        repository = app.repository,
+                        refreshSignal = refreshSignal,
+                        onOpenDiff = { ws -> overlay = OverlayRoute.Diff(ws) },
+                        onOpenPr = { ws -> overlay = OverlayRoute.PrCenter(ws) },
+                        onOpenRaceVerify = { ws -> overlay = OverlayRoute.RaceVerify(ws) },
+                        onOpenTerminal = { ws -> overlay = OverlayRoute.Terminal(ws) },
+                        onOpenPreview = { ws -> overlay = OverlayRoute.Preview(ws) },
+                        onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                    )
+                }
             }
         }
+    }
+
+    if (showSwitcherSheet) {
+        ServerChannelSwitcherSheet(
+            consoleStore = app.consoleStore,
+            channelStore = app.channelStore,
+            rpc = app.rpcClient,
+            onAddServer = {
+                showSwitcherSheet = false
+                overlay = OverlayRoute.Pairing()
+            },
+            onSwitched = {
+                showSwitcherSheet = false
+                refreshSignal += 1
+            },
+            onDismiss = { showSwitcherSheet = false },
+        )
     }
 
     if (showBudgetDialog) {
