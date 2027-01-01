@@ -7,25 +7,23 @@ import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.animation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import ai.agentstudio.android.data.ChatImageUpload
@@ -52,6 +50,7 @@ fun SessionChatScreen(
     onOpenSession: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
@@ -75,6 +74,30 @@ fun SessionChatScreen(
     var attachments by remember { mutableStateOf<List<ChatImageUpload>>(emptyList()) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
+    var forceFollowBottom by remember(sessionId) { mutableStateOf(true) }
+
+    val hasLiveBubble = streamingLive && (liveText.isNotBlank() || liveReasoning.isNotBlank() || liveToolCalls.isNotEmpty())
+    val totalItems = messages.size + if (hasLiveBubble) 1 else 0
+
+    // Smart scroll tracking: never fight the user's thumb when scrolling up to read earlier messages.
+    val isNearBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val count = info.totalItemsCount
+            if (count <= 1) true
+            else {
+                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= count - 2
+            }
+        }
+    }
+
+    LaunchedEffect(infoBanner) {
+        if (infoBanner != null) {
+            delay(3500L)
+            infoBanner = null
+        }
+    }
 
     fun loadHistoryFallback() {
         scope.launch {
@@ -120,15 +143,9 @@ fun SessionChatScreen(
                         running = ev.data.running
                         val active = ev.data.activeStream
                         if (active != null) {
-                            streamingLive = true
-                            liveText = active.text
-                            liveReasoning = active.reasoning
-                            liveToolCalls = active.toolCalls
+                            streamingLive = true; liveText = active.text; liveReasoning = active.reasoning; liveToolCalls = active.toolCalls
                         } else {
-                            streamingLive = false
-                            liveText = ""
-                            liveReasoning = ""
-                            liveToolCalls = emptyList()
+                            streamingLive = false; liveText = ""; liveReasoning = ""; liveToolCalls = emptyList()
                         }
                     }
                     is ChatStreamEvent.Delta -> {
@@ -136,32 +153,16 @@ fun SessionChatScreen(
                         streamConnected = true
                         running = ev.data.running
                         when (ev.data.kind) {
-                            "start" -> {
-                                streamingLive = true
-                                liveText = ""
-                                liveReasoning = ""
-                                liveToolCalls = emptyList()
-                            }
-                            "text" -> {
-                                streamingLive = true
-                                liveText += ev.data.text
-                            }
-                            "reasoning" -> {
-                                streamingLive = true
-                                liveReasoning += ev.data.text
-                            }
+                            "start" -> { streamingLive = true; liveText = ""; liveReasoning = ""; liveToolCalls = emptyList() }
+                            "text" -> { streamingLive = true; liveText += ev.data.text }
+                            "reasoning" -> { streamingLive = true; liveReasoning += ev.data.text }
                             "tool_call" -> {
                                 streamingLive = true
                                 if (ev.data.toolName.isNotBlank() && ev.data.toolName !in liveToolCalls) {
                                     liveToolCalls = liveToolCalls + ev.data.toolName
                                 }
                             }
-                            "end" -> {
-                                streamingLive = false
-                                liveText = ""
-                                liveReasoning = ""
-                                liveToolCalls = emptyList()
-                            }
+                            "end" -> { streamingLive = false; liveText = ""; liveReasoning = ""; liveToolCalls = emptyList() }
                         }
                     }
                     is ChatStreamEvent.Message -> {
@@ -169,23 +170,14 @@ fun SessionChatScreen(
                         streamConnected = true
                         val incoming = ev.data
                         val idx = messages.indexOfFirst { it.seq == incoming.seq && incoming.seq > 0 }
-                        messages = if (idx >= 0) {
-                            messages.toMutableList().apply { set(idx, incoming) }
-                        } else {
-                            messages + incoming
-                        }
+                        messages = if (idx >= 0) messages.toMutableList().apply { set(idx, incoming) } else messages + incoming
                         if (incoming.role == "assistant") {
-                            streamingLive = false
-                            liveText = ""
-                            liveReasoning = ""
-                            liveToolCalls = emptyList()
+                            streamingLive = false; liveText = ""; liveReasoning = ""; liveToolCalls = emptyList()
                         }
                     }
                     is ChatStreamEvent.Disconnected -> {
                         streamConnected = false
-                        if (ev.httpCode == 404 || ev.httpCode == 503) {
-                            usePollingFallback = true
-                        }
+                        if (ev.httpCode == 404 || ev.httpCode == 503) usePollingFallback = true
                     }
                 }
             }
@@ -203,10 +195,18 @@ fun SessionChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size, liveText.length) {
-        val total = messages.size + if (streamingLive) 1 else 0
-        if (total > 0) {
-            runCatching { listState.animateScrollToItem(total - 1) }
+    // Smoothly snap on new messages when already near bottom (or right after sending)
+    LaunchedEffect(totalItems) {
+        if (totalItems > 0 && (isNearBottom || forceFollowBottom)) {
+            runCatching { listState.animateScrollToItem(totalItems - 1) }
+            forceFollowBottom = false
+        }
+    }
+
+    // Use instant non-animating scroll on rapid streaming token deltas when pinned to bottom
+    LaunchedEffect(liveText.length, liveReasoning.length) {
+        if (hasLiveBubble && totalItems > 0 && isNearBottom) {
+            runCatching { listState.scrollToItem(totalItems - 1, scrollOffset = Int.MAX_VALUE) }
         }
     }
 
@@ -259,14 +259,14 @@ fun SessionChatScreen(
             .onFailure { errorMsg = "当前设备未安装系统语音识别服务" }
     }
 
-    fun sendNow() {
-        val text = draftText.trim()
-        val imgs = attachments
-        if (text.isEmpty() && imgs.isEmpty()) return
+    fun sendPromptText(promptText: String, imgs: List<ChatImageUpload>) {
+        val clean = promptText.trim()
+        if (clean.isEmpty() && imgs.isEmpty()) return
         sending = true
         errorMsg = null
+        forceFollowBottom = true
         scope.launch {
-            runCatching { repository.sendChatPrompt(profile, sessionId, text, imgs, mode = sendMode) }
+            runCatching { repository.sendChatPrompt(profile, sessionId, clean, imgs, mode = sendMode) }
                 .onSuccess {
                     draftText = ""
                     attachments = emptyList()
@@ -275,6 +275,14 @@ fun SessionChatScreen(
                 }
                 .onFailure { errorMsg = it.message ?: "发送失败" }
             sending = false
+        }
+    }
+
+    fun stopTurn() {
+        scope.launch {
+            runCatching { repository.cancelChatTurn(profile, sessionId) }
+            running = false
+            streamingLive = false
         }
     }
 
@@ -308,11 +316,8 @@ fun SessionChatScreen(
                     TextButton(onClick = { showForkDialog = true }) { Text("分叉") }
                     if (running) {
                         IconButton(onClick = {
-                            scope.launch {
-                                runCatching { repository.cancelChatTurn(profile, sessionId) }
-                                running = false
-                                streamingLive = false
-                            }
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            stopTurn()
                         }) {
                             Icon(Icons.Default.Stop, contentDescription = "停止", tint = StudioColors.Danger)
                         }
@@ -321,7 +326,13 @@ fun SessionChatScreen(
             )
         },
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding(),
+        ) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             infoBanner?.let {
                 Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
@@ -330,96 +341,76 @@ fun SessionChatScreen(
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(vertical = 10.dp),
-            ) {
-                items(messages, key = { "${it.seq}_${it.role}" }) { msg ->
-                    RichMessageBubble(msg)
-                }
-                if (streamingLive && (liveText.isNotBlank() || liveReasoning.isNotBlank() || liveToolCalls.isNotEmpty())) {
-                    item(key = "live-streaming-draft") {
-                        StreamingDraftBubble(
-                            text = liveText,
-                            reasoning = liveReasoning,
-                            toolCalls = liveToolCalls,
-                        )
-                    }
-                }
-            }
-
-            if (attachments.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    attachments.forEachIndexed { idx, img ->
-                        InputChip(
-                            selected = true,
-                            onClick = { attachments = attachments.filterIndexed { i, _ -> i != idx } },
-                            label = { Text(img.name.take(18)) },
-                            trailingIcon = { Icon(Icons.Default.Close, contentDescription = "移除", modifier = Modifier.size(16.dp)) },
-                        )
-                    }
-                }
-            }
-
-            Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
-                    if (running) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("发送方式：", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            FilterChip(
-                                selected = sendMode == "queue",
-                                onClick = { sendMode = "queue" },
-                                label = { Text("排队 (Queue)") },
-                            )
-                            FilterChip(
-                                selected = sendMode == "steer",
-                                onClick = { sendMode = "steer" },
-                                label = { Text("插队引导 (Steer)") },
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (totalItems == 0 && !loading) {
+                    EmptyChatStarterView(
+                        title = title,
+                        onPickPrompt = { starter -> sendPromptText(starter, emptyList()) },
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(top = 10.dp, bottom = 18.dp),
                     ) {
-                        IconButton(onClick = { launchVoiceInput() }, enabled = !sending) {
-                            Icon(Icons.Default.Mic, contentDescription = "语音输入")
+                        items(messages, key = { "${it.seq}_${it.role}" }) { msg ->
+                            RichMessageBubble(msg)
                         }
-                        IconButton(
-                            onClick = { photoLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                            enabled = !sending && attachments.size < 4,
-                        ) {
-                            Icon(Icons.Default.Image, contentDescription = "选择图片")
-                        }
-                        IconButton(onClick = { launchCamera() }, enabled = !sending && attachments.size < 4) {
-                            Icon(Icons.Default.CameraAlt, contentDescription = "拍照")
-                        }
-                        OutlinedTextField(
-                            value = draftText,
-                            onValueChange = { draftText = it },
-                            placeholder = { Text("输入指令或语音/传图…") },
-                            maxLines = 4,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(
-                            onClick = { sendNow() },
-                            enabled = !sending && (draftText.isNotBlank() || attachments.isNotEmpty()),
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送", tint = StudioColors.Accent)
+                        if (hasLiveBubble) {
+                            item(key = "live-streaming-draft") {
+                                StreamingDraftBubble(
+                                    text = liveText,
+                                    reasoning = liveReasoning,
+                                    toolCalls = liveToolCalls,
+                                )
+                            }
                         }
                     }
                 }
+
+                // Floating Jump-to-Bottom pill when scrolled up inspecting earlier messages
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !isNearBottom && totalItems > 0,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+                ) {
+                    ElevatedButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            scope.launch {
+                                if (totalItems > 0) runCatching { listState.animateScrollToItem(totalItems - 1) }
+                            }
+                        },
+                        shape = RoundedCornerShape(20.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text(
+                            text = if (hasLiveBubble) "正在输出 · 回到底部" else "回到底部",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
             }
+
+            ChatComposerBar(
+                draftText = draftText,
+                onDraftChange = { draftText = it },
+                attachments = attachments,
+                onRemoveAttachment = { idx -> attachments = attachments.filterIndexed { i, _ -> i != idx } },
+                running = running,
+                sending = sending,
+                sendMode = sendMode,
+                onSendModeChange = { sendMode = it },
+                onVoiceClick = { launchVoiceInput() },
+                onPhotoClick = { photoLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                onCameraClick = { launchCamera() },
+                onSendClick = { sendPromptText(draftText, attachments) },
+                onStopClick = { stopTurn() },
+            )
         }
     }
 

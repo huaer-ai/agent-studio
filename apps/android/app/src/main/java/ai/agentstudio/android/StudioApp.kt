@@ -8,6 +8,7 @@ import ai.agentstudio.android.data.ConsoleStore
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.StudioRpcClient
 import ai.agentstudio.android.util.ConsoleChannelStore
+import ai.agentstudio.android.util.LocalSnapshotCache
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,6 +29,8 @@ class StudioApp : Application() {
         private set
     lateinit var channelStore: ConsoleChannelStore
         private set
+    lateinit var snapshotCache: LocalSnapshotCache
+        private set
     lateinit var rpcClient: StudioRpcClient
         private set
     lateinit var repository: StudioRepository
@@ -43,6 +46,7 @@ class StudioApp : Application() {
         super.onCreate()
         consoleStore = ConsoleStore(this)
         channelStore = ConsoleChannelStore(this)
+        snapshotCache = LocalSnapshotCache(this)
         rpcClient = StudioRpcClient()
         repository = StudioRepository(rpcClient)
         ensureNotificationChannels()

@@ -12,15 +12,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -41,6 +39,7 @@ fun ServerChannelSwitcherSheet(
 ) {
     val storeState by consoleStore.state.collectAsState()
     val channelMap by channelStore.configs.collectAsState()
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
     val active = storeState.activeProfile
@@ -76,6 +75,7 @@ fun ServerChannelSwitcherSheet(
             onDismiss()
             return
         }
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         consoleStore.upsertConsole(
             name = profile.name,
             origin = targetOrigin,
@@ -96,19 +96,14 @@ fun ServerChannelSwitcherSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text("服务与多通道切换", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "支持多台 Agent Studio 服务一键切换，每台服务可配置多条直连/HTTPS 通道",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+            val headerMod = Modifier.fillMaxWidth()
+            Column(headerMod) {
+                Text("服务与多通道切换", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "支持多台 Agent Studio 服务一键切换，每台服务可配置多条直连/HTTPS 通道",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             if (probing) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -156,6 +151,7 @@ fun ServerChannelSwitcherSheet(
                 Card(
                     onClick = {
                         if (!isCurrent) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             consoleStore.selectConsole(item.id)
                             onSwitched()
                         } else {

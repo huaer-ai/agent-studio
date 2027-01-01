@@ -1,11 +1,18 @@
 package ai.agentstudio.android.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 object StudioColors {
     val Accent = Color(0xFF3B82F6)
@@ -18,6 +25,61 @@ object StudioColors {
     val DiffDelBgDark = Color(0xFF3B191C)
     val DiffDelBgLight = Color(0xFFFDECEC)
 }
+
+private val StudioShapes = Shapes(
+    extraSmall = RoundedCornerShape(6.dp),
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(26.dp),
+)
+
+private val StudioTypography = Typography(
+    titleLarge = TextStyle(
+        fontSize = 20.sp,
+        lineHeight = 27.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.2).sp,
+    ),
+    titleMedium = TextStyle(
+        fontSize = 17.sp,
+        lineHeight = 23.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.1).sp,
+    ),
+    titleSmall = TextStyle(
+        fontSize = 15.sp,
+        lineHeight = 21.sp,
+        fontWeight = FontWeight.SemiBold,
+    ),
+    bodyLarge = TextStyle(
+        fontSize = 15.5.sp,
+        lineHeight = 23.sp,
+    ),
+    bodyMedium = TextStyle(
+        fontSize = 14.5.sp,
+        lineHeight = 21.5.sp,
+    ),
+    bodySmall = TextStyle(
+        fontSize = 13.sp,
+        lineHeight = 18.5.sp,
+    ),
+    labelLarge = TextStyle(
+        fontSize = 13.5.sp,
+        lineHeight = 18.sp,
+        fontWeight = FontWeight.Medium,
+    ),
+    labelMedium = TextStyle(
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontWeight = FontWeight.Medium,
+    ),
+    labelSmall = TextStyle(
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
+        fontWeight = FontWeight.Medium,
+    ),
+)
 
 private val DarkPalette = darkColorScheme(
     primary = StudioColors.AccentDark,
@@ -68,6 +130,8 @@ fun StudioTheme(
 ) {
     MaterialTheme(
         colorScheme = if (darkTheme) DarkPalette else LightPalette,
+        shapes = StudioShapes,
+        typography = StudioTypography,
         content = content,
     )
 }

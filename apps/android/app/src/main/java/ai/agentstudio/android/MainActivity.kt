@@ -3,11 +3,15 @@ package ai.agentstudio.android
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -34,7 +38,20 @@ class MainActivity : FragmentActivity() {
 
         val app = application as StudioApp
         setContent {
-            StudioTheme {
+            val darkTheme = isSystemInDarkTheme()
+            SideEffect {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(
+                        AndroidColor.TRANSPARENT,
+                        AndroidColor.TRANSPARENT,
+                    ) { darkTheme },
+                    navigationBarStyle = SystemBarStyle.auto(
+                        LIGHT_NAV_SCRIM,
+                        DARK_NAV_SCRIM,
+                    ) { darkTheme },
+                )
+            }
+            StudioTheme(darkTheme = darkTheme) {
                 StudioRootScreen(
                     app = app,
                     initialDeepLink = pendingDeepLink.value,
@@ -66,5 +83,10 @@ class MainActivity : FragmentActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    companion object {
+        private val LIGHT_NAV_SCRIM = AndroidColor.argb(0xE6, 0xFF, 0xFF, 0xFF)
+        private val DARK_NAV_SCRIM = AndroidColor.argb(0x80, 0x15, 0x15, 0x17)
     }
 }
