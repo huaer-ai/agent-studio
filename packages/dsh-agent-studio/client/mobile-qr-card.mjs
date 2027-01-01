@@ -34,6 +34,33 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
     const [label, setLabel] = useState(() => globalThis.location?.hostname || 'Agent Studio');
     const [newChLabel, setNewChLabel] = useState('');
     const [newChOrigin, setNewChOrigin] = useState('');
+    const [probing, setProbing] = useState(false);
+    const [probeMap, setProbeMap] = useState({});
+
+    const probeChannels = async list => {
+      const targets = Array.isArray(list) ? list : [];
+      if (targets.length === 0 || typeof globalThis.fetch !== 'function') return;
+      setProbing(true);
+      const next = {};
+      await Promise.all(targets.map(async ch => {
+        const origin = String(ch?.origin ?? '').trim();
+        if (!origin) return;
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = setTimeout(() => ctrl?.abort(), 3500);
+        const t0 = Date.now();
+        try {
+          await globalThis.fetch(`${origin}/`, { mode: 'no-cors', cache: 'no-store', signal: ctrl?.signal });
+          next[origin.toLowerCase()] = { ok: true, ms: Math.max(1, Date.now() - t0) };
+        } catch (err) {
+          console.warn('mobile-qr-card: channel probe unreachable:', origin, err?.message ?? err);
+          next[origin.toLowerCase()] = { ok: false, ms: null };
+        } finally {
+          clearTimeout(timer);
+        }
+      }));
+      setProbeMap(next);
+      setProbing(false);
+    };
 
     const loadQr = async (overrideOrigin = null) => {
       setLoading(true);
@@ -163,15 +190,17 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
                 ? h('div', { className: 'as-chips', 'data-testid': 'android-qr-channels' },
                     ...channels.map(ch => {
                       const active = String(ch.origin).toLowerCase() === String(info.origin).toLowerCase();
+                      const probe = probeMap[String(ch.origin).toLowerCase()];
+                      const suffix = probe ? (probe.ok ? ` · ${probe.ms}ms` : ' · 超时') : '';
                       return h('button', {
                         key: ch.origin,
                         type: 'button',
                         className: 'as-chip',
-                        'data-tone': active ? 'accent' : (ch.is_https ? 'ok' : undefined),
+                        'data-tone': probe && !probe.ok ? 'bad' : (active ? 'accent' : (ch.is_https ? 'ok' : undefined)),
                         disabled: loading || savingChannels,
                         onClick: () => void loadQr(ch.origin),
                         title: ch.origin,
-                      }, `${active ? '● ' : ''}${ch.label}`);
+                      }, `${active ? '● ' : ''}${ch.label}${suffix}`);
                     }))
                 : null,
               h('div', { className: 'as-row', style: { gap: '8px' } },
@@ -195,6 +224,16 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
                   onClick: () => void loadQr(),
                   testId: 'android-qr-refresh',
                 }),
+                channels.length > 0
+                  ? h(Button, {
+                      label: probing ? '检测中…' : '检测连通性',
+                      small: true,
+                      variant: 'ghost',
+                      disabled: probing || loading,
+                      onClick: () => void probeChannels(channels),
+                      testId: 'android-ch-probe-btn',
+                    })
+                  : null,
                 h(Button, {
                   label: copied ? (t.copied ?? '已复制') : '复制多通道深链',
                   small: true,

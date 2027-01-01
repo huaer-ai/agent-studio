@@ -193,6 +193,7 @@ fun StudioRootScreen(
                 repository = app.repository,
                 workspace = route.workspace,
                 onOpenPr = { overlay = OverlayRoute.PrCenter(route.workspace) },
+                onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
                 onBack = { overlay = OverlayRoute.None },
             )
             return

@@ -1,7 +1,11 @@
 package ai.agentstudio.android.util
 
 import ai.agentstudio.android.data.ConsoleProfile
+import ai.agentstudio.android.data.SessionSearchResponse
+import ai.agentstudio.android.data.SessionSummaryDto
 import ai.agentstudio.android.data.StudioRpcClient
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -10,6 +14,45 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+
+@Serializable
+data class GitCommitSummaryDto(
+    val hash: String = "",
+    @SerialName("short_hash") val shortHash: String = "",
+    val author: String = "",
+    @SerialName("relative_time") val relativeTime: String = "",
+    val subject: String = "",
+    val refs: List<String> = emptyList(),
+    @SerialName("files_changed") val filesChanged: Int = 0,
+    val insertions: Int = 0,
+    val deletions: Int = 0,
+)
+
+@Serializable
+data class GitCommitsResponseDto(
+    val commits: List<GitCommitSummaryDto> = emptyList(),
+)
+
+@Serializable
+data class GitCommitFileDto(
+    val path: String = "",
+    val additions: Int = 0,
+    val deletions: Int = 0,
+    val binary: Boolean = false,
+)
+
+@Serializable
+data class GitCommitDetailDto(
+    val hash: String = "",
+    @SerialName("short_hash") val shortHash: String = "",
+    val author: String = "",
+    val date: String = "",
+    val subject: String = "",
+    val body: String = "",
+    val files: List<GitCommitFileDto> = emptyList(),
+    val diff: String = "",
+    val truncated: Boolean = false,
+)
 
 data class SuggestedCommit(
     val message: String,
@@ -165,4 +208,75 @@ object MobileGitOps {
         val resolvedTitle = el["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { title } ?: title
         return CreatedSessionInfo(sessionId = sid, title = resolvedTitle)
     }
+
+    suspend fun applyHunk(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        workspaceId: String,
+        path: String,
+        hunkIndex: Int,
+        action: String,
+        confirm: Boolean = false,
+    ) {
+        rpc.callRaw(
+            profile,
+            "git.hunk.apply",
+            buildJsonObject {
+                put("workspace_id", workspaceId)
+                put("path", path)
+                put("hunk_index", hunkIndex)
+                put("action", action)
+                if (confirm) put("confirm", true)
+            },
+        )
+    }
+
+    suspend fun listCommits(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        workspaceId: String,
+        limit: Int = 25,
+    ): List<GitCommitSummaryDto> =
+        rpc.call(
+            profile,
+            "git.commits",
+            buildJsonObject {
+                put("workspace_id", workspaceId)
+                put("limit", limit)
+            },
+            GitCommitsResponseDto.serializer(),
+        ).commits
+
+    suspend fun showCommit(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        workspaceId: String,
+        hash: String,
+        path: String = "",
+    ): GitCommitDetailDto =
+        rpc.call(
+            profile,
+            "git.commit.show",
+            buildJsonObject {
+                put("workspace_id", workspaceId)
+                put("hash", hash)
+                if (path.isNotBlank()) put("path", path)
+            },
+            GitCommitDetailDto.serializer(),
+        )
+
+    suspend fun listWorkspaceSessions(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        workspaceId: String,
+    ): List<SessionSummaryDto> =
+        rpc.call(
+            profile,
+            "session.search",
+            buildJsonObject {
+                put("workspace_id", workspaceId)
+                put("limit", 12)
+            },
+            SessionSearchResponse.serializer(),
+        ).sessions
 }

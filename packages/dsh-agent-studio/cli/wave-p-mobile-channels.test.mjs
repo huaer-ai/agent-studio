@@ -142,6 +142,7 @@ test('Wave P: profiles-tab bundled asset includes multi-channel mobile QR contro
   }
   assert.match(body, /mobile\.channels\.save/);
   assert.match(body, /android-qr-channels/);
+  assert.match(body, /android-ch-probe-btn/);
   assert.ok(!/tailscale/i.test(body), 'profiles-tab mobile QR must not reference Tailscale');
   const tmpFile = join(tmpdir(), `wave-p-profiles-tab-${process.pid}.mjs`);
   writeFileSync(tmpFile, body);

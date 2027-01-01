@@ -8,8 +8,8 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.CreatedPrInfo
+import ai.agentstudio.android.util.DiffHunkParser
 import ai.agentstudio.android.util.MobileGitOps
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -19,10 +19,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +37,7 @@ fun DiffViewerScreen(
     repository: StudioRepository,
     workspace: WorkspaceDto,
     onOpenPr: (() -> Unit)? = null,
+    onOpenChat: ((sessionId: String, title: String) -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -45,17 +46,29 @@ fun DiffViewerScreen(
     var branch by remember { mutableStateOf("") }
     var files by remember { mutableStateOf<List<GitStatusFileDto>>(emptyList()) }
     var selectedFile by remember { mutableStateOf<GitStatusFileDto?>(null) }
-    var diffLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var rawDiff by remember { mutableStateOf("") }
+    var selectedLineKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
     var createdPr by remember { mutableStateOf<CreatedPrInfo?>(null) }
+
     var showCommitDialog by remember { mutableStateOf(false) }
     var showPrDialog by remember { mutableStateOf(false) }
     var showGuideDialog by remember { mutableStateOf(false) }
+    var showCommitsHistory by remember { mutableStateOf(false) }
+    var showAnnotateDialog by remember { mutableStateOf(false) }
+    var revertHunkIndex by remember { mutableStateOf<Int?>(null) }
+
+    val parsedHunks = remember(rawDiff) { DiffHunkParser.parse(rawDiff) }
+    val allParsedLines = remember(parsedHunks) { parsedHunks.flatMap { it.lines } }
+    val selectedLines = remember(allParsedLines, selectedLineKeys) {
+        allParsedLines.filter { it.key in selectedLineKeys }
+    }
 
     fun loadFileDiff(file: GitStatusFileDto) {
         selectedFile = file
+        selectedLineKeys = emptySet()
         loading = true
         errorMsg = null
         scope.launch {
@@ -68,7 +81,7 @@ fun DiffViewerScreen(
                     untracked = file.untracked,
                 )
             }.onSuccess { res ->
-                diffLines = res.unifiedDiff.lines()
+                rawDiff = res.unifiedDiff
             }.onFailure { errorMsg = it.message ?: "读取 Diff 失败" }
             loading = false
         }
@@ -77,6 +90,7 @@ fun DiffViewerScreen(
     fun reloadStatus() {
         loading = true
         errorMsg = null
+        selectedLineKeys = emptySet()
         scope.launch {
             runCatching { repository.loadGitStatus(profile, workspace.workspaceId) }
                 .onSuccess { st ->
@@ -87,7 +101,7 @@ fun DiffViewerScreen(
                         ?: st.allFiles.firstOrNull()
                     if (next != null) loadFileDiff(next) else {
                         selectedFile = null
-                        diffLines = emptyList()
+                        rawDiff = ""
                     }
                 }
                 .onFailure { errorMsg = it.message ?: "读取 Git 状态失败" }
@@ -122,7 +136,7 @@ fun DiffViewerScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("${workspace.name} · Git & PR", maxLines = 1)
+                        Text("${workspace.name} · Git & Diff", maxLines = 1)
                         if (branch.isNotBlank()) {
                             Text(
                                 "分支 $branch · ${stagedFiles.size} 已暂存 / ${unstagedFiles.size} 未暂存",
@@ -138,18 +152,33 @@ fun DiffViewerScreen(
                     }
                 },
                 actions = {
-                    if (onOpenPr != null) {
-                        TextButton(onClick = onOpenPr) { Text("PR 中心") }
-                    }
+                    if (onOpenPr != null) TextButton(onClick = onOpenPr) { Text("PR 中心") }
                     TextButton(onClick = { reloadStatus() }, enabled = !loading) { Text("刷新") }
                 },
             )
         },
+        bottomBar = {
+            if (selectedLines.isNotEmpty() && selectedFile != null) {
+                Surface(tonalElevation = 4.dp, shadowElevation = 4.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "已选 ${selectedLines.size} 行 (${DiffHunkParser.formatLineRange(selectedLines)})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { selectedLineKeys = emptySet() }) { Text("清空") }
+                        Button(onClick = { showAnnotateDialog = true }) { Text("发给 Agent") }
+                    }
+                }
+            }
+        },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-
-            // One-tap Git & PR action bar (parity + surpass T3 Code mobile Git loop)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -167,10 +196,9 @@ fun DiffViewerScreen(
                         },
                     ) { Text("全部暂存") }
                 }
-                Button(
-                    enabled = !loading && stagedFiles.isNotEmpty(),
-                    onClick = { showCommitDialog = true },
-                ) { Text("提交 (${stagedFiles.size})") }
+                Button(enabled = !loading && stagedFiles.isNotEmpty(), onClick = { showCommitDialog = true }) {
+                    Text("提交 (${stagedFiles.size})")
+                }
                 OutlinedButton(
                     enabled = !loading,
                     onClick = {
@@ -187,14 +215,9 @@ fun DiffViewerScreen(
                         }
                     },
                 ) { Text("拉取") }
-                FilledTonalButton(
-                    enabled = !loading,
-                    onClick = { showPrDialog = true },
-                ) { Text("创建 PR") }
-                OutlinedButton(
-                    enabled = !loading,
-                    onClick = { showGuideDialog = true },
-                ) { Text("审阅导览") }
+                FilledTonalButton(enabled = !loading, onClick = { showPrDialog = true }) { Text("创建 PR") }
+                OutlinedButton(enabled = !loading, onClick = { showGuideDialog = true }) { Text("审阅导览") }
+                OutlinedButton(enabled = !loading, onClick = { showCommitsHistory = true }) { Text("提交历史") }
             }
 
             statusNotice?.let {
@@ -212,9 +235,7 @@ fun DiffViewerScreen(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text("已创建 PR #${pr.number}", fontWeight = FontWeight.SemiBold, color = StudioColors.Ok)
-                            if (pr.url.isNotBlank()) {
-                                Text(pr.url, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
-                            }
+                            if (pr.url.isNotBlank()) Text(pr.url, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                         }
                         if (pr.url.isNotBlank()) {
                             TextButton(onClick = {
@@ -244,16 +265,17 @@ fun DiffViewerScreen(
                 }
                 selectedFile?.let { f ->
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            f.path,
+                            "${f.path} · 点选代码行可批注发给 Agent",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
+                            maxLines = 1,
                         )
                         TextButton(
                             enabled = !loading,
@@ -271,38 +293,57 @@ fun DiffViewerScreen(
                         ) { Text(if (f.staged) "取消暂存" else "暂存此文件") }
                     }
                 }
-            } else if (!loading) {
-                Text(
-                    "工作区当前无未提交变更，可直接推送或创建 PR。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(20.dp),
-                )
             }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+            PullToRefreshBox(
+                isRefreshing = loading,
+                onRefresh = { reloadStatus() },
+                modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
-                items(diffLines) { line ->
-                    val bg = when {
-                        line.startsWith("+") && !line.startsWith("+++") -> if (dark) StudioColors.DiffAddBgDark else StudioColors.DiffAddBgLight
-                        line.startsWith("-") && !line.startsWith("---") -> if (dark) StudioColors.DiffDelBgDark else StudioColors.DiffDelBgLight
-                        else -> Color.Transparent
+                val curFile = selectedFile
+                if (files.isEmpty() && !loading) {
+                    Box(Modifier.fillMaxSize().padding(20.dp)) {
+                        Text("工作区当前无未提交变更，可直接查看提交历史、推送或创建 PR。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    val fg = when {
-                        line.startsWith("@@") -> StudioColors.Accent
-                        line.startsWith("+") && !line.startsWith("+++") -> StudioColors.Ok
-                        line.startsWith("-") && !line.startsWith("---") -> StudioColors.Danger
-                        else -> MaterialTheme.colorScheme.onSurface
+                } else if (parsedHunks.isNotEmpty() && curFile != null) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(parsedHunks, key = { it.index }) { hunk ->
+                            DiffHunkCard(
+                                hunk = hunk,
+                                staged = curFile.staged,
+                                canApplyHunk = !curFile.untracked && !loading,
+                                dark = dark,
+                                selectedLineKeys = selectedLineKeys,
+                                onToggleLine = { key ->
+                                    selectedLineKeys = if (key in selectedLineKeys) selectedLineKeys - key else selectedLineKeys + key
+                                },
+                                onStageOrUnstage = {
+                                    val act = if (curFile.staged) "unstage" else "stage"
+                                    val msg = if (curFile.staged) "已撤回 Hunk #${hunk.index + 1}" else "已暂存 Hunk #${hunk.index + 1}"
+                                    runGitAction(msg) {
+                                        MobileGitOps.applyHunk(repository.rpc, profile, workspace.workspaceId, curFile.path, hunk.index, act)
+                                    }
+                                },
+                                onRequestRevert = { revertHunkIndex = hunk.index },
+                            )
+                        }
+                        item { Spacer(Modifier.height(16.dp)) }
                     }
-                    Text(
-                        text = line.ifEmpty { " " },
-                        color = fg,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = if (line.startsWith("@@")) FontWeight.SemiBold else FontWeight.Normal,
-                        modifier = Modifier.fillMaxWidth().background(bg).padding(horizontal = 6.dp, vertical = 1.dp),
-                    )
+                } else {
+                    val flatLines = remember(rawDiff) { rawDiff.lines() }
+                    LazyColumn(modifier = Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
+                        items(flatLines) { line ->
+                            Text(
+                                text = line.ifEmpty { " " },
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -315,14 +356,9 @@ fun DiffViewerScreen(
             workspaceId = workspace.workspaceId,
             stagedCount = stagedFiles.size,
             onDismiss = { showCommitDialog = false },
-            onCommitted = { msg ->
-                showCommitDialog = false
-                statusNotice = msg
-                reloadStatus()
-            },
+            onCommitted = { msg -> showCommitDialog = false; statusNotice = msg; reloadStatus() },
         )
     }
-
     if (showPrDialog) {
         CreatePrDialog(
             rpc = repository.rpc,
@@ -330,25 +366,55 @@ fun DiffViewerScreen(
             workspaceId = workspace.workspaceId,
             branch = branch,
             onDismiss = { showPrDialog = false },
-            onCreated = { pr ->
-                showPrDialog = false
-                createdPr = pr
-                statusNotice = "PR #${pr.number} 创建成功"
-            },
+            onCreated = { pr -> showPrDialog = false; createdPr = pr; statusNotice = "PR #${pr.number} 创建成功" },
         )
     }
-
     if (showGuideDialog) {
         PrReviewGuideDialog(
             rpc = repository.rpc,
             profile = profile,
             workspaceId = workspace.workspaceId,
             onSelectFilePath = { path ->
-                val matched = files.firstOrNull { it.path == path }
-                    ?: GitStatusFileDto(path = path, status = "M", staged = false, untracked = false)
+                val matched = files.firstOrNull { it.path == path } ?: GitStatusFileDto(path = path, status = "M", staged = false, untracked = false)
                 loadFileDiff(matched)
             },
             onDismiss = { showGuideDialog = false },
+        )
+    }
+    if (showCommitsHistory) {
+        CommitHistoryDialog(profile = profile, repository = repository, workspaceId = workspace.workspaceId, onDismiss = { showCommitsHistory = false })
+    }
+    val activeFileForAnnotate = selectedFile
+    if (showAnnotateDialog && activeFileForAnnotate != null && selectedLines.isNotEmpty()) {
+        DiffLineAnnotateDialog(
+            profile = profile,
+            repository = repository,
+            workspaceId = workspace.workspaceId,
+            workspaceName = workspace.name,
+            branch = branch,
+            filePath = activeFileForAnnotate.path,
+            selectedLines = selectedLines,
+            onDismiss = { showAnnotateDialog = false },
+            onSent = { sid, title ->
+                showAnnotateDialog = false
+                selectedLineKeys = emptySet()
+                if (onOpenChat != null && sid.isNotBlank()) onOpenChat(sid, title) else statusNotice = "代码批注已发送至会话"
+            },
+        )
+    }
+    val pendingRevertIdx = revertHunkIndex
+    val activeFileForRevert = selectedFile
+    if (pendingRevertIdx != null && activeFileForRevert != null) {
+        RevertHunkConfirmDialog(
+            filePath = activeFileForRevert.path,
+            hunkIndex = pendingRevertIdx,
+            onDismiss = { revertHunkIndex = null },
+            onConfirm = {
+                revertHunkIndex = null
+                runGitAction("已回退 Hunk #${pendingRevertIdx + 1}") {
+                    MobileGitOps.applyHunk(repository.rpc, profile, workspace.workspaceId, activeFileForRevert.path, pendingRevertIdx, "revert", confirm = true)
+                }
+            },
         )
     }
 }
