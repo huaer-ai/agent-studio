@@ -5,11 +5,15 @@ import android.content.ClipboardManager
 import android.content.Context
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRepository
+import ai.agentstudio.android.data.TerminalSessionDto
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.AnsiTextParser
 import ai.agentstudio.android.util.MobileWireOps
-import androidx.compose.animation.AnimatedVisibility
+import ai.agentstudio.android.util.TerminalTransportMode
+import ai.agentstudio.android.util.TerminalWsClient
+import ai.agentstudio.android.util.TerminalWsEvent
+import ai.agentstudio.android.util.TerminalWsHandle
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -18,15 +22,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -36,7 +38,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -44,37 +46,21 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-private data class ShortcutKey(
-    val label: String,
-    val bytes: String,
-    val isSignal: Boolean = false,
-)
-
-private val TERM_SHORTCUTS = listOf(
-    ShortcutKey("Ctrl+C", "SIGINT", isSignal = true),
-    ShortcutKey("Ctrl+D", "\u0004"),
-    ShortcutKey("Ctrl+L", "\u000C"),
-    ShortcutKey("Tab", "\t"),
-    ShortcutKey("Esc", "\u001B"),
-    ShortcutKey("↑", "\u001B[A"),
-    ShortcutKey("↓", "\u001B[B"),
-    ShortcutKey("|", "|"),
-    ShortcutKey("/", "/"),
-    ShortcutKey("~", "~"),
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TerminalScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     workspace: WorkspaceDto,
+    onOpenPreview: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
+
+    var terminals by remember(workspace.workspaceId) { mutableStateOf<List<TerminalSessionDto>>(emptyList()) }
     var termId by remember(workspace.workspaceId) { mutableStateOf<String?>(null) }
     var lastSeq by remember(workspace.workspaceId) { mutableIntStateOf(0) }
     var rawOutputBuf by remember(workspace.workspaceId) { mutableStateOf("") }
@@ -84,11 +70,15 @@ fun TerminalScreen(
     var copiedNotice by remember { mutableStateOf(false) }
     var pendingAutoScroll by remember(workspace.workspaceId) { mutableStateOf(false) }
     var fontSizeSp by remember { mutableIntStateOf(12) }
+    var transportMode by remember(workspace.workspaceId) { mutableStateOf(TerminalTransportMode.CONNECTING) }
+    var detectedPort by remember(workspace.workspaceId) { mutableStateOf<Int?>(null) }
+    var wsRetryNonce by remember(workspace.workspaceId) { mutableIntStateOf(0) }
+    var wsHandle by remember(workspace.workspaceId) { mutableStateOf<TerminalWsHandle?>(null) }
+    var lastCols by remember { mutableIntStateOf(96) }
+    var lastRows by remember { mutableIntStateOf(28) }
 
     val defaultFg = Color(0xFFE5E7EB)
-    val styledOutput = remember(rawOutputBuf) {
-        AnsiTextParser.toAnnotatedString(rawOutputBuf, defaultFg)
-    }
+    val styledOutput = remember(rawOutputBuf) { AnsiTextParser.toAnnotatedString(rawOutputBuf, defaultFg) }
     val isNearBottom by remember {
         derivedStateOf { scrollState.maxValue <= 0 || scrollState.value >= scrollState.maxValue - 140 }
     }
@@ -100,25 +90,58 @@ fun TerminalScreen(
         }
     }
 
+    fun selectTerminal(id: String, port: Int? = null) {
+        wsHandle?.close()
+        wsHandle = null
+        termId = id
+        lastSeq = 0
+        rawOutputBuf = ""
+        detectedPort = port
+        transportMode = TerminalTransportMode.CONNECTING
+        wsRetryNonce += 1
+    }
+
+    fun openNewTerminal() {
+        opening = true
+        errorMsg = null
+        scope.launch {
+            runCatching {
+                val opened = repository.openTerminal(profile, workspace.workspaceId).jsonObject
+                val nested = opened["terminal"]?.jsonObject
+                val newId = nested?.get("term_id")?.jsonPrimitive?.content
+                    ?: opened["term_id"]?.jsonPrimitive?.content
+                    ?: error("未能获取终端 ID")
+                val list = runCatching { repository.listTerminals(profile, workspace.workspaceId) }.getOrDefault(emptyList())
+                newId to list
+            }.onSuccess { (newId, list) ->
+                terminals = list
+                selectTerminal(newId, list.firstOrNull { it.termId == newId }?.detectedPort)
+            }.onFailure { errorMsg = it.message ?: "新建远端终端失败" }
+            opening = false
+        }
+    }
+
     fun ensureTerminal() {
         opening = true
         errorMsg = null
         scope.launch {
             runCatching {
-                val existing = repository.listTerminals(profile, workspace.workspaceId).firstOrNull { it.state == "running" }
+                val list = repository.listTerminals(profile, workspace.workspaceId)
+                val existing = list.firstOrNull { it.state == "running" }
                 if (existing != null) {
-                    existing.termId
+                    Triple(existing.termId, list, existing.detectedPort)
                 } else {
                     val opened = repository.openTerminal(profile, workspace.workspaceId).jsonObject
                     val nested = opened["terminal"]?.jsonObject
-                    nested?.get("term_id")?.jsonPrimitive?.content
+                    val id = nested?.get("term_id")?.jsonPrimitive?.content
                         ?: opened["term_id"]?.jsonPrimitive?.content
                         ?: error("未能获取终端 ID")
+                    val refreshed = runCatching { repository.listTerminals(profile, workspace.workspaceId) }.getOrDefault(list)
+                    Triple(id, refreshed, null)
                 }
-            }.onSuccess { id ->
-                termId = id
-                lastSeq = 0
-                rawOutputBuf = ""
+            }.onSuccess { (id, list, port) ->
+                terminals = list
+                selectTerminal(id, port)
             }.onFailure { errorMsg = it.message ?: "打开远程终端失败" }
             opening = false
         }
@@ -126,22 +149,71 @@ fun TerminalScreen(
 
     LaunchedEffect(profile.id, profile.origin, workspace.workspaceId) { ensureTerminal() }
 
-    LaunchedEffect(profile.id, profile.origin, termId) {
+    // Primary transport: full-duplex RFC 6455 WebSocket PTY with automatic fallback to HTTP polling.
+    LaunchedEffect(profile.id, profile.origin, termId, wsRetryNonce) {
         val id = termId ?: return@LaunchedEffect
-        while (true) {
-            runCatching { MobileWireOps.readTerminalLive(repository.rpc, profile, id, afterSeq = lastSeq) }
-                .onSuccess { res ->
-                    if (res.reset) {
-                        if (isNearBottom) pendingAutoScroll = true
-                        rawOutputBuf = res.content.takeLast(40_000)
-                    } else if (res.content.isNotEmpty()) {
-                        if (isNearBottom) pendingAutoScroll = true
-                        rawOutputBuf = (rawOutputBuf + res.content).takeLast(40_000)
-                    }
-                    if (res.lastSeq > lastSeq) lastSeq = res.lastSeq
+        transportMode = TerminalTransportMode.CONNECTING
+        var fellBackToPolling = false
+        TerminalWsClient.connect(
+            rpc = repository.rpc,
+            profile = profile,
+            termId = id,
+            afterSeq = lastSeq,
+            onHandle = { wsHandle = it },
+        ).collect { ev ->
+            when (ev) {
+                TerminalWsEvent.Connected -> {
+                    transportMode = TerminalTransportMode.WEBSOCKET
+                    errorMsg = null
+                    wsHandle?.sendResize(lastCols, lastRows)
                 }
-                .onFailure { err -> errorMsg = err.message ?: "读取终端输出失败" }
-            delay(850)
+                is TerminalWsEvent.Init -> {
+                    if (ev.content.isNotEmpty()) {
+                        if (isNearBottom) pendingAutoScroll = true
+                        rawOutputBuf = if (lastSeq == 0) ev.content.takeLast(40_000) else (rawOutputBuf + ev.content).takeLast(40_000)
+                    }
+                    if (ev.lastSeq > lastSeq) lastSeq = ev.lastSeq
+                    if (ev.detectedPort != null) detectedPort = ev.detectedPort
+                    transportMode = if (ev.running) TerminalTransportMode.WEBSOCKET else TerminalTransportMode.EXITED
+                }
+                is TerminalWsEvent.Chunk -> {
+                    if (ev.data.isNotEmpty()) {
+                        if (isNearBottom) pendingAutoScroll = true
+                        rawOutputBuf = (rawOutputBuf + ev.data).takeLast(40_000)
+                    }
+                    if (ev.seq > lastSeq) lastSeq = ev.seq
+                    if (ev.detectedPort != null) detectedPort = ev.detectedPort
+                }
+                is TerminalWsEvent.Exited -> {
+                    transportMode = TerminalTransportMode.EXITED
+                    wsHandle = null
+                }
+                is TerminalWsEvent.Error -> errorMsg = ev.message
+                is TerminalWsEvent.Disconnected -> {
+                    if (transportMode != TerminalTransportMode.EXITED) {
+                        fellBackToPolling = true
+                        transportMode = TerminalTransportMode.POLLING
+                    }
+                }
+            }
+        }
+        if (fellBackToPolling && transportMode == TerminalTransportMode.POLLING) {
+            while (transportMode == TerminalTransportMode.POLLING && termId == id) {
+                runCatching { MobileWireOps.readTerminalLive(repository.rpc, profile, id, afterSeq = lastSeq) }
+                    .onSuccess { res ->
+                        if (res.reset) {
+                            if (isNearBottom) pendingAutoScroll = true
+                            rawOutputBuf = res.content.takeLast(40_000)
+                        } else if (res.content.isNotEmpty()) {
+                            if (isNearBottom) pendingAutoScroll = true
+                            rawOutputBuf = (rawOutputBuf + res.content).takeLast(40_000)
+                        }
+                        if (res.lastSeq > lastSeq) lastSeq = res.lastSeq
+                        if (res.closed) transportMode = TerminalTransportMode.EXITED
+                    }
+                    .onFailure { err -> errorMsg = err.message ?: "读取终端输出失败" }
+                delay(900)
+            }
         }
     }
 
@@ -154,19 +226,41 @@ fun TerminalScreen(
 
     fun sendBytes(data: String) {
         val id = termId ?: return
+        if (wsHandle?.sendInput(data) == true) return
         scope.launch {
             runCatching { repository.writeTerminal(profile, id, data) }
                 .onFailure { errorMsg = it.message ?: "写入终端失败" }
         }
     }
 
+    fun sendSignal(sig: String) {
+        val id = termId ?: return
+        if (wsHandle?.sendSignal(sig) == true) return
+        scope.launch {
+            runCatching { repository.signalTerminal(profile, id, sig) }
+                .onFailure { errorMsg = it.message ?: "发送信号失败" }
+        }
+    }
+
     fun sendLine() {
-        if (termId == null) return
+        if (termId == null || transportMode == TerminalTransportMode.EXITED) return
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         val cmd = commandInput
         commandInput = ""
         sendBytes("$cmd\n")
         scope.launch { runCatching { scrollState.animateScrollTo(scrollState.maxValue) } }
+    }
+
+    val statusColor = when (transportMode) {
+        TerminalTransportMode.WEBSOCKET -> StudioColors.Ok
+        TerminalTransportMode.POLLING, TerminalTransportMode.CONNECTING -> StudioColors.Warn
+        TerminalTransportMode.EXITED -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val statusLabel = when (transportMode) {
+        TerminalTransportMode.WEBSOCKET -> "● WS 实时"
+        TerminalTransportMode.POLLING -> "○ 轮询"
+        TerminalTransportMode.CONNECTING -> "… 连接中"
+        TerminalTransportMode.EXITED -> "■ 已退出"
     }
 
     Scaffold(
@@ -175,19 +269,23 @@ fun TerminalScreen(
                 title = {
                     Column {
                         Text("${workspace.name} · 终端", maxLines = 1)
-                        Text(
-                            termId?.let { "term ${it.take(10)} · ANSI 彩色" } ?: "正在连接…",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(statusLabel, style = MaterialTheme.typography.labelSmall, color = statusColor, fontWeight = FontWeight.SemiBold)
+                            termId?.let {
+                                Text(it.take(10), style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回") }
                 },
                 actions = {
+                    if (transportMode == TerminalTransportMode.POLLING && termId != null) {
+                        IconButton(onClick = { wsRetryNonce += 1 }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "重连 WS")
+                        }
+                    }
                     TextButton(onClick = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(10) }) { Text("A-") }
                     TextButton(onClick = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(16) }) { Text("A+") }
                     TextButton(
@@ -199,55 +297,88 @@ fun TerminalScreen(
                             copiedNotice = true
                         },
                     ) { Text(if (copiedNotice) "已复制" else "复制") }
-                    TextButton(
-                        enabled = termId != null,
-                        onClick = { rawOutputBuf = "" },
-                    ) { Text("清屏") }
+                    TextButton(enabled = termId != null, onClick = { rawOutputBuf = "" }) { Text("清屏") }
                 },
             )
         },
     ) { padding ->
         Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .consumeWindowInsets(padding)
-                .imePadding(),
+            Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
         ) {
             if (opening) LinearProgressIndicator(Modifier.fillMaxWidth())
-            errorMsg?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
+
+            // Multi-terminal tab strip + quick "+ 新终端"
+            if (terminals.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    terminals.forEachIndexed { idx, t ->
+                        FilterChip(
+                            selected = t.termId == termId,
+                            onClick = { if (t.termId != termId) selectTerminal(t.termId, t.detectedPort) },
+                            label = { Text(t.title.ifBlank { "Shell ${idx + 1}" }) },
+                        )
+                    }
+                    AssistChip(
+                        enabled = !opening && terminals.size < 4,
+                        onClick = { openNewTerminal() },
+                        leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                        label = { Text("新终端") },
+                    )
+                }
             }
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .background(Color(0xFF0D0E12)),
+            if (detectedPort != null) {
+                Surface(color = StudioColors.Ok.copy(alpha = 0.14f), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("检测到开发服务端口 :$detectedPort", style = MaterialTheme.typography.labelMedium, color = StudioColors.Ok, fontWeight = FontWeight.SemiBold)
+                        TextButton(onClick = onOpenPreview) { Text("打开零打洞预览 →") }
+                    }
+                }
+            }
+
+            if (transportMode == TerminalTransportMode.EXITED) {
+                Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("终端进程已退出", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FilledTonalButton(onClick = { openNewTerminal() }, enabled = !opening) { Text("新建 Shell") }
+                    }
+                }
+            }
+
+            errorMsg?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+            }
+
+            BoxWithConstraints(
+                modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF0D0E12)),
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(scrollState)
-                        .padding(12.dp),
-                ) {
+                val estCols = ((maxWidth.value - 24f) / (fontSizeSp * 0.62f)).toInt().coerceIn(32, 200)
+                val estRows = ((maxHeight.value - 24f) / (fontSizeSp + 5f)).toInt().coerceIn(10, 80)
+                LaunchedEffect(termId, transportMode, estCols, estRows) {
+                    lastCols = estCols
+                    lastRows = estRows
+                    if (transportMode == TerminalTransportMode.WEBSOCKET) {
+                        wsHandle?.sendResize(estCols, estRows)
+                    }
+                }
+
+                Box(modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(12.dp)) {
                     if (styledOutput.isEmpty()) {
-                        Text(
-                            text = "等待远端终端输出…",
-                            color = Color(0xFF94A3B8),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                        )
+                        Text("等待远端 PTY 输出…", color = Color(0xFF94A3B8), fontFamily = FontFamily.Monospace, fontSize = fontSizeSp.sp, lineHeight = (fontSizeSp + 5).sp)
                     } else {
                         SelectionContainer {
-                            Text(
-                                text = styledOutput,
-                                color = defaultFg,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp + 5).sp,
-                            )
+                            Text(text = styledOutput, color = defaultFg, fontFamily = FontFamily.Monospace, fontSize = fontSizeSp.sp, lineHeight = (fontSizeSp + 5).sp)
                         }
                     }
                 }
@@ -270,76 +401,15 @@ fun TerminalScreen(
                 }
             }
 
-            // Mobile developer shortcut key strip (Ctrl+C, Ctrl+D, Tab, Esc, arrows, shell symbols)
-            Surface(tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    for (sk in TERM_SHORTCUTS) {
-                        val isDanger = sk.isSignal
-                        AssistChip(
-                            enabled = termId != null,
-                            onClick = {
-                                val id = termId ?: return@AssistChip
-                                haptic.performHapticFeedback(
-                                    if (isDanger) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove,
-                                )
-                                if (sk.isSignal) {
-                                    scope.launch { runCatching { repository.signalTerminal(profile, id, sk.bytes) } }
-                                } else if (sk.label == "Ctrl+L") {
-                                    rawOutputBuf = ""
-                                    sendBytes(sk.bytes)
-                                } else if (sk.label in setOf("|", "/", "~")) {
-                                    commandInput += sk.bytes
-                                } else {
-                                    sendBytes(sk.bytes)
-                                }
-                            },
-                            label = {
-                                Text(
-                                    sk.label,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    color = if (isDanger) StudioColors.Danger else MaterialTheme.colorScheme.onSurface,
-                                )
-                            },
-                        )
-                    }
-                }
-            }
-
-            Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = commandInput,
-                        onValueChange = { commandInput = it },
-                        placeholder = { Text("输入 Shell 命令…") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { sendLine() }),
-                        modifier = Modifier.weight(1f),
-                    )
-                    FilledIconButton(
-                        onClick = { sendLine() },
-                        enabled = termId != null,
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = StudioColors.Accent,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                        ),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "执行")
-                    }
-                }
-            }
+            TerminalInputBar(
+                enabled = termId != null && transportMode != TerminalTransportMode.EXITED,
+                commandInput = commandInput,
+                onCommandChange = { commandInput = it },
+                onSendLine = { sendLine() },
+                onSendBytes = { sendBytes(it) },
+                onSendSignal = { sendSignal(it) },
+                onClearOutput = { rawOutputBuf = "" },
+            )
         }
     }
 }

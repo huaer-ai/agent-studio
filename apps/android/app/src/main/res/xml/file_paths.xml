@@ -2,4 +2,5 @@
 <paths>
     <cache-path name="camera_captures" path="captures/" />
     <cache-path name="camera_legacy" path="camera/" />
+    <cache-path name="apk_updates" path="updates/" />
 </paths>

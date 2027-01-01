@@ -241,7 +241,11 @@ fun StudioRootScreen(
                 RaceAndVerifyScreen(profile, app.repository, route.workspace, onBack = { overlay = OverlayRoute.None })
             }
             is OverlayRoute.Terminal -> activeProfile?.let { profile ->
-                TerminalScreen(profile, app.repository, route.workspace, onBack = { overlay = OverlayRoute.None })
+                TerminalScreen(
+                    profile, app.repository, route.workspace,
+                    onOpenPreview = { overlay = OverlayRoute.Preview(route.workspace) },
+                    onBack = { overlay = OverlayRoute.None },
+                )
             }
             is OverlayRoute.Preview -> activeProfile?.let { profile ->
                 PreviewWebScreen(profile, app.repository, route.workspace, onBack = { overlay = OverlayRoute.None })
@@ -392,6 +396,7 @@ fun StudioRootScreen(
                                         refreshSignal = refreshSignal,
                                         snapshotCache = app.snapshotCache,
                                         onOpenTask = { task -> overlay = OverlayRoute.TaskDetail(task) },
+                                        onOpenSession = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
                                     )
                                     MainTab.ASSISTANT -> AssistantScreen(
                                         profile = profile,

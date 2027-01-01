@@ -18,6 +18,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -26,6 +28,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -80,6 +83,7 @@ fun TasksScreen(
     refreshSignal: Int,
     snapshotCache: LocalSnapshotCache? = null,
     onOpenTask: (WorkTaskDto) -> Unit,
+    onOpenSession: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -88,6 +92,7 @@ fun TasksScreen(
     var projects by remember(profile.id) { mutableStateOf(cached?.projects ?: emptyList()) }
     var selectedProjectId by remember { mutableStateOf<String?>(null) }
     var selectedColId by remember { mutableStateOf("in_progress") }
+    var searchQuery by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var showCreate by remember { mutableStateOf(false) }
@@ -113,11 +118,20 @@ fun TasksScreen(
 
     LaunchedEffect(profile.id, profile.origin, refreshSignal) { reload() }
 
-    val projectScoped = remember(tasks, selectedProjectId) {
-        when (selectedProjectId) {
-            null -> tasks
-            "__none__" -> tasks.filter { it.projectId.isNullOrBlank() }
-            else -> tasks.filter { it.projectId == selectedProjectId }
+    val projectScoped = remember(tasks, selectedProjectId, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        tasks.filter { t ->
+            val matchProj = when (selectedProjectId) {
+                null -> true
+                "__none__" -> t.projectId.isNullOrBlank()
+                else -> t.projectId == selectedProjectId
+            }
+            val matchQuery = q.isEmpty() ||
+                t.title.lowercase().contains(q) ||
+                t.progressNote.orEmpty().lowercase().contains(q) ||
+                t.nextStep.orEmpty().lowercase().contains(q) ||
+                t.workspaceName.orEmpty().lowercase().contains(q)
+            matchProj && matchQuery
         }
     }
     val activeCol = KANBAN_COLUMNS.firstOrNull { it.id == selectedColId } ?: KANBAN_COLUMNS.first()
@@ -143,6 +157,22 @@ fun TasksScreen(
                 .padding(innerPadding),
         ) {
             if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("搜索任务标题、工作区或进展…") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "清除搜索", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            )
 
             // Project filter bar
             Row(
@@ -221,6 +251,10 @@ fun TasksScreen(
                     TaskCard(
                         task = task,
                         onClick = { onOpenTask(task) },
+                        onOpenSession = { sid ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onOpenSession(sid, task.title)
+                        },
                         onQuickMove = { nextStatus ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
@@ -279,6 +313,7 @@ fun TasksScreen(
 private fun TaskCard(
     task: WorkTaskDto,
     onClick: () -> Unit,
+    onOpenSession: (String) -> Unit,
     onQuickMove: (String) -> Unit,
 ) {
     Card(
@@ -317,8 +352,11 @@ private fun TaskCard(
                 if (!task.livePrCi.isNullOrBlank()) {
                     Text("PR · ${task.livePrCi}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
                 }
-                if (!task.sessionId.isNullOrBlank()) {
-                    Text("已绑会话", style = MaterialTheme.typography.labelSmall, color = StudioColors.Ok)
+                val boundSid = task.sessionId?.takeIf { it.isNotBlank() }
+                if (boundSid != null) {
+                    TextButton(onClick = { onOpenSession(boundSid) }) {
+                        Text("进入对话", color = StudioColors.Ok)
+                    }
                 }
                 Spacer(Modifier.weight(1f))
                 val nextStatus = when (task.status) {
