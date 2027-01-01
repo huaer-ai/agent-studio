@@ -114,7 +114,7 @@ fun RaceAndVerifyScreen(
         }
     }
 
-    LaunchedEffect(workspace.workspaceId) { reloadRaces() }
+    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId) { reloadRaces() }
 
     Scaffold(
         topBar = {
@@ -239,7 +239,7 @@ fun RaceAndVerifyScreen(
                                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    listOf("codex", "claude", "gemini", "opencode").forEach { b ->
+                                    listOf("codex", "claude-code", "opencode", "agy", "dsh").forEach { b ->
                                         FilterChip(selected = verifierBackend == b, onClick = { verifierBackend = b }, label = { Text(b) })
                                     }
                                 }

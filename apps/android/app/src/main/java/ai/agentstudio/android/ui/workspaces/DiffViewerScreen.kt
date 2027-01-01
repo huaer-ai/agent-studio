@@ -10,6 +10,7 @@ import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.CreatedPrInfo
 import ai.agentstudio.android.util.DiffHunkParser
 import ai.agentstudio.android.util.MobileGitOps
+import ai.agentstudio.android.util.MobileWireOps
 import androidx.compose.animation.*
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -78,7 +79,8 @@ fun DiffViewerScreen(
         errorMsg = null
         scope.launch {
             runCatching {
-                repository.loadGitDiff(
+                MobileWireOps.loadGitDiffLive(
+                    rpc = repository.rpc,
                     profile = profile,
                     workspaceId = workspace.workspaceId,
                     filePath = file.path,
@@ -97,7 +99,7 @@ fun DiffViewerScreen(
         errorMsg = null
         selectedLineKeys = emptySet()
         scope.launch {
-            runCatching { repository.loadGitStatus(profile, workspace.workspaceId) }
+            runCatching { MobileWireOps.loadGitStatusLive(repository.rpc, profile, workspace.workspaceId) }
                 .onSuccess { st ->
                     branch = st.branch
                     files = st.allFiles
@@ -131,7 +133,7 @@ fun DiffViewerScreen(
         }
     }
 
-    LaunchedEffect(workspace.workspaceId) { reloadStatus() }
+    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId) { reloadStatus() }
     LaunchedEffect(statusNotice) {
         if (statusNotice != null) {
             delay(3500L)
@@ -258,7 +260,7 @@ fun DiffViewerScreen(
                             Text("已创建 PR #${pr.number}", fontWeight = FontWeight.SemiBold, color = StudioColors.Ok)
                             if (pr.url.isNotBlank()) Text(pr.url, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                         }
-                        if (pr.url.isNotBlank()) {
+                        if (MobileWireOps.isSafeHttpUrl(pr.url)) {
                             TextButton(onClick = {
                                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(pr.url))) }
                             }) { Text("打开") }
@@ -346,8 +348,9 @@ fun DiffViewerScreen(
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     val act = if (curFile.staged) "unstage" else "stage"
                                     val msg = if (curFile.staged) "已撤回 Hunk #${hunk.index + 1}" else "已暂存 Hunk #${hunk.index + 1}"
+                                    val casHash = DiffHunkParser.computeHunkCasHash(rawDiff, hunk.index)
                                     runGitAction(msg) {
-                                        MobileGitOps.applyHunk(repository.rpc, profile, workspace.workspaceId, curFile.path, hunk.index, act)
+                                        MobileGitOps.applyHunk(repository.rpc, profile, workspace.workspaceId, curFile.path, hunk.index, act, expectedDiffHash = casHash)
                                     }
                                 },
                                 onRequestRevert = {
@@ -437,8 +440,9 @@ fun DiffViewerScreen(
             onDismiss = { revertHunkIndex = null },
             onConfirm = {
                 revertHunkIndex = null
+                val casHash = DiffHunkParser.computeHunkCasHash(rawDiff, pendingRevertIdx)
                 runGitAction("已回退 Hunk #${pendingRevertIdx + 1}") {
-                    MobileGitOps.applyHunk(repository.rpc, profile, workspace.workspaceId, activeFileForRevert.path, pendingRevertIdx, "revert", confirm = true)
+                    MobileGitOps.applyHunk(repository.rpc, profile, workspace.workspaceId, activeFileForRevert.path, pendingRevertIdx, "revert", confirm = true, expectedDiffHash = casHash)
                 }
             },
         )

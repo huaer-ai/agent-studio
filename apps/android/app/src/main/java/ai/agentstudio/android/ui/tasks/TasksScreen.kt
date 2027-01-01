@@ -111,7 +111,7 @@ fun TasksScreen(
         }
     }
 
-    LaunchedEffect(profile.id, refreshSignal) { reload() }
+    LaunchedEffect(profile.id, profile.origin, refreshSignal) { reload() }
 
     val projectScoped = remember(tasks, selectedProjectId) {
         when (selectedProjectId) {

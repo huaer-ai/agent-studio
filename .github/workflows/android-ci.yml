@@ -44,9 +44,6 @@ jobs:
       - name: Run Kotlin unit tests
         run: gradle testDebugUnitTest --stacktrace
 
-      - name: Assemble Debug APK & Installable Lite R8 APK
-        run: gradle assembleDebug assembleMinifiedDebug --stacktrace
-
       - name: Prepare optional Release Keystore (when configured)
         id: release_sign
         env:
@@ -60,13 +57,15 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Verify Release R8 Minification Build
+      - name: Assemble Debug, Installable Lite R8 & Release R8 APKs
         env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: 0.2.${{ github.run_number }}
           ANDROID_KEYSTORE_PATH: ${{ steps.release_sign.outputs.keystore_path }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle assembleRelease --stacktrace
+        run: gradle assembleDebug assembleMinifiedDebug assembleRelease --stacktrace
 
       - name: Report APK Sizes (Debug vs Lite R8 vs Release)
         run: |

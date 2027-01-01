@@ -30,7 +30,7 @@ function enforceSessionCreateRateLimit(bucketKey, nowMs = Date.now()) {
 
 export async function handleCreateManagedSession(principal, input, signal, {
   ctx, router, store, hosts, workspaces, profiles, projects, budgetLedger, assistantTasks, sessionDefaults, dshModelSync,
-  getSessionPersistence, serverActor, isResidentCaller, callerSessionId, resolveConsistentProjectId,
+  getSessionPersistence, serverActor, isResidentCaller, callerSessionId, resolveConsistentProjectId, onBeforeInitialPrompt,
 } = {}) {
   fields(input, [
     'environment_id', 'title', 'initial_prompt', 'backend', 'dsh_provider', 'model',
@@ -198,6 +198,9 @@ export async function handleCreateManagedSession(principal, input, signal, {
   }
 
   let promptQueued = false;
+  if (typeof onBeforeInitialPrompt === 'function') {
+    onBeforeInitialPrompt(sessionId);
+  }
   if (initialPrompt) {
     await deliverSessionFollowup({
       ctx, router, workspaces, projects, store, principal,

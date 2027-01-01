@@ -43,7 +43,7 @@ function mwEmptyNewTask(projectId = '') {
   return { title: '', notes: '', project_id: projectId === '__none__' ? '' : (projectId || ''), environment_id: '', priority: 'normal', due_at: '', next_step: '' };
 }
 
-const MW_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified']);
+const MW_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-branch-drift', 'checkpoint-head-unverified']);
 
 export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead }) {
   const h = React.createElement;

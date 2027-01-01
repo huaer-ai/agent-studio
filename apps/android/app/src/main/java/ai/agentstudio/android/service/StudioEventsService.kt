@@ -14,8 +14,9 @@ import androidx.core.app.ServiceCompat
 import ai.agentstudio.android.MainActivity
 import ai.agentstudio.android.SseConnectionState
 import ai.agentstudio.android.StudioApp
-import ai.agentstudio.android.data.ApprovalOpId
 import ai.agentstudio.android.data.ConsoleProfile
+import ai.agentstudio.android.data.StudioRpcException
+import ai.agentstudio.android.util.MobileWireOps
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -36,12 +38,16 @@ import kotlin.math.min
 
 /**
  * Foreground service keeping `/agent-studio-events` SSE stream connected for timely Android approval notifications.
- * Strictly strips secrets before posting notifications (I17/I23) and wires deterministic op_id Quick Approve/Deny actions (I24).
+ * - Strictly strips secrets before posting notifications (I17/I23) and enforces lockscreen biometric protection (I24).
+ * - Cancels stale notifications once resolved elsewhere and implements Android 15 `onTimeout` cleanly.
  */
 class StudioEventsService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var watchJob: Job? = null
+    @Volatile
     private var activeSource: EventSource? = null
+    @Volatile
+    private var backoffMs: Long = 1500L
     private val notifiedApprovalIds = ConcurrentHashMap.newKeySet<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -73,6 +79,13 @@ class StudioEventsService : Service() {
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15 (API 35) 6h dataSync quota safeguard: shut down gracefully instead of crashing.
+        activeSource?.cancel()
+        activeSource = null
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         activeSource?.cancel()
         activeSource = null
@@ -87,7 +100,7 @@ class StudioEventsService : Service() {
         activeSource = null
         watchJob?.cancel()
         watchJob = serviceScope.launch {
-            var backoffMs = 1500L
+            backoffMs = 1500L
             while (isActive) {
                 val profile = app.consoleStore.state.value.activeProfile
                 if (profile == null || !app.consoleStore.state.value.backgroundMonitorEnabled) {
@@ -96,10 +109,18 @@ class StudioEventsService : Service() {
                 }
                 app.updateSseState(SseConnectionState.CONNECTING)
                 updateMonitorText(profile.name, "连接中…")
-                val authOk = runCatching { app.rpcClient.authenticate(profile) }.isSuccess
-                if (!authOk) {
+                val authErr = runCatching { app.rpcClient.authenticate(profile) }.exceptionOrNull()
+                if (authErr != null) {
+                    val isUnauth = (authErr as? StudioRpcException)?.httpStatus in setOf(401, 403)
+                    if (isUnauth) {
+                        app.rpcClient.cookieJar.clearHost(profile.origin)
+                        app.updateSseState(SseConnectionState.UNAUTHORIZED)
+                        updateMonitorText(profile.name, "令牌失效，请重新配对控制台")
+                        delay(30_000L)
+                        continue
+                    }
                     val backup = if (app.channelStore.isAutoFailoverEnabled(profile.id)) {
-                        updateMonitorText(profile.name, "主通道失连，正在探测备用通道…")
+                        updateMonitorText(profile.name, "主通道失连，正在探测安全备用通道…")
                         runCatching {
                             app.channelStore.findFastestReachableChannel(
                                 app.rpcClient,
@@ -123,7 +144,7 @@ class StudioEventsService : Service() {
                         continue
                     }
                     app.updateSseState(SseConnectionState.RECONNECTING)
-                    updateMonitorText(profile.name, "等待重连…")
+                    updateMonitorText(profile.name, "连接失败，等待自动重连…")
                     delay(backoffMs)
                     backoffMs = min(backoffMs * 2, 30_000L)
                     continue
@@ -178,27 +199,42 @@ class StudioEventsService : Service() {
 
     private fun handleSseEvent(app: StudioApp, profile: ConsoleProfile, type: String, rawData: String) {
         app.emitEventTick(type.ifEmpty { "event" })
-        val obj = runCatching { app.rpcClient.json.decodeFromString<JsonObject>(rawData) }.getOrNull() ?: return
+        val obj = runCatching { app.rpcClient.json.decodeFromString(JsonObject.serializer(), rawData) }.getOrNull() ?: return
         val approvals = obj["pending_approvals"]?.let { runCatching { it.jsonArray }.getOrNull() }
         if (approvals != null) {
             val activeIds = HashSet<String>()
             for (item in approvals) {
                 val aObj = runCatching { item.jsonObject }.getOrNull() ?: continue
-                val approvalId = aObj["approval_id"]?.jsonPrimitive?.content.orEmpty()
-                val runId = aObj["run_id"]?.jsonPrimitive?.content.orEmpty()
+                val approvalId = aObj["approval_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val runId = aObj["run_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 if (approvalId.isEmpty() || runId.isEmpty()) continue
                 activeIds.add(approvalId)
                 if (notifiedApprovalIds.add(approvalId)) {
-                    val title = aObj["tool"]?.jsonPrimitive?.content
-                        ?: aObj["backend"]?.jsonPrimitive?.content
+                    val tool = aObj["tool_name"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+                        ?: aObj["tool"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+                        ?: aObj["backend"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
                         ?: "高危操作审批"
-                    val summary = aObj["summary"]?.jsonPrimitive?.content
-                        ?: aObj["command"]?.jsonPrimitive?.content
-                        ?: "等待你确认执行"
-                    postApprovalNotification(profile, runId, approvalId, title, summary)
+                    val wsName = aObj["workspace_name"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+                    val summary = aObj["summary"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+                        ?: aObj["command"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+                        ?: aObj["label"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+                        ?: wsName?.let { "工作区 $it 等待确认" }
+                        ?: "点击打开 Agent Studio 复核"
+                    postApprovalNotification(profile, runId, approvalId, tool, summary)
                 }
             }
-            notifiedApprovalIds.retainAll(activeIds)
+            // Cancel stale Android notifications already resolved on desktop or another device.
+            val nm = getSystemService(NotificationManager::class.java)
+            val stale = notifiedApprovalIds.filter { it !in activeIds }
+            for (goneId in stale) {
+                notifiedApprovalIds.remove(goneId)
+                nm?.cancel(approvalNotificationId(goneId))
+            }
+            if (activeIds.isEmpty()) {
+                nm?.cancel(NOTIF_ID_APPROVAL_SUMMARY)
+            } else if (activeIds.size > 1) {
+                postApprovalSummary(profile.name, activeIds.size)
+            }
         }
     }
 
@@ -209,8 +245,8 @@ class StudioEventsService : Service() {
         rawTitle: String,
         rawSummary: String,
     ) {
-        val safeTitle = ApprovalOpId.redactForNotification(rawTitle, 64).ifEmpty { "需要审批" }
-        val safeSummary = ApprovalOpId.redactForNotification(rawSummary, 140).ifEmpty { "点击打开 Agent Studio 复核" }
+        val safeTitle = MobileWireOps.redactSecrets(rawTitle, 64).ifEmpty { "需要审批" }
+        val safeSummary = MobileWireOps.redactSecrets(rawSummary, 140).ifEmpty { "点击打开 Agent Studio 复核" }
         val notifId = approvalNotificationId(approvalId)
 
         val openIntent = Intent(this, MainActivity::class.java).apply {
@@ -224,36 +260,54 @@ class StudioEventsService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val approvePi = ApprovalActionReceiver.createPendingIntent(
-            this,
-            profile.id,
-            runId,
-            approvalId,
-            "approve",
-            notifId,
-        )
         val denyPi = ApprovalActionReceiver.createPendingIntent(
-            this,
-            profile.id,
-            runId,
-            approvalId,
-            "deny",
-            notifId,
+            this, profile.id, runId, approvalId, "deny", notifId,
         )
 
-        val notif = NotificationCompat.Builder(this, StudioApp.CHANNEL_APPROVALS)
+        val builder = NotificationCompat.Builder(this, StudioApp.CHANNEL_APPROVALS)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("${profile.name} · $safeTitle")
             .setContentText(safeSummary)
             .setStyle(NotificationCompat.BigTextStyle().bigText(safeSummary))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setGroup(GROUP_APPROVALS)
             .setAutoCancel(true)
             .setContentIntent(openPi)
-            .addAction(0, "批准", approvePi)
-            .addAction(0, "拒绝", denyPi)
-            .build()
 
-        getSystemService(NotificationManager::class.java)?.notify(notifId, notif)
+        // I24: When biometric gate is enabled, Approve MUST open the app for BiometricPrompt verification.
+        if (profile.requireBiometricForApprovals) {
+            builder.addAction(
+                NotificationCompat.Action.Builder(0, "验证并批准", openPi)
+                    .setAuthenticationRequired(true)
+                    .build(),
+            )
+        } else {
+            val allowPi = ApprovalActionReceiver.createPendingIntent(
+                this, profile.id, runId, approvalId, "allow", notifId,
+            )
+            builder.addAction(
+                NotificationCompat.Action.Builder(0, "批准", allowPi)
+                    .setAuthenticationRequired(true)
+                    .build(),
+            )
+        }
+        builder.addAction(NotificationCompat.Action.Builder(0, "拒绝", denyPi).build())
+
+        getSystemService(NotificationManager::class.java)?.notify(notifId, builder.build())
+    }
+
+    private fun postApprovalSummary(consoleName: String, count: Int) {
+        val summaryNotif = NotificationCompat.Builder(this, StudioApp.CHANNEL_APPROVALS)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("$consoleName · $count 项待审批")
+            .setContentText("展开或点击打开收件箱逐项复核")
+            .setGroup(GROUP_APPROVALS)
+            .setGroupSummary(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID_APPROVAL_SUMMARY, summaryNotif)
     }
 
     private fun updateMonitorText(consoleName: String, status: String) {
@@ -285,10 +339,12 @@ class StudioEventsService : Service() {
         const val ACTION_START = "ai.agentstudio.android.action.START_EVENTS"
         const val ACTION_STOP = "ai.agentstudio.android.action.STOP_EVENTS"
         const val EXTRA_TARGET_TAB = "target_tab"
+        private const val GROUP_APPROVALS = "ai.agentstudio.android.GROUP_APPROVALS"
         private const val NOTIF_ID_MONITOR = 1001
+        private const val NOTIF_ID_APPROVAL_SUMMARY = 1999
 
         fun approvalNotificationId(approvalId: String): Int =
-            2000 + (approvalId.hashCode() and 0x7FFF)
+            2000 + (MobileWireOps.sha256Hex(approvalId).take(7).toInt(16) and 0x7FFFF)
 
         fun start(context: Context) {
             val intent = Intent(context, StudioEventsService::class.java).apply { action = ACTION_START }
@@ -300,8 +356,7 @@ class StudioEventsService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, StudioEventsService::class.java).apply { action = ACTION_STOP }
-            context.startService(intent)
+            runCatching { context.stopService(Intent(context, StudioEventsService::class.java)) }
         }
     }
 }

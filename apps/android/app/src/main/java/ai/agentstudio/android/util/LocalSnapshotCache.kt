@@ -2,6 +2,8 @@ package ai.agentstudio.android.util
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import ai.agentstudio.android.data.AgentRunDto
 import ai.agentstudio.android.data.AssistantScheduleDto
 import ai.agentstudio.android.data.AssistantSnapshot
@@ -19,6 +21,7 @@ import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.data.WorkspacesSnapshot
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
 data class CachedInboxPayload(
@@ -55,21 +58,28 @@ data class CachedWorkspacesPayload(
 )
 
 /**
- * Lightweight non-secret UI snapshot cache keyed by consoleId.
- * Eliminates cold-start and tab-switch blank frames while live RPCs refresh in the background.
- * Stores zero tokens, cookies, or upstream credentials (preserves I22/I23).
+ * Hardware-Keystore-encrypted UI snapshot & chat draft cache keyed by consoleId (I22/I23).
+ * Scrubs sensitive tokens/commands before persisting AND fails closed to in-memory-only if Keystore is unavailable.
  */
 class LocalSnapshotCache(context: Context) {
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val memoryFallback = ConcurrentHashMap<String, String>()
+    private val encryptedPrefs: SharedPreferences? = createEncryptedPrefs(appContext)
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
         isLenient = true
     }
 
+    init {
+        // Purge any legacy plaintext cache file left by earlier versions (I23 hygiene).
+        runCatching {
+            appContext.getSharedPreferences(LEGACY_PLAIN_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        }
+    }
+
     fun loadInbox(consoleId: String): Pair<InboxSnapshot, Long>? {
-        val raw = prefs.getString(key(consoleId, "inbox"), null) ?: return null
+        val raw = readEntry(key(consoleId, "inbox")) ?: return null
         val cached = runCatching { json.decodeFromString(CachedInboxPayload.serializer(), raw) }.getOrNull() ?: return null
         return InboxSnapshot(
             pendingApprovalRuns = cached.pendingApprovalRuns,
@@ -79,17 +89,12 @@ class LocalSnapshotCache(context: Context) {
     }
 
     fun saveInbox(consoleId: String, snapshot: InboxSnapshot) {
-        val payload = CachedInboxPayload(
-            pendingApprovalRuns = snapshot.pendingApprovalRuns.take(40),
-            checkpoints = snapshot.checkpoints.take(30),
-            triageItems = snapshot.triageItems.take(40),
-            savedAtMs = System.currentTimeMillis(),
-        )
+        val payload = sanitizeInboxForCache(snapshot)
         writeQuietly(key(consoleId, "inbox")) { json.encodeToString(CachedInboxPayload.serializer(), payload) }
     }
 
     fun loadTasks(consoleId: String): CachedTasksPayload? {
-        val raw = prefs.getString(key(consoleId, "tasks"), null) ?: return null
+        val raw = readEntry(key(consoleId, "tasks")) ?: return null
         return runCatching { json.decodeFromString(CachedTasksPayload.serializer(), raw) }.getOrNull()
     }
 
@@ -103,7 +108,7 @@ class LocalSnapshotCache(context: Context) {
     }
 
     fun loadAssistant(consoleId: String): Pair<AssistantSnapshot, Long>? {
-        val raw = prefs.getString(key(consoleId, "assistant"), null) ?: return null
+        val raw = readEntry(key(consoleId, "assistant")) ?: return null
         val cached = runCatching { json.decodeFromString(CachedAssistantPayload.serializer(), raw) }.getOrNull() ?: return null
         return AssistantSnapshot(
             homeSessionId = cached.homeSessionId,
@@ -117,8 +122,12 @@ class LocalSnapshotCache(context: Context) {
     fun saveAssistant(consoleId: String, snapshot: AssistantSnapshot) {
         val payload = CachedAssistantPayload(
             homeSessionId = snapshot.homeSessionId,
-            memories = snapshot.memories.take(60),
-            schedules = snapshot.schedules.take(40),
+            memories = snapshot.memories.take(60).map { m ->
+                m.copy(value = MobileWireOps.redactSecrets(m.value, 600))
+            },
+            schedules = snapshot.schedules.take(40).map { sc ->
+                sc.copy(prompt = MobileWireOps.redactSecrets(sc.prompt, 400))
+            },
             patrol = snapshot.patrol,
             recentSessions = snapshot.recentSessions.take(40),
             savedAtMs = System.currentTimeMillis(),
@@ -127,7 +136,7 @@ class LocalSnapshotCache(context: Context) {
     }
 
     fun loadWorkspaces(consoleId: String): Pair<WorkspacesSnapshot, Long>? {
-        val raw = prefs.getString(key(consoleId, "workspaces"), null) ?: return null
+        val raw = readEntry(key(consoleId, "workspaces")) ?: return null
         val cached = runCatching { json.decodeFromString(CachedWorkspacesPayload.serializer(), raw) }.getOrNull() ?: return null
         return WorkspacesSnapshot(
             hosts = cached.hosts,
@@ -141,34 +150,104 @@ class LocalSnapshotCache(context: Context) {
         val payload = CachedWorkspacesPayload(
             hosts = snapshot.hosts.take(40),
             workspaces = snapshot.workspaces.take(60),
-            runs = snapshot.runs.take(30),
+            runs = snapshot.runs.take(30).map { sanitizeRun(it) },
             workflows = snapshot.workflows.take(20),
             savedAtMs = System.currentTimeMillis(),
         )
         writeQuietly(key(consoleId, "workspaces")) { json.encodeToString(CachedWorkspacesPayload.serializer(), payload) }
     }
 
+    fun loadDraft(consoleId: String, sessionId: String): String =
+        readEntry(draftKey(consoleId, sessionId)).orEmpty()
+
+    fun saveDraft(consoleId: String, sessionId: String, draft: String) {
+        val k = draftKey(consoleId, sessionId)
+        val trimmed = draft.take(4000)
+        if (trimmed.isBlank()) {
+            removeEntry(k)
+        } else {
+            writeQuietly(k) { trimmed }
+        }
+    }
+
     fun clearConsole(consoleId: String) {
-        prefs.edit()
-            .remove(key(consoleId, "inbox"))
-            .remove(key(consoleId, "tasks"))
-            .remove(key(consoleId, "assistant"))
-            .remove(key(consoleId, "workspaces"))
-            .apply()
+        val prefix = "snap_${consoleId}_"
+        val draftPrefix = "draft_${consoleId}_"
+        memoryFallback.keys.removeIf { it.startsWith(prefix) || it.startsWith(draftPrefix) }
+        encryptedPrefs?.let { prefs ->
+            val ed = prefs.edit()
+            for (k in prefs.all.keys) {
+                if (k.startsWith(prefix) || k.startsWith(draftPrefix)) ed.remove(k)
+            }
+            ed.apply()
+        }
     }
 
     private fun key(consoleId: String, kind: String): String = "snap_${consoleId}_$kind"
+    private fun draftKey(consoleId: String, sessionId: String): String = "draft_${consoleId}_$sessionId"
+
+    private fun readEntry(prefKey: String): String? =
+        encryptedPrefs?.getString(prefKey, null) ?: memoryFallback[prefKey]
+
+    private fun removeEntry(prefKey: String) {
+        memoryFallback.remove(prefKey)
+        encryptedPrefs?.edit()?.remove(prefKey)?.apply()
+    }
 
     private fun writeQuietly(prefKey: String, encode: () -> String) {
         val text = runCatching(encode).getOrNull() ?: return
-        if (text.length <= MAX_ENTRY_CHARS) {
-            prefs.edit().putString(prefKey, text).apply()
+        if (text.length > MAX_ENTRY_CHARS) return
+        val prefs = encryptedPrefs
+        if (prefs != null) {
+            runCatching { prefs.edit().putString(prefKey, text).apply() }
+                .onFailure { memoryFallback[prefKey] = text }
+        } else {
+            memoryFallback[prefKey] = text
         }
     }
 
     companion object {
-        private const val PREFS_NAME = "agent_studio_ui_cache_v1"
+        private const val LEGACY_PLAIN_PREFS = "agent_studio_ui_cache_v1"
+        private const val ENCRYPTED_PREFS_NAME = "agent_studio_ui_cache_enc_v2"
         private const val MAX_ENTRY_CHARS = 256_000
+
+        internal fun sanitizeRun(run: AgentRunDto): AgentRunDto = run.copy(
+            label = run.label?.let { MobileWireOps.redactSecrets(it, 160) },
+            error = run.error?.let { MobileWireOps.redactSecrets(it, 240) },
+            pendingApproval = run.pendingApproval?.copy(
+                tool = run.pendingApproval.tool?.let { MobileWireOps.redactSecrets(it, 80) },
+                summary = run.pendingApproval.summary?.let { MobileWireOps.redactSecrets(it, 220) },
+                command = run.pendingApproval.command?.let { MobileWireOps.redactSecrets(it, 360) },
+            ),
+        )
+
+        internal fun sanitizeInboxForCache(snapshot: InboxSnapshot, nowMs: Long = System.currentTimeMillis()): CachedInboxPayload =
+            CachedInboxPayload(
+                pendingApprovalRuns = snapshot.pendingApprovalRuns.take(40).map { sanitizeRun(it) },
+                checkpoints = snapshot.checkpoints.take(30).map { cp ->
+                    cp.copy(summary = cp.summary?.let { MobileWireOps.redactSecrets(it, 240) })
+                },
+                triageItems = snapshot.triageItems.take(40).map { t ->
+                    t.copy(
+                        title = MobileWireOps.redactSecrets(t.title, 160),
+                        summary = MobileWireOps.redactSecrets(t.summary, 320),
+                    )
+                },
+                savedAtMs = nowMs,
+            )
+
+        private fun createEncryptedPrefs(context: Context): SharedPreferences? = runCatching {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context,
+                ENCRYPTED_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        }.getOrNull()
 
         fun formatFreshness(savedAtMs: Long, nowMs: Long = System.currentTimeMillis()): String {
             if (savedAtMs <= 0L) return ""

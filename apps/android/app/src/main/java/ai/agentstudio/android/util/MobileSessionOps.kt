@@ -88,6 +88,14 @@ data class ForkedSessionResult(
     val carriedMessages: Int,
 )
 
+data class ModelSwitchResult(
+    val mode: String,
+    val reason: String = "",
+    val backend: String = "",
+    val model: String = "",
+    val previousBackend: String = "",
+)
+
 /**
  * Branch-layer mobile RPC helpers for Wave M:
  * mid-session model switching, session forking, live prompt queue management, and guided PR review tours.
@@ -108,8 +116,8 @@ object MobileSessionOps {
         backend: String,
         model: String,
         reasoningEffort: String? = null,
-    ) {
-        rpc.callRaw(
+    ): ModelSwitchResult {
+        val el = rpc.callRaw(
             profile,
             "session.switch_model",
             buildJsonObject {
@@ -118,6 +126,13 @@ object MobileSessionOps {
                 put("model", model)
                 if (!reasoningEffort.isNullOrBlank()) put("reasoning_effort", reasoningEffort)
             },
+        ).jsonObject
+        return ModelSwitchResult(
+            mode = el["mode"]?.jsonPrimitive?.contentOrNull ?: "configured",
+            reason = el["reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            backend = el["backend"]?.jsonPrimitive?.contentOrNull ?: backend,
+            model = el["model"]?.jsonPrimitive?.contentOrNull ?: model,
+            previousBackend = el["previous_backend"]?.jsonPrimitive?.contentOrNull.orEmpty(),
         )
     }
 

@@ -1,16 +1,17 @@
 package ai.agentstudio.android.ui.workspaces
 
 import android.annotation.SuppressLint
-import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.PreviewSessionDto
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.MobileWireOps
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -26,8 +27,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.launch
 
 /**
- * Zero-hole Port Preview via `/agent-studio-preview/<id>`.
- * Scopes WebView navigation & synced session cookies strictly to `profile.origin`.
+ * Zero-hole Port Preview via `/agent-studio-preview/<id>` (Mode 5B) or isolated preview domain (Mode 5A).
+ * - Enforces strict `scheme + host + port` origin isolation (I22).
+ * - Injects control-plane cookies ONLY when the preview URL shares the exact console origin,
+ *   and destroys WebView + clears WebView CookieManager on dispose.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -44,6 +47,33 @@ fun PreviewWebScreen(
     var portInput by remember { mutableStateOf("3000") }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var canWebGoBack by remember { mutableStateOf(false) }
+    var lastLoadedUrl by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = canWebGoBack) {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            canWebGoBack = false
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+                webViewRef = null
+            }
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+            }
+        }
+    }
 
     fun reload() {
         loading = true
@@ -51,7 +81,7 @@ fun PreviewWebScreen(
         scope.launch {
             runCatching {
                 repository.rpc.authenticate(profile)
-                repository.listPreviews(profile, workspace.workspaceId)
+                MobileWireOps.listPreviewsLive(repository.rpc, profile, workspace.workspaceId)
             }.onSuccess { list ->
                 previews = list
                 if (activePreview == null || list.none { it.previewId == activePreview?.previewId }) {
@@ -62,9 +92,9 @@ fun PreviewWebScreen(
         }
     }
 
-    LaunchedEffect(workspace.workspaceId) { reload() }
+    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId) { reload() }
 
-    val consoleOriginHost = remember(profile.origin) { Uri.parse(profile.origin).host?.lowercase().orEmpty() }
+    val consoleCanonicalOrigin = remember(profile.origin) { MobileWireOps.canonicalOrigin(profile.origin) }
 
     Scaffold(
         topBar = {
@@ -75,7 +105,12 @@ fun PreviewWebScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
-                actions = { TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") } },
+                actions = {
+                    if (webViewRef != null) {
+                        TextButton(onClick = { webViewRef?.reload() }) { Text("重载页") }
+                    }
+                    TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
+                },
             )
         },
     ) { padding ->
@@ -141,39 +176,57 @@ fun PreviewWebScreen(
             val current = activePreview
             if (current != null && current.url.isNotBlank()) {
                 val targetUrl = remember(current.url, profile.origin) {
-                    if (current.url.startsWith("http://") || current.url.startsWith("https://")) {
+                    if (current.url.startsWith("http://", ignoreCase = true) || current.url.startsWith("https://", ignoreCase = true)) {
                         current.url
                     } else {
                         "${profile.origin}/${current.url.trimStart('/')}"
                     }
                 }
-                val cookies = remember(profile.origin, current.previewId) {
-                    repository.rpc.cookieJar.cookiesForOrigin(profile.origin)
+                val allowedTargetOrigin = remember(targetUrl) { MobileWireOps.canonicalOrigin(targetUrl) }
+                val sameAsConsole = allowedTargetOrigin != null && allowedTargetOrigin == consoleCanonicalOrigin
+                val cookies = remember(profile.origin, current.previewId, sameAsConsole) {
+                    if (sameAsConsole) repository.rpc.cookieJar.cookiesForOrigin(profile.origin) else emptyList()
                 }
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         val cm = CookieManager.getInstance()
+                        cm.removeAllCookies(null)
                         cm.setAcceptCookie(true)
-                        for (c in cookies) {
-                            cm.setCookie(profile.origin, "${c.name}=${c.value}; Path=${c.path}")
+                        if (sameAsConsole) {
+                            for (c in cookies) {
+                                val secureFlag = if (profile.origin.startsWith("https://", ignoreCase = true)) "; Secure" else ""
+                                cm.setCookie(profile.origin, "${c.name}=${c.value}; Path=${c.path}; HttpOnly$secureFlag")
+                            }
                         }
                         cm.flush()
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                    val destHost = request?.url?.host?.lowercase().orEmpty()
-                                    // Keep preview isolated to the paired console origin so auth cookies never leak.
-                                    return destHost != consoleOriginHost
+                                    val destOrigin = MobileWireOps.canonicalOrigin(request?.url?.toString())
+                                    // Strict scheme+host+port origin lock (I22): only stay within the active preview's exact origin.
+                                    return destOrigin == null || destOrigin != allowedTargetOrigin
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    canWebGoBack = view?.canGoBack() == true
                                 }
                             }
+                            lastLoadedUrl = targetUrl
                             loadUrl(targetUrl)
+                            webViewRef = this
                         }
                     },
                     update = { webView ->
-                        if (webView.url != targetUrl) webView.loadUrl(targetUrl)
+                        webViewRef = webView
+                        if (lastLoadedUrl != targetUrl) {
+                            lastLoadedUrl = targetUrl
+                            webView.loadUrl(targetUrl)
+                        }
                     },
                 )
             } else if (!loading) {

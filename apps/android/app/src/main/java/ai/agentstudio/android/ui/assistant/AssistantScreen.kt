@@ -7,6 +7,7 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileMoatOps
+import ai.agentstudio.android.util.MobileWireOps
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,6 +30,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -51,12 +54,15 @@ fun AssistantScreen(
     var noticeText by remember { mutableStateOf<String?>(null) }
     var errText by remember { mutableStateOf<String?>(null) }
     var modal by remember { mutableStateOf<String?>(null) }
+    var refreshJob by remember { mutableStateOf<Job?>(null) }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
 
     fun refresh() {
+        refreshJob?.cancel()
         loading = true
         errText = null
-        scope.launch {
-            runCatching { repository.loadAssistant(profile) }
+        refreshJob = scope.launch {
+            runCatching { MobileWireOps.loadAssistantLive(repository.rpc, profile) }
                 .onSuccess {
                     snapshot = it
                     snapshotCache?.saveAssistant(profile.id, it)
@@ -68,18 +74,20 @@ fun AssistantScreen(
 
     fun runSearch(q: String) {
         searchQuery = q
+        searchJob?.cancel()
         if (q.isBlank()) {
             searchResults = null
             return
         }
-        scope.launch {
+        searchJob = scope.launch {
+            delay(280L)
             runCatching { MobileMoatOps.searchSessions(repository.rpc, profile, q) }
                 .onSuccess { searchResults = it }
                 .onFailure { errText = it.message ?: "跨主机搜索会话失败" }
         }
     }
 
-    LaunchedEffect(profile.id, refreshSignal) { refresh() }
+    LaunchedEffect(profile.id, profile.origin, refreshSignal) { refresh() }
 
     val displayName = remember(snapshot.memories) {
         snapshot.memories.firstOrNull { it.key == "assistant.name" }?.value?.ifBlank { null } ?: "Studio 助手"
@@ -253,7 +261,8 @@ fun AssistantScreen(
                                     checked = sc.enabled,
                                     onCheckedChange = { on ->
                                         scope.launch {
-                                            runCatching { repository.toggleSchedule(profile, sc.id, on) }
+                                            runCatching { MobileWireOps.toggleScheduleLive(repository.rpc, profile, sc.id, on) }
+                                                .onFailure { errText = it.message ?: "切换定时状态失败" }
                                             refresh()
                                         }
                                     },
@@ -357,7 +366,8 @@ fun AssistantScreen(
                         modal = null
                         val interval = mins.toIntOrNull()?.coerceIn(5, 10080) ?: 60
                         scope.launch {
-                            runCatching { repository.createSchedule(profile, title.trim(), prompt.trim(), interval) }.onFailure { errText = it.message }
+                            runCatching { MobileWireOps.createScheduleLive(repository.rpc, profile, title.trim(), prompt.trim(), interval) }
+                                .onFailure { errText = it.message ?: "创建定时任务失败" }
                             refresh()
                         }
                     },

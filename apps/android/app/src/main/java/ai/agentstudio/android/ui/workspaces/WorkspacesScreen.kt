@@ -60,7 +60,7 @@ fun WorkspacesScreen(
         }
     }
 
-    LaunchedEffect(profile.id, refreshSignal) { reload() }
+    LaunchedEffect(profile.id, profile.origin, refreshSignal) { reload() }
 
     val hostNameById = remember(snapshot.hosts) { snapshot.hosts.associate { it.hostId to it.name } }
 

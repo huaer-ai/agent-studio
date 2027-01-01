@@ -7,6 +7,7 @@ import androidx.fragment.app.FragmentActivity
 
 /**
  * Biometric / device-credential confirmation gate for high-risk mobile approvals (I24).
+ * Fails CLOSED when no biometric or lockscreen credential is enrolled so approvals can never bypass verification.
  */
 object BiometricGate {
     private const val ALLOWED_AUTHENTICATORS =
@@ -25,7 +26,7 @@ object BiometricGate {
         onError: (String) -> Unit,
     ) {
         if (!canAuthenticate(activity)) {
-            onSuccess()
+            onError("此设备未开启生物识别或锁屏密码，无法完成高危审批验证；请先在系统设置中开启锁屏保护，或在配对设置中关闭生物识别门禁。")
             return
         }
         val executor = ContextCompat.getMainExecutor(activity)

@@ -169,11 +169,12 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   const dshDefBackend = typeof dshDef?.provider === 'string' && dshDef.provider.startsWith('studio:') ? dshDef.provider.slice(7) : '';
   const effectiveBackend = activeRun?.backend ?? remembered?.backend ?? latestRun?.backend ?? firstBindingEntry?.[0] ?? (dshDefBackend || 'dsh');
   const boundForBackend = profileSummary?.bindings?.[effectiveBackend] ?? firstBindingEntry?.[1] ?? null;
+  const hasRememberedEffort = Boolean(remembered && Object.hasOwn(remembered, 'reasoning_effort'));
   let sessionPolicy = {
     backend: effectiveBackend,
     ...(remembered?.dsh_provider ? { dsh_provider: remembered.dsh_provider } : (dshDef?.provider ? { dsh_provider: dshDef.provider } : {})),
     model: activeRun?.model ?? remembered?.model ?? latestRun?.model ?? boundForBackend?.model ?? dshDef?.model ?? '',
-    reasoning_effort: activeRun?.reasoning_effort ?? remembered?.reasoning_effort ?? boundForBackend?.reasoningEffort ?? dshDef?.reasoningEffort ?? '',
+    reasoning_effort: activeRun?.reasoning_effort ?? (hasRememberedEffort ? (remembered.reasoning_effort ?? '') : (boundForBackend?.reasoningEffort ?? dshDef?.reasoningEffort ?? '')),
     permission_mode: readDshPermissionPreset(ctx, sessionId) ?? getSessionPermission(store ?? coordinator, sessionId),
   };
 
@@ -382,7 +383,7 @@ export async function handleSessionPolicySet(principal, input, {
     dsh_permission_synced: dshPermissionSynced,
   };
   if (switchApplied && (input.backend !== undefined || input.model !== undefined || input.reasoning_effort !== undefined || input.dsh_provider !== undefined)) {
-    const cwdNow = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? '';
+    const cwdNow = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), sessionId) ?? '';
     const loc = cwdNow && router?.locate ? router.locate(cwdNow) : null;
     const wsId = loc?.workspace_id ?? (loc?.anchor ? workspaces?.byAnchor?.(principal, loc.anchor)?.workspace_id : null);
     const prov = deriveProviderFromPolicy(policy);

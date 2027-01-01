@@ -4,7 +4,7 @@
 
 const MH_TABS = Object.freeze(['tasks', 'approvals', 'identity', 'inbox']);
 const MH_APPROVAL_RE = /^(?:im\.callback\.|autopilot\.release$|checkpoint\.(?:park|resume|cancel)$|workflow\.resume$|triage\.promote$)/i;
-export const MH_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified']);
+export const MH_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-branch-drift', 'checkpoint-head-unverified']);
 const MH_ICO_PATHS = Object.freeze({
   tasks: 'M4 5.5h1M8 5.5h8M4 10h1M8 10h8M4 14.5h1M8 14.5h8',
   approvals: 'M10 2.5l6 2.3v4.7c0 3.7-2.6 6.7-6 8-3.4-1.3-6-4.3-6-8V4.8l6-2.3zM7.6 10.2l1.7 1.7 3.3-3.5',

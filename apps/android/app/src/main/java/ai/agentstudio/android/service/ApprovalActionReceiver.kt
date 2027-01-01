@@ -5,36 +5,59 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import ai.agentstudio.android.MainActivity
 import ai.agentstudio.android.StudioApp
+import ai.agentstudio.android.data.StudioRpcException
+import ai.agentstudio.android.util.MobileWireOps
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 
 /**
- * Handles one-tap Approve / Deny buttons directly from Android notification shade using deterministic op_id (I24).
+ * Handles one-tap Allow / Deny actions directly from Android notification shade using SHA-256 deterministic op_id (I24).
+ * Refuses background Allow when biometric approval gate is enabled and enforces an 8s timeout inside goAsync() budget.
  */
 class ApprovalActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val consoleId = intent.getStringExtra(EXTRA_CONSOLE_ID) ?: return
         val runId = intent.getStringExtra(EXTRA_RUN_ID) ?: return
         val approvalId = intent.getStringExtra(EXTRA_APPROVAL_ID) ?: return
-        val decision = intent.getStringExtra(EXTRA_DECISION) ?: return
+        val rawDecision = intent.getStringExtra(EXTRA_DECISION) ?: return
         val notifId = intent.getIntExtra(EXTRA_NOTIF_ID, -1)
-        if (decision != "approve" && decision != "deny") return
+        val decision = when (rawDecision.trim().lowercase()) {
+            "allow", "approve" -> "allow"
+            "deny" -> "deny"
+            else -> return
+        }
 
         val app = context.applicationContext as? StudioApp ?: return
         val profile = app.consoleStore.state.value.profiles.firstOrNull { it.id == consoleId } ?: return
-        val pending = goAsync()
+        if (decision == "allow" && profile.requireBiometricForApprovals) {
+            // Defense-in-depth (I24): never allow lockscreen/background bypass when biometric gate is required.
+            val open = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(StudioEventsService.EXTRA_TARGET_TAB, "inbox")
+            }
+            runCatching { context.startActivity(open) }
+            return
+        }
 
+        val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                app.repository.decideApproval(profile, runId, approvalId, decision)
+                withTimeout(8_000L) {
+                    MobileWireOps.decideApprovalLive(app.rpcClient, profile, runId, approvalId, decision)
+                }
                 if (notifId >= 0) {
                     context.getSystemService(NotificationManager::class.java)?.cancel(notifId)
                 }
                 app.emitEventTick("approval_decided")
-            } catch (_: Throwable) {
-                // Keep notification visible on transient failure so the owner can retry or open the app.
+            } catch (err: Throwable) {
+                val http = (err as? StudioRpcException)?.httpStatus
+                if ((http == 404 || http == 409) && notifId >= 0) {
+                    context.getSystemService(NotificationManager::class.java)?.cancel(notifId)
+                }
             } finally {
                 pending.finish()
             }
@@ -56,15 +79,16 @@ class ApprovalActionReceiver : BroadcastReceiver() {
             decision: String,
             notifId: Int,
         ): PendingIntent {
+            val normalized = MobileWireOps.normalizeApprovalDecision(decision)
             val intent = Intent(context, ApprovalActionReceiver::class.java).apply {
-                action = "ai.agentstudio.android.APPROVAL_${decision.uppercase()}"
+                action = "ai.agentstudio.android.APPROVAL_${normalized.uppercase()}"
                 putExtra(EXTRA_CONSOLE_ID, consoleId)
                 putExtra(EXTRA_RUN_ID, runId)
                 putExtra(EXTRA_APPROVAL_ID, approvalId)
-                putExtra(EXTRA_DECISION, decision)
+                putExtra(EXTRA_DECISION, normalized)
                 putExtra(EXTRA_NOTIF_ID, notifId)
             }
-            val requestCode = (notifId * 31) + if (decision == "approve") 1 else 2
+            val requestCode = (notifId * 31) + if (normalized == "allow") 1 else 2
             return PendingIntent.getBroadcast(
                 context,
                 requestCode,

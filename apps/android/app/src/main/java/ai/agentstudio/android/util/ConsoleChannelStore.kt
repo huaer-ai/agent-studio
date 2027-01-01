@@ -3,6 +3,8 @@ package ai.agentstudio.android.util
 import android.content.Context
 import android.content.SharedPreferences
 import ai.agentstudio.android.data.ConsoleProfile
+import ai.agentstudio.android.data.RpcRequestEnvelope
+import ai.agentstudio.android.data.RpcResponseEnvelope
 import ai.agentstudio.android.data.StudioRpcClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -17,12 +19,14 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import okhttp3.OkHttpClient
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 @Serializable
@@ -66,13 +70,17 @@ data class ChannelProbeResult(
 )
 
 /**
- * Branch-layer multi-channel endpoint store & parallel latency prober (Wave P).
- * Persists ONLY non-secret origin URLs & labels (tokens stay exclusively inside Keystore ConsoleStore).
+ * Branch-layer multi-channel endpoint store & parallel latency prober (Wave P + Wave S hardened).
+ * - Persists ONLY non-secret origin URLs & labels (tokens stay exclusively inside Keystore ConsoleStore).
+ * - Reuses shared OkHttp pool, disables redirects, verifies real Agent Studio RPC envelope,
+ *   synchronizes concurrent latency updates, and NEVER silently downgrades HTTPS consoles to cleartext HTTP on background failover.
  */
 class ConsoleChannelStore(context: Context) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val stateLock = Any()
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private val _configs = MutableStateFlow(loadSnapshot().byConsole)
     val configs: StateFlow<Map<String, ServerChannelConfig>> = _configs.asStateFlow()
@@ -118,8 +126,10 @@ class ConsoleChannelStore(context: Context) {
     }
 
     fun removeConsole(consoleId: String) {
-        val next = _configs.value.toMutableMap()
-        if (next.remove(consoleId) != null) persist(next)
+        synchronized(stateLock) {
+            val next = _configs.value.toMutableMap()
+            if (next.remove(consoleId) != null) persistLocked(next)
+        }
     }
 
     fun mergeChannels(consoleId: String, primaryOrigin: String, incoming: List<ConsoleChannel>) {
@@ -167,74 +177,117 @@ class ConsoleChannelStore(context: Context) {
         return channelsFor(profile)
     }
 
-    suspend fun probeChannel(rpc: StudioRpcClient, profile: ConsoleProfile, channel: ConsoleChannel): ChannelProbeResult =
-        withContext(Dispatchers.IO) {
-            val startNs = System.nanoTime()
-            val probeClient = OkHttpClient.Builder()
-                .cookieJar(rpc.cookieJar)
-                .connectTimeout(4, TimeUnit.SECONDS)
-                .readTimeout(4, TimeUnit.SECONDS)
-                .writeTimeout(4, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .build()
-            val encodedToken = URLEncoder.encode(profile.token, StandardCharsets.UTF_8.name())
-            val req = Request.Builder()
-                .url("${channel.origin}/?token=$encodedToken")
-                .get()
-                .build()
-            val result = runCatching {
-                probeClient.newCall(req).execute().use { resp ->
+    suspend fun probeChannel(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        channel: ConsoleChannel,
+        allowCleartextDowngrade: Boolean = true,
+    ): ChannelProbeResult = withContext(Dispatchers.IO) {
+        if (!allowCleartextDowngrade && !isSafeFailoverTarget(profile.origin, channel.origin)) {
+            return@withContext ChannelProbeResult(
+                origin = channel.origin,
+                label = channel.label,
+                reachable = false,
+                latencyMs = null,
+                error = "拒绝从 HTTPS 自动降级至明文 HTTP",
+            )
+        }
+        val startNs = System.nanoTime()
+        val probeClient = MobileWireOps.sharedHttpBase.newBuilder()
+            .cookieJar(rpc.cookieJar)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        val encodedToken = URLEncoder.encode(profile.token, StandardCharsets.UTF_8.name())
+        val authReq = Request.Builder()
+            .url("${channel.origin}/?token=$encodedToken")
+            .get()
+            .build()
+        val result = runCatching {
+            probeClient.newCall(authReq).execute().use { authResp ->
+                if (authResp.code !in 200..399) {
+                    return@use ChannelProbeResult(channel.origin, channel.label, false, null, "HTTP ${authResp.code}")
+                }
+                // Verify authentic Agent Studio RPC envelope so captive portals / rogue LAN HTTP 200 never spoof a channel.
+                val rpcEnv = RpcRequestEnvelope(
+                    rpcId = "probe-${UUID.randomUUID()}",
+                    method = "host.list",
+                    payload = buildJsonObject {},
+                )
+                val rpcBody = rpc.json.encodeToString(RpcRequestEnvelope.serializer(), rpcEnv)
+                val verifyReq = Request.Builder()
+                    .url("${channel.origin}/agent-studio-rpc/host.list")
+                    .post(rpcBody.toRequestBody(jsonMediaType))
+                    .build()
+                probeClient.newCall(verifyReq).execute().use { rpcResp ->
                     val rttMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                    if (resp.isSuccessful) {
-                        ChannelProbeResult(channel.origin, channel.label, reachable = true, latencyMs = rttMs)
+                    if (!rpcResp.isSuccessful) {
+                        ChannelProbeResult(channel.origin, channel.label, false, null, "校验失败 HTTP ${rpcResp.code}")
                     } else {
-                        ChannelProbeResult(channel.origin, channel.label, reachable = false, latencyMs = null, error = "HTTP ${resp.code}")
+                        val raw = rpcResp.body?.string().orEmpty()
+                        val parsed = runCatching { rpc.json.decodeFromString(RpcResponseEnvelope.serializer(), raw) }.getOrNull()
+                        if (parsed?.result?.ok == true) {
+                            ChannelProbeResult(channel.origin, channel.label, reachable = true, latencyMs = rttMs)
+                        } else {
+                            ChannelProbeResult(channel.origin, channel.label, false, null, parsed?.result?.error?.code ?: "非目标控制台")
+                        }
                     }
                 }
-            }.getOrElse { err ->
-                ChannelProbeResult(channel.origin, channel.label, reachable = false, latencyMs = null, error = err.message ?: "不可达")
             }
-            updateLatency(profile.id, channel.origin, result.latencyMs)
-            result
+        }.getOrElse { err ->
+            ChannelProbeResult(channel.origin, channel.label, reachable = false, latencyMs = null, error = err.message ?: "不可达")
         }
+        updateLatency(profile.id, channel.origin, result.latencyMs)
+        result
+    }
 
     suspend fun probeAllChannels(rpc: StudioRpcClient, profile: ConsoleProfile): List<ChannelProbeResult> =
         coroutineScope {
             channelsFor(profile).map { ch ->
-                async { probeChannel(rpc, profile, ch) }
+                async { probeChannel(rpc, profile, ch, allowCleartextDowngrade = true) }
             }.awaitAll()
         }
 
+    /**
+     * Background automatic failover: strictly refuses silent HTTPS -> cleartext HTTP downgrade (I22/I23).
+     */
     suspend fun findFastestReachableChannel(
         rpc: StudioRpcClient,
         profile: ConsoleProfile,
         excludeOrigin: String? = null,
     ): ChannelProbeResult? {
-        val candidates = channelsFor(profile).filterNot {
-            excludeOrigin != null && it.origin.equals(excludeOrigin, ignoreCase = true)
-        }
+        val candidates = filterAutoFailoverCandidates(profile.origin, channelsFor(profile), excludeOrigin)
         if (candidates.isEmpty()) return null
         val results = coroutineScope {
-            candidates.map { ch -> async { probeChannel(rpc, profile, ch) } }.awaitAll()
+            candidates.map { ch ->
+                async { probeChannel(rpc, profile, ch, allowCleartextDowngrade = false) }
+            }.awaitAll()
         }
         return results.filter { it.reachable }.minByOrNull { it.latencyMs ?: Long.MAX_VALUE }
     }
 
     private fun updateLatency(consoleId: String, origin: String, latencyMs: Long?) {
-        val existing = _configs.value[consoleId] ?: return
-        val updated = existing.channels.map { ch ->
-            if (ch.origin.equals(origin, ignoreCase = true)) ch.copy(lastLatencyMs = latencyMs) else ch
+        synchronized(stateLock) {
+            val existing = _configs.value[consoleId] ?: return
+            val updated = existing.channels.map { ch ->
+                if (ch.origin.equals(origin, ignoreCase = true)) ch.copy(lastLatencyMs = latencyMs) else ch
+            }
+            val nextMap = _configs.value.toMutableMap()
+            nextMap[consoleId] = existing.copy(channels = updated)
+            persistLocked(nextMap)
         }
-        val nextMap = _configs.value.toMutableMap()
-        nextMap[consoleId] = existing.copy(channels = updated)
-        persist(nextMap)
     }
 
     private fun updateConfig(consoleId: String, transform: (ServerChannelConfig) -> ServerChannelConfig) {
-        val nextMap = _configs.value.toMutableMap()
-        val current = nextMap[consoleId] ?: ServerChannelConfig(consoleId = consoleId)
-        nextMap[consoleId] = transform(current)
-        persist(nextMap)
+        synchronized(stateLock) {
+            val nextMap = _configs.value.toMutableMap()
+            val current = nextMap[consoleId] ?: ServerChannelConfig(consoleId = consoleId)
+            nextMap[consoleId] = transform(current)
+            persistLocked(nextMap)
+        }
     }
 
     private fun loadSnapshot(): ChannelStoreSnapshot {
@@ -242,7 +295,7 @@ class ConsoleChannelStore(context: Context) {
         return runCatching { json.decodeFromString(ChannelStoreSnapshot.serializer(), raw) }.getOrDefault(ChannelStoreSnapshot())
     }
 
-    private fun persist(nextMap: Map<String, ServerChannelConfig>) {
+    private fun persistLocked(nextMap: Map<String, ServerChannelConfig>) {
         prefs.edit().putString(KEY_SNAPSHOT, json.encodeToString(ChannelStoreSnapshot.serializer(), ChannelStoreSnapshot(nextMap))).apply()
         _configs.value = nextMap
     }
@@ -251,6 +304,22 @@ class ConsoleChannelStore(context: Context) {
         private const val PREF_FILE = "agent_studio_channels_v1"
         private const val KEY_SNAPSHOT = "channels_v1"
         private const val MAX_CHANNELS_PER_SERVER = 8
+
+        /** Prevents background auto-failover from sending an HTTPS console's owner token over cleartext HTTP. */
+        fun isSafeFailoverTarget(activeOrigin: String, candidateOrigin: String): Boolean {
+            val activeHttps = activeOrigin.trim().startsWith("https://", ignoreCase = true)
+            val candHttps = candidateOrigin.trim().startsWith("https://", ignoreCase = true)
+            return !activeHttps || candHttps
+        }
+
+        fun filterAutoFailoverCandidates(
+            activeOrigin: String,
+            channels: List<ConsoleChannel>,
+            excludeOrigin: String? = null,
+        ): List<ConsoleChannel> = channels.filter { ch ->
+            (excludeOrigin == null || !ch.origin.equals(excludeOrigin, ignoreCase = true)) &&
+                isSafeFailoverTarget(activeOrigin, ch.origin)
+        }
 
         fun normalizeOrigin(rawInput: String): Result<String> {
             val trimmed = rawInput.trim()

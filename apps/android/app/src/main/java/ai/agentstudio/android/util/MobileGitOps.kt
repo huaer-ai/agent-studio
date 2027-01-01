@@ -217,6 +217,7 @@ object MobileGitOps {
         hunkIndex: Int,
         action: String,
         confirm: Boolean = false,
+        expectedDiffHash: String? = null,
     ) {
         rpc.callRaw(
             profile,
@@ -227,6 +228,7 @@ object MobileGitOps {
                 put("hunk_index", hunkIndex)
                 put("action", action)
                 if (confirm) put("confirm", true)
+                if (!expectedDiffHash.isNullOrBlank()) put("expected_diff_hash", expectedDiffHash)
             },
         )
     }

@@ -201,7 +201,7 @@ object MobileMoatOps {
         if (!rpc.cookieJar.hasCookiesFor(profile.origin)) {
             rpc.authenticate(profile)
         }
-        val longClient = OkHttpClient.Builder()
+        val longClient = MobileWireOps.sharedHttpBase.newBuilder()
             .cookieJar(rpc.cookieJar)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(180, TimeUnit.SECONDS)

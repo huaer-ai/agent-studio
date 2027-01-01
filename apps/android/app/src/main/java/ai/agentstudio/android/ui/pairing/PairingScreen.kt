@@ -1,5 +1,6 @@
 package ai.agentstudio.android.ui.pairing
 
+import android.webkit.CookieManager
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -211,6 +212,23 @@ fun PairingScreen(
                 Switch(checked = requireBiometric, onCheckedChange = { requireBiometric = it })
             }
 
+            if (rawUrl.trim().startsWith("http://", ignoreCase = true) ||
+                rawUrl.contains("origin=http%3A", ignoreCase = true) ||
+                rawUrl.contains("origin=http://", ignoreCase = true)
+            ) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = StudioColors.Warn.copy(alpha = 0.14f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "注意：当前为明文 HTTP 直连地址，请仅在可信局域网或加密内网使用；公网接入请配置 HTTPS 反向代理通道。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioColors.Warn,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+
             if (errorMsg != null) {
                 Text(errorMsg!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
@@ -296,6 +314,8 @@ fun PairingScreen(
                                 onClick = {
                                     consoleStore.removeConsole(item.id)
                                     channelStore.removeConsole(item.id)
+                                    repository.rpc.cookieJar.clearHost(item.origin)
+                                    runCatching { CookieManager.getInstance().removeAllCookies(null) }
                                     onConsoleRemoved(item.id)
                                 },
                             ) {

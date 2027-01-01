@@ -7,22 +7,38 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 
 sealed class MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock()
     data class CodeBlock(val language: String, val code: String) : MdBlock()
     data class Bullet(val text: String) : MdBlock()
+    data class TaskItem(val checked: Boolean, val text: String) : MdBlock()
     data class Quote(val text: String) : MdBlock()
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock()
+    data object Divider : MdBlock()
     data class Paragraph(val text: String) : MdBlock()
 }
 
 /**
  * Lightweight native Markdown block & inline parser for mobile chat bubbles.
- * Supports fenced code blocks, headings, bullets, blockquotes, bold, italic, and inline code.
+ * Pre-compiles regexes once and supports headings, fenced code, tables, task lists,
+ * bullets, quotes, horizontal rules, links, strikethrough, bold, italic, and inline code.
  */
 object MarkdownParser {
-    private val INLINE_TOKEN_RE = Regex("(`[^`\\n]+`|\\*\\*[^*\\n]+\\*\\*|\\*[^*\\n]+\\*)")
+    private val HEADING_RE = Regex("^(#{1,6})\\s+(.+)$")
+    private val TASK_RE = Regex("^(?:[-*+])\\s+\\[([ xX])]\\s+(.+)$")
+    private val BULLET_RE = Regex("^(?:[-*+]|\\d+\\.)\\s+(.+)$")
+    private val HR_RE = Regex("^(?:---+|\\*\\*\\*+|___+)\\s*$")
+    private val TABLE_SEP_RE = Regex("^\\|?(?:\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
+    private val INLINE_TOKEN_RE = Regex(
+        "(`[^`\\n]+`|\\[[^\\]\\n]+]\\(https?://[^)\\s]+\\)|~~[^~\\n]+~~|\\*\\*[^*\\n]+\\*\\*|\\*[^*\\n]+\\*)",
+    )
+    private val LINK_RE = Regex("^\\[([^\\]]+)]\\((https?://[^)\\s]+)\\)$")
+
+    private fun parseTableCells(line: String): List<String> =
+        line.trim().removePrefix("|").removeSuffix("|").split('|').map { it.trim() }
 
     fun parseBlocks(raw: String): List<MdBlock> {
         if (raw.isBlank()) return emptyList()
@@ -61,7 +77,27 @@ object MarkdownParser {
                 continue
             }
 
-            val headingMatch = Regex("^(#{1,4})\\s+(.+)$").find(trimmed)
+            if (HR_RE.matches(trimmed)) {
+                flushPara()
+                out.add(MdBlock.Divider)
+                i += 1
+                continue
+            }
+
+            if (trimmed.contains('|') && i + 1 < lines.size && TABLE_SEP_RE.matches(lines[i + 1].trim())) {
+                flushPara()
+                val headers = parseTableCells(trimmed)
+                val rows = ArrayList<List<String>>()
+                i += 2
+                while (i < lines.size && lines[i].trim().contains('|') && lines[i].trim().isNotEmpty()) {
+                    rows.add(parseTableCells(lines[i]))
+                    i += 1
+                }
+                out.add(MdBlock.Table(headers, rows))
+                continue
+            }
+
+            val headingMatch = HEADING_RE.find(trimmed)
             if (headingMatch != null) {
                 flushPara()
                 out.add(MdBlock.Heading(headingMatch.groupValues[1].length, headingMatch.groupValues[2].trim()))
@@ -76,7 +112,15 @@ object MarkdownParser {
                 continue
             }
 
-            val bulletMatch = Regex("^(?:[-*+]|\\d+\\.)\\s+(.+)$").find(trimmed)
+            val taskMatch = TASK_RE.find(trimmed)
+            if (taskMatch != null) {
+                flushPara()
+                out.add(MdBlock.TaskItem(taskMatch.groupValues[1].equals("x", ignoreCase = true), taskMatch.groupValues[2].trim()))
+                i += 1
+                continue
+            }
+
+            val bulletMatch = BULLET_RE.find(trimmed)
             if (bulletMatch != null) {
                 flushPara()
                 out.add(MdBlock.Bullet(bulletMatch.groupValues[1].trim()))
@@ -99,16 +143,21 @@ object MarkdownParser {
                 append(text.substring(cursor, match.range.first))
             }
             val token = match.value
+            val linkMatch = LINK_RE.matchEntire(token)
             when {
+                linkMatch != null -> {
+                    withStyle(SpanStyle(color = codeFg, textDecoration = TextDecoration.Underline)) {
+                        append(linkMatch.groupValues[1])
+                    }
+                }
                 token.startsWith("`") && token.endsWith("`") && token.length >= 2 -> {
-                    withStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            background = codeBg,
-                            color = codeFg,
-                        ),
-                    ) {
+                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, color = codeFg)) {
                         append(" ${token.substring(1, token.length - 1)} ")
+                    }
+                }
+                token.startsWith("~~") && token.endsWith("~~") && token.length >= 4 -> {
+                    withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
+                        append(token.substring(2, token.length - 2))
                     }
                 }
                 token.startsWith("**") && token.endsWith("**") && token.length >= 4 -> {
