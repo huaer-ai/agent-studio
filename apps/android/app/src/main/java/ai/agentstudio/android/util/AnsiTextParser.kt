@@ -35,14 +35,6 @@ object AnsiTextParser {
         97 to Color(0xFFFFFFFF),
     )
 
-    private fun normalizeCarriageReturns(input: String): String {
-        val lines = input.replace("\r\n", "\n").split('\n')
-        return lines.joinToString("\n") { line ->
-            val lastCr = line.lastIndexOf('\r')
-            if (lastCr >= 0) line.substring(lastCr + 1) else line
-        }
-    }
-
     private fun color256(n: Int): Color? = when {
         n in 0..7 -> COLOR_MAP[30 + n]
         n in 8..15 -> COLOR_MAP[90 + (n - 8)]
@@ -63,71 +55,99 @@ object AnsiTextParser {
     fun toAnnotatedString(raw: String, defaultColor: Color): AnnotatedString {
         if (raw.isEmpty()) return AnnotatedString("")
         val afterClear = CLEAR_SCREEN_RE.findAll(raw).lastOrNull()?.let { raw.substring(it.range.last + 1) } ?: raw
-        val clean = normalizeCarriageReturns(OSC_RE.replace(afterClear, ""))
-        return buildAnnotatedString {
-            var cursor = 0
-            var fg: Color = defaultColor
-            var bold = false
-            var underline = false
+        val clean = OSC_RE.replace(afterClear, "").replace("\r\n", "\n")
 
-            fun appendStyled(segment: String) {
-                if (segment.isEmpty()) return
-                val start = length
-                append(segment)
-                if (fg != defaultColor || bold || underline) {
-                    addStyle(
-                        SpanStyle(
-                            color = fg,
-                            fontWeight = if (bold) FontWeight.Bold else null,
-                            textDecoration = if (underline) TextDecoration.Underline else null,
-                        ),
-                        start,
-                        length,
-                    )
-                }
+        val lines = mutableListOf(mutableListOf<Pair<String, SpanStyle?>>())
+        var fg: Color = defaultColor
+        var bold = false
+        var underline = false
+
+        fun currentStyle(): SpanStyle? =
+            if (fg != defaultColor || bold || underline) {
+                SpanStyle(
+                    color = fg,
+                    fontWeight = if (bold) FontWeight.Bold else null,
+                    textDecoration = if (underline) TextDecoration.Underline else null,
+                )
+            } else {
+                null
             }
 
-            for (m in CSI_RE.findAll(clean)) {
-                if (m.range.first > cursor) {
-                    appendStyled(clean.substring(cursor, m.range.first))
-                }
-                val params = m.groupValues[1]
-                val cmd = m.groupValues[2]
-                if (cmd == "m") {
-                    val codes = if (params.isEmpty()) listOf(0) else params.split(';').mapNotNull { it.toIntOrNull() }
-                    var i = 0
-                    while (i < codes.size) {
-                        val code = codes[i]
-                        when {
-                            code == 0 -> { fg = defaultColor; bold = false; underline = false }
-                            code == 1 -> bold = true
-                            code == 4 -> underline = true
-                            code == 22 -> bold = false
-                            code == 24 -> underline = false
-                            code == 39 -> fg = defaultColor
-                            (code == 38 || code == 48) && i + 2 < codes.size && codes[i + 1] == 5 -> {
-                                if (code == 38) color256(codes[i + 2])?.let { fg = it }
-                                i += 2
-                            }
-                            (code == 38 || code == 48) && i + 4 < codes.size && codes[i + 1] == 2 -> {
-                                if (code == 38) {
-                                    fg = Color(
-                                        codes[i + 2].coerceIn(0, 255),
-                                        codes[i + 3].coerceIn(0, 255),
-                                        codes[i + 4].coerceIn(0, 255),
-                                    )
-                                }
-                                i += 4
-                            }
-                            COLOR_MAP.containsKey(code) -> fg = COLOR_MAP.getValue(code)
-                        }
-                        i += 1
+        fun emitText(segment: String) {
+            if (segment.isEmpty()) return
+            val style = currentStyle()
+            var start = 0
+            for (idx in segment.indices) {
+                when (segment[idx]) {
+                    '\n' -> {
+                        if (idx > start) lines.last().add(segment.substring(start, idx) to style)
+                        lines.add(mutableListOf())
+                        start = idx + 1
+                    }
+                    '\r' -> {
+                        // Carriage return overwrites current line while preserving active SGR color/style state.
+                        lines.last().clear()
+                        start = idx + 1
                     }
                 }
-                cursor = m.range.last + 1
             }
-            if (cursor < clean.length) {
-                appendStyled(clean.substring(cursor))
+            if (start < segment.length) {
+                lines.last().add(segment.substring(start) to style)
+            }
+        }
+
+        var cursor = 0
+        for (m in CSI_RE.findAll(clean)) {
+            if (m.range.first > cursor) {
+                emitText(clean.substring(cursor, m.range.first))
+            }
+            val params = m.groupValues[1]
+            val cmd = m.groupValues[2]
+            if (cmd == "m") {
+                val codes = if (params.isEmpty()) listOf(0) else params.split(';').mapNotNull { it.toIntOrNull() }
+                var i = 0
+                while (i < codes.size) {
+                    val code = codes[i]
+                    when {
+                        code == 0 -> { fg = defaultColor; bold = false; underline = false }
+                        code == 1 -> bold = true
+                        code == 4 -> underline = true
+                        code == 22 -> bold = false
+                        code == 24 -> underline = false
+                        code == 39 -> fg = defaultColor
+                        (code == 38 || code == 48) && i + 2 < codes.size && codes[i + 1] == 5 -> {
+                            if (code == 38) color256(codes[i + 2])?.let { fg = it }
+                            i += 2
+                        }
+                        (code == 38 || code == 48) && i + 4 < codes.size && codes[i + 1] == 2 -> {
+                            if (code == 38) {
+                                fg = Color(
+                                    codes[i + 2].coerceIn(0, 255),
+                                    codes[i + 3].coerceIn(0, 255),
+                                    codes[i + 4].coerceIn(0, 255),
+                                )
+                            }
+                            i += 4
+                        }
+                        COLOR_MAP.containsKey(code) -> fg = COLOR_MAP.getValue(code)
+                    }
+                    i += 1
+                }
+            }
+            cursor = m.range.last + 1
+        }
+        if (cursor < clean.length) {
+            emitText(clean.substring(cursor))
+        }
+
+        return buildAnnotatedString {
+            lines.forEachIndexed { lineIdx, spans ->
+                if (lineIdx > 0) append('\n')
+                for ((text, style) in spans) {
+                    val s = length
+                    append(text)
+                    if (style != null) addStyle(style, s, length)
+                }
             }
         }
     }
