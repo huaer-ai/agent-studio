@@ -14,6 +14,7 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'assistant.home.bind', 'assistant.digest_schedule.set', 'assistant.patrol.set',
   'assistant.schedule.create', 'assistant.schedule.update', 'assistant.schedule.delete',
   'session.chat.send', 'session.chat.cancel', 'session.fork', 'mobile.pair.info',
+  'mobile.channels.list', 'mobile.channels.save',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove',
   'notify.channel.pause', 'notify.channel.resume',
   'notify.push.subscribe', 'notify.push.unsubscribe',

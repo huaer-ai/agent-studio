@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { dispatchMobileChatRpc } from './mobile-chat-rpc.mjs';
+import { dispatchAssistantRpc, isAssistantRpc } from './phase2-assistant-rpc.mjs';
+import { OWNER_ONLY_GOVERNANCE_METHODS } from './governance-guard.mjs';
 import { listAccessChannels, normalizeChannelOrigin, saveAccessChannels } from './mobile-channels.mjs';
 import { installClientAssets } from '../client/assets.mjs';
 
@@ -76,19 +78,30 @@ test('Wave P: mobile.pair.info bundles alt channels within QR v10 byte ceiling a
     writeFileSync(join(dir, 'login.url'), 'http://10.147.18.30:3091/?token=tok_wave_p_secret_123456\n');
 
     await assert.rejects(
-      () => dispatchMobileChatRpc('mobile.channels.save', { channels: [] }, undefined, 'owner', { store, via: 'mcp' }),
+      () => dispatchAssistantRpc('mobile.channels.save', { channels: [] }, undefined, 'owner', { store, via: 'mcp' }),
       { code: 'owner-only-governance' },
     );
 
-    await dispatchMobileChatRpc('mobile.channels.save', {
+    assert.equal(isAssistantRpc('mobile.channels.list'), true);
+    assert.equal(isAssistantRpc('mobile.channels.save'), true);
+    assert.equal(OWNER_ONLY_GOVERNANCE_METHODS.has('mobile.channels.list'), true);
+    assert.equal(OWNER_ONLY_GOVERNANCE_METHODS.has('mobile.channels.save'), true);
+
+    const savedViaTop = await dispatchAssistantRpc('mobile.channels.save', {
       channels: [
         { label: '公网 HTTPS', origin: 'https://studio.example.com' },
         { label: '备用 FRP', origin: 'https://frp.example.com:8443' },
         { label: '超长备用域名', origin: 'https://very-long-secondary-reverse-proxy-node-03.internal.example.org:9443' },
       ],
     }, undefined, 'owner', { store });
+    assert.equal(savedViaTop.channels.length, 3);
 
-    const pair = await dispatchMobileChatRpc('mobile.pair.info', {
+    const listedViaTop = await dispatchAssistantRpc('mobile.channels.list', {
+      current_origin: 'https://studio.example.com',
+    }, undefined, 'owner', { store });
+    assert.ok(Array.isArray(listedViaTop.channels) && listedViaTop.channels.length >= 3);
+
+    const pair = await dispatchAssistantRpc('mobile.pair.info', {
       public_origin: 'https://studio.example.com',
       label: '家庭节点',
     }, undefined, 'owner', { store });
