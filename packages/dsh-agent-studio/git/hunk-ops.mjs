@@ -1,5 +1,6 @@
 // v2.8 Git Hunk-Level Stage/Unstage/Revert & Commit History / Per-Commit Diff Browser:
 // Pure unified diff hunk extraction + zero-SSH remote/sandbox `git apply` & `git log/show`.
+import { createHash } from 'node:crypto';
 import { StudioError, requireThat } from '../store.mjs';
 import { BASE_CONFIG, BASE_ENV, redact } from './git-parse.mjs';
 
@@ -36,7 +37,8 @@ function validateRepoRelPath(raw) {
 export function parseUnifiedHunks(diffText) {
   const raw = String(diffText ?? '');
   if (!raw.trim()) return { header: [], hunks: [] };
-  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  // Split ONLY on `\n` so CRLF lines preserve trailing `\r` for exact `git apply` matching.
+  const lines = raw.split('\n');
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
 
   const header = [];
@@ -44,23 +46,24 @@ export function parseUnifiedHunks(diffText) {
   let current = null;
 
   for (const line of lines) {
-    const hm = HUNK_HEADER_RE.exec(line);
+    const cleanHeaderLine = line.endsWith('\r') ? line.slice(0, -1) : line;
+    const hm = HUNK_HEADER_RE.exec(cleanHeaderLine);
     if (hm) {
       current = {
         index: hunks.length,
-        header: line,
+        header: cleanHeaderLine,
         old_start: Number(hm[1]),
         old_count: hm[2] === undefined ? 1 : Number(hm[2]),
         new_start: Number(hm[3]),
         new_count: hm[4] === undefined ? 1 : Number(hm[4]),
         context: (hm[5] || '').trim(),
-        lines: [line],
+        lines: [cleanHeaderLine],
       };
       hunks.push(current);
       continue;
     }
     if (!current) {
-      header.push(line);
+      header.push(cleanHeaderLine);
     } else {
       current.lines.push(line);
     }
@@ -107,9 +110,11 @@ async function runPipedGit(subprocess, cwd, gitArgs, { stdinText = '', timeoutMs
       handle.stdin.end();
     }
     const done = await handle.done;
-    const stdout = handle.collected?.stdout?.readFrom?.(0)?.text ?? '';
+    const stdoutView = handle.collected?.stdout?.readFrom?.(0);
+    const stdout = stdoutView?.text ?? '';
+    const truncated = Boolean(stdoutView?.truncated || handle.collected?.stdout?.truncated);
     const stderr = handle.collected?.stderr?.readFrom?.(0)?.text ?? '';
-    return { exitCode: done?.exitCode ?? -1, stdout, stderr };
+    return { exitCode: done?.exitCode ?? -1, stdout, stderr, truncated };
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener?.('abort', onAbort);
@@ -122,7 +127,7 @@ async function runPipedGit(subprocess, cwd, gitArgs, { stdinText = '', timeoutMs
  * - action="unstage": extracts hunk from staged diff -> `git apply --cached -R -`
  * - action="revert": requires confirm=true; extracts hunk from unstaged diff -> `git apply -R -`
  */
-export async function applyWorkspaceHunk({ entry, gitSvc, path, hunk_index, action, confirm = false, signal }) {
+export async function applyWorkspaceHunk({ entry, gitSvc, path, hunk_index, action, confirm = false, expected_diff_hash = '', signal }) {
   const relPath = validateRepoRelPath(path);
   const act = String(action ?? '').trim().toLowerCase();
   requireThat(act === 'stage' || act === 'unstage' || act === 'revert', 'invalid-input', 'action must be stage, unstage, or revert');
@@ -140,8 +145,14 @@ export async function applyWorkspaceHunk({ entry, gitSvc, path, hunk_index, acti
       : ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath];
     const diffRes = await runPipedGit(subprocess, cwd, diffArgs, { maxBytes: 512 * 1024, signal });
     requireThat(diffRes.exitCode === 0, 'git-diff-failed', redact(diffRes.stderr || 'git diff failed', []).trim().slice(0, 300));
+    requireThat(!diffRes.truncated, 'diff-too-large', 'file diff exceeds 512 KiB limit; stage or revert the full file instead');
 
     const patch = buildSingleHunkPatch(diffRes.stdout, hunk_index);
+    const wantHash = typeof expected_diff_hash === 'string' ? expected_diff_hash.trim().toLowerCase() : '';
+    if (wantHash) {
+      const actualHash = createHash('sha256').update(patch.replace(/\r\n/g, '\n')).digest('hex');
+      requireThat(actualHash.startsWith(wantHash), 'file-changed', 'hunk content changed before apply; refresh diff and retry');
+    }
     const applyArgs = act === 'stage'
       ? ['apply', '--cached', '--whitespace=nowarn', '-']
       : act === 'unstage'

@@ -322,19 +322,25 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         if (typeof uiWs?.openWorkspace === 'function') await uiWs.openWorkspace(targetWsId, sid => { nextSid = sid; });
         else if (typeof uiWs?.startSession === 'function') uiWs.startSession(targetWsId, { clearPreviousDraft: false });
       }
-      const prov = offer?.backend === 'dsh' ? offer.dsh_provider : (offer?.backend ? `studio:${offer.backend}` : '');
-      if (nextSid && forkedNative && offer?.backend) {
+      const isHarnessOffer = typeof offer?.backend === 'string' && offer.backend.startsWith('harness:');
+      const prov = offer?.backend === 'dsh'
+        ? offer.dsh_provider
+        : (isHarnessOffer ? 'studio:harness' : (offer?.backend ? `studio:${offer.backend}` : ''));
+      const dshModelId = isHarnessOffer && offer?.model && !offer.model.includes('::')
+        ? `${offer.backend.slice(8)}::${offer.model}`
+        : offer?.model;
+      if (nextSid && offer?.backend) {
         try {
           await call('session.policy.set', {
-            session_id: nextSid, backend: offer.backend, fork_carry_context: true,
+            session_id: nextSid, backend: offer.backend, ...(forkedNative ? { fork_carry_context: true } : {}),
             ...(offer.dsh_provider ? { dsh_provider: offer.dsh_provider } : {}),
             ...(offer.model ? { model: offer.model } : {}),
             ...(offer.reasoning_effort ? { reasoning_effort: offer.reasoning_effort } : {}),
           });
         } catch (err) { console.warn('agent-studio: forked session policy init skipped', err); }
       }
-      if (nextSid && prov && offer?.model && typeof selectDshModel === 'function') {
-        try { await selectDshModel({ sessionId: nextSid, provider: prov, model: offer.model, ...(offer.reasoning_effort ? { reasoningEffort: offer.reasoning_effort } : {}) }); }
+      if (nextSid && prov && dshModelId && typeof selectDshModel === 'function') {
+        try { await selectDshModel({ sessionId: nextSid, provider: prov, model: dshModelId, ...(offer.reasoning_effort ? { reasoningEffort: offer.reasoning_effort } : {}) }); }
         catch (err) { console.warn('agent-studio: fork session model select skipped', err); }
       }
     };

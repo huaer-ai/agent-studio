@@ -10,7 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -33,6 +33,7 @@ import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.ChatStreamClient
 import ai.agentstudio.android.util.ChatStreamEvent
 import ai.agentstudio.android.util.ImageEncoder
+import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.StreamChatMessage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -45,7 +46,7 @@ fun SessionChatScreen(
     repository: StudioRepository,
     sessionId: String,
     initialTitle: String,
-    refreshSignal: Int,
+    snapshotCache: LocalSnapshotCache? = null,
     onBack: () -> Unit,
     onOpenSession: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
@@ -56,6 +57,9 @@ fun SessionChatScreen(
 
     var title by remember(sessionId) { mutableStateOf(initialTitle) }
     var messages by remember(sessionId) { mutableStateOf<List<StreamChatMessage>>(emptyList()) }
+    var hasMore by remember(sessionId) { mutableStateOf(false) }
+    var nextBeforeSeq by remember(sessionId) { mutableStateOf<Int?>(null) }
+    var loadingOlder by remember(sessionId) { mutableStateOf(false) }
     var running by remember(sessionId) { mutableStateOf(false) }
     var streamingLive by remember(sessionId) { mutableStateOf(false) }
     var liveText by remember(sessionId) { mutableStateOf("") }
@@ -70,26 +74,29 @@ fun SessionChatScreen(
 
     var loading by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
-    var draftText by remember { mutableStateOf("") }
+    var draftText by remember(profile.id, sessionId) {
+        mutableStateOf(snapshotCache?.loadDraft(profile.id, sessionId).orEmpty())
+    }
     var attachments by remember { mutableStateOf<List<ChatImageUpload>>(emptyList()) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
     var forceFollowBottom by remember(sessionId) { mutableStateOf(true) }
 
     val hasLiveBubble = streamingLive && (liveText.isNotBlank() || liveReasoning.isNotBlank() || liveToolCalls.isNotEmpty())
-    val totalItems = messages.size + if (hasLiveBubble) 1 else 0
+    val totalItems = messages.size + (if (hasLiveBubble) 1 else 0) + (if (hasMore) 1 else 0)
 
-    // Smart scroll tracking: never fight the user's thumb when scrolling up to read earlier messages.
     val isNearBottom by remember {
         derivedStateOf {
             val info = listState.layoutInfo
             val count = info.totalItemsCount
             if (count <= 1) true
-            else {
-                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= count - 2
-            }
+            else (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= count - 2
         }
+    }
+
+    LaunchedEffect(profile.id, sessionId, draftText) {
+        delay(250L)
+        snapshotCache?.saveDraft(profile.id, sessionId, draftText)
     }
 
     LaunchedEffect(infoBanner) {
@@ -99,6 +106,14 @@ fun SessionChatScreen(
         }
     }
 
+    fun mapHistory(raw: List<ai.agentstudio.android.data.ChatMessageDto>): List<StreamChatMessage> = raw.map { m ->
+        StreamChatMessage(
+            seq = m.seq, role = m.role, text = m.text, images = m.images,
+            toolCalls = m.toolCalls, toolName = m.toolName, toolIsError = m.toolIsError,
+            interrupted = m.interrupted, timestampMs = m.timestampMs,
+        )
+    }
+
     fun loadHistoryFallback() {
         scope.launch {
             loading = true
@@ -106,19 +121,9 @@ fun SessionChatScreen(
                 .onSuccess { page ->
                     if (page.title.isNotBlank()) title = page.title
                     running = page.running
-                    messages = page.messages.map { m ->
-                        StreamChatMessage(
-                            seq = m.seq,
-                            role = m.role,
-                            text = m.text,
-                            images = m.images,
-                            toolCalls = m.toolCalls,
-                            toolName = m.toolName,
-                            toolIsError = m.toolIsError,
-                            interrupted = m.interrupted,
-                            timestampMs = m.timestampMs,
-                        )
-                    }
+                    hasMore = page.hasMore
+                    nextBeforeSeq = page.nextBeforeSeq
+                    messages = mapHistory(page.messages)
                     errorMsg = null
                 }
                 .onFailure { errorMsg = it.message ?: "读取对话历史失败" }
@@ -126,8 +131,27 @@ fun SessionChatScreen(
         }
     }
 
-    // Primary real-time SSE token stream (`/agent-studio-chat-stream`) with automatic reconnect & fallback
-    LaunchedEffect(profile.id, sessionId, refreshSignal) {
+    fun loadOlderMessages() {
+        val before = nextBeforeSeq ?: messages.firstOrNull { it.seq > 0 }?.seq ?: return
+        if (loadingOlder) return
+        loadingOlder = true
+        scope.launch {
+            runCatching { repository.loadChatHistory(profile, sessionId, beforeSeq = before) }
+                .onSuccess { page ->
+                    val older = mapHistory(page.messages)
+                    val existingSeqs = messages.mapNotNull { it.seq.takeIf { s -> s > 0 } }.toHashSet()
+                    val deduped = older.filter { it.seq <= 0 || it.seq !in existingSeqs }
+                    messages = deduped + messages
+                    hasMore = page.hasMore
+                    nextBeforeSeq = page.nextBeforeSeq
+                }
+                .onFailure { errorMsg = it.message ?: "加载更早消息失败" }
+            loadingOlder = false
+        }
+    }
+
+    // Dedicated session SSE stream — NOT tied to unrelated global `refreshSignal` ticks (eliminates reconnect storms).
+    LaunchedEffect(profile.id, profile.origin, sessionId) {
         var usePollingFallback = false
         var backoffMs = 1500L
         while (!usePollingFallback) {
@@ -135,11 +159,10 @@ fun SessionChatScreen(
             ChatStreamClient.streamSession(repository.rpc, profile, sessionId).collect { ev ->
                 when (ev) {
                     is ChatStreamEvent.Snapshot -> {
-                        gotFrame = true
-                        streamConnected = true
-                        backoffMs = 1500L
-                        errorMsg = null
+                        gotFrame = true; streamConnected = true; backoffMs = 1500L; errorMsg = null
                         messages = ev.data.messages
+                        hasMore = ev.data.hasMore
+                        nextBeforeSeq = ev.data.nextBeforeSeq ?: ev.data.messages.firstOrNull { it.seq > 0 }?.seq
                         running = ev.data.running
                         val active = ev.data.activeStream
                         if (active != null) {
@@ -149,9 +172,7 @@ fun SessionChatScreen(
                         }
                     }
                     is ChatStreamEvent.Delta -> {
-                        gotFrame = true
-                        streamConnected = true
-                        running = ev.data.running
+                        gotFrame = true; streamConnected = true; running = ev.data.running
                         when (ev.data.kind) {
                             "start" -> { streamingLive = true; liveText = ""; liveReasoning = ""; liveToolCalls = emptyList() }
                             "text" -> { streamingLive = true; liveText += ev.data.text }
@@ -166,14 +187,17 @@ fun SessionChatScreen(
                         }
                     }
                     is ChatStreamEvent.Message -> {
-                        gotFrame = true
-                        streamConnected = true
+                        gotFrame = true; streamConnected = true
                         val incoming = ev.data
                         val idx = messages.indexOfFirst { it.seq == incoming.seq && incoming.seq > 0 }
                         messages = if (idx >= 0) messages.toMutableList().apply { set(idx, incoming) } else messages + incoming
                         if (incoming.role == "assistant") {
                             streamingLive = false; liveText = ""; liveReasoning = ""; liveToolCalls = emptyList()
                         }
+                    }
+                    is ChatStreamEvent.StreamError -> {
+                        if (ev.code == "stream-unsupported") usePollingFallback = true
+                        else errorMsg = ev.message
                     }
                     is ChatStreamEvent.Disconnected -> {
                         streamConnected = false
@@ -195,7 +219,6 @@ fun SessionChatScreen(
         }
     }
 
-    // Smoothly snap on new messages when already near bottom (or right after sending)
     LaunchedEffect(totalItems) {
         if (totalItems > 0 && (isNearBottom || forceFollowBottom)) {
             runCatching { listState.animateScrollToItem(totalItems - 1) }
@@ -203,7 +226,6 @@ fun SessionChatScreen(
         }
     }
 
-    // Use instant non-animating scroll on rapid streaming token deltas when pinned to bottom
     LaunchedEffect(liveText.length, liveReasoning.length) {
         if (hasLiveBubble && totalItems > 0 && isNearBottom) {
             runCatching { listState.scrollToItem(totalItems - 1, scrollOffset = Int.MAX_VALUE) }
@@ -242,7 +264,7 @@ fun SessionChatScreen(
 
     fun launchCamera() {
         runCatching {
-            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val dir = File(context.cacheDir, "captures").apply { mkdirs() }
             val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             cameraUri = uri
@@ -269,6 +291,7 @@ fun SessionChatScreen(
             runCatching { repository.sendChatPrompt(profile, sessionId, clean, imgs, mode = sendMode) }
                 .onSuccess {
                     draftText = ""
+                    snapshotCache?.saveDraft(profile.id, sessionId, "")
                     attachments = emptyList()
                     running = true
                     if (!streamConnected) loadHistoryFallback()
@@ -327,11 +350,7 @@ fun SessionChatScreen(
         },
     ) { padding ->
         Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .consumeWindowInsets(padding)
-                .imePadding(),
+            Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
         ) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             infoBanner?.let {
@@ -342,11 +361,8 @@ fun SessionChatScreen(
             }
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                if (totalItems == 0 && !loading) {
-                    EmptyChatStarterView(
-                        title = title,
-                        onPickPrompt = { starter -> sendPromptText(starter, emptyList()) },
-                    )
+                if (messages.isEmpty() && !hasLiveBubble && !loading) {
+                    EmptyChatStarterView(title = title, onPickPrompt = { starter -> sendPromptText(starter, emptyList()) })
                 } else {
                     LazyColumn(
                         state = listState,
@@ -354,22 +370,26 @@ fun SessionChatScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(top = 10.dp, bottom = 18.dp),
                     ) {
-                        items(messages, key = { "${it.seq}_${it.role}" }) { msg ->
+                        if (hasMore) {
+                            item(key = "load-older-messages") {
+                                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    TextButton(enabled = !loadingOlder, onClick = { loadOlderMessages() }) {
+                                        Text(if (loadingOlder) "正在加载更早消息…" else "加载更早消息")
+                                    }
+                                }
+                            }
+                        }
+                        itemsIndexed(messages, key = { idx, it -> "${it.seq}_${it.role}_$idx" }) { _, msg ->
                             RichMessageBubble(msg)
                         }
                         if (hasLiveBubble) {
                             item(key = "live-streaming-draft") {
-                                StreamingDraftBubble(
-                                    text = liveText,
-                                    reasoning = liveReasoning,
-                                    toolCalls = liveToolCalls,
-                                )
+                                StreamingDraftBubble(text = liveText, reasoning = liveReasoning, toolCalls = liveToolCalls)
                             }
                         }
                     }
                 }
 
-                // Floating Jump-to-Bottom pill when scrolled up inspecting earlier messages
                 androidx.compose.animation.AnimatedVisibility(
                     visible = !isNearBottom && totalItems > 0,
                     enter = fadeIn() + slideInVertically { it / 2 },
@@ -379,19 +399,14 @@ fun SessionChatScreen(
                     ElevatedButton(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            scope.launch {
-                                if (totalItems > 0) runCatching { listState.animateScrollToItem(totalItems - 1) }
-                            }
+                            scope.launch { if (totalItems > 0) runCatching { listState.animateScrollToItem(totalItems - 1) } }
                         },
                         shape = RoundedCornerShape(20.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     ) {
                         Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.size(4.dp))
-                        Text(
-                            text = if (hasLiveBubble) "正在输出 · 回到底部" else "回到底部",
-                            style = MaterialTheme.typography.labelMedium,
-                        )
+                        Text(if (hasLiveBubble) "正在输出 · 回到底部" else "回到底部", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -419,6 +434,10 @@ fun SessionChatScreen(
             profile = profile, repository = repository, sessionId = sessionId,
             onDismiss = { showModelDialog = false },
             onSwitched = { msg -> showModelDialog = false; infoBanner = msg },
+            onForkToNewSession = { res ->
+                showModelDialog = false
+                if (res.sessionId.isNotBlank()) onOpenSession(res.sessionId, res.title)
+            },
         )
     }
     if (showQueueDialog) {

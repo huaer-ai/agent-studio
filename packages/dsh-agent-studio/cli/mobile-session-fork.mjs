@@ -8,11 +8,17 @@ import { markSessionForkCarry } from './worktree-handoff.mjs';
 
 const BUILTIN_BACKENDS = Object.freeze([
   { id: 'codex', label: 'Codex CLI', fallbackModels: ['gpt-5.4', 'o3', 'gpt-5-codex'] },
-  { id: 'claude', label: 'Claude Code', fallbackModels: ['claude-sonnet-4-6', 'claude-opus-4-6'] },
-  { id: 'gemini', label: 'Gemini CLI', fallbackModels: ['gemini-2.5-pro', 'gemini-2.5-flash'] },
+  { id: 'claude-code', label: 'Claude Code', fallbackModels: ['claude-sonnet-4-6', 'claude-opus-4-6'] },
   { id: 'opencode', label: 'OpenCode', fallbackModels: ['deepseek-v4.1', 'claude-sonnet-4-6'] },
   { id: 'agy', label: 'Antigravity (agy)', fallbackModels: ['gemini-3.1-pro', 'claude-sonnet-4-6'] },
+  { id: 'dsh', label: 'DSH Native', fallbackModels: ['deepseek-chat', 'deepseek-reasoner'] },
 ]);
+
+function normalizeCatalogBackend(raw) {
+  const id = String(raw ?? '').trim().toLowerCase();
+  if (id === 'claude') return 'claude-code';
+  return id;
+}
 
 function getSessionController(ctx) {
   return typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
@@ -91,9 +97,10 @@ export async function handleSessionFork(principal, input, signal, deps = {}) {
     isResidentCaller: false,
     callerSessionId: sourceSid,
     resolveConsistentProjectId: () => resolved?.projectId ?? null,
+    onBeforeInitialPrompt: sid => { if (sid && store) markSessionForkCarry(store, sid); },
   });
 
-  if (created?.session_id && store) markSessionForkCarry(store, created.session_id);
+  if (created?.session_id && store && !initialPrompt) markSessionForkCarry(store, created.session_id);
   return {
     forked: true,
     source_session_id: sourceSid,
@@ -109,13 +116,13 @@ export function handleAvailableModels(principal, input, deps = {}) {
   const sessionId = input?.session_id ? text(input.session_id, 'session_id', 160) : '';
 
   const activeRun = sessionId && typeof coordinator?.activeForSession === 'function'
-    ? coordinator.activeForSession(sessionId)
+    ? coordinator.activeForSession(principal, sessionId)
     : null;
   const def = sessionId && sessionDefaults?.get ? sessionDefaults.get(sessionId) : null;
   const current = {
-    backend: activeRun?.backend || def?.backend || '',
+    backend: normalizeCatalogBackend(activeRun?.backend || def?.backend || ''),
     model: activeRun?.model || def?.model || '',
-    reasoning_effort: def?.reasoning_effort || '',
+    reasoning_effort: def?.reasoning_effort || activeRun?.reasoning_effort || '',
   };
 
   const modelsByBackend = new Map(BUILTIN_BACKENDS.map(b => [b.id, new Set()]));
@@ -125,7 +132,8 @@ export function handleAvailableModels(principal, input, deps = {}) {
   for (const prof of allProfiles) {
     const content = prof?.content && typeof prof.content === 'object' ? prof.content : {};
     const backends = content.backends && typeof content.backends === 'object' ? content.backends : {};
-    for (const [bid, cfg] of Object.entries(backends)) {
+    for (const [rawBid, cfg] of Object.entries(backends)) {
+      const bid = normalizeCatalogBackend(rawBid);
       if (!modelsByBackend.has(bid)) modelsByBackend.set(bid, new Set());
       if (typeof cfg?.model === 'string' && cfg.model.trim()) {
         modelsByBackend.get(bid).add(cfg.model.trim());
@@ -142,6 +150,7 @@ export function handleAvailableModels(principal, input, deps = {}) {
         const mid = typeof m === 'string' ? m.trim() : String(m?.id ?? '').trim();
         if (!mid) continue;
         modelsByBackend.get('opencode')?.add(`${route}/${mid}`);
+        modelsByBackend.get('dsh')?.add(`${route}/${mid}`);
       }
     }
   }
@@ -151,7 +160,10 @@ export function handleAvailableModels(principal, input, deps = {}) {
     if (!sp?.routable || !sp?.sync_enabled) continue;
     for (const m of (Array.isArray(sp.models) ? sp.models : [])) {
       const mid = typeof m === 'string' ? m.trim() : String(m?.id ?? '').trim();
-      if (mid) modelsByBackend.get('opencode')?.add(`${sp.route}/${mid}`);
+      if (mid) {
+        modelsByBackend.get('opencode')?.add(`${sp.route}/${mid}`);
+        modelsByBackend.get('dsh')?.add(`${sp.route}/${mid}`);
+      }
     }
   }
 

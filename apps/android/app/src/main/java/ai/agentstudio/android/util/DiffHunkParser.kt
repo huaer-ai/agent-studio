@@ -26,7 +26,7 @@ data class ParsedDiffHunk(
 
 /**
  * Parses a single-file unified diff into interactive Hunk cards with exact old/new line numbers
- * matching server-side `git.hunk.apply` hunk indexing (0-based).
+ * matching server-side `git.hunk.apply` hunk indexing (0-based) and optional SHA-256 CAS digest.
  */
 object DiffHunkParser {
     private val HUNK_HEADER_RE = Regex("^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@(.*)$")
@@ -57,6 +57,11 @@ object DiffHunkParser {
         }
 
         for ((lineIdx, line) in rawLines.withIndex()) {
+            if (line.startsWith("diff --git ")) {
+                flush()
+                currentIndex = -1
+                continue
+            }
             val match = HUNK_HEADER_RE.matchEntire(line)
             if (match != null) {
                 flush()
@@ -73,11 +78,12 @@ object DiffHunkParser {
             if (currentIndex < 0) continue
             val key = "h$currentIndex:$lineIdx"
             when {
-                line.startsWith("+") && !line.startsWith("+++") -> {
+                // Inside a hunk body, '+' / '-' are ALWAYS content edits (even `+++x` or `---x`).
+                line.startsWith("+") -> {
                     currentLines += ParsedDiffLine(key, line, DiffLineKind.ADD, oldLine = null, newLine = newCursor)
                     newCursor += 1
                 }
-                line.startsWith("-") && !line.startsWith("---") -> {
+                line.startsWith("-") -> {
                     currentLines += ParsedDiffLine(key, line, DiffLineKind.DEL, oldLine = oldCursor, newLine = null)
                     oldCursor += 1
                 }
@@ -94,6 +100,33 @@ object DiffHunkParser {
         }
         flush()
         return hunks
+    }
+
+    /** Computes the SHA-256 CAS prefix matching server `hunk-ops.mjs` `expected_diff_hash`. */
+    fun computeHunkCasHash(unifiedDiff: String, hunkIndex: Int): String? {
+        val raw = unifiedDiff.replace("\r\n", "\n")
+        if (raw.isBlank() || hunkIndex < 0) return null
+        val lines = raw.split('\n').toMutableList()
+        if (lines.isNotEmpty() && lines.last().isEmpty()) lines.removeAt(lines.lastIndex)
+        val header = ArrayList<String>()
+        val hunks = ArrayList<MutableList<String>>()
+        var cur: MutableList<String>? = null
+        for (line in lines) {
+            if (HUNK_HEADER_RE.matches(line)) {
+                cur = mutableListOf(line)
+                hunks.add(cur)
+            } else if (cur == null) {
+                header.add(line)
+            } else {
+                cur.add(line)
+            }
+        }
+        if (hunkIndex >= hunks.size) return null
+        val hasMarkers = header.any { it.startsWith("--- ") } && header.any { it.startsWith("+++ ") }
+        if (!hasMarkers) return null
+        val filtered = header.filterNot { it.startsWith("new file mode ") || it.startsWith("deleted file mode ") }
+        val patch = "${filtered.joinToString("\n")}\n${hunks[hunkIndex].joinToString("\n")}\n"
+        return MobileWireOps.sha256Hex(patch).take(24)
     }
 
     fun formatLineRange(lines: List<ParsedDiffLine>): String {

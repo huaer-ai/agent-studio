@@ -6,7 +6,7 @@ import { agLocalTimeHint, createAssistantGoalsSection } from './assistant-goals-
 import { createMuseAssistantChrome, mhBuildScheduledItems, mhExtractAssistantIdentity } from './hosts-tab.mjs';
 
 const AS1_CATEGORIES = ['preference', 'decision', 'fact', 'contact', 'workflow_note'];
-const AS1_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified']);
+const AS1_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-branch-drift', 'checkpoint-head-unverified']);
 
 function as1EmptyMem() {
   return { scope: 'global', project_id: '', category: 'preference', key: '', value: '' };

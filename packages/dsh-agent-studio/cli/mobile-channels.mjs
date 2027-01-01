@@ -91,12 +91,13 @@ export function saveAccessChannels(principal, input, { store } = {}) {
 
 export function discoverLocalChannels({ loginOrigin = '', interfacesFn = networkInterfaces } = {}) {
   let port = '';
-  let protocol = 'http:';
   if (loginOrigin) {
     try {
       const u = new URL(loginOrigin);
+      // Do NOT synthesize unreachable `https://<lan-ip>` origins when behind an HTTPS reverse proxy
+      // (LAN IPs lack TLS certs for the public hostname; saved custom channels cover HTTPS domains).
+      if (u.protocol === 'https:') return [];
       port = u.port;
-      protocol = u.protocol === 'https:' ? 'https:' : 'http:';
     } catch (err) {
       console.warn('agent-studio: discoverLocalChannels origin parse skipped:', err?.message ?? err);
     }
@@ -110,7 +111,7 @@ export function discoverLocalChannels({ loginOrigin = '', interfacesFn = network
       if (!addr || addr.internal || addr.family !== 'IPv4') continue;
       const ip = String(addr.address ?? '').trim();
       if (!ip || ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
-      const origin = `${protocol}//${ip}${port ? `:${port}` : ''}`;
+      const origin = `http://${ip}${port ? `:${port}` : ''}`;
       const key = origin.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);

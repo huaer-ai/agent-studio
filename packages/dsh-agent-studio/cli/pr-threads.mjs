@@ -321,12 +321,14 @@ export async function dispatchGitPrExtRpc(method, input, signal, principal, deps
   const { workspaces, router, git, store } = deps;
   switch (method) {
     case 'git.hunk.apply': {
-      fields(input, ['workspace_id', 'path', 'hunk_index', 'action', 'confirm'], ['workspace_id', 'path', 'hunk_index', 'action']);
+      fields(input, ['workspace_id', 'path', 'hunk_index', 'action', 'confirm', 'expected_diff_hash'], ['workspace_id', 'path', 'hunk_index', 'action']);
       const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
       const entry = router.serving(ws.anchor_path);
       const gitSvc = git?.for ? git.for(ws.anchor_path) : null;
       const res = await applyWorkspaceHunk({
-        entry, gitSvc, path: input.path, hunk_index: input.hunk_index, action: input.action, confirm: input.confirm === true, signal,
+        entry, gitSvc, path: input.path, hunk_index: input.hunk_index, action: input.action, confirm: input.confirm === true,
+        ...(input.expected_diff_hash ? { expected_diff_hash: text(input.expected_diff_hash, 'expected_diff_hash', 64) } : {}),
+        signal,
       });
       store?.audit?.(principal, 'git.hunk.apply', ws.workspace_id, res.action, { path: res.path, hunk_index: res.hunk_index });
       return res;

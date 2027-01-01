@@ -27,12 +27,14 @@ fun ModelSwitcherDialog(
     sessionId: String,
     onDismiss: () -> Unit,
     onSwitched: (String) -> Unit,
+    onForkToNewSession: ((ForkedSessionResult) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var catalog by remember { mutableStateOf<AvailableModelsDto?>(null) }
     var selectedBackend by remember { mutableStateOf("") }
     var selectedModel by remember { mutableStateOf("") }
     var selectedEffort by remember { mutableStateOf("") }
+    var forkRequiredInfo by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(true) }
     var err by remember { mutableStateOf<String?>(null) }
 
@@ -113,6 +115,34 @@ fun ModelSwitcherDialog(
                         }
                     }
                 }
+                forkRequiredInfo?.let { info ->
+                    Card(colors = CardDefaults.cardColors(containerColor = StudioColors.Warn.copy(alpha = 0.14f))) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(info, style = MaterialTheme.typography.bodySmall, color = StudioColors.Warn)
+                            if (onForkToNewSession != null) {
+                                FilledTonalButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        busy = true
+                                        err = null
+                                        scope.launch {
+                                            runCatching {
+                                                MobileSessionOps.forkSession(
+                                                    repository.rpc, profile, sessionId,
+                                                    title = "Fork · $selectedBackend",
+                                                    backend = selectedBackend,
+                                                    model = selectedModel.trim(),
+                                                )
+                                            }
+                                                .onSuccess { res -> onForkToNewSession(res) }
+                                                .onFailure { err = it.message ?: "分叉并切换失败"; busy = false }
+                                        }
+                                    },
+                                ) { Text("以此模型分叉新会话") }
+                            }
+                        }
+                    }
+                }
                 err?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
         },
@@ -122,6 +152,7 @@ fun ModelSwitcherDialog(
                 onClick = {
                     busy = true
                     err = null
+                    forkRequiredInfo = null
                     scope.launch {
                         runCatching {
                             MobileSessionOps.switchModel(
@@ -131,7 +162,14 @@ fun ModelSwitcherDialog(
                                 reasoningEffort = selectedEffort.ifBlank { null },
                             )
                         }
-                            .onSuccess { onSwitched("已切换为 $selectedBackend / ${selectedModel.trim()}") }
+                            .onSuccess { res ->
+                                if (res.mode == "fork_required") {
+                                    forkRequiredInfo = "当前会话已运行在 ${res.previousBackend.ifBlank { "另一后端" }}，跨后端切换为 $selectedBackend 需要分叉新会话承接上下文。"
+                                    busy = false
+                                } else {
+                                    onSwitched("已切换为 ${res.backend} / ${res.model}")
+                                }
+                            }
                             .onFailure { err = it.message ?: "切换模型失败"; busy = false }
                     }
                 },

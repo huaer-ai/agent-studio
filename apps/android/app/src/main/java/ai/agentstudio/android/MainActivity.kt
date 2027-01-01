@@ -57,6 +57,7 @@ class MainActivity : FragmentActivity() {
                     initialDeepLink = pendingDeepLink.value,
                     initialTargetTab = pendingTargetTab.value,
                     onDeepLinkConsumed = { pendingDeepLink.value = null },
+                    onTargetTabConsumed = { pendingTargetTab.value = null },
                 )
             }
         }

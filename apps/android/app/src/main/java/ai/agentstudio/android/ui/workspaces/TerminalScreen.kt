@@ -8,6 +8,7 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.AnsiTextParser
+import ai.agentstudio.android.util.MobileWireOps
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -82,6 +83,7 @@ fun TerminalScreen(
     var opening by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
     var pendingAutoScroll by remember(workspace.workspaceId) { mutableStateOf(false) }
+    var fontSizeSp by remember { mutableIntStateOf(12) }
 
     val defaultFg = Color(0xFFE5E7EB)
     val styledOutput = remember(rawOutputBuf) {
@@ -122,19 +124,23 @@ fun TerminalScreen(
         }
     }
 
-    LaunchedEffect(workspace.workspaceId) { ensureTerminal() }
+    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId) { ensureTerminal() }
 
-    LaunchedEffect(termId) {
+    LaunchedEffect(profile.id, profile.origin, termId) {
         val id = termId ?: return@LaunchedEffect
         while (true) {
-            runCatching { repository.readTerminal(profile, id, afterSeq = lastSeq) }
+            runCatching { MobileWireOps.readTerminalLive(repository.rpc, profile, id, afterSeq = lastSeq) }
                 .onSuccess { res ->
-                    if (res.content.isNotEmpty()) {
+                    if (res.reset) {
+                        if (isNearBottom) pendingAutoScroll = true
+                        rawOutputBuf = res.content.takeLast(40_000)
+                    } else if (res.content.isNotEmpty()) {
                         if (isNearBottom) pendingAutoScroll = true
                         rawOutputBuf = (rawOutputBuf + res.content).takeLast(40_000)
                     }
-                    if (res.seq > lastSeq) lastSeq = res.seq
+                    if (res.lastSeq > lastSeq) lastSeq = res.lastSeq
                 }
+                .onFailure { err -> errorMsg = err.message ?: "读取终端输出失败" }
             delay(850)
         }
     }
@@ -182,6 +188,8 @@ fun TerminalScreen(
                     }
                 },
                 actions = {
+                    TextButton(onClick = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(10) }) { Text("A-") }
+                    TextButton(onClick = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(16) }) { Text("A+") }
                     TextButton(
                         enabled = styledOutput.text.isNotEmpty(),
                         onClick = {
@@ -237,8 +245,8 @@ fun TerminalScreen(
                                 text = styledOutput,
                                 color = defaultFg,
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = (fontSizeSp + 5).sp,
                             )
                         }
                     }

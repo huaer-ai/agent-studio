@@ -49,10 +49,15 @@ export function buildStudioEventSnapshot({
     const safeLabel = sanitizeLabel(run.label);
     if (hasApproval) {
       pendingApprovalsCount += 1;
+      const pa = run.pending_approval && typeof run.pending_approval === 'object' ? run.pending_approval : null;
+      const safeTool = sanitizeLabel(pa?.tool_name || pa?.tool || '');
+      const safeSummary = sanitizeLabel(pa?.summary || pa?.detail_text || pa?.command || '');
       pendingApprovals.push({
         run_id: run.run_id, environment_id: run.environment_id, session_id: run.session_id ?? '',
         ...(run.parent_session_id ? { parent_session_id: run.parent_session_id } : {}),
         ...(safeLabel ? { label: safeLabel } : {}),
+        ...(safeTool ? { tool_name: safeTool, tool: safeTool } : {}),
+        ...(safeSummary ? { summary: safeSummary } : {}),
         backend: run.backend ?? '', model: run.model ?? '', approval_id: String(run.pending_approval_id),
         workspace_name: ws?.name ?? '', host_name: ws ? (hostNameById.get(ws.host_id) ?? '') : '', updated_at: run.updated_at ?? '',
       });

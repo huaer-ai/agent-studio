@@ -3,6 +3,8 @@ package ai.agentstudio.android.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.util.Base64
 import ai.agentstudio.android.data.ChatImageUpload
@@ -12,7 +14,7 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.max
 
 /**
- * Downscales and JPEG-encodes user-selected photos or camera captures to <= 1600px & <= 2 MiB
+ * Downscales, EXIF-rotates, and JPEG-encodes user-selected photos or camera captures to <= 1600px & <= 2 MiB
  * before uploading via `session.chat.send`.
  */
 object ImageEncoder {
@@ -27,6 +29,15 @@ object ImageEncoder {
                 resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
                     ?: error("无法读取所选图片")
 
+                val orientation = runCatching {
+                    resolver.openInputStream(uri)?.use {
+                        ExifInterface(it).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL,
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
                 val maxSide = max(bounds.outWidth, bounds.outHeight)
                 var sampleSize = 1
                 while (maxSide / sampleSize > MAX_DIMENSION * 2) {
@@ -37,8 +48,11 @@ object ImageEncoder {
                 val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
                     ?: error("图片解码失败")
 
-                val scaled = scaleDownIfNeeded(decoded, MAX_DIMENSION)
-                if (scaled !== decoded) decoded.recycle()
+                val oriented = applyExifOrientation(decoded, orientation)
+                if (oriented !== decoded) decoded.recycle()
+
+                val scaled = scaleDownIfNeeded(oriented, MAX_DIMENSION)
+                if (scaled !== oriented) oriented.recycle()
 
                 val bytes = compressUnderLimit(scaled, MAX_RAW_BYTES)
                 scaled.recycle()
@@ -51,6 +65,21 @@ object ImageEncoder {
                 )
             }
         }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val m = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+            else -> return bitmap
+        }
+        return runCatching {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
+        }.getOrDefault(bitmap)
+    }
 
     private fun scaleDownIfNeeded(bitmap: Bitmap, maxDim: Int): Bitmap {
         val w = bitmap.width

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -32,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
@@ -40,11 +42,20 @@ import ai.agentstudio.android.data.CheckpointDto
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.InboxSnapshot
 import ai.agentstudio.android.data.StudioRepository
+import ai.agentstudio.android.data.StudioRpcException
 import ai.agentstudio.android.data.TriageItemDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.BiometricGate
 import ai.agentstudio.android.util.LocalSnapshotCache
+import ai.agentstudio.android.util.MobileWireOps
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+
+private val DRIFT_ERROR_CODES = setOf(
+    "checkpoint-head-drift",
+    "checkpoint-branch-drift",
+    "checkpoint-head-unverified",
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -66,6 +77,8 @@ fun InboxScreen(
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var busyKey by remember { mutableStateOf<String?>(null) }
+    var driftConfirmCp by remember { mutableStateOf<Pair<CheckpointDto, String>?>(null) }
+    var reloadJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(profile.id, cachedPair) {
         cachedPair?.first?.let { cached ->
@@ -74,10 +87,11 @@ fun InboxScreen(
     }
 
     fun reload() {
+        reloadJob?.cancel()
         loading = true
         errorMsg = null
-        scope.launch {
-            runCatching { repository.loadInbox(profile) }
+        reloadJob = scope.launch {
+            runCatching { MobileWireOps.loadInboxLive(repository.rpc, profile) }
                 .onSuccess {
                     snapshot = it
                     syncedAtMs = System.currentTimeMillis()
@@ -89,21 +103,27 @@ fun InboxScreen(
         }
     }
 
-    LaunchedEffect(profile.id, refreshSignal) { reload() }
+    LaunchedEffect(profile.id, profile.origin, refreshSignal) { reload() }
 
     fun runApproval(run: AgentRunDto, decision: String) {
         val approvalId = run.pendingApprovalId ?: return
+        val normalized = MobileWireOps.normalizeApprovalDecision(decision)
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         val execute = {
-            busyKey = "$approvalId:$decision"
+            busyKey = "$approvalId:$normalized"
+            errorMsg = null
             scope.launch {
-                runCatching { repository.decideApproval(profile, run.runId, approvalId, decision) }
+                runCatching { MobileWireOps.decideApprovalLive(repository.rpc, profile, run.runId, approvalId, normalized) }
                     .onFailure { errorMsg = it.message ?: "审批提交失败" }
                 busyKey = null
                 reload()
             }
         }
-        if (decision == "approve" && profile.requireBiometricForApprovals && activity != null) {
+        if (normalized == "allow" && profile.requireBiometricForApprovals) {
+            if (activity == null) {
+                errorMsg = "无法调起系统生物识别确认界面"
+                return
+            }
             BiometricGate.confirm(
                 activity = activity,
                 title = "确认批准高危操作",
@@ -113,6 +133,24 @@ fun InboxScreen(
             )
         } else {
             execute()
+        }
+    }
+
+    fun resumeCheckpoint(cp: CheckpointDto, allowDrift: Boolean) {
+        busyKey = cp.checkpointId
+        errorMsg = null
+        scope.launch {
+            runCatching { MobileWireOps.actCheckpointLive(repository.rpc, profile, cp.checkpointId, resume = true, allowHeadDrift = allowDrift) }
+                .onFailure { err ->
+                    val code = (err as? StudioRpcException)?.code
+                    if (!allowDrift && code in DRIFT_ERROR_CODES) {
+                        driftConfirmCp = cp to (err.message ?: "工作区 HEAD 或分支已发生变化")
+                    } else {
+                        errorMsg = err.message ?: "恢复检查点失败"
+                    }
+                }
+            busyKey = null
+            reload()
         }
     }
 
@@ -144,8 +182,8 @@ fun InboxScreen(
                     }
                     TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
                 }
-                if (errorMsg != null) {
-                    Text(errorMsg!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                errorMsg?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
             }
 
@@ -161,11 +199,13 @@ fun InboxScreen(
                     ApprovalCard(
                         run = run,
                         busy = busyKey?.startsWith(run.pendingApprovalId ?: "") == true,
-                        onApprove = { runApproval(run, "approve") },
+                        onApprove = { runApproval(run, "allow") },
                         onDeny = { runApproval(run, "deny") },
                         onInterrupt = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             scope.launch {
                                 runCatching { repository.interruptRun(profile, run.runId) }
+                                    .onFailure { errorMsg = it.message ?: "中断运行失败" }
                                 reload()
                             }
                         },
@@ -185,20 +225,12 @@ fun InboxScreen(
                     CheckpointCard(
                         checkpoint = cp,
                         busy = busyKey == cp.checkpointId,
-                        onResume = {
-                            busyKey = cp.checkpointId
-                            scope.launch {
-                                runCatching { repository.actCheckpoint(profile, cp.checkpointId, true) }
-                                    .onFailure { errorMsg = it.message }
-                                busyKey = null
-                                reload()
-                            }
-                        },
+                        onResume = { resumeCheckpoint(cp, allowDrift = false) },
                         onCancel = {
                             busyKey = cp.checkpointId
                             scope.launch {
-                                runCatching { repository.actCheckpoint(profile, cp.checkpointId, false) }
-                                    .onFailure { errorMsg = it.message }
+                                runCatching { MobileWireOps.actCheckpointLive(repository.rpc, profile, cp.checkpointId, resume = false) }
+                                    .onFailure { errorMsg = it.message ?: "取消检查点失败" }
                                 busyKey = null
                                 reload()
                             }
@@ -219,14 +251,18 @@ fun InboxScreen(
                     TriageCard(
                         item = item,
                         onDismiss = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
-                                runCatching { repository.resolveTriage(profile, item.triageId, "dismissed") }
+                                runCatching { MobileWireOps.resolveTriageLive(repository.rpc, profile, item.triageId, "dismissed") }
+                                    .onFailure { errorMsg = it.message ?: "忽略分诊失败" }
                                 reload()
                             }
                         },
-                        onArchive = {
+                        onPromote = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
-                                runCatching { repository.resolveTriage(profile, item.triageId, "archived") }
+                                runCatching { MobileWireOps.resolveTriageLive(repository.rpc, profile, item.triageId, "promoted") }
+                                    .onFailure { errorMsg = it.message ?: "标记采纳失败" }
                                 reload()
                             }
                         },
@@ -257,6 +293,34 @@ fun InboxScreen(
             item { Spacer(Modifier.height(20.dp)) }
         }
     }
+
+    val pendingDrift = driftConfirmCp
+    if (pendingDrift != null) {
+        AlertDialog(
+            onDismissRequest = { driftConfirmCp = null },
+            title = { Text("检测到代码或分支漂移") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(pendingDrift.second, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "请确认当前分支状态符合预期，再强制恢复过夜检查点「${pendingDrift.first.title}」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val cp = pendingDrift.first
+                    driftConfirmCp = null
+                    resumeCheckpoint(cp, allowDrift = true)
+                }) { Text("确认漂移并恢复") }
+            },
+            dismissButton = {
+                TextButton(onClick = { driftConfirmCp = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -273,15 +337,20 @@ private fun ApprovalCard(
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = run.pendingApproval?.tool ?: "${run.backend} · 等待审批",
+                text = run.pendingApproval?.tool?.ifBlank { null } ?: "${run.backend} · 等待审批",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
-            val detail = run.pendingApproval?.summary
-                ?: run.pendingApproval?.command
-                ?: run.label
+            val detail = run.pendingApproval?.command?.ifBlank { null }
+                ?: run.pendingApproval?.summary?.ifBlank { null }
+                ?: run.label?.ifBlank { null }
                 ?: "Run ${run.runId}"
-            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = MobileWireOps.redactSecrets(detail, 360),
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onApprove, enabled = !busy) { Text("批准") }
                 OutlinedButton(
@@ -326,7 +395,7 @@ private fun CheckpointCard(
 private fun TriageCard(
     item: TriageItemDto,
     onDismiss: () -> Unit,
-    onArchive: () -> Unit,
+    onPromote: () -> Unit,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -346,7 +415,7 @@ private fun TriageCard(
                 Text(item.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = onArchive) { Text("已阅归档") }
+                TextButton(onClick = onPromote) { Text("标记采纳") }
                 TextButton(onClick = onDismiss) { Text("忽略") }
             }
         }

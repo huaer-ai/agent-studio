@@ -11,6 +11,7 @@ import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.BiometricGate
 import ai.agentstudio.android.util.MobilePrOps
+import ai.agentstudio.android.util.MobileWireOps
 import ai.agentstudio.android.util.PrBindingDto
 import ai.agentstudio.android.util.PrCiLogsDto
 import ai.agentstudio.android.util.PrReviewThreadDto
@@ -109,7 +110,7 @@ fun PrCenterScreen(
         }
     }
 
-    LaunchedEffect(workspace.workspaceId) { reload() }
+    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId) { reload() }
 
     Scaffold(
         topBar = {
@@ -200,7 +201,7 @@ fun PrCenterScreen(
                         PrStatusSummaryCard(
                             binding = current,
                             onOpenExternal = {
-                                if (current.webUrl.isNotBlank()) {
+                                if (MobileWireOps.isSafeHttpUrl(current.webUrl)) {
                                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(current.webUrl))) }
                                 }
                             },

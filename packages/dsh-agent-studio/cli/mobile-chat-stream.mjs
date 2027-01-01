@@ -180,10 +180,12 @@ export function installChatStreamRoute({ webServer, admit, ctx, isTrustedOrigin 
               const messages = normalizeHistoryRecords(frame.records ?? []);
               const activeStream = summarizeActiveAttempt(frame.assistantStream?.activeAttempt);
               const running = Boolean(activeStream || frame.projections?.values?.running);
+              const firstSeq = messages.find(m => Number.isInteger(m?.seq) && m.seq > 0)?.seq ?? null;
               write(formatSse('snapshot', {
                 session_id: sessionId,
                 cursor: Number.isInteger(frame.cursor) ? frame.cursor : 0,
                 has_more: Boolean(frame.hasMore),
+                ...(frame.hasMore && firstSeq ? { next_before_seq: firstSeq } : {}),
                 running,
                 messages,
                 ...(activeStream ? { active_stream: activeStream } : {}),
@@ -213,13 +215,17 @@ export function installChatStreamRoute({ webServer, admit, ctx, isTrustedOrigin 
           }
         } else {
           const page = await controller.events({ address: { kind: 'session', sessionId }, maxMessages: 40 }, ac.signal);
+          const messages = normalizeHistoryRecords(page?.records ?? []);
+          const firstSeq = messages.find(m => Number.isInteger(m?.seq) && m.seq > 0)?.seq ?? null;
           write(formatSse('snapshot', {
             session_id: sessionId,
             cursor: Number.isInteger(page?.cursor) ? page.cursor : 0,
             has_more: Boolean(page?.hasMore),
+            ...(page?.hasMore && firstSeq ? { next_before_seq: firstSeq } : {}),
             running: false,
-            messages: normalizeHistoryRecords(page?.records ?? []),
+            messages,
           }));
+          write(formatSse('error', { code: 'stream-unsupported', message: 'live stream unsupported; fallback to polling' }));
         }
       } catch (err) {
         if (!closed && !ac.signal.aborted) {

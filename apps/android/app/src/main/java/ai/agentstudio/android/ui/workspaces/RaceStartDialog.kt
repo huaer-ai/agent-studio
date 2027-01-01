@@ -21,10 +21,10 @@ import androidx.compose.ui.unit.sp
 
 private val RACE_BACKENDS = listOf(
     "codex" to "Codex",
-    "claude" to "Claude",
-    "gemini" to "Gemini",
+    "claude-code" to "Claude Code",
     "opencode" to "OpenCode",
     "agy" to "AGY",
+    "dsh" to "DSH Native",
 )
 
 @Composable
@@ -33,7 +33,7 @@ fun StartRaceDialog(
     onDismiss: () -> Unit,
 ) {
     var prompt by remember { mutableStateOf("") }
-    var selected by remember { mutableStateOf(listOf("codex", "claude")) }
+    var selected by remember { mutableStateOf(listOf("codex", "claude-code")) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

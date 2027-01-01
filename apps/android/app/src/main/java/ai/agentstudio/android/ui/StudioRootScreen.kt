@@ -83,6 +83,7 @@ fun StudioRootScreen(
     initialDeepLink: String?,
     initialTargetTab: String?,
     onDeepLinkConsumed: () -> Unit,
+    onTargetTabConsumed: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -101,7 +102,20 @@ fun StudioRootScreen(
     var inboxBadge by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(initialTargetTab) {
-        MainTab.entries.firstOrNull { it.id == initialTargetTab }?.let { currentTab = it }
+        if (!initialTargetTab.isNullOrBlank()) {
+            MainTab.entries.firstOrNull { it.id == initialTargetTab }?.let {
+                currentTab = it
+                overlay = OverlayRoute.None
+            }
+            onTargetTabConsumed()
+        }
+    }
+
+    LaunchedEffect(activeProfile?.id) {
+        // Never leave stale workspace/chat overlays open when switching consoles.
+        if (overlay !is OverlayRoute.Pairing && overlay !is OverlayRoute.QrScanner) {
+            overlay = OverlayRoute.None
+        }
     }
 
     LaunchedEffect(initialDeepLink) {
@@ -202,7 +216,8 @@ fun StudioRootScreen(
             }
             is OverlayRoute.Chat -> activeProfile?.let { profile ->
                 SessionChatScreen(
-                    profile, app.repository, route.sessionId, route.title, refreshSignal,
+                    profile, app.repository, route.sessionId, route.title,
+                    snapshotCache = app.snapshotCache,
                     onBack = { overlay = OverlayRoute.None },
                     onOpenSession = { nextSid, nextTitle -> overlay = OverlayRoute.Chat(nextSid, nextTitle) },
                 )

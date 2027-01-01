@@ -367,6 +367,46 @@ private fun MarkdownBody(text: String) {
                         }
                     }
                 }
+                is MdBlock.TaskItem -> {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = if (block.checked) "☑" else "☐",
+                            color = if (block.checked) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = MarkdownParser.formatInline(block.text, inlineBg, inlineFg),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                is MdBlock.Divider -> {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                }
+                is MdBlock.Table -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.horizontalScroll(rememberScrollState()).padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                for (cell in block.headers) {
+                                    Text(cell, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            HorizontalDivider()
+                            for (row in block.rows) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    for (cell in row) {
+                                        Text(cell, style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 is MdBlock.Paragraph -> {
                     Text(
                         text = MarkdownParser.formatInline(block.text, inlineBg, inlineFg),

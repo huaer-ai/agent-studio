@@ -1,5 +1,6 @@
 // Per-run & fleet-wide token, USD cost, tool-call, and wall-clock duration aggregator.
 // Works seamlessly over Schema 19 `run_events` + live coordinator streams with zero schema changes.
+import { redactForgeSecrets } from './extensions-port.mjs';
 
 const MAX_TOKENS = 1e12;
 const MAX_COST_USD = 1e6;
@@ -320,14 +321,15 @@ export function extractPendingApprovalDetail(ev) {
     ? `${filePath ? `${filePath}\n` : ''}- ${String(inp.old_string ?? '').slice(0, 400)}\n+ ${String(inp.new_string ?? '').slice(0, 400)}`
     : '';
   const rawSummary = String(req.summary || req.description || d.summary || cmd || filePath || '').trim();
-  const detailText = (cmd || editDetail || rawSummary).slice(0, 2000);
+  const safeSummary = redactForgeSecrets(rawSummary).slice(0, 240);
+  const safeDetailText = redactForgeSecrets((cmd || editDetail || rawSummary).slice(0, 2000));
   return {
     approval_id: String(d.approval_id ?? ''),
-    tool_name: toolName.slice(0, 80),
-    summary: rawSummary.slice(0, 240),
+    tool_name: redactForgeSecrets(toolName).slice(0, 80),
+    summary: safeSummary,
     ...(filePath ? { file_path: filePath.slice(0, 260) } : {}),
-    ...(detailText ? { detail_text: detailText } : {}),
+    ...(safeDetailText ? { detail_text: safeDetailText } : {}),
     truncated: Boolean(d.truncated || req.truncated || d.incomplete || req.incomplete),
-    has_details: Boolean(toolName || rawSummary || detailText),
+    has_details: Boolean(toolName || safeSummary || safeDetailText),
   };
 }
