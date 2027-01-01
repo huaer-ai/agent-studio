@@ -235,7 +235,7 @@ class WaveSWireContractTest {
     }
 
     @Test
-    fun `Wave T terminal WS URL/frame parser and self-hosted APK release checker work end-to-end`() {
+    fun `Wave T terminal WS URL and frame parser and self-hosted APK release checker work end-to-end`() {
         assertEquals(
             "wss://studio.example.com/agent-studio-terminal/ws?term_id=term_1&after_seq=12",
             TerminalWsClient.buildWsUrl("https://studio.example.com/", "term_1", 12),
