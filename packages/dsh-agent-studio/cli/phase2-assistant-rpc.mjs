@@ -326,6 +326,8 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     case 'session.fork':
     case 'session.models.available':
     case 'mobile.pair.info':
+    case 'mobile.channels.list':
+    case 'mobile.channels.save':
     case 'pr.review_guide':
       return dispatchMobileChatRpc(method, input, signal, principal, {
         ctx, router, store, hosts, workspaces, profiles, git, projects, budgetLedger, assistantTasks,
