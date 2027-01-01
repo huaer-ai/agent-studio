@@ -5,6 +5,7 @@ import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.SessionSummaryDto
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileMoatOps
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -24,6 +25,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -34,10 +37,13 @@ fun AssistantScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     refreshSignal: Int,
+    snapshotCache: LocalSnapshotCache? = null,
     onOpenChat: (sessionId: String, title: String) -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    var snapshot by remember { mutableStateOf(AssistantSnapshot()) }
+    val cachedPair = remember(profile.id, snapshotCache) { snapshotCache?.loadAssistant(profile.id) }
+    var snapshot by remember(profile.id) { mutableStateOf(cachedPair?.first ?: AssistantSnapshot()) }
     var searchQuery by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<SessionSummaryDto>?>(null) }
     var pane by remember { mutableStateOf("sessions") }
@@ -51,7 +57,10 @@ fun AssistantScreen(
         errText = null
         scope.launch {
             runCatching { repository.loadAssistant(profile) }
-                .onSuccess { snapshot = it }
+                .onSuccess {
+                    snapshot = it
+                    snapshotCache?.saveAssistant(profile.id, it)
+                }
                 .onFailure { errText = it.message ?: "助手数据加载失败" }
             loading = false
         }
@@ -123,9 +132,21 @@ fun AssistantScreen(
 
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = pane == "sessions", onClick = { pane = "sessions" }, label = { Text("会话") })
-                    FilterChip(selected = pane == "schedules", onClick = { pane = "schedules" }, label = { Text("定时 (${snapshot.schedules.size})") })
-                    FilterChip(selected = pane == "vault", onClick = { pane = "vault" }, label = { Text("SOUL & 记忆") })
+                    FilterChip(
+                        selected = pane == "sessions",
+                        onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "sessions" },
+                        label = { Text("会话") },
+                    )
+                    FilterChip(
+                        selected = pane == "schedules",
+                        onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "schedules" },
+                        label = { Text("定时 (${snapshot.schedules.size})") },
+                    )
+                    FilterChip(
+                        selected = pane == "vault",
+                        onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "vault" },
+                        label = { Text("SOUL & 记忆") },
+                    )
                 }
                 noticeText?.let { Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall) }
                 errText?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }

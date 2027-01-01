@@ -5,6 +5,7 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.data.WorkspacesSnapshot
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileGitOps
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -16,6 +17,8 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -27,6 +30,7 @@ fun WorkspacesScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     refreshSignal: Int,
+    snapshotCache: LocalSnapshotCache? = null,
     onOpenDiff: (WorkspaceDto) -> Unit,
     onOpenPr: (WorkspaceDto) -> Unit = {},
     onOpenRaceVerify: (WorkspaceDto) -> Unit = {},
@@ -34,8 +38,10 @@ fun WorkspacesScreen(
     onOpenPreview: (WorkspaceDto) -> Unit,
     onOpenChat: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    var snapshot by remember { mutableStateOf(WorkspacesSnapshot()) }
+    val cachedPair = remember(profile.id, snapshotCache) { snapshotCache?.loadWorkspaces(profile.id) }
+    var snapshot by remember(profile.id) { mutableStateOf(cachedPair?.first ?: WorkspacesSnapshot()) }
     var loading by remember { mutableStateOf(false) }
     var creatingChatFor by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -45,7 +51,10 @@ fun WorkspacesScreen(
         errorMsg = null
         scope.launch {
             runCatching { repository.loadWorkspaces(profile) }
-                .onSuccess { snapshot = it }
+                .onSuccess {
+                    snapshot = it
+                    snapshotCache?.saveWorkspaces(profile.id, it)
+                }
                 .onFailure { errorMsg = it.message ?: "加载工作区失败" }
             loading = false
         }
@@ -178,6 +187,7 @@ fun WorkspacesScreen(
                             if (run.state == "running") {
                                 TextButton(
                                     onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         scope.launch {
                                             runCatching { repository.interruptRun(profile, run.runId) }
                                             reload()

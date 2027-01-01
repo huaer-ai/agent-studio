@@ -10,6 +10,7 @@ import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.CreatedPrInfo
 import ai.agentstudio.android.util.DiffHunkParser
 import ai.agentstudio.android.util.MobileGitOps
+import androidx.compose.animation.*
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -23,11 +24,14 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -41,6 +45,7 @@ fun DiffViewerScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val dark = isSystemInDarkTheme()
     var branch by remember { mutableStateOf("") }
@@ -127,6 +132,12 @@ fun DiffViewerScreen(
     }
 
     LaunchedEffect(workspace.workspaceId) { reloadStatus() }
+    LaunchedEffect(statusNotice) {
+        if (statusNotice != null) {
+            delay(3500L)
+            statusNotice = null
+        }
+    }
 
     val stagedFiles = remember(files) { files.filter { it.staged } }
     val unstagedFiles = remember(files) { files.filter { !it.staged } }
@@ -158,10 +169,17 @@ fun DiffViewerScreen(
             )
         },
         bottomBar = {
-            if (selectedLines.isNotEmpty() && selectedFile != null) {
+            AnimatedVisibility(
+                visible = selectedLines.isNotEmpty() && selectedFile != null,
+                enter = slideInVertically { it } + fadeIn(),
+                exit = slideOutVertically { it } + fadeOut(),
+            ) {
                 Surface(tonalElevation = 4.dp, shadowElevation = 4.dp) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -172,7 +190,10 @@ fun DiffViewerScreen(
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(onClick = { selectedLineKeys = emptySet() }) { Text("清空") }
-                        Button(onClick = { showAnnotateDialog = true }) { Text("发给 Agent") }
+                        Button(onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            showAnnotateDialog = true
+                        }) { Text("发给 Agent") }
                     }
                 }
             }
@@ -318,16 +339,21 @@ fun DiffViewerScreen(
                                 dark = dark,
                                 selectedLineKeys = selectedLineKeys,
                                 onToggleLine = { key ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     selectedLineKeys = if (key in selectedLineKeys) selectedLineKeys - key else selectedLineKeys + key
                                 },
                                 onStageOrUnstage = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     val act = if (curFile.staged) "unstage" else "stage"
                                     val msg = if (curFile.staged) "已撤回 Hunk #${hunk.index + 1}" else "已暂存 Hunk #${hunk.index + 1}"
                                     runGitAction(msg) {
                                         MobileGitOps.applyHunk(repository.rpc, profile, workspace.workspaceId, curFile.path, hunk.index, act)
                                     }
                                 },
-                                onRequestRevert = { revertHunkIndex = hunk.index },
+                                onRequestRevert = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    revertHunkIndex = hunk.index
+                                },
                             )
                         }
                         item { Spacer(Modifier.height(16.dp)) }

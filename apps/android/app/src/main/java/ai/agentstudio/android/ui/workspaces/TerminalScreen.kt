@@ -1,26 +1,41 @@
 package ai.agentstudio.android.ui.workspaces
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.AnsiTextParser
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -55,8 +70,9 @@ fun TerminalScreen(
     workspace: WorkspaceDto,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
     val scrollState = rememberScrollState()
     var termId by remember(workspace.workspaceId) { mutableStateOf<String?>(null) }
     var lastSeq by remember(workspace.workspaceId) { mutableIntStateOf(0) }
@@ -65,10 +81,21 @@ fun TerminalScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var opening by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
+    var pendingAutoScroll by remember(workspace.workspaceId) { mutableStateOf(false) }
 
     val defaultFg = Color(0xFFE5E7EB)
     val styledOutput = remember(rawOutputBuf) {
         AnsiTextParser.toAnnotatedString(rawOutputBuf, defaultFg)
+    }
+    val isNearBottom by remember {
+        derivedStateOf { scrollState.maxValue <= 0 || scrollState.value >= scrollState.maxValue - 140 }
+    }
+
+    LaunchedEffect(copiedNotice) {
+        if (copiedNotice) {
+            delay(1500L)
+            copiedNotice = false
+        }
     }
 
     fun ensureTerminal() {
@@ -103,12 +130,19 @@ fun TerminalScreen(
             runCatching { repository.readTerminal(profile, id, afterSeq = lastSeq) }
                 .onSuccess { res ->
                     if (res.content.isNotEmpty()) {
+                        if (isNearBottom) pendingAutoScroll = true
                         rawOutputBuf = (rawOutputBuf + res.content).takeLast(40_000)
-                        scrollState.animateScrollTo(scrollState.maxValue)
                     }
                     if (res.seq > lastSeq) lastSeq = res.seq
                 }
             delay(850)
+        }
+    }
+
+    LaunchedEffect(scrollState.maxValue, pendingAutoScroll) {
+        if (pendingAutoScroll) {
+            runCatching { scrollState.scrollTo(scrollState.maxValue) }
+            pendingAutoScroll = false
         }
     }
 
@@ -121,9 +155,12 @@ fun TerminalScreen(
     }
 
     fun sendLine() {
+        if (termId == null) return
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         val cmd = commandInput
         commandInput = ""
         sendBytes("$cmd\n")
+        scope.launch { runCatching { scrollState.animateScrollTo(scrollState.maxValue) } }
     }
 
     Scaffold(
@@ -148,7 +185,9 @@ fun TerminalScreen(
                     TextButton(
                         enabled = styledOutput.text.isNotEmpty(),
                         onClick = {
-                            clipboard.setText(AnnotatedString(styledOutput.text))
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("terminal-output", styledOutput.text))
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             copiedNotice = true
                         },
                     ) { Text(if (copiedNotice) "已复制" else "复制") }
@@ -160,7 +199,13 @@ fun TerminalScreen(
             )
         },
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding(),
+        ) {
             if (opening) LinearProgressIndicator(Modifier.fillMaxWidth())
             errorMsg?.let {
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
@@ -170,26 +215,50 @@ fun TerminalScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(Color(0xFF0D0E12))
-                    .verticalScroll(scrollState)
-                    .padding(12.dp),
+                    .background(Color(0xFF0D0E12)),
             ) {
-                if (styledOutput.isEmpty()) {
-                    Text(
-                        text = "等待远端终端输出…",
-                        color = Color(0xFF94A3B8),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
-                } else {
-                    Text(
-                        text = styledOutput,
-                        color = defaultFg,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                        .padding(12.dp),
+                ) {
+                    if (styledOutput.isEmpty()) {
+                        Text(
+                            text = "等待远端终端输出…",
+                            color = Color(0xFF94A3B8),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
+                    } else {
+                        SelectionContainer {
+                            Text(
+                                text = styledOutput,
+                                color = defaultFg,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = !isNearBottom && styledOutput.isNotEmpty(),
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                ) {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            scope.launch { runCatching { scrollState.animateScrollTo(scrollState.maxValue) } }
+                        },
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Icon(Icons.Default.ArrowDownward, contentDescription = "滚到底部", modifier = Modifier.size(18.dp))
+                    }
                 }
             }
 
@@ -208,6 +277,9 @@ fun TerminalScreen(
                             enabled = termId != null,
                             onClick = {
                                 val id = termId ?: return@AssistChip
+                                haptic.performHapticFeedback(
+                                    if (isDanger) HapticFeedbackType.LongPress else HapticFeedbackType.TextHandleMove,
+                                )
                                 if (sk.isSignal) {
                                     scope.launch { runCatching { repository.signalTerminal(profile, id, sk.bytes) } }
                                 } else if (sk.label == "Ctrl+L") {
@@ -243,10 +315,20 @@ fun TerminalScreen(
                         onValueChange = { commandInput = it },
                         placeholder = { Text("输入 Shell 命令…") },
                         singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { sendLine() }),
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = { sendLine() }, enabled = termId != null) {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "执行", tint = StudioColors.Accent)
+                    FilledIconButton(
+                        onClick = { sendLine() },
+                        enabled = termId != null,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = StudioColors.Accent,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "执行")
                     }
                 }
             }

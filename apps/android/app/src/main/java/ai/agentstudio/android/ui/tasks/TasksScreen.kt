@@ -44,6 +44,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import ai.agentstudio.android.data.ConsoleProfile
@@ -51,6 +53,7 @@ import ai.agentstudio.android.data.ProjectDto
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkTaskDto
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.LocalSnapshotCache
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -75,11 +78,14 @@ fun TasksScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     refreshSignal: Int,
+    snapshotCache: LocalSnapshotCache? = null,
     onOpenTask: (WorkTaskDto) -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    var tasks by remember { mutableStateOf<List<WorkTaskDto>>(emptyList()) }
-    var projects by remember { mutableStateOf<List<ProjectDto>>(emptyList()) }
+    val cached = remember(profile.id, snapshotCache) { snapshotCache?.loadTasks(profile.id) }
+    var tasks by remember(profile.id) { mutableStateOf(cached?.tasks ?: emptyList()) }
+    var projects by remember(profile.id) { mutableStateOf(cached?.projects ?: emptyList()) }
     var selectedProjectId by remember { mutableStateOf<String?>(null) }
     var selectedColId by remember { mutableStateOf("in_progress") }
     var loading by remember { mutableStateOf(false) }
@@ -94,8 +100,11 @@ fun TasksScreen(
                 coroutineScope {
                     val pDef = async { runCatching { repository.loadProjects(profile) }.getOrDefault(emptyList()) }
                     val tDef = async { repository.loadTasks(profile, includeClosed = true) }
-                    projects = pDef.await()
-                    tasks = tDef.await()
+                    val loadedProjects = pDef.await()
+                    val loadedTasks = tDef.await()
+                    projects = loadedProjects
+                    tasks = loadedTasks
+                    snapshotCache?.saveTasks(profile.id, loadedTasks, loadedProjects)
                 }
             }.onFailure { errorMsg = it.message ?: "加载任务失败" }
             loading = false
@@ -118,7 +127,12 @@ fun TasksScreen(
 
     Scaffold(
         floatingActionButton = {
-            FloatingActionButton(onClick = { showCreate = true }) {
+            FloatingActionButton(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showCreate = true
+                },
+            ) {
                 Icon(Icons.Default.Add, contentDescription = "新建任务")
             }
         },
@@ -208,6 +222,7 @@ fun TasksScreen(
                         task = task,
                         onClick = { onOpenTask(task) },
                         onQuickMove = { nextStatus ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
                                 runCatching { repository.updateTask(profile, task.taskId, status = nextStatus) }
                                     .onFailure { errorMsg = it.message }

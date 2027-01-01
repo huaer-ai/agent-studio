@@ -63,6 +63,7 @@ fun PairingScreen(
     onConnected: () -> Unit,
     onBack: () -> Unit,
     onBackgroundToggle: (Boolean) -> Unit,
+    onConsoleRemoved: (String) -> Unit = {},
 ) {
     val storeState by consoleStore.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -295,6 +296,7 @@ fun PairingScreen(
                                 onClick = {
                                     consoleStore.removeConsole(item.id)
                                     channelStore.removeConsole(item.id)
+                                    onConsoleRemoved(item.id)
                                 },
                             ) {
                                 Icon(Icons.Default.Delete, contentDescription = "移除")

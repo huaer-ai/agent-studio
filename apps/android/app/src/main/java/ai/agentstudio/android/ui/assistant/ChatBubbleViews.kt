@@ -1,31 +1,61 @@
 package ai.agentstudio.android.ui.assistant
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.MarkdownParser
 import ai.agentstudio.android.util.MdBlock
 import ai.agentstudio.android.util.StreamChatMessage
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+
+private fun copyPlainText(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
 
 @Composable
 fun RichMessageBubble(msg: StreamChatMessage) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val isUser = msg.role == "user"
     val isTool = msg.role == "tool"
     val align = if (isUser) Alignment.End else Alignment.Start
@@ -34,12 +64,25 @@ fun RichMessageBubble(msg: StreamChatMessage) {
         isTool -> if (msg.toolIsError) StudioColors.Danger.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainerHigh
         else -> MaterialTheme.colorScheme.surfaceContainer
     }
+    val bubbleShape = RoundedCornerShape(
+        topStart = 16.dp,
+        topEnd = 16.dp,
+        bottomStart = if (isUser) 16.dp else 4.dp,
+        bottomEnd = if (isUser) 4.dp else 16.dp,
+    )
+    var copiedReply by remember(msg.seq, msg.text) { mutableStateOf(false) }
+    LaunchedEffect(copiedReply) {
+        if (copiedReply) {
+            delay(1500L)
+            copiedReply = false
+        }
+    }
 
     Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = align) {
         Surface(
             color = container,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.widthIn(max = 336.dp),
+            shape = bubbleShape,
+            modifier = Modifier.widthIn(max = 340.dp).animateContentSize(),
         ) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (isTool) {
@@ -67,10 +110,48 @@ fun RichMessageBubble(msg: StreamChatMessage) {
                         )
                     }
                     if (msg.text.isNotBlank()) {
-                        MarkdownBody(text = msg.text)
+                        SelectionContainer {
+                            MarkdownBody(text = msg.text)
+                        }
                     }
-                    if (msg.interrupted) {
-                        Text("已中止", style = MaterialTheme.typography.labelSmall, color = StudioColors.Warn)
+                    if (msg.interrupted || (!isUser && msg.text.isNotBlank())) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (msg.interrupted) {
+                                Text("已中止", style = MaterialTheme.typography.labelSmall, color = StudioColors.Warn)
+                            } else {
+                                Spacer(Modifier.width(1.dp))
+                            }
+                            if (!isUser && msg.text.isNotBlank()) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            copyPlainText(context, "agent-reply", msg.text)
+                                            copiedReply = true
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (copiedReply) Icons.Default.Check else Icons.Default.ContentCopy,
+                                        contentDescription = "复制回复",
+                                        tint = if (copiedReply) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        text = if (copiedReply) "已复制" else "复制",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (copiedReply) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -84,18 +165,32 @@ fun StreamingDraftBubble(
     reasoning: String,
     toolCalls: List<String>,
 ) {
+    val pulse = rememberInfiniteTransition(label = "stream-pulse")
+    val dotAlpha by pulse.animateFloat(
+        initialValue = 0.3f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+        label = "stream-dot",
+    )
+
     Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.widthIn(max = 336.dp),
+            shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 4.dp, bottomEnd = 16.dp),
+            modifier = Modifier.widthIn(max = 340.dp),
         ) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
+                    Box(
+                        Modifier
+                            .size(8.dp)
+                            .alpha(dotAlpha)
+                            .clip(CircleShape)
+                            .background(StudioColors.Accent),
+                    )
                     Text(
                         "实时流式输出中…",
                         style = MaterialTheme.typography.labelSmall,
@@ -134,7 +229,11 @@ private fun CollapsibleReasoningCard(reasoning: String, defaultExpanded: Boolean
                 Text("思考过程", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(if (expanded) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
             }
-            if (expanded) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
                 Text(
                     text = reasoning.take(1800),
                     style = MaterialTheme.typography.bodySmall,
@@ -162,22 +261,29 @@ private fun CollapsibleToolCard(toolName: String, isError: Boolean, output: Stri
             )
             Text(if (expanded) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
         }
-        if (expanded && output.isNotBlank()) {
-            Text(
-                text = output.take(1200),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        AnimatedVisibility(
+            visible = expanded && output.isNotBlank(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            SelectionContainer {
+                Text(
+                    text = output.take(1200),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun MarkdownBody(text: String) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val dark = isSystemInDarkTheme()
-    val clipboard = LocalClipboardManager.current
     val blocks = remember(text) { MarkdownParser.parseBlocks(text) }
     val inlineBg = if (dark) Color(0xFF1F2937) else Color(0xFFE2E8F0)
     val inlineFg = if (dark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
@@ -215,6 +321,12 @@ private fun MarkdownBody(text: String) {
                 }
                 is MdBlock.CodeBlock -> {
                     var copied by remember(block.code) { mutableStateOf(false) }
+                    LaunchedEffect(copied) {
+                        if (copied) {
+                            delay(1500L)
+                            copied = false
+                        }
+                    }
                     Surface(
                         color = Color(0xFF0D1117),
                         shape = RoundedCornerShape(8.dp),
@@ -235,9 +347,10 @@ private fun MarkdownBody(text: String) {
                                 Text(
                                     text = if (copied) "已复制" else "复制",
                                     fontSize = 11.sp,
-                                    color = Color(0xFF60A5FA),
+                                    color = if (copied) StudioColors.Ok else Color(0xFF60A5FA),
                                     modifier = Modifier.clickable {
-                                        clipboard.setText(AnnotatedString(block.code))
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        copyPlainText(context, "code-block", block.code)
                                         copied = true
                                     },
                                 )

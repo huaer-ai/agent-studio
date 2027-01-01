@@ -29,7 +29,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
@@ -41,6 +43,7 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.TriageItemDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.BiometricGate
+import ai.agentstudio.android.util.LocalSnapshotCache
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -49,16 +52,26 @@ fun InboxScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     refreshSignal: Int,
+    snapshotCache: LocalSnapshotCache? = null,
     onBadgeCountChanged: (Int) -> Unit,
 ) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    var snapshot by remember { mutableStateOf(InboxSnapshot()) }
+    val cachedPair = remember(profile.id, snapshotCache) { snapshotCache?.loadInbox(profile.id) }
+    var snapshot by remember(profile.id) { mutableStateOf(cachedPair?.first ?: InboxSnapshot()) }
+    var syncedAtMs by remember(profile.id) { mutableStateOf(cachedPair?.second ?: 0L) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var busyKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(profile.id, cachedPair) {
+        cachedPair?.first?.let { cached ->
+            onBadgeCountChanged(cached.pendingApprovalRuns.size + cached.checkpoints.size + cached.triageItems.count { t -> t.priority == "urgent" })
+        }
+    }
 
     fun reload() {
         loading = true
@@ -67,6 +80,8 @@ fun InboxScreen(
             runCatching { repository.loadInbox(profile) }
                 .onSuccess {
                     snapshot = it
+                    syncedAtMs = System.currentTimeMillis()
+                    snapshotCache?.saveInbox(profile.id, it)
                     onBadgeCountChanged(it.pendingApprovalRuns.size + it.checkpoints.size + it.triageItems.count { t -> t.priority == "urgent" })
                 }
                 .onFailure { errorMsg = it.message ?: "刷新收件箱失败" }
@@ -78,6 +93,7 @@ fun InboxScreen(
 
     fun runApproval(run: AgentRunDto, decision: String) {
         val approvalId = run.pendingApprovalId ?: return
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         val execute = {
             busyKey = "$approvalId:$decision"
             scope.launch {
@@ -119,7 +135,13 @@ fun InboxScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("收件箱与审批", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Column {
+                        Text("收件箱与审批", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        val freshness = LocalSnapshotCache.formatFreshness(syncedAtMs)
+                        if (freshness.isNotBlank()) {
+                            Text(freshness, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                     TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
                 }
                 if (errorMsg != null) {

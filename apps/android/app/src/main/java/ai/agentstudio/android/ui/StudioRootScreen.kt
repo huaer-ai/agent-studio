@@ -21,23 +21,24 @@ import ai.agentstudio.android.ui.workspaces.PreviewWebScreen
 import ai.agentstudio.android.ui.workspaces.RaceAndVerifyScreen
 import ai.agentstudio.android.ui.workspaces.TerminalScreen
 import ai.agentstudio.android.ui.workspaces.WorkspacesScreen
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CheckBox
-import androidx.compose.material.icons.filled.Computer
-import androidx.compose.material.icons.filled.Inbox
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.collectLatest
@@ -53,6 +54,19 @@ private sealed interface OverlayRoute {
     data class RaceVerify(val workspace: WorkspaceDto) : OverlayRoute
     data class Terminal(val workspace: WorkspaceDto) : OverlayRoute
     data class Preview(val workspace: WorkspaceDto) : OverlayRoute
+
+    fun transitionKey(): String = when (this) {
+        None -> "none"
+        is Pairing -> "pairing:${prefillUrl.orEmpty()}"
+        QrScanner -> "qr"
+        is TaskDetail -> "task:${task.taskId}"
+        is Chat -> "chat:$sessionId"
+        is Diff -> "diff:${workspace.workspaceId}"
+        is PrCenter -> "pr:${workspace.workspaceId}"
+        is RaceVerify -> "race:${workspace.workspaceId}"
+        is Terminal -> "term:${workspace.workspaceId}"
+        is Preview -> "preview:${workspace.workspaceId}"
+    }
 }
 
 enum class MainTab(val id: String, val label: String) {
@@ -71,6 +85,7 @@ fun StudioRootScreen(
     onDeepLinkConsumed: () -> Unit,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val storeState by app.consoleStore.state.collectAsState()
     val channelConfigs by app.channelStore.configs.collectAsState()
     val sseState by app.sseState.collectAsState()
@@ -109,9 +124,7 @@ fun StudioRootScreen(
     }
 
     LaunchedEffect(app) {
-        app.eventTicks.collectLatest {
-            refreshSignal += 1
-        }
+        app.eventTicks.collectLatest { refreshSignal += 1 }
     }
 
     val effectiveOverlay = if (activeProfile == null && overlay == OverlayRoute.None) {
@@ -120,17 +133,45 @@ fun StudioRootScreen(
         overlay
     }
 
-    when (val route = effectiveOverlay) {
-        is OverlayRoute.QrScanner -> {
-            QrScannerScreen(
+    // Native Android system Back gesture: pop overlays cleanly, return to Inbox before exiting app.
+    val canHandleBack = when {
+        effectiveOverlay is OverlayRoute.QrScanner -> true
+        effectiveOverlay is OverlayRoute.Pairing -> activeProfile != null
+        effectiveOverlay != OverlayRoute.None -> true
+        else -> currentTab != MainTab.INBOX
+    }
+    BackHandler(enabled = canHandleBack) {
+        when (effectiveOverlay) {
+            is OverlayRoute.QrScanner -> overlay = OverlayRoute.Pairing()
+            is OverlayRoute.TaskDetail -> {
+                overlay = OverlayRoute.None
+                refreshSignal += 1
+            }
+            OverlayRoute.None -> currentTab = MainTab.INBOX
+            else -> overlay = OverlayRoute.None
+        }
+    }
+
+    AnimatedContent(
+        targetState = effectiveOverlay,
+        contentKey = { it.transitionKey() },
+        transitionSpec = {
+            when {
+                initialState == OverlayRoute.None && targetState != OverlayRoute.None ->
+                    (slideInHorizontally(tween(180)) { it / 10 } + fadeIn(tween(170))) togetherWith fadeOut(tween(130))
+                initialState != OverlayRoute.None && targetState == OverlayRoute.None ->
+                    fadeIn(tween(150)) togetherWith (slideOutHorizontally(tween(180)) { it / 10 } + fadeOut(tween(150)))
+                else -> fadeIn(tween(160)) togetherWith fadeOut(tween(130))
+            }
+        },
+        label = "root-overlay",
+    ) { route ->
+        when (route) {
+            is OverlayRoute.QrScanner -> QrScannerScreen(
                 onScanned = { raw -> overlay = OverlayRoute.Pairing(prefillUrl = raw) },
                 onClose = { overlay = OverlayRoute.Pairing() },
             )
-            return
-        }
-
-        is OverlayRoute.Pairing -> {
-            PairingScreen(
+            is OverlayRoute.Pairing -> PairingScreen(
                 consoleStore = app.consoleStore,
                 channelStore = app.channelStore,
                 repository = app.repository,
@@ -149,244 +190,217 @@ fun StudioRootScreen(
                         StudioEventsService.stop(context)
                     }
                 },
+                onConsoleRemoved = { removedId -> app.snapshotCache.clearConsole(removedId) },
             )
-            return
-        }
+            is OverlayRoute.TaskDetail -> activeProfile?.let { profile ->
+                TaskDetailScreen(
+                    profile, app.repository, route.task,
+                    onOpenSession = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                    onDeleted = { overlay = OverlayRoute.None; refreshSignal += 1 },
+                    onBack = { overlay = OverlayRoute.None; refreshSignal += 1 },
+                )
+            }
+            is OverlayRoute.Chat -> activeProfile?.let { profile ->
+                SessionChatScreen(
+                    profile, app.repository, route.sessionId, route.title, refreshSignal,
+                    onBack = { overlay = OverlayRoute.None },
+                    onOpenSession = { nextSid, nextTitle -> overlay = OverlayRoute.Chat(nextSid, nextTitle) },
+                )
+            }
+            is OverlayRoute.Diff -> activeProfile?.let { profile ->
+                DiffViewerScreen(
+                    profile, app.repository, route.workspace,
+                    onOpenPr = { overlay = OverlayRoute.PrCenter(route.workspace) },
+                    onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                    onBack = { overlay = OverlayRoute.None },
+                )
+            }
+            is OverlayRoute.PrCenter -> activeProfile?.let { profile ->
+                PrCenterScreen(
+                    profile, app.repository, route.workspace,
+                    onOpenDiff = { overlay = OverlayRoute.Diff(route.workspace) },
+                    onBack = { overlay = OverlayRoute.None },
+                )
+            }
+            is OverlayRoute.RaceVerify -> activeProfile?.let { profile ->
+                RaceAndVerifyScreen(profile, app.repository, route.workspace, onBack = { overlay = OverlayRoute.None })
+            }
+            is OverlayRoute.Terminal -> activeProfile?.let { profile ->
+                TerminalScreen(profile, app.repository, route.workspace, onBack = { overlay = OverlayRoute.None })
+            }
+            is OverlayRoute.Preview -> activeProfile?.let { profile ->
+                PreviewWebScreen(profile, app.repository, route.workspace, onBack = { overlay = OverlayRoute.None })
+            }
+            OverlayRoute.None -> {
+                val profile = activeProfile ?: return@AnimatedContent
+                val activeChannelLabel = remember(profile, channelConfigs) {
+                    app.channelStore.labelForActiveOrigin(profile)
+                }
+                val channelCount = remember(profile, channelConfigs) {
+                    app.channelStore.channelsFor(profile).size
+                }
 
-        is OverlayRoute.TaskDetail -> {
-            val profile = activeProfile ?: return
-            TaskDetailScreen(
-                profile = profile,
-                repository = app.repository,
-                initialTask = route.task,
-                onOpenSession = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
-                onDeleted = {
-                    overlay = OverlayRoute.None
-                    refreshSignal += 1
-                },
-                onBack = {
-                    overlay = OverlayRoute.None
-                    refreshSignal += 1
-                },
-            )
-            return
-        }
-
-        is OverlayRoute.Chat -> {
-            val profile = activeProfile ?: return
-            SessionChatScreen(
-                profile = profile,
-                repository = app.repository,
-                sessionId = route.sessionId,
-                initialTitle = route.title,
-                refreshSignal = refreshSignal,
-                onBack = { overlay = OverlayRoute.None },
-                onOpenSession = { nextSid, nextTitle -> overlay = OverlayRoute.Chat(nextSid, nextTitle) },
-            )
-            return
-        }
-
-        is OverlayRoute.Diff -> {
-            val profile = activeProfile ?: return
-            DiffViewerScreen(
-                profile = profile,
-                repository = app.repository,
-                workspace = route.workspace,
-                onOpenPr = { overlay = OverlayRoute.PrCenter(route.workspace) },
-                onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
-                onBack = { overlay = OverlayRoute.None },
-            )
-            return
-        }
-
-        is OverlayRoute.PrCenter -> {
-            val profile = activeProfile ?: return
-            PrCenterScreen(
-                profile = profile,
-                repository = app.repository,
-                workspace = route.workspace,
-                onOpenDiff = { overlay = OverlayRoute.Diff(route.workspace) },
-                onBack = { overlay = OverlayRoute.None },
-            )
-            return
-        }
-
-        is OverlayRoute.RaceVerify -> {
-            val profile = activeProfile ?: return
-            RaceAndVerifyScreen(
-                profile = profile,
-                repository = app.repository,
-                workspace = route.workspace,
-                onBack = { overlay = OverlayRoute.None },
-            )
-            return
-        }
-
-        is OverlayRoute.Terminal -> {
-            val profile = activeProfile ?: return
-            TerminalScreen(
-                profile = profile,
-                repository = app.repository,
-                workspace = route.workspace,
-                onBack = { overlay = OverlayRoute.None },
-            )
-            return
-        }
-
-        is OverlayRoute.Preview -> {
-            val profile = activeProfile ?: return
-            PreviewWebScreen(
-                profile = profile,
-                repository = app.repository,
-                workspace = route.workspace,
-                onBack = { overlay = OverlayRoute.None },
-            )
-            return
-        }
-
-        OverlayRoute.None -> Unit
-    }
-
-    val profile = activeProfile ?: return
-    val activeChannelLabel = remember(profile, channelConfigs) {
-        app.channelStore.labelForActiveOrigin(profile)
-    }
-    val channelCount = remember(profile, channelConfigs) {
-        app.channelStore.channelsFor(profile).size
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(
-                        modifier = Modifier
-                            .clickable { showSwitcherSheet = true }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val dotColor = when (sseState) {
-                            SseConnectionState.LIVE -> StudioColors.Ok
-                            SseConnectionState.UNAUTHORIZED -> StudioColors.Danger
-                            SseConnectionState.CONNECTING, SseConnectionState.RECONNECTING -> StudioColors.Warn
-                            SseConnectionState.IDLE -> MaterialTheme.colorScheme.outline
-                        }
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(profile.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Icon(
-                                    Icons.Default.KeyboardArrowDown,
-                                    contentDescription = "切换服务或通道",
-                                    modifier = Modifier.size(18.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                Scaffold(
+                    topBar = {
+                        TopAppBar(
+                            title = {
+                                Surface(
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showSwitcherSheet = true
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        val dotColor = when (sseState) {
+                                            SseConnectionState.LIVE -> StudioColors.Ok
+                                            SseConnectionState.UNAUTHORIZED -> StudioColors.Danger
+                                            SseConnectionState.CONNECTING, SseConnectionState.RECONNECTING -> StudioColors.Warn
+                                            SseConnectionState.IDLE -> MaterialTheme.colorScheme.outline
+                                        }
+                                        Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                                        Column {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    profile.name,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                )
+                                                Icon(
+                                                    Icons.Default.KeyboardArrowDown,
+                                                    contentDescription = "切换服务或通道",
+                                                    modifier = Modifier.size(17.dp),
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            Text(
+                                                buildString {
+                                                    append(activeChannelLabel)
+                                                    if (storeState.profiles.size > 1) append(" · ${storeState.profiles.size}服务")
+                                                    append(" · ")
+                                                    append(
+                                                        when (sseState) {
+                                                            SseConnectionState.LIVE -> "在线"
+                                                            SseConnectionState.CONNECTING -> "连接中"
+                                                            SseConnectionState.RECONNECTING -> "重连中"
+                                                            SseConnectionState.UNAUTHORIZED -> "需重新配对"
+                                                            SseConnectionState.IDLE -> "按需刷新"
+                                                        },
+                                                    )
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            actions = {
+                                TextButton(onClick = { showBudgetDialog = true }) { Text("费用") }
+                                IconButton(onClick = { overlay = OverlayRoute.Pairing() }) {
+                                    Icon(Icons.Default.Settings, contentDescription = "控制台与连接设置")
+                                }
+                            },
+                        )
+                    },
+                    bottomBar = {
+                        NavigationBar {
+                            MainTab.entries.forEach { tab ->
+                                NavigationBarItem(
+                                    selected = currentTab == tab,
+                                    onClick = {
+                                        if (currentTab != tab) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            currentTab = tab
+                                        }
+                                    },
+                                    label = { Text(tab.label) },
+                                    icon = {
+                                        val iconVec = when (tab) {
+                                            MainTab.INBOX -> Icons.Default.Inbox
+                                            MainTab.TASKS -> Icons.Default.CheckBox
+                                            MainTab.ASSISTANT -> Icons.Default.AutoAwesome
+                                            MainTab.WORKSPACES -> Icons.Default.Computer
+                                        }
+                                        if (tab == MainTab.INBOX && inboxBadge > 0) {
+                                            BadgedBox(badge = { Badge { Text(if (inboxBadge > 9) "9+" else "$inboxBadge") } }) {
+                                                Icon(iconVec, contentDescription = tab.label)
+                                            }
+                                        } else {
+                                            Icon(iconVec, contentDescription = tab.label)
+                                        }
+                                    },
                                 )
                             }
-                            Text(
-                                buildString {
-                                    append(activeChannelLabel)
-                                    if (storeState.profiles.size > 1) append(" · ${storeState.profiles.size}服务")
-                                    append(" · ")
-                                    append(
-                                        when (sseState) {
-                                            SseConnectionState.LIVE -> "在线"
-                                            SseConnectionState.CONNECTING -> "连接中"
-                                            SseConnectionState.RECONNECTING -> "重连中"
-                                            SseConnectionState.UNAUTHORIZED -> "需重新配对"
-                                            SseConnectionState.IDLE -> "按需刷新"
-                                        },
+                        }
+                    },
+                ) { innerPadding ->
+                    Column(Modifier.fillMaxSize().padding(innerPadding)) {
+                        if (sseState == SseConnectionState.RECONNECTING && channelCount > 1) {
+                            Surface(
+                                color = StudioColors.Warn.copy(alpha = 0.14f),
+                                modifier = Modifier.fillMaxWidth().clickable { showSwitcherSheet = true },
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("当前通道连接波动（共 $channelCount 条通道）", style = MaterialTheme.typography.labelSmall, color = StudioColors.Warn)
+                                    Text("切换通道 →", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = StudioColors.Warn)
+                                }
+                            }
+                        }
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            Crossfade(targetState = currentTab, animationSpec = tween(150), label = "main-tab") { tab ->
+                                when (tab) {
+                                    MainTab.INBOX -> InboxScreen(
+                                        profile = profile,
+                                        repository = app.repository,
+                                        refreshSignal = refreshSignal,
+                                        snapshotCache = app.snapshotCache,
+                                        onBadgeCountChanged = { inboxBadge = it },
                                     )
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
+                                    MainTab.TASKS -> TasksScreen(
+                                        profile = profile,
+                                        repository = app.repository,
+                                        refreshSignal = refreshSignal,
+                                        snapshotCache = app.snapshotCache,
+                                        onOpenTask = { task -> overlay = OverlayRoute.TaskDetail(task) },
+                                    )
+                                    MainTab.ASSISTANT -> AssistantScreen(
+                                        profile = profile,
+                                        repository = app.repository,
+                                        refreshSignal = refreshSignal,
+                                        snapshotCache = app.snapshotCache,
+                                        onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                                    )
+                                    MainTab.WORKSPACES -> WorkspacesScreen(
+                                        profile = profile,
+                                        repository = app.repository,
+                                        refreshSignal = refreshSignal,
+                                        snapshotCache = app.snapshotCache,
+                                        onOpenDiff = { ws -> overlay = OverlayRoute.Diff(ws) },
+                                        onOpenPr = { ws -> overlay = OverlayRoute.PrCenter(ws) },
+                                        onOpenRaceVerify = { ws -> overlay = OverlayRoute.RaceVerify(ws) },
+                                        onOpenTerminal = { ws -> overlay = OverlayRoute.Terminal(ws) },
+                                        onOpenPreview = { ws -> overlay = OverlayRoute.Preview(ws) },
+                                        onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                                    )
+                                }
+                            }
                         }
                     }
-                },
-                actions = {
-                    TextButton(onClick = { showBudgetDialog = true }) { Text("费用") }
-                    IconButton(onClick = { overlay = OverlayRoute.Pairing() }) {
-                        Icon(Icons.Default.Settings, contentDescription = "控制台与连接设置")
-                    }
-                },
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                MainTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = currentTab == tab,
-                        onClick = { currentTab = tab },
-                        label = { Text(tab.label) },
-                        icon = {
-                            val iconVec = when (tab) {
-                                MainTab.INBOX -> Icons.Default.Inbox
-                                MainTab.TASKS -> Icons.Default.CheckBox
-                                MainTab.ASSISTANT -> Icons.Default.AutoAwesome
-                                MainTab.WORKSPACES -> Icons.Default.Computer
-                            }
-                            if (tab == MainTab.INBOX && inboxBadge > 0) {
-                                BadgedBox(badge = { Badge { Text(if (inboxBadge > 9) "9+" else "$inboxBadge") } }) {
-                                    Icon(iconVec, contentDescription = tab.label)
-                                }
-                            } else {
-                                Icon(iconVec, contentDescription = tab.label)
-                            }
-                        },
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
-        Column(Modifier.fillMaxSize().padding(innerPadding)) {
-            if (sseState == SseConnectionState.RECONNECTING && channelCount > 1) {
-                Surface(
-                    color = StudioColors.Warn.copy(alpha = 0.14f),
-                    modifier = Modifier.fillMaxWidth().clickable { showSwitcherSheet = true },
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("当前通道连接波动（共 $channelCount 条通道）", style = MaterialTheme.typography.labelSmall, color = StudioColors.Warn)
-                        Text("切换通道 →", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = StudioColors.Warn)
-                    }
-                }
-            }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                when (currentTab) {
-                    MainTab.INBOX -> InboxScreen(
-                        profile = profile,
-                        repository = app.repository,
-                        refreshSignal = refreshSignal,
-                        onBadgeCountChanged = { inboxBadge = it },
-                    )
-                    MainTab.TASKS -> TasksScreen(
-                        profile = profile,
-                        repository = app.repository,
-                        refreshSignal = refreshSignal,
-                        onOpenTask = { task -> overlay = OverlayRoute.TaskDetail(task) },
-                    )
-                    MainTab.ASSISTANT -> AssistantScreen(
-                        profile = profile,
-                        repository = app.repository,
-                        refreshSignal = refreshSignal,
-                        onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
-                    )
-                    MainTab.WORKSPACES -> WorkspacesScreen(
-                        profile = profile,
-                        repository = app.repository,
-                        refreshSignal = refreshSignal,
-                        onOpenDiff = { ws -> overlay = OverlayRoute.Diff(ws) },
-                        onOpenPr = { ws -> overlay = OverlayRoute.PrCenter(ws) },
-                        onOpenRaceVerify = { ws -> overlay = OverlayRoute.RaceVerify(ws) },
-                        onOpenTerminal = { ws -> overlay = OverlayRoute.Terminal(ws) },
-                        onOpenPreview = { ws -> overlay = OverlayRoute.Preview(ws) },
-                        onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
-                    )
                 }
             }
         }
@@ -409,10 +423,10 @@ fun StudioRootScreen(
         )
     }
 
-    if (showBudgetDialog) {
+    if (showBudgetDialog && activeProfile != null) {
         BudgetAnalyticsDialog(
             rpc = app.repository.rpc,
-            profile = profile,
+            profile = activeProfile,
             onDismiss = { showBudgetDialog = false },
         )
     }
