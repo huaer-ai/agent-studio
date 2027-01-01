@@ -15,6 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -54,10 +55,21 @@ fun ServerChannelSwitcherSheet(
     var serverProbes by remember { mutableStateOf<Map<String, ChannelProbeResult>>(emptyMap()) }
     var channelProbes by remember { mutableStateOf<Map<String, ChannelProbeResult>>(emptyMap()) }
     var showAddChannel by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<ConsoleProfile?>(null) }
     var newLabel by remember { mutableStateOf("") }
     var newOrigin by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(active?.id) {
+        val current = active ?: return@LaunchedEffect
+        if (channelStore.channelsFor(current).isNotEmpty()) {
+            probing = true
+            runCatching { channelStore.probeAllChannels(rpc, current) }
+                .onSuccess { results -> channelProbes = results.associateBy { it.origin.lowercase() } }
+            probing = false
+        }
+    }
 
     fun switchChannel(profile: ConsoleProfile, targetOrigin: String, label: String) {
         if (profile.origin.equals(targetOrigin, ignoreCase = true)) {
@@ -191,6 +203,9 @@ fun ServerChannelSwitcherSheet(
                         }
                         if (isCurrent) {
                             Icon(Icons.Default.CheckCircle, contentDescription = "当前服务", tint = StudioColors.Ok)
+                        }
+                        IconButton(onClick = { renameTarget = item }) {
+                            Icon(Icons.Default.Edit, contentDescription = "重命名服务", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -393,5 +408,40 @@ fun ServerChannelSwitcherSheet(
                 }
             }
         }
+    }
+
+    val targetToRename = renameTarget
+    if (targetToRename != null) {
+        var draftName by remember(targetToRename.id) { mutableStateOf(targetToRename.name) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("重命名服务") },
+            text = {
+                OutlinedTextField(
+                    value = draftName,
+                    onValueChange = { draftName = it },
+                    label = { Text("服务显示名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = draftName.trim().isNotEmpty(),
+                    onClick = {
+                        consoleStore.upsertConsole(
+                            name = draftName.trim().take(48),
+                            origin = targetToRename.origin,
+                            token = targetToRename.token,
+                            requireBiometric = targetToRename.requireBiometricForApprovals,
+                            existingId = targetToRename.id,
+                        )
+                        notice = "服务名称已更新"
+                        renameTarget = null
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("取消") } },
+        )
     }
 }
