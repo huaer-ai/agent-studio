@@ -83,6 +83,8 @@ class StudioEventsService : Service() {
     }
 
     private fun startWatchLoop(app: StudioApp) {
+        activeSource?.cancel()
+        activeSource = null
         watchJob?.cancel()
         watchJob = serviceScope.launch {
             var backoffMs = 1500L
@@ -96,6 +98,30 @@ class StudioEventsService : Service() {
                 updateMonitorText(profile.name, "连接中…")
                 val authOk = runCatching { app.rpcClient.authenticate(profile) }.isSuccess
                 if (!authOk) {
+                    val backup = if (app.channelStore.isAutoFailoverEnabled(profile.id)) {
+                        updateMonitorText(profile.name, "主通道失连，正在探测备用通道…")
+                        runCatching {
+                            app.channelStore.findFastestReachableChannel(
+                                app.rpcClient,
+                                profile,
+                                excludeOrigin = profile.origin,
+                            )
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                    if (backup != null) {
+                        app.consoleStore.upsertConsole(
+                            name = profile.name,
+                            origin = backup.origin,
+                            token = profile.token,
+                            requireBiometric = profile.requireBiometricForApprovals,
+                            existingId = profile.id,
+                        )
+                        app.emitEventTick("channel-failover")
+                        backoffMs = 1500L
+                        continue
+                    }
                     app.updateSseState(SseConnectionState.RECONNECTING)
                     updateMonitorText(profile.name, "等待重连…")
                     delay(backoffMs)
@@ -106,6 +132,7 @@ class StudioEventsService : Service() {
                 val closedSignal = kotlinx.coroutines.CompletableDeferred<Boolean>()
                 val listener = object : EventSourceListener() {
                     override fun onOpen(eventSource: EventSource, response: Response) {
+                        if (eventSource !== activeSource) return
                         backoffMs = 1500L
                         app.updateSseState(SseConnectionState.LIVE)
                         updateMonitorText(profile.name, "实时在线 · 等待审批与任务事件")
@@ -113,14 +140,16 @@ class StudioEventsService : Service() {
                     }
 
                     override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                        if (eventSource !== activeSource) return
                         handleSseEvent(app, profile, type.orEmpty(), data)
                     }
 
                     override fun onClosed(eventSource: EventSource) {
-                        closedSignal.complete(false)
+                        if (eventSource === activeSource) closedSignal.complete(false)
                     }
 
                     override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                        if (eventSource !== activeSource) return
                         val unauth = response?.code == 401 || response?.code == 403
                         if (unauth) {
                             app.rpcClient.cookieJar.clearHost(profile.origin)
@@ -133,9 +162,12 @@ class StudioEventsService : Service() {
                 }
                 activeSource?.cancel()
                 activeSource = app.rpcClient.openEventStream(profile, listener)
-                val wasUnauthorized = closedSignal.await()
-                activeSource?.cancel()
-                activeSource = null
+                val wasUnauthorized = try {
+                    closedSignal.await()
+                } finally {
+                    activeSource?.cancel()
+                    activeSource = null
+                }
                 if (!isActive) break
                 updateMonitorText(profile.name, if (wasUnauthorized) "会话过期，重新握手…" else "连接中断，自动重连…")
                 delay(backoffMs)

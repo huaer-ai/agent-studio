@@ -1,4 +1,4 @@
-// Desktop "Native Android App QR Pairing" card (Wave L / Q22).
+// Desktop "Native Android App Multi-Channel QR Pairing" card (Wave L + Wave P / Q22).
 // Inlined into /agent-studio-assets/profiles-tab.mjs via assets.mjs; top-level identifiers use `mqr` prefix.
 
 function mqrBuildSvgPath(rows, quiet = 4) {
@@ -22,21 +22,28 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
   return function MobileQrCard({ t, onCopy }) {
     const [open, setOpen] = useState(false);
     const [loading, setLoading] = useState(false);
+    const [savingChannels, setSavingChannels] = useState(false);
     const [info, setInfo] = useState(null);
     const [error, setError] = useState(null);
+    const [notice, setNotice] = useState(null);
     const [copied, setCopied] = useState(false);
     const [customOrigin, setCustomOrigin] = useState(() => {
       const origin = globalThis.location?.origin;
       return origin && origin !== 'null' ? origin : '';
     });
     const [label, setLabel] = useState(() => globalThis.location?.hostname || 'Agent Studio');
+    const [newChLabel, setNewChLabel] = useState('');
+    const [newChOrigin, setNewChOrigin] = useState('');
 
-    const loadQr = async () => {
+    const loadQr = async (overrideOrigin = null) => {
       setLoading(true);
       setError(null);
+      setNotice(null);
+      const nextOrigin = (overrideOrigin !== null ? String(overrideOrigin) : customOrigin).trim();
+      if (overrideOrigin !== null) setCustomOrigin(nextOrigin);
       try {
         const payload = {};
-        if (customOrigin.trim()) payload.public_origin = customOrigin.trim();
+        if (nextOrigin) payload.public_origin = nextOrigin;
         if (label.trim()) payload.label = label.trim();
         const res = await call('mobile.pair.info', payload);
         setInfo(res);
@@ -48,10 +55,43 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
       }
     };
 
+    const persistChannels = async nextList => {
+      setSavingChannels(true);
+      setError(null);
+      setNotice(null);
+      try {
+        await call('mobile.channels.save', { channels: nextList });
+        setNotice('多通道入口已保存并同步至配对二维码。');
+        await loadQr(customOrigin);
+      } catch (err) {
+        setError(err);
+      } finally {
+        setSavingChannels(false);
+      }
+    };
+
+    const addCustomChannel = async () => {
+      const origin = newChOrigin.trim();
+      if (!origin) return;
+      const chLabel = newChLabel.trim() || origin.replace(/^https?:\/\//i, '').split('/')[0];
+      const existing = Array.isArray(info?.custom_channels) ? info.custom_channels : [];
+      const next = [...existing.filter(c => c.origin.toLowerCase() !== origin.toLowerCase()), { label: chLabel, origin }];
+      setNewChLabel('');
+      setNewChOrigin('');
+      await persistChannels(next);
+    };
+
+    const removeCustomChannel = async targetOrigin => {
+      const existing = Array.isArray(info?.custom_channels) ? info.custom_channels : [];
+      const next = existing.filter(c => c.origin.toLowerCase() !== String(targetOrigin).toLowerCase());
+      await persistChannels(next);
+    };
+
     const hideQr = () => {
       setOpen(false);
       setInfo(null);
       setCopied(false);
+      setNotice(null);
     };
 
     const copyLink = async () => {
@@ -64,11 +104,14 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
     };
 
     const svg = info?.qr?.rows ? mqrBuildSvgPath(info.qr.rows) : null;
+    const channels = Array.isArray(info?.channels) ? info.channels : [];
+    const customChannels = Array.isArray(info?.custom_channels) ? info.custom_channels : [];
+    const altCount = Array.isArray(info?.alt_origins) ? info.alt_origins.length : 0;
 
     return h('div', { className: 'as-card', 'data-testid': 'notify-android-qr-card' },
       h('div', { className: 'as-row' },
         h('strong', null, t.androidPairTitle ?? 'Android 原生客户端扫码配对'),
-        h('span', { className: 'as-chip', 'data-tone': 'accent' }, 'Kotlin + Compose'),
+        h('span', { className: 'as-chip', 'data-tone': 'accent' }, '多通道 · 多服务'),
         h('span', { className: 'as-grow' }),
         !open
           ? h(Button, {
@@ -76,7 +119,7 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
               small: true,
               variant: 'primary',
               disabled: loading,
-              onClick: loadQr,
+              onClick: () => void loadQr(),
               testId: 'android-qr-reveal',
             })
           : h(Button, {
@@ -87,8 +130,9 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
               testId: 'android-qr-hide',
             })),
       h('div', { className: 'as-muted', style: { marginTop: '6px' } },
-        t.androidPairDesc ?? '本地离线生成 ISO QR 二维码（零第三方中继、无 GMS 依赖）。打开 Agent Studio Android 客户端扫描即可完成 Keystore 加密配对。'),
+        t.androidPairDesc ?? '本地离线生成 ISO QR 二维码（零第三方中继）。可配置多条访问通道（内网直连 / 公网 HTTPS 反代 / FRP / 自建 VPN），手机扫码一次自动同步全部备用通道并支持多台服务一键切换。'),
       error ? h(Problem, { t, error, testId: 'android-qr-error', className: 'as-banner' }) : null,
+      notice ? h('div', { className: 'as-note', 'data-tone': 'ok', style: { marginTop: '8px', fontSize: '12px' }, 'data-testid': 'android-qr-notice' }, notice) : null,
       open && info && svg
         ? h('div', { style: { marginTop: '12px', display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'flex-start' } },
             h('div', {
@@ -104,17 +148,32 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
             },
               h('svg', {
                 viewBox: svg.viewBox,
-                width: 184,
-                height: 184,
+                width: 192,
+                height: 192,
                 role: 'img',
                 'aria-label': 'Agent Studio Android Pairing QR Code',
                 style: { display: 'block', shapeRendering: 'crispEdges' },
               },
                 h('rect', { width: '100%', height: '100%', fill: '#ffffff' }),
                 h('path', { d: svg.d, fill: '#0b1020' }))),
-            h('div', { style: { flex: '1 1 240px', display: 'flex', flexDirection: 'column', gap: '8px' } },
+            h('div', { style: { flex: '1 1 280px', display: 'flex', flexDirection: 'column', gap: '8px' } },
               h('div', { className: 'as-muted', style: { fontSize: '12px' } },
-                `配对目标：${info.redacted_url}（QR v${info.qr.version} · ${info.qr.size}×${info.qr.size}）`),
+                `主通道：${info.redacted_url}（QR v${info.qr.version} · ${info.qr.size}×${info.qr.size}${altCount > 0 ? ` · 含 ${altCount} 条备用通道` : ''}）`),
+              channels.length > 0
+                ? h('div', { className: 'as-chips', 'data-testid': 'android-qr-channels' },
+                    ...channels.map(ch => {
+                      const active = String(ch.origin).toLowerCase() === String(info.origin).toLowerCase();
+                      return h('button', {
+                        key: ch.origin,
+                        type: 'button',
+                        className: 'as-chip',
+                        'data-tone': active ? 'accent' : (ch.is_https ? 'ok' : undefined),
+                        disabled: loading || savingChannels,
+                        onClick: () => void loadQr(ch.origin),
+                        title: ch.origin,
+                      }, `${active ? '● ' : ''}${ch.label}`);
+                    }))
+                : null,
               h('div', { className: 'as-row', style: { gap: '8px' } },
                 h(TextInput, {
                   value: customOrigin,
@@ -125,24 +184,69 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
                 h(TextInput, {
                   value: label,
                   onChange: setLabel,
-                  placeholder: '控制台名称',
+                  placeholder: '服务名称（多服务切换显示）',
                   testId: 'android-qr-label',
                 })),
               h('div', { className: 'as-row', style: { gap: '8px' } },
                 h(Button, {
                   label: loading ? '更新中…' : '更新二维码',
                   small: true,
-                  disabled: loading,
-                  onClick: loadQr,
+                  disabled: loading || savingChannels,
+                  onClick: () => void loadQr(),
                   testId: 'android-qr-refresh',
                 }),
                 h(Button, {
-                  label: copied ? (t.copied ?? '已复制') : '复制深链 (agentstudio://pair)',
+                  label: copied ? (t.copied ?? '已复制') : '复制多通道深链',
                   small: true,
                   variant: 'ghost',
                   onClick: copyLink,
                   testId: 'android-qr-copy',
-                }))))
+                })),
+              h('div', {
+                style: {
+                  borderTop: '1px solid var(--as-border)',
+                  paddingTop: '8px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                },
+              },
+                h('div', { className: 'as-muted', style: { fontSize: '11.5px', fontWeight: 600 } },
+                  `自定义备用通道 (${customChannels.length}/8)`),
+                ...customChannels.map(ch => h('div', {
+                  key: ch.origin,
+                  className: 'as-row',
+                  style: { gap: '6px', fontSize: '12px' },
+                },
+                  h('span', { className: 'as-chip' }, ch.label),
+                  h('span', { className: 'as-mono as-grow', style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, ch.origin),
+                  h(Button, {
+                    label: '移除',
+                    small: true,
+                    variant: 'ghost',
+                    disabled: savingChannels,
+                    onClick: () => void removeCustomChannel(ch.origin),
+                  }))),
+                h('div', { className: 'as-row', style: { gap: '6px' } },
+                  h(TextInput, {
+                    value: newChLabel,
+                    onChange: setNewChLabel,
+                    placeholder: '通道名（如 公网 HTTPS / 办公内网）',
+                    testId: 'android-ch-label-input',
+                  }),
+                  h(TextInput, {
+                    value: newChOrigin,
+                    onChange: setNewChOrigin,
+                    placeholder: 'https://studio.example.com',
+                    testId: 'android-ch-origin-input',
+                  }),
+                  h(Button, {
+                    label: savingChannels ? '保存中…' : '+ 添加通道',
+                    small: true,
+                    disabled: savingChannels || !newChOrigin.trim(),
+                    onClick: () => void addCustomChannel(),
+                    testId: 'android-ch-add-btn',
+                  })))))
         : null);
   };
 }

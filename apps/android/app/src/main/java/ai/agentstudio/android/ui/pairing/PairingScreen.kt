@@ -47,12 +47,15 @@ import ai.agentstudio.android.data.ConsoleStore
 import ai.agentstudio.android.data.PairingParser
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.ConsoleChannel
+import ai.agentstudio.android.util.ConsoleChannelStore
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PairingScreen(
     consoleStore: ConsoleStore,
+    channelStore: ConsoleChannelStore,
     repository: StudioRepository,
     prefillPairingUrl: String?,
     canGoBack: Boolean,
@@ -67,6 +70,7 @@ fun PairingScreen(
     var rawUrl by remember(prefillPairingUrl) { mutableStateOf(prefillPairingUrl.orEmpty()) }
     var manualToken by remember { mutableStateOf("") }
     var consoleName by remember { mutableStateOf("") }
+    var backupOrigin by remember { mutableStateOf("") }
     var requireBiometric by remember { mutableStateOf(true) }
     var connecting by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -75,6 +79,17 @@ fun PairingScreen(
         val parsed = PairingParser.parseInput(rawUrl, manualToken, consoleName).getOrElse {
             errorMsg = it.message ?: "输入无效"
             return
+        }
+        val altChannels = ConsoleChannelStore.parseAltChannelsFromPairingInput(rawUrl).toMutableList()
+        if (backupOrigin.isNotBlank()) {
+            val cleanBackup = ConsoleChannelStore.normalizeOrigin(backupOrigin).getOrElse {
+                errorMsg = it.message ?: "备用通道地址无效"
+                return
+            }
+            altChannels += ConsoleChannel(
+                origin = cleanBackup,
+                label = ConsoleChannelStore.defaultLabelFor(cleanBackup),
+            )
         }
         connecting = true
         errorMsg = null
@@ -88,12 +103,14 @@ fun PairingScreen(
             )
             runCatching { repository.verifyConnection(candidate) }
                 .onSuccess {
-                    consoleStore.upsertConsole(
+                    val saved = consoleStore.upsertConsole(
                         name = candidate.name,
                         origin = candidate.origin,
                         token = candidate.token,
                         requireBiometric = requireBiometric,
                     )
+                    channelStore.mergeChannels(saved.id, saved.origin, altChannels)
+                    runCatching { channelStore.syncFromServer(repository.rpc, saved) }
                     connecting = false
                     onConnected()
                 }
@@ -162,8 +179,17 @@ fun PairingScreen(
             OutlinedTextField(
                 value = consoleName,
                 onValueChange = { consoleName = it },
-                label = { Text("控制台备注名称（可选）") },
-                placeholder = { Text("例如：家庭主机 / RB ARM64") },
+                label = { Text("服务备注名称（可选，用于多服务切换）") },
+                placeholder = { Text("例如：家庭主机 / 公司集群") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+
+            OutlinedTextField(
+                value = backupOrigin,
+                onValueChange = { backupOrigin = it; errorMsg = null },
+                label = { Text("备用访问通道（可选，如公网 HTTPS 反代或内网地址）") },
+                placeholder = { Text("https://studio.example.com") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
@@ -251,7 +277,7 @@ fun PairingScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(item.name, fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        text = if (item.isCleartext) "HTTP · LAN/VPN" else "HTTPS",
+                                        text = if (item.isCleartext) "HTTP 直连" else "HTTPS",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (item.isCleartext) StudioColors.Warn else StudioColors.Ok,
                                     )
@@ -265,7 +291,12 @@ fun PairingScreen(
                             if (isActive) {
                                 Icon(Icons.Default.CheckCircle, contentDescription = "当前", tint = StudioColors.Ok)
                             }
-                            IconButton(onClick = { consoleStore.removeConsole(item.id) }) {
+                            IconButton(
+                                onClick = {
+                                    consoleStore.removeConsole(item.id)
+                                    channelStore.removeConsole(item.id)
+                                },
+                            ) {
                                 Icon(Icons.Default.Delete, contentDescription = "移除")
                             }
                         }

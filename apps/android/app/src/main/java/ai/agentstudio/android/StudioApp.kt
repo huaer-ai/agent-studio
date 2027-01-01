@@ -7,6 +7,7 @@ import android.os.Build
 import ai.agentstudio.android.data.ConsoleStore
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.StudioRpcClient
+import ai.agentstudio.android.util.ConsoleChannelStore
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -25,6 +26,8 @@ enum class SseConnectionState {
 class StudioApp : Application() {
     lateinit var consoleStore: ConsoleStore
         private set
+    lateinit var channelStore: ConsoleChannelStore
+        private set
     lateinit var rpcClient: StudioRpcClient
         private set
     lateinit var repository: StudioRepository
@@ -39,6 +42,7 @@ class StudioApp : Application() {
     override fun onCreate() {
         super.onCreate()
         consoleStore = ConsoleStore(this)
+        channelStore = ConsoleChannelStore(this)
         rpcClient = StudioRpcClient()
         repository = StudioRepository(rpcClient)
         ensureNotificationChannels()
