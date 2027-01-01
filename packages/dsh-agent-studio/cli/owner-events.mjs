@@ -4,6 +4,7 @@ export { buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, 
 import { installTerminalStreamRoute, sharedTerminalManager } from './workspace-terminal.mjs';
 import { installTerminalWsRoute } from './terminal-ws.mjs';
 import { installChatStreamRoute } from './mobile-chat-stream.mjs';
+import { installMobileApkRoutes } from './mobile-apk-route.mjs';
 
 export const EVENT_SCHEMA_VERSION = 1;
 export const OWNER_EVENTS_PATH = '/agent-studio-events';
@@ -380,7 +381,7 @@ export class OwnerEventHub {
   }
 }
 
-export function installOwnerEvents({ webServer, admit, hub, ctx, path = OWNER_EVENTS_PATH }) {
+export function installOwnerEvents({ webServer, admit, hub, ctx, root = '', path = OWNER_EVENTS_PATH }) {
   const disposeRoute = webServer.register({
     kind: 'exact',
     path,
@@ -390,5 +391,6 @@ export function installOwnerEvents({ webServer, admit, hub, ctx, path = OWNER_EV
   const disposeTerminal = installTerminalStreamRoute({ webServer, admit });
   const disposeTerminalWs = installTerminalWsRoute({ webServer, admit });
   const disposeChatStream = ctx ? installChatStreamRoute({ webServer, admit, ctx, isTrustedOrigin: isTrustedEventOrigin }) : null;
-  return () => { disposeChatStream?.(); disposeTerminalWs?.(); disposeTerminal?.(); sharedTerminalManager.dispose(); disposeRoute?.(); hub.dispose(); };
+  const disposeMobileApk = installMobileApkRoutes({ webServer, admit, root });
+  return () => { disposeMobileApk?.(); disposeChatStream?.(); disposeTerminalWs?.(); disposeTerminal?.(); sharedTerminalManager.dispose(); disposeRoute?.(); hub.dispose(); };
 }

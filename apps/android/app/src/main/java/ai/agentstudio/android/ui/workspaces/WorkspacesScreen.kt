@@ -7,6 +7,7 @@ import ai.agentstudio.android.data.WorkspacesSnapshot
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileGitOps
+import ai.agentstudio.android.util.MobileWireOps
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -168,7 +169,30 @@ fun WorkspacesScreen(
                     )
                 }
                 items(snapshot.runs.take(15), key = { it.runId }) { run ->
+                    val runSessionId = run.sessionId?.takeIf { it.isNotBlank() }
+                    val runTitle = run.label?.ifBlank { null } ?: "${run.backend} · ${run.model.ifBlank { run.runId.take(8) }}"
+                    val stateColor = when {
+                        !run.pendingApprovalId.isNullOrBlank() && run.state == "running" -> StudioColors.Warn
+                        run.state == "running" -> StudioColors.Accent
+                        run.state == "failed" || run.state == "error" -> StudioColors.Danger
+                        run.state == "completed" || run.state == "exited" -> StudioColors.Ok
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val stateText = when {
+                        !run.pendingApprovalId.isNullOrBlank() && run.state == "running" -> "待审批"
+                        run.state == "running" -> "运行中"
+                        run.state == "failed" || run.state == "error" -> "失败"
+                        run.state == "completed" || run.state == "exited" -> "已结束"
+                        else -> run.state
+                    }
                     Card(
+                        onClick = {
+                            if (runSessionId != null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenChat(runSessionId, runTitle)
+                            }
+                        },
+                        enabled = runSessionId != null,
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -177,12 +201,23 @@ fun WorkspacesScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("${run.backend} · ${run.model.ifBlank { run.runId.take(8) }}", fontWeight = FontWeight.Medium)
+                                Text(runTitle, fontWeight = FontWeight.Medium, maxLines = 1)
                                 Text(
-                                    "${run.state}${run.usageSummary?.costUsd?.takeIf { it > 0 }?.let { " · $${"%.3f".format(it)}" } ?: ""}",
+                                    "$stateText · ${run.backend}${run.usageSummary?.costUsd?.takeIf { it > 0 }?.let { " · $${"%.3f".format(it)}" } ?: ""}",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (run.state == "running") StudioColors.Accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = stateColor,
                                 )
+                                run.error?.takeIf { it.isNotBlank() }?.let { rawErr ->
+                                    Text(
+                                        MobileWireOps.redactSecrets(rawErr, 110),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioColors.Danger,
+                                        maxLines = 2,
+                                    )
+                                }
+                            }
+                            if (runSessionId != null) {
+                                TextButton(onClick = { onOpenChat(runSessionId, runTitle) }) { Text("对话") }
                             }
                             if (run.state == "running") {
                                 TextButton(

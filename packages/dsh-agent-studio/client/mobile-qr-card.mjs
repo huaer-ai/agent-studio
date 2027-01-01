@@ -36,6 +36,19 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
     const [newChOrigin, setNewChOrigin] = useState('');
     const [probing, setProbing] = useState(false);
     const [probeMap, setProbeMap] = useState({});
+    const [apkInfo, setApkInfo] = useState(null);
+
+    const loadApkMeta = async () => {
+      if (typeof globalThis.fetch !== 'function') return;
+      try {
+        const resp = await globalThis.fetch('/agent-studio/android-release.json', { credentials: 'same-origin', cache: 'no-store' });
+        if (!resp.ok) { setApkInfo(null); return; }
+        const data = await resp.json();
+        setApkInfo(data && data.available ? data : null);
+      } catch {
+        setApkInfo(null);
+      }
+    };
 
     const probeChannels = async list => {
       const targets = Array.isArray(list) ? list : [];
@@ -75,6 +88,7 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
         const res = await call('mobile.pair.info', payload);
         setInfo(res);
         setOpen(true);
+        void loadApkMeta();
       } catch (err) {
         setError(err);
       } finally {
@@ -240,7 +254,18 @@ export function createMobileQrCard({ React, call, Button, TextInput, Problem }) 
                   variant: 'ghost',
                   onClick: copyLink,
                   testId: 'android-qr-copy',
-                })),
+                }),
+                apkInfo
+                  ? h('a', {
+                      href: apkInfo.download_path || '/agent-studio/android.apk',
+                      download: apkInfo.filename || 'agent-studio-android.apk',
+                      className: 'as-chip',
+                      'data-tone': 'ok',
+                      'data-testid': 'android-apk-download',
+                      style: { textDecoration: 'none', cursor: 'pointer', display: 'inline-flex', alignItems: 'center' },
+                      title: `SHA-256: ${String(apkInfo.sha256 || '').slice(0, 16)}…`,
+                    }, `下载 APK v${apkInfo.version_name} (${(Number(apkInfo.size_bytes || 0) / 1048576).toFixed(2)} MB)`)
+                  : null),
               h('div', {
                 style: {
                   borderTop: '1px solid var(--as-border)',

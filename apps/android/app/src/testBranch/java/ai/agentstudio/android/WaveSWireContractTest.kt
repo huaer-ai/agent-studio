@@ -7,6 +7,7 @@ import ai.agentstudio.android.data.InboxSnapshot
 import ai.agentstudio.android.data.PendingApprovalDto
 import ai.agentstudio.android.data.StudioRpcClient
 import ai.agentstudio.android.util.AnsiTextParser
+import ai.agentstudio.android.util.AppUpdater
 import ai.agentstudio.android.util.ConsoleChannel
 import ai.agentstudio.android.util.ConsoleChannelStore
 import ai.agentstudio.android.util.DiffHunkParser
@@ -15,6 +16,8 @@ import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MarkdownParser
 import ai.agentstudio.android.util.MdBlock
 import ai.agentstudio.android.util.MobileWireOps
+import ai.agentstudio.android.util.TerminalWsClient
+import ai.agentstudio.android.util.TerminalWsEvent
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -229,5 +232,78 @@ class WaveSWireContractTest {
         assertTrue(md.any { it is MdBlock.Table && it.headers == listOf("A", "B") && it.rows.size == 1 })
         val inline = MarkdownParser.formatInline("See [link](https://example.com) ~~del~~", Color.Gray, Color.Blue)
         assertEquals("See link del", inline.text)
+    }
+
+    @Test
+    fun `Wave T terminal WS URL and frame parser and self-hosted APK release checker work end-to-end`() {
+        assertEquals(
+            "wss://studio.example.com/agent-studio-terminal/ws?term_id=term_1&after_seq=12",
+            TerminalWsClient.buildWsUrl("https://studio.example.com/", "term_1", 12),
+        )
+        assertEquals(
+            "ws://10.0.0.2:3091/agent-studio-terminal/ws?term_id=t%201&after_seq=0",
+            TerminalWsClient.buildWsUrl("http://10.0.0.2:3091", "t 1", -3),
+        )
+
+        val initEv = TerminalWsClient.parseFrame(
+            """{"type":"init","terminal":{"term_id":"t1","state":"running","last_seq":4,"detected_port":3000},"chunks":[{"seq":3,"data":"hi "},{"seq":4,"data":"pty"}]}""",
+        ) as TerminalWsEvent.Init
+        assertEquals("hi pty", initEv.content)
+        assertEquals(4, initEv.lastSeq)
+        assertTrue(initEv.running)
+        assertEquals(3000, initEv.detectedPort)
+
+        val chunkEv = TerminalWsClient.parseFrame(
+            """{"type":"chunk","seq":5,"data":"listening\n","detected_port":5173}""",
+        ) as TerminalWsEvent.Chunk
+        assertEquals(5, chunkEv.seq)
+        assertEquals("listening\n", chunkEv.data)
+        assertEquals(5173, chunkEv.detectedPort)
+
+        val exitEv = TerminalWsClient.parseFrame(
+            """{"type":"exit","terminal":{"exit_code":0,"signal":null}}""",
+        ) as TerminalWsEvent.Exited
+        assertEquals(0, exitEv.exitCode)
+
+        val unsafeMeta = AppUpdater.parseReleaseJson(
+            """{"available":true,"version_code":300,"version_name":"0.2.200-lite","size_bytes":2500000,"sha256":"ABCDEF","download_path":"//evil.example/a.apk"}""",
+        )
+        assertEquals("/agent-studio/android.apk", unsafeMeta.downloadPath)
+        assertEquals("abcdef", unsafeMeta.sha256)
+        assertTrue(AppUpdater.isNewerRelease(250, unsafeMeta))
+        assertFalse(AppUpdater.isNewerRelease(300, unsafeMeta))
+
+        // Live MockWebServer check for /agent-studio/android-release.json with cookie auth
+        runBlocking {
+            val server = MockWebServer()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val p = request.path.orEmpty()
+                    if (p.startsWith("/?token=")) {
+                        return MockResponse().setResponseCode(200)
+                            .addHeader("Set-Cookie", "dsh_session=ok; Path=/; HttpOnly")
+                            .setBody("ok")
+                    }
+                    if (p == "/agent-studio/android-release.json") {
+                        return MockResponse().setResponseCode(200).setBody(
+                            """{"available":true,"version_code":999,"version_name":"0.2.899-lite","filename":"app.apk","size_bytes":2400000,"sha256":"${"a".repeat(64)}","download_path":"/agent-studio/android.apk"}""",
+                        )
+                    }
+                    return MockResponse().setResponseCode(404)
+                }
+            }
+            server.start()
+            try {
+                val origin = server.url("/").toString().trimEnd('/')
+                val profile = ConsoleProfile(id = "c-upd", name = "Upd", origin = origin, token = "tok")
+                val rel = AppUpdater.checkRelease(StudioRpcClient(), profile)
+                assertTrue(rel.available)
+                assertEquals(999, rel.versionCode)
+                assertEquals("0.2.899-lite", rel.versionName)
+                assertEquals("a".repeat(64), rel.sha256)
+            } finally {
+                server.shutdown()
+            }
+        }
     }
 }

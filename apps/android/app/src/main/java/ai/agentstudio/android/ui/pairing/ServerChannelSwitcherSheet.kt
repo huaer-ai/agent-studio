@@ -402,6 +402,8 @@ fun ServerChannelSwitcherSheet(
                         }
                     }
                 }
+                HorizontalDivider()
+                AppUpdateCard(profile = active, rpc = rpc)
             }
         }
     }
