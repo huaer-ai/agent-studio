@@ -33,7 +33,7 @@ test('R30: all 5 client ESM/CSS assets compile cleanly, pass syntax checks, and 
   const expected = [
     ['/agent-studio-assets/styles.css', 100],
     ['/agent-studio-assets/i18n.mjs', 350],
-    ['/agent-studio-assets/hosts-tab.mjs', 250],
+    ['/agent-studio-assets/hosts-tab.mjs', 300],
     ['/agent-studio-assets/workspaces-tab.mjs', 1100],
     ['/agent-studio-assets/profiles-tab.mjs', 350],
   ];
