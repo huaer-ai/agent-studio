@@ -132,6 +132,7 @@ fun ModelSwitcherDialog(
                                                     title = "Fork · $selectedBackend",
                                                     backend = selectedBackend,
                                                     model = selectedModel.trim(),
+                                                    reasoningEffort = selectedEffort.ifBlank { null },
                                                 )
                                             }
                                                 .onSuccess { res -> onForkToNewSession(res) }
@@ -163,11 +164,17 @@ fun ModelSwitcherDialog(
                             )
                         }
                             .onSuccess { res ->
-                                if (res.mode == "fork_required") {
-                                    forkRequiredInfo = "当前会话已运行在 ${res.previousBackend.ifBlank { "另一后端" }}，跨后端切换为 $selectedBackend 需要分叉新会话承接上下文。"
-                                    busy = false
-                                } else {
-                                    onSwitched("已切换为 ${res.backend} / ${res.model}")
+                                when (res.mode) {
+                                    "fork_required" -> {
+                                        forkRequiredInfo = "当前会话已运行在 ${res.previousBackend.ifBlank { "另一后端" }}，跨后端切换为 $selectedBackend 需要分叉新会话承接上下文。"
+                                        busy = false
+                                    }
+                                    "next_turn" -> onSwitched("已设为下一轮生效：${res.backend} / ${res.model}")
+                                    "superseded", "unknown" -> {
+                                        err = res.reason.ifBlank { "模型切换未立即生效 (${res.mode})，请确认会话状态后重试。" }
+                                        busy = false
+                                    }
+                                    else -> onSwitched("已切换为 ${res.backend} / ${res.model}")
                                 }
                             }
                             .onFailure { err = it.message ?: "切换模型失败"; busy = false }

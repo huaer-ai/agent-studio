@@ -29,6 +29,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -46,10 +47,11 @@ fun AssistantScreen(
     val scope = rememberCoroutineScope()
     val cachedPair = remember(profile.id, snapshotCache) { snapshotCache?.loadAssistant(profile.id) }
     var snapshot by remember(profile.id) { mutableStateOf(cachedPair?.first ?: AssistantSnapshot()) }
-    var searchQuery by remember { mutableStateOf("") }
-    var searchResults by remember { mutableStateOf<List<SessionSummaryDto>?>(null) }
+    var searchQuery by remember(profile.id) { mutableStateOf("") }
+    var searchResults by remember(profile.id) { mutableStateOf<List<SessionSummaryDto>?>(null) }
     var pane by remember { mutableStateOf("sessions") }
     var loading by remember { mutableStateOf(false) }
+    var actionBusy by remember(profile.id) { mutableStateOf(false) }
     var noticeText by remember { mutableStateOf<String?>(null) }
     var errText by remember { mutableStateOf<String?>(null) }
     var modal by remember { mutableStateOf<String?>(null) }
@@ -68,7 +70,10 @@ fun AssistantScreen(
                     snapshot = it
                     snapshotCache?.saveAssistant(profile.id, it)
                 }
-                .onFailure { errText = it.message ?: "助手数据加载失败（显示本地缓存）" }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    errText = it.message ?: "助手数据加载失败（显示本地缓存）"
+                }
             loading = false
         }
     }
@@ -84,7 +89,10 @@ fun AssistantScreen(
             delay(280L)
             runCatching { MobileMoatOps.searchSessions(repository.rpc, profile, q) }
                 .onSuccess { searchResults = it }
-                .onFailure { errText = it.message ?: "跨主机搜索会话失败" }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    errText = it.message ?: "跨主机搜索会话失败"
+                }
         }
     }
 
@@ -187,11 +195,15 @@ fun AssistantScreen(
                                     }
                                     Switch(
                                         checked = snapshot.patrol?.enabled == true,
+                                        enabled = !actionBusy,
                                         onCheckedChange = { on ->
+                                            if (actionBusy) return@Switch
+                                            actionBusy = true
                                             scope.launch {
                                                 runCatching { repository.togglePatrol(profile, on, snapshot.patrol?.intervalMinutes ?: 15) }
                                                     .onSuccess { refresh() }
                                                     .onFailure { errText = it.message ?: "切换巡检失败" }
+                                                actionBusy = false
                                             }
                                         },
                                     )
@@ -205,13 +217,17 @@ fun AssistantScreen(
                                         modifier = Modifier.weight(1f),
                                     )
                                     FilledTonalButton(
+                                        enabled = !actionBusy,
                                         onClick = {
+                                            if (actionBusy) return@FilledTonalButton
+                                            actionBusy = true
                                             noticeText = null
                                             errText = null
                                             scope.launch {
                                                 runCatching { MobileMoatOps.pushMorningDigest(repository.rpc, profile) }
                                                     .onSuccess { noticeText = "已推送今日简报到通知通道" }
                                                     .onFailure { errText = it.message ?: "推送简报失败" }
+                                                actionBusy = false
                                             }
                                         },
                                     ) { Text("推简报") }
@@ -264,15 +280,19 @@ fun AssistantScreen(
                                 }
                                 Switch(
                                     checked = sc.enabled,
+                                    enabled = !actionBusy,
                                     onCheckedChange = { on ->
+                                        if (actionBusy) return@Switch
+                                        actionBusy = true
                                         scope.launch {
                                             runCatching { repository.toggleSchedule(profile, sc.id, on) }
                                                 .onSuccess { refresh() }
                                                 .onFailure { errText = it.message ?: "切换定时状态失败" }
+                                            actionBusy = false
                                         }
                                     },
                                 )
-                                IconButton(onClick = { pendingDeleteSched = sc.id to sc.title }) {
+                                IconButton(enabled = !actionBusy, onClick = { pendingDeleteSched = sc.id to sc.title }) {
                                     Icon(Icons.Default.Delete, contentDescription = "删除定时任务", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -321,7 +341,7 @@ fun AssistantScreen(
                                     Text("${m.category} · ${m.key}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
                                     Text(m.value, style = MaterialTheme.typography.bodySmall)
                                 }
-                                IconButton(onClick = { pendingDeleteMem = m.memoryId to m.key }) {
+                                IconButton(enabled = !actionBusy, onClick = { pendingDeleteMem = m.memoryId to m.key }) {
                                     Icon(Icons.Default.Delete, contentDescription = "删除记忆", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -337,11 +357,14 @@ fun AssistantScreen(
         AssistantScheduleDialog(
             onDismiss = { modal = null },
             onCreate = { title, prompt, interval ->
+                if (actionBusy) return@AssistantScheduleDialog
+                actionBusy = true
                 modal = null
                 scope.launch {
                     runCatching { repository.createSchedule(profile, title, prompt, interval) }
                         .onSuccess { refresh() }
                         .onFailure { errText = it.message ?: "创建定时任务失败" }
+                    actionBusy = false
                 }
             },
         )
@@ -353,6 +376,8 @@ fun AssistantScreen(
             soulBody = soulBody,
             onDismiss = { modal = null },
             onSave = { newName, newSoul ->
+                if (actionBusy) return@AssistantSoulDialog
+                actionBusy = true
                 modal = null
                 scope.launch {
                     runCatching {
@@ -364,6 +389,7 @@ fun AssistantScreen(
                         noticeText = "已同步助手身份与 SOUL"
                         refresh()
                     }.onFailure { errText = it.message ?: "保存 SOUL 失败" }
+                    actionBusy = false
                 }
             },
         )
@@ -373,11 +399,14 @@ fun AssistantScreen(
         AssistantMemoryDialog(
             onDismiss = { modal = null },
             onSave = { k, v ->
+                if (actionBusy) return@AssistantMemoryDialog
+                actionBusy = true
                 modal = null
                 scope.launch {
                     runCatching { repository.saveSoulOrMemory(profile, k, v, "fact") }
                         .onSuccess { refresh() }
                         .onFailure { errText = it.message ?: "保存记忆失败" }
+                    actionBusy = false
                 }
             },
         )
@@ -390,11 +419,14 @@ fun AssistantScreen(
             confirmLabel = "删除",
             onDismiss = { pendingDeleteSched = null },
             onConfirm = {
+                if (actionBusy) return@AssistantDestructiveConfirmDialog
+                actionBusy = true
                 pendingDeleteSched = null
                 scope.launch {
                     runCatching { MobileMoatOps.deleteSchedule(repository.rpc, profile, delSched.first) }
                         .onSuccess { noticeText = "已删除定时任务「${delSched.second}」"; refresh() }
                         .onFailure { errText = it.message ?: "删除定时任务失败" }
+                    actionBusy = false
                 }
             },
         )
@@ -407,11 +439,14 @@ fun AssistantScreen(
             confirmLabel = "移除",
             onDismiss = { pendingDeleteMem = null },
             onConfirm = {
+                if (actionBusy) return@AssistantDestructiveConfirmDialog
+                actionBusy = true
                 pendingDeleteMem = null
                 scope.launch {
                     runCatching { MobileMoatOps.removeMemory(repository.rpc, profile, delMem.first) }
                         .onSuccess { noticeText = "已移除记忆「${delMem.second}」"; refresh() }
                         .onFailure { errText = it.message ?: "删除记忆失败" }
+                    actionBusy = false
                 }
             },
         )

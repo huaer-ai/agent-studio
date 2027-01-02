@@ -153,48 +153,57 @@ fun TerminalScreen(
         val id = termId ?: return@LaunchedEffect
         transportMode = TerminalTransportMode.CONNECTING
         var fellBackToPolling = false
-        TerminalWsClient.connect(
-            rpc = repository.rpc,
-            profile = profile,
-            termId = id,
-            afterSeq = lastSeq,
-            onHandle = { wsHandle = it },
-        ).collect { ev ->
-            when (ev) {
-                TerminalWsEvent.Connected -> {
-                    transportMode = TerminalTransportMode.WEBSOCKET
-                    errorMsg = null
-                    wsHandle?.sendResize(lastCols, lastRows)
-                }
-                is TerminalWsEvent.Init -> {
-                    if (ev.content.isNotEmpty()) {
-                        if (isNearBottom) pendingAutoScroll = true
-                        rawOutputBuf = if (lastSeq == 0) ev.content.takeLast(40_000) else (rawOutputBuf + ev.content).takeLast(40_000)
+        var localHandle: TerminalWsHandle? = null
+        try {
+            TerminalWsClient.connect(
+                rpc = repository.rpc,
+                profile = profile,
+                termId = id,
+                afterSeq = lastSeq,
+            ).collect { ev ->
+                when (ev) {
+                    is TerminalWsEvent.Connected -> {
+                        localHandle = ev.handle
+                        wsHandle = ev.handle
+                        transportMode = TerminalTransportMode.WEBSOCKET
+                        errorMsg = null
+                        ev.handle.sendResize(lastCols, lastRows)
                     }
-                    if (ev.lastSeq > lastSeq) lastSeq = ev.lastSeq
-                    if (ev.detectedPort != null) detectedPort = ev.detectedPort
-                    transportMode = if (ev.running) TerminalTransportMode.WEBSOCKET else TerminalTransportMode.EXITED
-                }
-                is TerminalWsEvent.Chunk -> {
-                    if (ev.data.isNotEmpty()) {
-                        if (isNearBottom) pendingAutoScroll = true
-                        rawOutputBuf = (rawOutputBuf + ev.data).takeLast(40_000)
+                    is TerminalWsEvent.Init -> {
+                        if (ev.content.isNotEmpty()) {
+                            if (isNearBottom) pendingAutoScroll = true
+                            rawOutputBuf = if (lastSeq == 0) ev.content.takeLast(40_000) else (rawOutputBuf + ev.content).takeLast(40_000)
+                        }
+                        if (ev.lastSeq > lastSeq) lastSeq = ev.lastSeq
+                        if (ev.detectedPort != null) detectedPort = ev.detectedPort
+                        transportMode = if (ev.running) TerminalTransportMode.WEBSOCKET else TerminalTransportMode.EXITED
                     }
-                    if (ev.seq > lastSeq) lastSeq = ev.seq
-                    if (ev.detectedPort != null) detectedPort = ev.detectedPort
-                }
-                is TerminalWsEvent.Exited -> {
-                    transportMode = TerminalTransportMode.EXITED
-                    wsHandle = null
-                }
-                is TerminalWsEvent.Error -> errorMsg = ev.message
-                is TerminalWsEvent.Disconnected -> {
-                    if (transportMode != TerminalTransportMode.EXITED) {
-                        fellBackToPolling = true
-                        transportMode = TerminalTransportMode.POLLING
+                    is TerminalWsEvent.Chunk -> {
+                        if (ev.data.isNotEmpty()) {
+                            if (isNearBottom) pendingAutoScroll = true
+                            rawOutputBuf = (rawOutputBuf + ev.data).takeLast(40_000)
+                        }
+                        if (ev.seq > lastSeq) lastSeq = ev.seq
+                        if (ev.detectedPort != null) detectedPort = ev.detectedPort
+                    }
+                    is TerminalWsEvent.Exited -> {
+                        transportMode = TerminalTransportMode.EXITED
+                        if (wsHandle === localHandle) wsHandle = null
+                        localHandle = null
+                    }
+                    is TerminalWsEvent.Error -> errorMsg = ev.message
+                    is TerminalWsEvent.Disconnected -> {
+                        if (wsHandle === localHandle) wsHandle = null
+                        localHandle = null
+                        if (transportMode != TerminalTransportMode.EXITED) {
+                            fellBackToPolling = true
+                            transportMode = TerminalTransportMode.POLLING
+                        }
                     }
                 }
             }
+        } finally {
+            if (wsHandle === localHandle) wsHandle = null
         }
         if (fellBackToPolling && transportMode == TerminalTransportMode.POLLING) {
             while (transportMode == TerminalTransportMode.POLLING && termId == id) {
@@ -321,7 +330,7 @@ fun TerminalScreen(
                         )
                     }
                     AssistChip(
-                        enabled = !opening && terminals.size < 4,
+                        enabled = !opening && terminals.count { it.state == "running" } < 4,
                         onClick = { openNewTerminal() },
                         leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp)) },
                         label = { Text("新终端") },

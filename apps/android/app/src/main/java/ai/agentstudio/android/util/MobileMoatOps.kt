@@ -24,10 +24,15 @@ import java.util.concurrent.TimeUnit
 
 @Serializable
 data class RaceDiffSummaryDto(
-    @SerialName("changed_files") val changedFiles: Int = 0,
+    @SerialName("total_files") val totalFiles: Int = 0,
+    @SerialName("changed_files") val legacyChangedFiles: Int = 0,
+    val additions: Int = 0,
     val insertions: Int = 0,
     val deletions: Int = 0,
-)
+) {
+    val changedFiles: Int get() = if (totalFiles > 0) totalFiles else legacyChangedFiles
+    val addedLines: Int get() = if (additions > 0) additions else insertions
+}
 
 @Serializable
 data class RaceCandidateVerifierDto(
@@ -316,20 +321,22 @@ object MobileMoatOps {
 
         var (code, raw) = executeOnce()
         if (code == 401 || code == 403) {
+            rpc.cookieJar.clearHost(profile.origin)
             rpc.authenticate(profile)
             val retry = executeOnce()
             code = retry.first
             raw = retry.second
         }
         if (code !in 200..299) {
-            throw StudioRpcException("http-$code", "只读校验请求失败 (HTTP $code)", code)
+            throw StudioRpcException("http-$code", "$method 请求失败 (HTTP $code)", code)
         }
         val envelope = rpc.json.decodeFromString(RpcResponseEnvelope.serializer(), raw)
         val res = envelope.result
         val valueEl = res?.value
         if (res == null || !res.ok || valueEl == null) {
-            val errCode = res?.error?.code ?: "verifier-failed"
-            val errMsg = res?.error?.message ?: "只读容器校验失败"
+            val rawCode = res?.error?.code ?: "rpc-failed"
+            val errCode = rawCode.removePrefix("agent-studio/")
+            val errMsg = res?.error?.message ?: "$method 执行失败"
             throw StudioRpcException(errCode, errMsg, code)
         }
         rpc.json.decodeFromJsonElement(deserializer, valueEl)

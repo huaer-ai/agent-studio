@@ -57,6 +57,7 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkTaskDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -91,11 +92,13 @@ fun TasksScreen(
     val cached = remember(profile.id, snapshotCache) { snapshotCache?.loadTasks(profile.id) }
     var tasks by remember(profile.id) { mutableStateOf(cached?.tasks ?: emptyList()) }
     var projects by remember(profile.id) { mutableStateOf(cached?.projects ?: emptyList()) }
-    var selectedProjectId by remember { mutableStateOf<String?>(null) }
+    var selectedProjectId by remember(profile.id) { mutableStateOf<String?>(null) }
     var selectedColId by remember(profile.id) { mutableStateOf("in_progress") }
     var autoPickedInitialCol by remember(profile.id) { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by remember(profile.id) { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
+    var busyTaskId by remember(profile.id) { mutableStateOf<String?>(null) }
+    var creatingTask by remember(profile.id) { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var showCreate by remember { mutableStateOf(false) }
     var reloadJob by remember { mutableStateOf<Job?>(null) }
@@ -127,7 +130,10 @@ fun TasksScreen(
                         }
                     }
                 }
-            }.onFailure { errorMsg = it.message ?: "加载任务失败（显示本地缓存）" }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                errorMsg = it.message ?: "加载任务失败（显示本地缓存）"
+            }
             loading = false
         }
     }
@@ -266,17 +272,21 @@ fun TasksScreen(
                 items(shownTasks, key = { it.taskId }) { task ->
                     TaskCard(
                         task = task,
+                        busy = busyTaskId == task.taskId,
                         onClick = { onOpenTask(task) },
                         onOpenSession = { sid ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onOpenSession(sid, task.title)
                         },
                         onQuickMove = { nextStatus ->
+                            if (busyTaskId != null) return@TaskCard
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            busyTaskId = task.taskId
                             scope.launch {
                                 runCatching { repository.updateTask(profile, task.taskId, status = nextStatus) }
                                     .onSuccess { reload() }
                                     .onFailure { errorMsg = it.message ?: "更新任务状态失败" }
+                                busyTaskId = null
                             }
                         },
                     )
@@ -305,8 +315,11 @@ fun TasksScreen(
     if (showCreate) {
         CreateTaskDialog(
             initialStatus = selectedColId.takeIf { it != "done" } ?: "todo",
-            onDismiss = { showCreate = false },
+            busy = creatingTask,
+            onDismiss = { if (!creatingTask) showCreate = false },
             onCreate = { title, notes, status ->
+                if (creatingTask) return@CreateTaskDialog
+                creatingTask = true
                 showCreate = false
                 scope.launch {
                     runCatching {
@@ -319,6 +332,7 @@ fun TasksScreen(
                         )
                     }.onSuccess { reload() }
                         .onFailure { errorMsg = it.message ?: "创建任务失败" }
+                    creatingTask = false
                 }
             },
         )
@@ -328,6 +342,7 @@ fun TasksScreen(
 @Composable
 private fun TaskCard(
     task: WorkTaskDto,
+    busy: Boolean = false,
     onClick: () -> Unit,
     onOpenSession: (String) -> Unit,
     onQuickMove: (String) -> Unit,
@@ -386,7 +401,7 @@ private fun TaskCard(
                     "done" -> "完成"
                     else -> "重开"
                 }
-                TextButton(onClick = { onQuickMove(nextStatus) }) { Text(nextLabel) }
+                TextButton(onClick = { onQuickMove(nextStatus) }, enabled = !busy) { Text(if (busy) "…" else nextLabel) }
             }
         }
     }
@@ -395,6 +410,7 @@ private fun TaskCard(
 @Composable
 private fun CreateTaskDialog(
     initialStatus: String,
+    busy: Boolean = false,
     onDismiss: () -> Unit,
     onCreate: (title: String, notes: String, status: String) -> Unit,
 ) {
@@ -424,7 +440,7 @@ private fun CreateTaskDialog(
         confirmButton = {
             Button(
                 onClick = { onCreate(title.trim(), notes.trim(), initialStatus) },
-                enabled = title.trim().isNotEmpty(),
+                enabled = !busy && title.trim().isNotEmpty(),
             ) { Text("创建") }
         },
         dismissButton = {

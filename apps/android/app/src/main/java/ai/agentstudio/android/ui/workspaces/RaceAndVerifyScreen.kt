@@ -26,7 +26,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -38,7 +37,6 @@ fun RaceAndVerifyScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
-    val activity = context as? FragmentActivity
     val scope = rememberCoroutineScope()
 
     var activeTab by remember { mutableStateOf("race") }
@@ -102,9 +100,9 @@ fun RaceAndVerifyScreen(
                 busyAction = null
             }
         }
-        if (profile.requireBiometricForApprovals && activity != null) {
-            BiometricGate.confirm(
-                activity = activity,
+        if (profile.requireBiometricForApprovals) {
+            BiometricGate.confirmOrFailClosed(
+                context = context,
                 title = "确认采纳竞速方案",
                 subtitle = "${cand.label.ifBlank { cand.backend }} -> ${workspace.name}",
                 onSuccess = { executeAdopt() },
@@ -280,7 +278,7 @@ fun RaceAndVerifyScreen(
                                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    listOf("codex", "claude-code", "opencode", "agy", "dsh").forEach { b ->
+                                    listOf("codex", "claude-code", "opencode", "agy").forEach { b ->
                                         FilterChip(selected = verifierBackend == b, onClick = { verifierBackend = b }, label = { Text(b) })
                                     }
                                 }

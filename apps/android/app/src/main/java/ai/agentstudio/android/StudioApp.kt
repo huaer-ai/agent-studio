@@ -42,6 +42,9 @@ class StudioApp : Application() {
     private val _eventTicks = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val eventTicks: SharedFlow<String> = _eventTicks.asSharedFlow()
 
+    private val _liveInboxBadge = MutableStateFlow(0)
+    val liveInboxBadge: StateFlow<Int> = _liveInboxBadge.asStateFlow()
+
     override fun onCreate() {
         super.onCreate()
         consoleStore = ConsoleStore(this)
@@ -58,6 +61,10 @@ class StudioApp : Application() {
 
     fun emitEventTick(topic: String) {
         _eventTicks.tryEmit(topic)
+    }
+
+    fun updateLiveInboxBadge(count: Int) {
+        _liveInboxBadge.value = count.coerceAtLeast(0)
     }
 
     private fun ensureNotificationChannels() {

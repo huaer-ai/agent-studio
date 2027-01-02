@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -84,9 +85,10 @@ fun StudioRootScreen(
     val storeState by app.consoleStore.state.collectAsState()
     val channelConfigs by app.channelStore.configs.collectAsState()
     val sseState by app.sseState.collectAsState()
+    val liveInboxBadge by app.liveInboxBadge.collectAsState()
     val activeProfile = storeState.activeProfile
 
-    var currentTab by remember {
+    var currentTab by rememberSaveable {
         mutableStateOf(MainTab.entries.firstOrNull { it.id == initialTargetTab } ?: MainTab.INBOX)
     }
     // P1-5: Real overlay navigation back stack so nested flows (TaskDetail->Chat, Terminal->Preview, PrCenter->Diff) pop back cleanly.
@@ -95,6 +97,7 @@ fun StudioRootScreen(
     var showSwitcherSheet by remember { mutableStateOf(false) }
     var refreshSignal by remember { mutableIntStateOf(0) }
     var inboxBadge by remember { mutableIntStateOf(0) }
+    val effectiveInboxBadge = if (sseState == SseConnectionState.LIVE) liveInboxBadge else maxOf(inboxBadge, liveInboxBadge)
 
     fun pushOverlay(route: OverlayRoute) {
         if (overlayStack.lastOrNull() == route) return
@@ -126,6 +129,8 @@ fun StudioRootScreen(
     }
 
     LaunchedEffect(activeProfile?.id) {
+        inboxBadge = 0
+        app.updateLiveInboxBadge(0)
         // Never leave stale workspace/chat overlays open when switching consoles.
         if (topOverlay !is OverlayRoute.Pairing && topOverlay !is OverlayRoute.QrScanner) {
             clearOverlays()
@@ -332,8 +337,8 @@ fun StudioRootScreen(
                                             MainTab.ASSISTANT -> Icons.Default.AutoAwesome
                                             MainTab.WORKSPACES -> Icons.Default.Computer
                                         }
-                                        if (tab == MainTab.INBOX && inboxBadge > 0) {
-                                            BadgedBox(badge = { Badge { Text(if (inboxBadge > 9) "9+" else "$inboxBadge") } }) {
+                                        if (tab == MainTab.INBOX && effectiveInboxBadge > 0) {
+                                            BadgedBox(badge = { Badge { Text(if (effectiveInboxBadge > 9) "9+" else "$effectiveInboxBadge") } }) {
                                                 Icon(iconVec, contentDescription = tab.label)
                                             }
                                         } else {
@@ -357,7 +362,10 @@ fun StudioRootScreen(
                                         repository = app.repository,
                                         refreshSignal = refreshSignal,
                                         snapshotCache = app.snapshotCache,
-                                        onBadgeCountChanged = { inboxBadge = it },
+                                        onBadgeCountChanged = {
+                                            inboxBadge = it
+                                            app.updateLiveInboxBadge(it)
+                                        },
                                         onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.TASKS -> TasksScreen(

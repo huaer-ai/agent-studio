@@ -15,6 +15,8 @@ import java.util.concurrent.TimeUnit
 object MobileWireOps {
     val sharedHttpBase: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)

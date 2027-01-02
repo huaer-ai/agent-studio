@@ -27,7 +27,6 @@ private val RACE_BACKENDS = listOf(
     "claude-code" to "Claude Code",
     "opencode" to "OpenCode",
     "agy" to "AGY",
-    "dsh" to "DSH Native",
 )
 
 @Composable
@@ -238,7 +237,7 @@ internal fun RaceCard(
                             )
                             Text(c.state, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        val diffMeta = c.diffSummary?.let { "${it.changedFiles} 文件 (+${it.insertions}/-${it.deletions})" } ?: "等待变更"
+                        val diffMeta = c.diffSummary?.let { "${it.changedFiles} 文件 (+${it.addedLines}/-${it.deletions})" } ?: "等待变更"
                         val costMeta = c.usageSummary?.costUsd?.takeIf { it > 0 }?.let { " · $${"%.3f".format(it)}" } ?: ""
                         Text("$diffMeta$costMeta", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                         c.verifierResult?.let { vr ->

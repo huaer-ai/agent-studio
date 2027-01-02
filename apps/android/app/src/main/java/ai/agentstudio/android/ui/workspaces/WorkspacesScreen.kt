@@ -25,6 +25,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -46,22 +48,28 @@ fun WorkspacesScreen(
     val cachedPair = remember(profile.id, snapshotCache) { snapshotCache?.loadWorkspaces(profile.id) }
     var snapshot by remember(profile.id) { mutableStateOf(cachedPair?.first ?: WorkspacesSnapshot()) }
     var loading by remember { mutableStateOf(false) }
+    var reloadJob by remember { mutableStateOf<Job?>(null) }
     var creatingChatFor by remember { mutableStateOf<String?>(null) }
     var reconnectingWsId by remember { mutableStateOf<String?>(null) }
+    var stoppingRunId by remember(profile.id) { mutableStateOf<String?>(null) }
     var replayTarget by remember { mutableStateOf<AgentRunDto?>(null) }
     var noticeMsg by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     fun reload() {
+        reloadJob?.cancel()
         loading = true
         errorMsg = null
-        scope.launch {
+        reloadJob = scope.launch {
             runCatching { repository.loadWorkspaces(profile) }
                 .onSuccess {
                     snapshot = it
                     snapshotCache?.saveWorkspaces(profile.id, it)
                 }
-                .onFailure { errorMsg = it.message ?: "加载工作区失败（显示本地缓存）" }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    errorMsg = it.message ?: "加载工作区失败（显示本地缓存）"
+                }
             loading = false
         }
     }
@@ -86,7 +94,9 @@ fun WorkspacesScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    val onlineHosts = snapshot.hosts.count { it.daemonOnline || it.state == "ready" }
+                    val onlineHosts = snapshot.hosts.count {
+                        it.state == "ready" && it.errorCode.isNullOrBlank() && (it.transport != "daemon" || it.daemonOnline)
+                    }
                     Column {
                         Text("工作区与运行", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
@@ -261,17 +271,22 @@ fun WorkspacesScreen(
                                 TextButton(onClick = { onOpenChat(runSessionId, runTitle) }) { Text("对话") }
                             }
                             if (run.state == "running") {
+                                val stopping = stoppingRunId == run.runId
                                 TextButton(
+                                    enabled = stoppingRunId == null,
                                     onClick = {
+                                        if (stoppingRunId != null) return@TextButton
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        stoppingRunId = run.runId
                                         scope.launch {
                                             runCatching { repository.interruptRun(profile, run.runId) }
                                                 .onSuccess { reload() }
                                                 .onFailure { errorMsg = it.message ?: "停止运行失败" }
+                                            stoppingRunId = null
                                         }
                                     },
                                     colors = ButtonDefaults.textButtonColors(contentColor = StudioColors.Danger),
-                                ) { Text("停止") }
+                                ) { Text(if (stopping) "停止中…" else "停止") }
                             }
                         }
                     }

@@ -27,6 +27,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -46,6 +47,8 @@ class StudioEventsService : Service() {
     private var watchJob: Job? = null
     @Volatile
     private var activeSource: EventSource? = null
+    @Volatile
+    private var activeAttempt: Any? = null
     @Volatile
     private var backoffMs: Long = 1500L
     private val notifiedApprovalIds = ConcurrentHashMap.newKeySet<String>()
@@ -81,12 +84,14 @@ class StudioEventsService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15 (API 35) 6h dataSync quota safeguard: shut down gracefully instead of crashing.
+        activeAttempt = null
         activeSource?.cancel()
         activeSource = null
         stopSelf(startId)
     }
 
     override fun onDestroy() {
+        activeAttempt = null
         activeSource?.cancel()
         activeSource = null
         watchJob?.cancel()
@@ -96,6 +101,7 @@ class StudioEventsService : Service() {
     }
 
     private fun startWatchLoop(app: StudioApp) {
+        activeAttempt = null
         activeSource?.cancel()
         activeSource = null
         watchJob?.cancel()
@@ -151,9 +157,11 @@ class StudioEventsService : Service() {
                 }
 
                 val closedSignal = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                val attempt = Any()
+                activeAttempt = attempt
                 val listener = object : EventSourceListener() {
                     override fun onOpen(eventSource: EventSource, response: Response) {
-                        if (eventSource !== activeSource) return
+                        if (activeAttempt !== attempt) return
                         backoffMs = 1500L
                         app.updateSseState(SseConnectionState.LIVE)
                         updateMonitorText(profile.name, "实时在线 · 等待审批与任务事件")
@@ -161,16 +169,16 @@ class StudioEventsService : Service() {
                     }
 
                     override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                        if (eventSource !== activeSource) return
+                        if (activeAttempt !== attempt) return
                         handleSseEvent(app, profile, type.orEmpty(), data)
                     }
 
                     override fun onClosed(eventSource: EventSource) {
-                        if (eventSource === activeSource) closedSignal.complete(false)
+                        if (activeAttempt === attempt) closedSignal.complete(false)
                     }
 
                     override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                        if (eventSource !== activeSource) return
+                        if (activeAttempt !== attempt) return
                         val unauth = response?.code == 401 || response?.code == 403
                         if (unauth) {
                             app.rpcClient.cookieJar.clearHost(profile.origin)
@@ -182,12 +190,14 @@ class StudioEventsService : Service() {
                     }
                 }
                 activeSource?.cancel()
-                activeSource = app.rpcClient.openEventStream(profile, listener)
+                val opened = app.rpcClient.openEventStream(profile, listener)
+                activeSource = opened
                 val wasUnauthorized = try {
                     closedSignal.await()
                 } finally {
-                    activeSource?.cancel()
-                    activeSource = null
+                    if (activeAttempt === attempt) activeAttempt = null
+                    opened.cancel()
+                    if (activeSource === opened) activeSource = null
                 }
                 if (!isActive) break
                 updateMonitorText(profile.name, if (wasUnauthorized) "会话过期，重新握手…" else "连接中断，自动重连…")
@@ -200,6 +210,15 @@ class StudioEventsService : Service() {
     private fun handleSseEvent(app: StudioApp, profile: ConsoleProfile, type: String, rawData: String) {
         app.emitEventTick(type.ifEmpty { "event" })
         val obj = runCatching { app.rpcClient.json.decodeFromString(JsonObject.serializer(), rawData) }.getOrNull() ?: return
+        val summaryObj = obj["summary"]?.let { runCatching { it.jsonObject }.getOrNull() }
+        if (summaryObj != null) {
+            val pendingApprovals = summaryObj["runs"]?.let { runCatching { it.jsonObject }.getOrNull() }
+                ?.get("pending_approvals")?.jsonPrimitive?.intOrNull ?: 0
+            val assistantObj = summaryObj["assistant"]?.let { runCatching { it.jsonObject }.getOrNull() }
+            val sleepingCps = assistantObj?.get("sleeping_checkpoints")?.jsonPrimitive?.intOrNull ?: 0
+            val urgentTriage = assistantObj?.get("urgent_triage")?.jsonPrimitive?.intOrNull ?: 0
+            app.updateLiveInboxBadge(pendingApprovals + sleepingCps + urgentTriage)
+        }
         val approvals = obj["pending_approvals"]?.let { runCatching { it.jsonArray }.getOrNull() }
         if (approvals != null) {
             val activeIds = HashSet<String>()

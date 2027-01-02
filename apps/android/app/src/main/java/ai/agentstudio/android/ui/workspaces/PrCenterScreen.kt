@@ -31,7 +31,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -46,7 +47,6 @@ fun PrCenterScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
-    val activity = context as? FragmentActivity
     val scope = rememberCoroutineScope()
 
     var binding by remember { mutableStateOf<PrBindingDto?>(null) }
@@ -65,35 +65,41 @@ fun PrCenterScreen(
     var showMergeConfirm by remember { mutableStateOf(false) }
     var replyTarget by remember { mutableStateOf<PrReviewThreadDto?>(null) }
     var detailsError by remember { mutableStateOf<String?>(null) }
+    var reloadJob by remember { mutableStateOf<Job?>(null) }
+    var detailsJob by remember { mutableStateOf<Job?>(null) }
 
     fun loadDetailsFor(b: PrBindingDto, showResolved: Boolean) {
+        detailsJob?.cancel()
         detailsError = null
-        scope.launch {
+        detailsJob = scope.launch {
             coroutineScope {
                 val ciDef = async { runCatching { MobilePrOps.loadCiLogs(repository.rpc, profile, b.bindingId) } }
                 val thDef = async { runCatching { MobilePrOps.loadReviewThreads(repository.rpc, profile, b.bindingId, showResolved) } }
                 val ciRes = ciDef.await()
                 val thRes = thDef.await()
-                ciRes.onSuccess { ciLogs = it }.onFailure { detailsError = it.message ?: "拉取 CI 状态失败" }
-                thRes.onSuccess { threadsResult = it }.onFailure { if (detailsError == null) detailsError = it.message ?: "拉取审阅讨论失败" }
+                if (binding?.bindingId != b.bindingId) return@coroutineScope
+                ciRes.onSuccess { ciLogs = it }.onFailure { if (it !is CancellationException) detailsError = it.message ?: "拉取 CI 状态失败" }
+                thRes.onSuccess { threadsResult = it }.onFailure { if (it !is CancellationException && detailsError == null) detailsError = it.message ?: "拉取审阅讨论失败" }
             }
         }
     }
 
     fun reload() {
+        reloadJob?.cancel()
+        detailsJob?.cancel()
         loading = true
         errorMsg = null
-        scope.launch {
+        reloadJob = scope.launch {
             runCatching { MobilePrOps.listPrBindings(repository.rpc, profile, workspace.workspaceId) }
                 .onSuccess { list ->
                     val active = list.firstOrNull()
                     binding = active
-                    if (active != null) loadDetailsFor(active, includeResolved) else {
-                        ciLogs = null
-                        threadsResult = null
-                    }
+                    if (active != null) loadDetailsFor(active, includeResolved) else { ciLogs = null; threadsResult = null }
                 }
-                .onFailure { errorMsg = it.message ?: "加载 PR 状态失败" }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    errorMsg = it.message ?: "加载 PR 状态失败"
+                }
             loading = false
         }
     }
@@ -375,77 +381,58 @@ fun PrCenterScreen(
 
     if (showCreatePr) {
         CreatePrDialog(
-            rpc = repository.rpc,
-            profile = profile,
-            workspaceId = workspace.workspaceId,
-            branch = binding?.branch.orEmpty(),
-            onDismiss = { showCreatePr = false },
+            rpc = repository.rpc, profile = profile, workspaceId = workspace.workspaceId,
+            branch = binding?.branch.orEmpty(), onDismiss = { showCreatePr = false },
             onCreated = { created ->
                 showCreatePr = false
-                notice = "已创建并绑定 PR #${created.number}"
+                if (created.created && !created.needsToken && created.number > 0) {
+                    notice = "已创建并绑定 PR #${created.number}"
+                } else {
+                    notice = "分支已推送；配置 AGENT_STUDIO_GIT_TOKEN 可自动建 PR，或前往对比页手动提交。"
+                    if (MobileWireOps.isSafeHttpUrl(created.compareUrl)) {
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(created.compareUrl))) }
+                    }
+                }
                 reload()
             },
         )
     }
-
     if (showGuide) {
         PrReviewGuideDialog(
-            rpc = repository.rpc,
-            profile = profile,
-            workspaceId = workspace.workspaceId,
-            onSelectFilePath = { path ->
-                showGuide = false
-                onOpenDiff(path)
-            },
+            rpc = repository.rpc, profile = profile, workspaceId = workspace.workspaceId,
+            onSelectFilePath = { path -> showGuide = false; onOpenDiff(path) },
             onDismiss = { showGuide = false },
         )
     }
-
     val mergeBinding = binding
     val mergeHeadSha = mergeBinding?.lastHeadSha
     if (showMergeConfirm && mergeBinding != null && !mergeHeadSha.isNullOrBlank()) {
         MergePrConfirmDialog(
-            binding = mergeBinding,
-            requireBiometric = profile.requireBiometricForApprovals,
+            binding = mergeBinding, requireBiometric = profile.requireBiometricForApprovals,
             onDismiss = { showMergeConfirm = false },
             onConfirm = { method ->
                 showMergeConfirm = false
                 val execMerge = {
                     runPrAction("merge", "PR #${mergeBinding.prNumber} 合并完成 ($method)") {
-                        val res = MobilePrOps.mergePr(
-                            rpc = repository.rpc,
-                            profile = profile,
-                            bindingId = mergeBinding.bindingId,
-                            expectedHeadSha = mergeHeadSha,
-                            method = method,
-                        )
+                        val res = MobilePrOps.mergePr(repository.rpc, profile, mergeBinding.bindingId, mergeHeadSha, method)
                         // UX-P0-4: Never report green "合并完成" when Forge returns merged=false.
-                        if (!res.merged) {
-                            throw IllegalStateException(res.message.ifBlank { "PR 合并未完成（可能存在必检未通过或冲突）" })
-                        }
+                        if (!res.merged) throw IllegalStateException(res.message.ifBlank { "PR 合并未完成（可能存在必检未通过或冲突）" })
                     }
                 }
-                if (profile.requireBiometricForApprovals && activity != null) {
-                    BiometricGate.confirm(
-                        activity = activity,
-                        title = "确认合并 PR #${mergeBinding.prNumber}",
-                        subtitle = "${mergeBinding.repo} · $method",
-                        onSuccess = { execMerge() },
-                        onError = { errorMsg = it },
+                if (profile.requireBiometricForApprovals) {
+                    BiometricGate.confirmOrFailClosed(
+                        context, "确认合并 PR #${mergeBinding.prNumber}", "${mergeBinding.repo} · $method",
+                        onSuccess = { execMerge() }, onError = { errorMsg = it },
                     )
-                } else {
-                    execMerge()
-                }
+                } else execMerge()
             },
         )
     }
-
     val activeReplyThread = replyTarget
     val activeBindingForReply = binding
     if (activeReplyThread != null && activeBindingForReply != null) {
         ReplyPrThreadDialog(
-            thread = activeReplyThread,
-            onDismiss = { replyTarget = null },
+            thread = activeReplyThread, onDismiss = { replyTarget = null },
             onSend = { text ->
                 replyTarget = null
                 runPrAction("reply", "已回复审阅讨论") {

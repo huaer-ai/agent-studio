@@ -36,7 +36,6 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.fragment.app.FragmentActivity
 import ai.agentstudio.android.data.AgentRunDto
 import ai.agentstudio.android.data.CheckpointDto
 import ai.agentstudio.android.data.ConsoleProfile
@@ -48,6 +47,7 @@ import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.BiometricGate
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileWireOps
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -68,7 +68,6 @@ fun InboxScreen(
     onOpenChat: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
-    val activity = context as? FragmentActivity
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
@@ -101,7 +100,10 @@ fun InboxScreen(
                     snapshotCache?.saveInbox(profile.id, it)
                     onBadgeCountChanged(it.pendingApprovalRuns.size + it.checkpoints.size + it.triageItems.count { t -> t.priority == "urgent" })
                 }
-                .onFailure { errorMsg = it.message ?: "刷新收件箱失败（当前显示本地缓存）" }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    errorMsg = it.message ?: "刷新收件箱失败（当前显示本地缓存）"
+                }
             loading = false
         }
     }
@@ -123,12 +125,8 @@ fun InboxScreen(
             }
         }
         if (normalized == "allow" && profile.requireBiometricForApprovals) {
-            if (activity == null) {
-                errorMsg = "无法调起系统生物识别确认界面"
-                return
-            }
-            BiometricGate.confirm(
-                activity = activity,
+            BiometricGate.confirmOrFailClosed(
+                context = context,
                 title = "确认批准高危操作",
                 subtitle = run.pendingApproval?.tool ?: run.backend,
                 onSuccess = { execute() },
@@ -201,15 +199,18 @@ fun InboxScreen(
                     val apId = run.pendingApprovalId
                     ApprovalCard(
                         run = run,
-                        busy = !apId.isNullOrEmpty() && busyKey?.startsWith(apId) == true,
-                        onApprove = { runApproval(run, "allow") },
-                        onDeny = { runApproval(run, "deny") },
+                        busy = busyKey != null && ((!apId.isNullOrEmpty() && busyKey?.startsWith(apId) == true) || busyKey == "int:${run.runId}"),
+                        onApprove = { if (busyKey == null) runApproval(run, "allow") },
+                        onDeny = { if (busyKey == null) runApproval(run, "deny") },
                         onInterrupt = {
+                            if (busyKey != null) return@ApprovalCard
+                            busyKey = "int:${run.runId}"
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             scope.launch {
                                 runCatching { repository.interruptRun(profile, run.runId) }
                                     .onSuccess { reload() }
                                     .onFailure { errorMsg = it.message ?: "中断运行失败" }
+                                busyKey = null
                             }
                         },
                     )
@@ -245,15 +246,21 @@ fun InboxScreen(
                 items(snapshot.triageItems, key = { it.triageId }) { item ->
                     TriageCard(
                         item = item,
+                        busy = busyKey == "tri:${item.triageId}",
                         onDismiss = {
+                            if (busyKey != null) return@TriageCard
+                            busyKey = "tri:${item.triageId}"
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
                                 runCatching { repository.resolveTriage(profile, item.triageId, "dismissed") }
                                     .onSuccess { reload() }
                                     .onFailure { errorMsg = it.message ?: "忽略分诊失败" }
+                                busyKey = null
                             }
                         },
                         onPromote = {
+                            if (busyKey != null) return@TriageCard
+                            busyKey = "tri:${item.triageId}"
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             noticeMsg = null
                             errorMsg = null
@@ -268,6 +275,7 @@ fun InboxScreen(
                                         }
                                     }
                                     .onFailure { errorMsg = it.message ?: "转交助手失败" }
+                                busyKey = null
                             }
                         },
                     )
@@ -424,6 +432,7 @@ private fun CheckpointCard(
 @Composable
 private fun TriageCard(
     item: TriageItemDto,
+    busy: Boolean = false,
     onDismiss: () -> Unit,
     onPromote: () -> Unit,
 ) {
@@ -445,8 +454,8 @@ private fun TriageCard(
                 Text(item.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = onPromote) { Text("标记采纳") }
-                TextButton(onClick = onDismiss) { Text("忽略") }
+                TextButton(enabled = !busy, onClick = onPromote) { Text("标记采纳") }
+                TextButton(enabled = !busy, onClick = onDismiss) { Text("忽略") }
             }
         }
     }

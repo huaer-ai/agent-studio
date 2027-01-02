@@ -125,6 +125,7 @@ data class WorkTaskDto(
     @SerialName("host_name") val hostName: String? = null,
     @SerialName("session_id") val sessionId: String? = null,
     @SerialName("workflow_run_id") val workflowRunId: String? = null,
+    @SerialName("pr_binding_id") val prBindingId: String? = null,
     @SerialName("pr_url") val prUrl: String? = null,
     @SerialName("live_pr_ci") val livePrCi: String? = null,
     @SerialName("live_pr_state") val livePrState: String? = null,
@@ -134,9 +135,12 @@ data class WorkTaskDto(
     val notes: String? = null,
     @SerialName("next_step") val nextStep: String? = null,
     @SerialName("progress_note") val progressNote: String? = null,
-    @SerialName("due_date") val dueDate: String? = null,
+    @SerialName("due_at") val dueAt: String? = null,
+    @SerialName("due_date") val legacyDueDate: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
-)
+) {
+    val dueDate: String? get() = dueAt ?: legacyDueDate
+}
 
 @Serializable
 data class TaskListResponse(
@@ -148,12 +152,15 @@ data class TriageItemDto(
     @SerialName("triage_id") val triageId: String = "",
     val priority: String = "info",
     val state: String = "open",
-    val source: String = "",
+    @SerialName("source_kind") val sourceKind: String = "",
+    @SerialName("source") val rawSource: String = "",
     val title: String = "",
     val summary: String = "",
     @SerialName("suggested_action") val suggestedAction: String? = null,
     @SerialName("created_at") val createdAt: String? = null,
-)
+) {
+    val source: String get() = sourceKind.ifBlank { rawSource }
+}
 
 @Serializable
 data class TriageListResponse(
@@ -221,6 +228,8 @@ data class PatrolStatusDto(
     val enabled: Boolean = false,
     @SerialName("interval_minutes") val intervalMinutes: Int = 15,
     @SerialName("last_run_at") val lastRunAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("next_run_at") val nextRunAt: String? = null,
 )
 
 @Serializable
@@ -257,6 +266,7 @@ data class ChatMessageDto(
     val seq: Int = 0,
     val role: String = "assistant",
     val text: String = "",
+    val reasoning: String = "",
     val images: List<ChatImageMetaDto> = emptyList(),
     @SerialName("tool_calls") val toolCalls: List<String> = emptyList(),
     @SerialName("tool_name") val toolName: String? = null,
@@ -283,9 +293,12 @@ data class WorkflowRunDto(
     val status: String = "",
     val goal: String = "",
     @SerialName("environment_id") val environmentId: String = "",
-    @SerialName("current_stage") val currentStage: String? = null,
+    @SerialName("current_stage_id") val currentStageId: String? = null,
+    @SerialName("current_stage") val legacyCurrentStage: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
-)
+) {
+    val currentStage: String? get() = currentStageId ?: legacyCurrentStage
+}
 
 @Serializable
 data class WorkflowListResponse(
@@ -322,10 +335,13 @@ data class GitDiffResponse(
 data class TerminalSessionDto(
     @SerialName("term_id") val termId: String = "",
     @SerialName("workspace_id") val workspaceId: String = "",
-    val title: String = "",
+    val name: String = "",
+    @SerialName("title") val rawTitle: String = "",
     val state: String = "running",
     @SerialName("detected_port") val detectedPort: Int? = null,
-)
+) {
+    val title: String get() = name.ifBlank { rawTitle }
+}
 
 @Serializable
 data class TerminalListResponse(
