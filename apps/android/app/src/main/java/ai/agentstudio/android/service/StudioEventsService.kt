@@ -83,10 +83,11 @@ class StudioEventsService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15 (API 35) 6h dataSync quota safeguard: shut down gracefully instead of crashing.
+        // Android 15 (API 35) 6h dataSync quota safeguard: hand off seamlessly to 24/7 WorkManager watchdog.
         activeAttempt = null
         activeSource?.cancel()
         activeSource = null
+        ApprovalWatchdogWorker.schedule(applicationContext)
         stopSelf(startId)
     }
 
@@ -263,87 +264,10 @@ class StudioEventsService : Service() {
         approvalId: String,
         rawTitle: String,
         rawSummary: String,
-    ) {
-        val safeTitle = MobileWireOps.redactSecrets(rawTitle, 64).ifEmpty { "需要审批" }
-        val safeSummary = MobileWireOps.redactSecrets(rawSummary, 140).ifEmpty { "点击打开 Agent Studio 复核" }
-        val notifId = approvalNotificationId(approvalId)
+    ) = postRedactedApprovalNotification(this, profile, runId, approvalId, rawTitle, rawSummary)
 
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_TARGET_TAB, "inbox")
-        }
-        val openPi = PendingIntent.getActivity(
-            this,
-            notifId,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        val denyPi = ApprovalActionReceiver.createPendingIntent(
-            this, profile.id, runId, approvalId, "deny", notifId,
-        )
-
-        val builder = NotificationCompat.Builder(this, StudioApp.CHANNEL_APPROVALS)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("${profile.name} · $safeTitle")
-            .setContentText(safeSummary)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(safeSummary))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setGroup(GROUP_APPROVALS)
-            .setAutoCancel(true)
-            .setContentIntent(openPi)
-
-        // I24 + P2-1: When biometric gate is enabled OR on API < 31 (where setAuthenticationRequired is a no-op),
-        // Approve MUST open the app for unlock/BiometricPrompt verification instead of executing from lockscreen.
-        if (profile.requireBiometricForApprovals || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            builder.addAction(
-                NotificationCompat.Action.Builder(0, if (profile.requireBiometricForApprovals) "验证并批准" else "打开并批准", openPi)
-                    .setAuthenticationRequired(true)
-                    .build(),
-            )
-        } else {
-            val allowPi = ApprovalActionReceiver.createPendingIntent(
-                this, profile.id, runId, approvalId, "allow", notifId,
-            )
-            builder.addAction(
-                NotificationCompat.Action.Builder(0, "批准", allowPi)
-                    .setAuthenticationRequired(true)
-                    .build(),
-            )
-        }
-        builder.addAction(
-            NotificationCompat.Action.Builder(0, "拒绝", denyPi)
-                .setAuthenticationRequired(true)
-                .build(),
-        )
-
-        getSystemService(NotificationManager::class.java)?.notify(notifId, builder.build())
-    }
-
-    private fun postApprovalSummary(consoleName: String, count: Int) {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_TARGET_TAB, "inbox")
-        }
-        val openPi = PendingIntent.getActivity(
-            this,
-            NOTIF_ID_APPROVAL_SUMMARY,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val summaryNotif = NotificationCompat.Builder(this, StudioApp.CHANNEL_APPROVALS)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("$consoleName · $count 项待审批")
-            .setContentText("展开或点击打开收件箱逐项复核")
-            .setGroup(GROUP_APPROVALS)
-            .setGroupSummary(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setAutoCancel(true)
-            .setContentIntent(openPi)
-            .build()
-        getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID_APPROVAL_SUMMARY, summaryNotif)
-    }
+    private fun postApprovalSummary(consoleName: String, count: Int) =
+        postApprovalSummaryNotification(this, consoleName, count)
 
     private fun updateMonitorText(consoleName: String, status: String) {
         getSystemService(NotificationManager::class.java)
@@ -377,9 +301,88 @@ class StudioEventsService : Service() {
         private const val GROUP_APPROVALS = "ai.agentstudio.android.GROUP_APPROVALS"
         private const val NOTIF_ID_MONITOR = 1001
         private const val NOTIF_ID_APPROVAL_SUMMARY = 1999
+        private const val NOTIF_ID_CHECKPOINT_REMINDER = 1998
 
         fun approvalNotificationId(approvalId: String): Int =
             2000 + (MobileWireOps.sha256Hex(approvalId).take(7).toInt(16) and 0x7FFFF)
+
+        internal fun postRedactedApprovalNotification(
+            context: Context,
+            profile: ConsoleProfile,
+            runId: String,
+            approvalId: String,
+            rawTitle: String,
+            rawSummary: String,
+        ) {
+            val safeTitle = MobileWireOps.redactSecrets(rawTitle, 64).ifEmpty { "需要审批" }
+            val safeSummary = MobileWireOps.redactSecrets(rawSummary, 140).ifEmpty { "点击打开 Agent Studio 复核" }
+            val notifId = approvalNotificationId(approvalId)
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_TARGET_TAB, "inbox")
+            }
+            val openPi = PendingIntent.getActivity(context, notifId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val denyPi = ApprovalActionReceiver.createPendingIntent(context, profile.id, runId, approvalId, "deny", notifId)
+            val builder = NotificationCompat.Builder(context, StudioApp.CHANNEL_APPROVALS)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("${profile.name} · $safeTitle")
+                .setContentText(safeSummary)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(safeSummary))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setGroup(GROUP_APPROVALS)
+                .setAutoCancel(true)
+                .setContentIntent(openPi)
+            if (profile.requireBiometricForApprovals || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                builder.addAction(
+                    NotificationCompat.Action.Builder(0, if (profile.requireBiometricForApprovals) "验证并批准" else "打开并批准", openPi)
+                        .setAuthenticationRequired(true).build(),
+                )
+            } else {
+                val allowPi = ApprovalActionReceiver.createPendingIntent(context, profile.id, runId, approvalId, "allow", notifId)
+                builder.addAction(NotificationCompat.Action.Builder(0, "批准", allowPi).setAuthenticationRequired(true).build())
+            }
+            builder.addAction(NotificationCompat.Action.Builder(0, "拒绝", denyPi).setAuthenticationRequired(true).build())
+            context.getSystemService(NotificationManager::class.java)?.notify(notifId, builder.build())
+        }
+
+        internal fun postApprovalSummaryNotification(context: Context, consoleName: String, count: Int) {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_TARGET_TAB, "inbox")
+            }
+            val openPi = PendingIntent.getActivity(context, NOTIF_ID_APPROVAL_SUMMARY, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val summaryNotif = NotificationCompat.Builder(context, StudioApp.CHANNEL_APPROVALS)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("$consoleName · $count 项待审批")
+                .setContentText("展开或点击打开收件箱逐项复核")
+                .setGroup(GROUP_APPROVALS)
+                .setGroupSummary(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setAutoCancel(true)
+                .setContentIntent(openPi)
+                .build()
+            context.getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID_APPROVAL_SUMMARY, summaryNotif)
+        }
+
+        internal fun postCheckpointReminderNotification(context: Context, consoleName: String, count: Int, sampleTitle: String) {
+            val safeTitle = MobileWireOps.redactSecrets(sampleTitle, 80).ifEmpty { "等待人工复核" }
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_TARGET_TAB, "inbox")
+            }
+            val openPi = PendingIntent.getActivity(context, NOTIF_ID_CHECKPOINT_REMINDER, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val notif = NotificationCompat.Builder(context, StudioApp.CHANNEL_APPROVALS)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("$consoleName · $count 个过夜检查点待复核")
+                .setContentText(safeTitle)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setAutoCancel(true)
+                .setContentIntent(openPi)
+                .build()
+            context.getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID_CHECKPOINT_REMINDER, notif)
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, StudioEventsService::class.java).apply { action = ACTION_START }

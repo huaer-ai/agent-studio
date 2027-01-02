@@ -3,7 +3,10 @@ package ai.agentstudio.android.ui.assistant
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import ai.agentstudio.android.data.ConsoleProfile
+import ai.agentstudio.android.data.StudioRpcClient
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.CodeSyntaxHighlighter
 import ai.agentstudio.android.util.MarkdownParser
 import ai.agentstudio.android.util.MdBlock
 import ai.agentstudio.android.util.StreamChatMessage
@@ -53,7 +56,12 @@ private fun copyPlainText(context: Context, label: String, text: String) {
 }
 
 @Composable
-fun RichMessageBubble(msg: StreamChatMessage) {
+fun RichMessageBubble(
+    msg: StreamChatMessage,
+    profile: ConsoleProfile? = null,
+    rpc: StudioRpcClient? = null,
+    sessionId: String = "",
+) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val isUser = msg.role == "user"
@@ -103,11 +111,11 @@ fun RichMessageBubble(msg: StreamChatMessage) {
                         )
                     }
                     if (msg.images.isNotEmpty()) {
-                        Text(
-                            text = "附图 ${msg.images.size} 张：${msg.images.joinToString(", ") { it.name }}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (profile != null && rpc != null && msg.seq > 0) {
+                            HistoryImageStrip(profile, rpc, sessionId, msg.seq, msg.images)
+                        } else {
+                            Text("附图 ${msg.images.size} 张：${msg.images.joinToString(", ") { it.name }}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                     if (msg.text.isNotBlank()) {
                         SelectionContainer {
@@ -355,14 +363,9 @@ private fun MarkdownBody(text: String) {
                                     },
                                 )
                             }
+                            val highlighted = remember(block.code, block.language) { CodeSyntaxHighlighter.highlight(block.code, block.language, dark = true) }
                             Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                                Text(
-                                    text = block.code,
-                                    color = Color(0xFFE2E8F0),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                )
+                                Text(text = highlighted, color = Color(0xFFE2E8F0), fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp)
                             }
                         }
                     }
