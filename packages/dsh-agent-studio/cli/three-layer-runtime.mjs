@@ -16,6 +16,7 @@ import { dispatchProjectRpc, isProjectRpc } from './phase1-rpc.mjs';
 import { createStudioTriageBridge } from './assistant-dsh-bridge.mjs';
 import { installStudioMemoryContext } from './assistant-home.mjs';
 import { installAssistantGoalsContext } from './assistant-tasks-rpc.mjs';
+import { installTaskAutonomyRunWatcher } from './task-autonomy.mjs';
 import { installTurnEndMemoryHook } from './assistant-turn-memory.mjs';
 import { installWorkspaceModelMemory } from './workspace-model-memory.mjs';
 import { dispatchAssistantRpc, isAssistantRpc } from './phase2-assistant-rpc.mjs';
@@ -48,6 +49,9 @@ export function createThreeLayerRuntime({
   });
   const modelMemoryHook = installWorkspaceModelMemory(ctx, {
     store, router, workspaces, sessionDefaults, principal: store.principal, logger,
+  });
+  const unsubTaskAutonomy = installTaskAutonomyRunWatcher({
+    coordinator, assistantTasks, store, runLineage, principal: store.principal, getHub: () => eventHub,
   });
   const playbooks = new PlaybookRegistry({ store });
   const workflowEngine = new WorkflowEngine({
@@ -136,6 +140,7 @@ export function createThreeLayerRuntime({
     dispose() {
       workflowReconcileReady = false;
       try { unsubWorkspaceConn?.(); } catch (err) { logger?.debug?.('agent-studio: three-layer ws unsub skipped: %s', err?.message ?? err); }
+      try { unsubTaskAutonomy?.(); } catch (err) { logger?.debug?.('agent-studio: task autonomy unsub skipped: %s', err?.message ?? err); }
       memoryPromptHook?.dispose?.();
       goalsPromptHook?.dispose?.();
       turnMemoryHook?.dispose?.();
@@ -185,6 +190,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       notify: deps.notify,
       prReactions: deps.prReactions,
       dshModelSync: deps.dshModelSync,
+      codeAgents: deps.codeAgents,
       ensureFreshSubscription: deps.ensureFreshSubscription,
       getTriageStatus: deps.getTriageStatus,
       semanticRunner: deps.semanticRunner,

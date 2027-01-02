@@ -11,6 +11,7 @@ import { resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 import { resolveBareHostBackendEnv } from './code-agents-auth.mjs';
 import { applyWorkspacePatch, captureWorkspacePatch } from './worktree-handoff.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
+import { hydrateWorktreeSharedCache } from './worktree-cache.mjs';
 import { assertSandboxBackendInstalled } from './sandbox-tools-probe.mjs';
 import { resolveDispatchHarness } from '../profiles/harness-presets.mjs';
 
@@ -135,6 +136,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         ...(ws.kind === 'sandbox' && ws.image ? { image: ws.image } : {}),
         worktree: { branch, ...(cleanBase ? { base_ref: cleanBase } : {}), parent_workspace_id: ws.workspace_id },
       });
+      await hydrateWorktreeSharedCache(principal, wt, { store, workspaces, router });
       const setupRuns = triggerWorktreeSetupHooks(principal, wt, {
         store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
       });

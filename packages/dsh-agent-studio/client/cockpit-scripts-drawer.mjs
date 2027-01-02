@@ -4,6 +4,7 @@
 // Inlined into workspaces-tab.mjs via assets.mjs (`cs` / `CS_` prefix).
 import { createCockpitSkillsDrawer } from './cockpit-skills-drawer.mjs';
 import { createAutoCheckConfigPanel } from './mission-board-ui.mjs';
+import { createWorktreeCachePanel } from './worktree-cache-panel.mjs';
 import { taStripAnsi } from './terminal-ansi.mjs';
 import { ctmCopyText } from './terminal-helpers.mjs';
 
@@ -12,6 +13,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
   const { useState, useEffect, useRef } = React;
   const CockpitSkillsDrawer = createCockpitSkillsDrawer({ React, call, Button, Problem });
   const AutoCheckConfigPanel = createAutoCheckConfigPanel({ React, call, Button, Problem });
+  const WorktreeCachePanel = createWorktreeCachePanel({ React, call, Button, Problem });
 
   return function CockpitScriptsDrawer({ t, workspace, refreshTick = 0, onOpenPreviewPort, onSendPrompt, onClose }) {
     const [scripts, setScripts] = useState([]);
@@ -175,7 +177,8 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
         h('div', { className: 'as-seg', role: 'group', 'aria-label': t.wbTabScripts ?? 'Scripts views' },
           h(Button, { label: `▶ ${t.wbTabScripts ?? 'Scripts'}`, small: true, pressed: subTab === 'scripts', onClick: () => setSubTab('scripts'), testId: 'scripts-subtab-scripts' }),
           h(Button, { label: `${t.acToggleBtn ?? 'Auto-Check'}`, small: true, pressed: subTab === 'autocheck', onClick: () => setSubTab('autocheck'), testId: 'scripts-subtab-autocheck' }),
-          h(Button, { label: `${t.skillsSubTab ?? 'Skills & Templates'}`, small: true, pressed: subTab === 'skills', onClick: () => setSubTab('skills'), testId: 'scripts-subtab-skills' })),
+          h(Button, { label: `${t.skillsSubTab ?? 'Skills & Templates'}`, small: true, pressed: subTab === 'skills', onClick: () => setSubTab('skills'), testId: 'scripts-subtab-skills' }),
+          h(Button, { label: typeof t?.wbTabScripts === 'string' && /[\u4e00-\u9fff]/.test(t.wbTabScripts) ? '⚡ 依赖缓存' : '⚡ Cache', small: true, pressed: subTab === 'cache', onClick: () => setSubTab('cache'), testId: 'scripts-subtab-cache' })),
         h('span', { className: 'as-grow' }),
         subTab === 'scripts' ? h(Button, { label: adding ? (t.cancel ?? 'Cancel') : `+ ${t.scriptsAddBtn ?? 'Save script'}`, small: true, variant: adding ? 'ghost' : undefined, onClick: () => setAdding(v => !v), testId: 'scripts-add-toggle' }) : null,
         subTab === 'scripts' ? h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadAll(false), testId: 'scripts-refresh' }) : null,
@@ -185,7 +188,9 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
         ? h(CockpitSkillsDrawer, { t, workspace, onSendPrompt })
         : subTab === 'autocheck'
           ? h(AutoCheckConfigPanel, { t, workspaces: workspace ? [workspace] : [], fixedWorkspaceId: workspace?.workspace_id ?? null })
-          : h(React.Fragment, null,
+          : subTab === 'cache'
+            ? h(WorktreeCachePanel, { t, workspace })
+            : h(React.Fragment, null,
       error ? h(Problem, { t, error, testId: 'scripts-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'scripts-feedback' }, feedback) : null,
 

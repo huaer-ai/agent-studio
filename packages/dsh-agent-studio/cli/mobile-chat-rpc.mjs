@@ -15,6 +15,7 @@ export const MOBILE_CHAT_RPC_METHODS = Object.freeze([
   'session.chat.history',
   'session.chat.send',
   'session.chat.cancel',
+  'session.chat.image',
   'session.fork',
   'session.models.available',
   'mobile.pair.info',
@@ -53,9 +54,12 @@ function extractContentParts(raw, maxText = MAX_MSG_TEXT_CHARS) {
       reasoningChunks.push(part.text ?? part.reasoning ?? part.thinking);
     } else if (type === 'image') {
       const ref = part.attachment && typeof part.attachment === 'object' ? part.attachment : part;
+      const attId = typeof ref.attachmentId === 'string' ? ref.attachmentId : (typeof ref.attachment_id === 'string' ? ref.attachment_id : '');
       images.push({
+        index: images.length,
         name: typeof ref.name === 'string' ? ref.name : 'image',
         media_type: typeof ref.mediaType === 'string' ? ref.mediaType : (typeof ref.media_type === 'string' ? ref.media_type : 'image/png'),
+        ...(attId ? { attachment_id: attId } : {}),
       });
     } else if (type === 'tool-call' || type === 'tool_use' || type === 'toolCall') {
       const name = String(part.toolName ?? part.name ?? 'tool');
@@ -259,6 +263,56 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
     requireThat(Boolean(controller && typeof controller.cancel === 'function'), 'session-controller-unavailable', 'DSH sessionController.cancel is unavailable');
     await controller.cancel({ sessionId });
     return { cancelled: true, session_id: sessionId };
+  }
+
+  if (method === 'session.chat.image') {
+    requireOwner('session.chat.image');
+    fields(input ?? {}, ['session_id', 'seq', 'index'], ['session_id', 'seq']);
+    const sessionId = text(input.session_id, 'session_id', 160);
+    const targetSeq = Number(input.seq);
+    requireThat(Number.isInteger(targetSeq) && targetSeq > 0, 'invalid-input', 'seq must be a positive integer');
+    const imgIdx = input.index === undefined ? 0 : Number(input.index);
+    requireThat(Number.isInteger(imgIdx) && imgIdx >= 0 && imgIdx < MAX_IMAGES, 'invalid-input', `index must be 0..${MAX_IMAGES - 1}`);
+    const controller = getSessionController(ctx);
+    requireThat(Boolean(controller && typeof controller.events === 'function'), 'session-controller-unavailable', 'DSH sessionController.events is unavailable');
+    const page = await controller.events({
+      address: { kind: 'session', sessionId },
+      beforeSeq: targetSeq + 1,
+      maxMessages: 6,
+    }, signal);
+    const record = (page?.records ?? []).find(r => Number.isInteger(r?.seq) && r.seq === targetSeq);
+    requireThat(Boolean(record), 'not-found', `chat record seq=${targetSeq} not found`);
+    const dataObj = record.data && typeof record.data === 'object' ? record.data : {};
+    const msgObj = dataObj.message && typeof dataObj.message === 'object' ? dataObj.message : dataObj;
+    const rawParts = Array.isArray(msgObj.content) ? msgObj.content : [];
+    const imgParts = rawParts.filter(p => p && typeof p === 'object' && p.type === 'image');
+    const part = imgParts[imgIdx];
+    requireThat(Boolean(part), 'not-found', `image index=${imgIdx} not found at seq=${targetSeq}`);
+    const ref = part.attachment && typeof part.attachment === 'object' ? part.attachment : part;
+    let bytes = null;
+    let mediaType = String(ref.mediaType ?? ref.media_type ?? 'image/png').toLowerCase();
+    const name = typeof ref.name === 'string' && ref.name.trim() ? ref.name.trim() : `image-${imgIdx + 1}`;
+    if (ref.data instanceof Uint8Array) {
+      bytes = Buffer.from(ref.data);
+    } else if (typeof ref.data === 'string' && ref.data.trim()) {
+      const m = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(ref.data.trim());
+      if (m) { mediaType = m[1].toLowerCase(); bytes = Buffer.from(m[2], 'base64'); }
+      else bytes = Buffer.from(ref.data.trim(), 'base64');
+    } else {
+      const attachments = typeof ctx?.get === 'function' ? ctx.get('attachments') : ctx?.attachments;
+      if (attachments && typeof attachments.readImage === 'function' && (ref.attachmentId || ref.attachment_id)) {
+        const stored = await attachments.readImage({ ...ref, attachmentId: ref.attachmentId ?? ref.attachment_id }, signal);
+        if (stored?.data instanceof Uint8Array) {
+          bytes = Buffer.from(stored.data);
+          mediaType = String(stored.ref?.mediaType ?? mediaType).toLowerCase();
+        }
+      }
+    }
+    requireThat(Boolean(bytes && bytes.length > 0), 'image-unavailable', 'attached image bytes are not available');
+    requireThat(ALLOWED_IMAGE_MIMES.has(mediaType), 'invalid-input', `unsupported image media_type: ${mediaType}`);
+    const dataBase64 = bytes.toString('base64');
+    requireThat(dataBase64.length <= MAX_IMAGE_B64_CHARS && matchesImageMagic(mediaType, dataBase64), 'invalid-input', 'stored image failed integrity check');
+    return { session_id: sessionId, seq: targetSeq, index: imgIdx, name, media_type: mediaType, data_base64: dataBase64 };
   }
 
   if (method === 'mobile.channels.list') {

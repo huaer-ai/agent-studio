@@ -5,6 +5,7 @@ import { ChannelState, EnvironmentState, StudioError, requireThat, text } from '
 import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { createWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
+import { hydrateWorktreeSharedCache } from './worktree-cache.mjs';
 
 const HANDOFF_KV_PREFIX = 'workspace_handoff:';
 const FORK_CARRY_KV_PREFIX = 'session_fork_carry:';
@@ -370,6 +371,7 @@ export async function handoffToWorktree(principal, input, { workspaces, router, 
     transferredFiles: appliedFiles, note: input.note ? text(input.note, 'note', 1000) : '', sessionRuns,
   });
   saveWorkspaceHandoff(store, created.workspace_id, digest);
+  await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, signal });
   const setupRuns = triggerWorktreeSetupHooks(principal, created, {
     store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
   });

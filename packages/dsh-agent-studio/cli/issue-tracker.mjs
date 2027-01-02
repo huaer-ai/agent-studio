@@ -7,6 +7,7 @@ import { parseForgeRemote, resolveForgeToken, resolveProfileHostSpec } from './p
 import { hostEgressGetJson, shouldUseHostEgress } from './forge-egress.mjs';
 import { getWorkspaceLinkedIssue, linkWorkspaceIssue, saveWorkspaceHandoff } from './worktree-handoff.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
+import { hydrateWorktreeSharedCache } from './worktree-cache.mjs';
 
 const VALID_STATES = new Set(['open', 'closed', 'all']);
 const FORGE_TIMEOUT_MS = 10_000;
@@ -338,6 +339,7 @@ export async function startIssueWorktree(principal, input, deps) {
   const linkedIssue = linkWorkspaceIssue(store, created.workspace_id, issue);
   const digest = buildIssueHandoffDigest(issue, { repo: issue.repo, branch: created.worktree?.branch ?? branch, comments });
   saveWorkspaceHandoff(store, created.workspace_id, digest);
+  await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, signal });
   const setupRuns = triggerWorktreeSetupHooks(principal, created, {
     store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
   });
