@@ -108,7 +108,7 @@ class ConsoleStore(context: Context) {
         private const val PREF_FILE = "agent_studio_console_vault"
         private const val KEY_STATE = "vault_v1"
 
-        private fun createEncryptedPrefs(context: Context): SharedPreferences {
+        private fun buildEncryptedPrefsOnce(context: Context): SharedPreferences {
             val masterKey = MasterKey.Builder(context)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
@@ -119,6 +119,17 @@ class ConsoleStore(context: Context) {
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
             )
+        }
+
+        private fun createEncryptedPrefs(context: Context): SharedPreferences {
+            return try {
+                buildEncryptedPrefsOnce(context)
+            } catch (err: Exception) {
+                // Q23/I23: Self-heal corrupted Keystore/EncryptedSharedPreferences after backup restore instead of crash-looping.
+                android.util.Log.w("ConsoleStore", "Resetting corrupted encrypted console vault: ${err.javaClass.simpleName}")
+                runCatching { context.deleteSharedPreferences(PREF_FILE) }
+                buildEncryptedPrefsOnce(context)
+            }
         }
     }
 }

@@ -191,6 +191,16 @@ decision:
     deviates: "将原禁止原生 App 的非目标收窄为禁止手机端内置执行引擎与密文，允许单仓受治理的纯原生瘦客户端"
     source: human
 
+  Q23:
+    question: "如何消除 Android 内核冻结悖论（ARCH-P0-2）、统一 I24 SHA-256 op_id 与零重定向传输，并校准遗留内核/状态机漂移？"
+    options:
+      A: "① 将 apps/android/kernel.yaml 的 android_data (kind: kernel) 收窄为 4 个纯安全原语（PairingParser / ConsoleStore / ApprovalOpId / StudioRpcClient），将 StudioModels 与 StudioRepository 下沉为 branch 模块 android_api；② 升级内核 ApprovalOpId 为真正 SHA-256 确定性 op_id（android:<40 hex>，approve->allow 归一化）并补齐密钥脱敏模式与 E40 测试；③ StudioRpcClient 禁用重定向（followRedirects=false, followSslRedirects=false）并兼容 30x+Set-Cookie 握手；④ ConsoleStore 补齐 Keystore/AEADBadTagException 损坏自愈；⑤ 对齐 SseConnectionMachine (IDLE/CONNECTING/LIVE/RECONNECTING/UNAUTHORIZED) 与 extensions/kernel.yaml 非目标文案"
+      B: "保持整个 android/data/ 冻结为 kernel 并长期维护双套网络层与明文 op_id"
+    chosen: A
+    why: "彻底消除冻结整个 DTO/Repository 导致的 6 路影子类网络层与 I24 op_id 分裂，同时封堵 30x 重定向令牌泄露与 Android 备份还原 Keystore 崩溃环"
+    deviates: "内核模块 android_data 仅锁定安全原语，业务 DTO 与仓库归入 branch 模块 android_api 随服务端契约同步演进"
+    source: human
+
 log:
   - date: "2026-12-04"
     change: 确立中央 dsh 控制面 + 静态 Go Host Daemon + 外置 Egress Gateway 架构并锁定 Q1–Q12
@@ -234,6 +244,11 @@ log:
     change: "锁定 Q22：修订移动端非目标并在 apps/android/ 登记第 5 子系统 android（纯 Kotlin + Compose 瘦客户端，消费 control_plane.owner_rpc/owner_events，建模 I22–I24 与 E39–E44），同步接入 owner-only session.chat.* 多模态桥接与 Android CI 自动编译测试"
     why: "补齐手机端扫码配对、常驻 SSE 通知栏幂等审批、生物识别、离线扫码与语音/图文多模态对话体验，同时机械守住零本地引擎与零上游密文底线"
     affected: [control_plane, android]
+
+  - date: "2027-01-02"
+    change: "锁定 Q23：收窄 android_data 内核至 4 个纯安全原语并拆出 branch 模块 android_api，升级 ApprovalOpId 为 SHA-256 确定性 op_id、StudioRpcClient 禁重定向、ConsoleStore Keystore 损坏自愈，并校准 SseConnectionMachine 与 extensions 非目标文案"
+    why: "消除 Post-Wave-T 审计暴露的 ARCH-P0-2 影子类分裂与 I24 op_id 漂移，加固重定向/Keystore 边界并对齐全部子系统内核定义"
+    affected: [android, extensions]
 
 check:
   view: compact

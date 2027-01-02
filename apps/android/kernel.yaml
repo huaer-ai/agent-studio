@@ -68,7 +68,7 @@ object:
   PendingApproval:
     term: 移动端待审批项
     def: 由中央 SSE/RPC 同步的沙箱待审批命令摘要及其确定性幂等 op_id
-    module: android_data
+    module: android_api
     key: id
     props:
       id: { type: string, immutable: true }
@@ -81,7 +81,7 @@ object:
   MobileWorkspaceView:
     term: 移动工作区视图态
     def: 移动端当前巡检的远端工作区与功能视图上下文（Diff/终端/域隔离预览）
-    module: android_data
+    module: android_api
     key: id
     props:
       id: { type: string, immutable: true }
@@ -101,16 +101,28 @@ link:
 
 module:
   android_data:
-    def: 配对解析、确定性 op_id、Keystore 加密仓、域隔离 HTTP/SSE 传输与仓库层
+    def: 移动端核心安全原语：配对解析、SHA-256 确定性 op_id 与脱敏、Keystore 加密仓及禁重定向域隔离 HTTP/SSE 传输（Q23）
     kind: kernel
-    paths: [app/src/main/java/ai/agentstudio/android/data/]
+    paths:
+      - app/src/main/java/ai/agentstudio/android/data/PairingParser.kt
+      - app/src/main/java/ai/agentstudio/android/data/ConsoleStore.kt
+      - app/src/main/java/ai/agentstudio/android/data/ApprovalOpId.kt
+      - app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt
     depends_on: []
     source: human
+  android_api:
+    def: 随服务端演进的业务线 DTO 与仓库调用封装（Q23 由 android_data 下沉至 branch）
+    kind: branch
+    paths:
+      - app/src/main/java/ai/agentstudio/android/data/StudioModels.kt
+      - app/src/main/java/ai/agentstudio/android/data/StudioRepository.kt
+    depends_on: [android_data]
+    source: human
   android_util:
-    def: 生物识别门禁、多模态图片压缩编码与 Material 3 主题令牌
+    def: 生物识别门禁、多模态图片压缩编码、OTA 验签与 Material 3 主题令牌
     kind: branch
     paths: [app/src/main/java/ai/agentstudio/android/util/, app/src/main/java/ai/agentstudio/android/ui/theme/]
-    depends_on: [android_data]
+    depends_on: [android_data, android_api]
     source: human
   android_screens:
     def: 配对/离线扫码、收件箱审批、看板任务、Muse 多模态聊天与工作区 Diff/终端/预览页面
@@ -121,7 +133,7 @@ module:
       - app/src/main/java/ai/agentstudio/android/ui/tasks/
       - app/src/main/java/ai/agentstudio/android/ui/assistant/
       - app/src/main/java/ai/agentstudio/android/ui/workspaces/
-    depends_on: [android_data, android_util]
+    depends_on: [android_data, android_api, android_util]
     source: human
   android_shell:
     def: Application 容器、MainActivity 深链入口、根导航框架与前台 SSE/通知栏审批服务
@@ -131,7 +143,7 @@ module:
       - app/src/main/java/ai/agentstudio/android/MainActivity.kt
       - app/src/main/java/ai/agentstudio/android/ui/StudioRootScreen.kt
       - app/src/main/java/ai/agentstudio/android/service/
-    depends_on: [android_data, android_util, android_screens]
+    depends_on: [android_data, android_api, android_util, android_screens]
     source: human
 
 machine:
@@ -141,21 +153,23 @@ machine:
     states:
       IDLE: 未连接或服务未运行
       CONNECTING: 握手与建连 SSE 中
-      CONNECTED: SSE 实时长连在线
+      LIVE: SSE 实时长连在线
       RECONNECTING: 断线指数退避重连中
-      ERROR: 认证或网络失败待重试
+      UNAUTHORIZED: 认证失效需重新配对
     initial: IDLE
     transitions:
       - { from: IDLE, to: CONNECTING, by: syncSseStream }
-      - { from: CONNECTING, to: CONNECTED, by: syncSseStream }
+      - { from: CONNECTING, to: LIVE, by: syncSseStream }
       - { from: CONNECTING, to: RECONNECTING, by: syncSseStream }
-      - { from: CONNECTING, to: ERROR, by: syncSseStream }
-      - { from: CONNECTED, to: RECONNECTING, by: syncSseStream }
-      - { from: CONNECTED, to: IDLE, by: syncSseStream }
+      - { from: CONNECTING, to: UNAUTHORIZED, by: syncSseStream }
+      - { from: LIVE, to: RECONNECTING, by: syncSseStream }
+      - { from: LIVE, to: UNAUTHORIZED, by: syncSseStream }
+      - { from: LIVE, to: IDLE, by: syncSseStream }
       - { from: RECONNECTING, to: CONNECTING, by: syncSseStream }
+      - { from: RECONNECTING, to: UNAUTHORIZED, by: syncSseStream }
       - { from: RECONNECTING, to: IDLE, by: syncSseStream }
-      - { from: ERROR, to: CONNECTING, by: syncSseStream }
-      - { from: ERROR, to: IDLE, by: syncSseStream }
+      - { from: UNAUTHORIZED, to: CONNECTING, by: syncSseStream }
+      - { from: UNAUTHORIZED, to: IDLE, by: syncSseStream }
     writes_in:
       - app/src/main/java/ai/agentstudio/android/service/StudioEventsService.kt
       - app/src/main/java/ai/agentstudio/android/StudioApp.kt
@@ -209,7 +223,7 @@ action:
   manageWorkTask:
     term: 移动端管理任务看板
     def: 创建、筛选、推进状态及查看 Multica 任务详情与评论
-    module: android_data
+    module: android_api
     on: [ConsoleProfile]
     calls: [owner_rpc]
     actors: [owner]
@@ -221,7 +235,7 @@ action:
   sendChatPrompt:
     term: 发送多模态助手对话
     def: 经 owner-only session.chat.* 桥接拉取历史、提交文字/语音转写与压缩图片并支持中止回合
-    module: android_data
+    module: android_api
     on: [ConsoleProfile]
     calls: [owner_rpc]
     actors: [owner]
@@ -233,14 +247,14 @@ action:
   inspectWorkspace:
     term: 巡检工作区 Diff、终端与端口预览
     def: 经已鉴权 RPC 获取 Git 状态/Diff、执行受控终端命令并在 origin 锁定的 WebView 打开零打洞预览
-    module: android_data
+    module: android_api
     on: [MobileWorkspaceView]
     calls: [owner_rpc]
     actors: [owner]
     atomic: false
     idempotent_by: none
     concurrency: none
-    anchor: app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::StudioRpcClient
+    anchor: app/src/main/java/ai/agentstudio/android/data/StudioRepository.kt::StudioRepository
     source: human
 
 rule:
@@ -291,7 +305,7 @@ failure:
     rule: I22
     dependency: owner_rpc
     response: fail
-    leaves: SseConnectionMachine.ERROR
+    leaves: SseConnectionMachine.UNAUTHORIZED
     user_sees: 非法配对链接 / 认证失败 / 控制台不可达
     source: human
   F17:
@@ -358,7 +372,7 @@ example:
     given: 已配对控制台开启 /agent-studio-events 实时 SSE 快照流
     when: syncSseStream
     then: 附带配对 origin 会话 Cookie 建立 SSE 订阅并接收待审批快照，断线自动退避重连（I22, I23）
-    ends_in: SseConnectionMachine.CONNECTED
+    ends_in: SseConnectionMachine.LIVE
     verifies: [I22, I23]
     source: human
   E43:

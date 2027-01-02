@@ -92,7 +92,8 @@ class StudioRpcClient {
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val sseClient: OkHttpClient = httpClient.newBuilder()
@@ -110,7 +111,8 @@ class StudioRpcClient {
             if (resp.code == 401 || resp.code == 403) {
                 throw StudioRpcException("unauthorized", "令牌无效或已过期 (HTTP ${resp.code})", resp.code)
             }
-            if (!resp.isSuccessful) {
+            val redirectedWithSession = resp.code in 301..308 && cookieJar.hasCookiesFor(profile.origin)
+            if (!resp.isSuccessful && !redirectedWithSession) {
                 throw StudioRpcException("http-${resp.code}", "控制台握手失败 (HTTP ${resp.code})", resp.code)
             }
         }

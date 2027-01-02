@@ -20,7 +20,7 @@
 
 纯 Node 零 DSH 扩展（N1）：M4 PR、M5 预览、M6 Autopilot/:ro、M7 PWA/IM。
 
-**刻意不做（边界）：** 禁自动合 PR/未验签 Webhook/匿名审批/降级 :ro 与 auto_allow；零原生 App/DSH/三方 WebPush
+**刻意不做（边界）：** 禁自动合 PR/未验签 Webhook/匿名审批/降级 :ro 与 auto_allow；零手机本地执行引擎与密文/零 DSH 核心改造/零三方 WebPush（Q22 允许单仓原生瘦客户端）
 
 ### 核心场景（用户旅程）
 
