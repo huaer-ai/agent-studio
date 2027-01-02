@@ -178,7 +178,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
 
   function ProfileRow({ t, profile, hosts = [], egress = {}, boundHosts, hostNames, run, busy, onDone, draft, setDraft, onClone, credVersion, onCredChanged, staleCheck }) {
     const [localDraft, setLocalDraft] = useState(null);
-    const [showJson, setShowJson] = useState(true);
+    const [showJson, setShowJson] = useState(false);
     const activeDraft = draft !== undefined ? draft : localDraft;
     const setActiveDraft = next => { if (setDraft) setDraft(next); else setLocalDraft(next); };
     const editing = Boolean(activeDraft);
@@ -283,7 +283,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
   function NewProfile({ t, hosts = [], run, busy, onDone, onClose, draft, setDraft }) {
     const emptyNew = { name: '', text: PROFILE_TEMPLATE };
     const [localState, setLocalState] = useState(emptyNew);
-    const [showJson, setShowJson] = useState(true);
+    const [showJson, setShowJson] = useState(false);
     const cur = draft ?? localState ?? emptyNew;
     const setCur = next => { if (setDraft) setDraft(next); else setLocalState(next ?? emptyNew); };
     const { name, text } = cur;

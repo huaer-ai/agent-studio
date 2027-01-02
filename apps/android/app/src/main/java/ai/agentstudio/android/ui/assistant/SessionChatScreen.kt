@@ -1,9 +1,12 @@
 package ai.agentstudio.android.ui.assistant
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.speech.RecognizerIntent
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -262,7 +265,7 @@ fun SessionChatScreen(
         }
     }
 
-    fun launchCamera() {
+    fun launchCameraNow() {
         runCatching {
             val dir = File(context.cacheDir, "captures").apply { mkdirs() }
             val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
@@ -270,6 +273,18 @@ fun SessionChatScreen(
             cameraUri = uri
             cameraLauncher.launch(uri)
         }.onFailure { errorMsg = "无法启动相机：${it.message}" }
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) launchCameraNow() else errorMsg = "需要相机权限才能拍照附图"
+    }
+
+    fun launchCamera() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchCameraNow()
+        } else {
+            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 
     fun launchVoiceInput() {

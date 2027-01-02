@@ -122,6 +122,7 @@ fun TaskDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -152,7 +153,9 @@ fun TaskDetailScreen(
                     "todo" to "待办",
                     "in_progress" to "进行中",
                     "waiting_human" to "待你处理",
+                    "blocked" to "已阻塞",
                     "done" to "已完成",
+                    "cancelled" to "已取消",
                 )
                 for ((code, label) in statuses) {
                     FilterChip(
@@ -203,7 +206,12 @@ fun TaskDetailScreen(
                     enabled = !busy && progressDraft.isNotBlank(),
                 ) { Text("保存进展") }
                 if (statusMsg != null) {
-                    Text(statusMsg!!, style = MaterialTheme.typography.bodySmall, color = StudioColors.Accent)
+                    val isErr = statusMsg!!.contains("失败") || statusMsg!!.contains("error", ignoreCase = true)
+                    Text(
+                        statusMsg!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isErr) MaterialTheme.colorScheme.error else StudioColors.Accent,
+                    )
                 }
             }
 

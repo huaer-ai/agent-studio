@@ -52,7 +52,7 @@ fun TerminalScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     workspace: WorkspaceDto,
-    onOpenPreview: () -> Unit = {},
+    onOpenPreview: (Int?) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -338,7 +338,7 @@ fun TerminalScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("检测到开发服务端口 :$detectedPort", style = MaterialTheme.typography.labelMedium, color = StudioColors.Ok, fontWeight = FontWeight.SemiBold)
-                        TextButton(onClick = onOpenPreview) { Text("打开零打洞预览 →") }
+                        TextButton(onClick = { onOpenPreview(detectedPort) }) { Text("打开零打洞预览 →") }
                     }
                 }
             }

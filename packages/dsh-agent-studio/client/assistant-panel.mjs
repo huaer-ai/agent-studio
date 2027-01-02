@@ -397,7 +397,7 @@ export function createAssistantPanel({ React, call, Badge, Button, Field, TextIn
 
       // Muse Tab 3: Identity · SOUL & MEMORY Cards + Long-Term Memory Manager
       h('div', { className: 'as-muse-pane', role: 'tabpanel', hidden: museTab !== 'identity', 'data-testid': 'muse-pane-identity' },
-        h(MuseSoulMemoryCards, { t, identity, busy: busy !== null, onSaveSoul: val => saveIdentityMem('assistant_soul', val), onOpenMemory: () => setAddingMem(false) }),
+        h(MuseSoulMemoryCards, { t, identity, busy: busy !== null, onSaveSoul: val => saveIdentityMem('assistant_soul', val), onOpenMemory: () => setAddingMem(true) }),
         h(SectionHead, { title: t.as1MemoryTitle ?? 'Long-Term Memory', count: shownMemories.length },
           h(TextInput, { value: memQuery, onChange: setMemQuery, placeholder: t.as1MemorySearch ?? 'Search memory…', testId: 'as1-mem-search' }),
           h(Button, {

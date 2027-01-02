@@ -42,7 +42,7 @@ fun PrCenterScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     workspace: WorkspaceDto,
-    onOpenDiff: () -> Unit,
+    onOpenDiff: (String?) -> Unit,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -64,14 +64,18 @@ fun PrCenterScreen(
     var showGuide by remember { mutableStateOf(false) }
     var showMergeConfirm by remember { mutableStateOf(false) }
     var replyTarget by remember { mutableStateOf<PrReviewThreadDto?>(null) }
+    var detailsError by remember { mutableStateOf<String?>(null) }
 
     fun loadDetailsFor(b: PrBindingDto, showResolved: Boolean) {
+        detailsError = null
         scope.launch {
             coroutineScope {
                 val ciDef = async { runCatching { MobilePrOps.loadCiLogs(repository.rpc, profile, b.bindingId) } }
                 val thDef = async { runCatching { MobilePrOps.loadReviewThreads(repository.rpc, profile, b.bindingId, showResolved) } }
-                ciDef.await().onSuccess { ciLogs = it }
-                thDef.await().onSuccess { threadsResult = it }
+                val ciRes = ciDef.await()
+                val thRes = thDef.await()
+                ciRes.onSuccess { ciLogs = it }.onFailure { detailsError = it.message ?: "拉取 CI 状态失败" }
+                thRes.onSuccess { threadsResult = it }.onFailure { if (detailsError == null) detailsError = it.message ?: "拉取审阅讨论失败" }
             }
         }
     }
@@ -128,7 +132,7 @@ fun PrCenterScreen(
                     }
                 },
                 actions = {
-                    TextButton(onClick = onOpenDiff) { Text("Diff") }
+                    TextButton(onClick = { onOpenDiff(null) }) { Text("Diff") }
                     TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
                 },
             )
@@ -155,6 +159,20 @@ fun PrCenterScreen(
                     item {
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                             Text(err, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
+                        }
+                    }
+                }
+                detailsError?.let { dErr ->
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(dErr, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { binding?.let { loadDetailsFor(it, includeResolved) } }) { Text("重试") }
+                            }
                         }
                     }
                 }
@@ -281,8 +299,11 @@ fun PrCenterScreen(
                             item {
                                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                                     Text(
-                                        if (ciLogs == null) "正在拉取最新 CI 状态…"
-                                        else "当前 HEAD 无失败的 CI 检查项 (CI: ${ciLogs?.ciState ?: current.ciState})。",
+                                        when {
+                                            ciLogs == null && detailsError != null -> "拉取 CI 状态失败，请点击上方重试。"
+                                            ciLogs == null -> "正在拉取最新 CI 状态…"
+                                            else -> "当前 HEAD 无失败的 CI 检查项 (CI: ${ciLogs?.ciState ?: current.ciState})。"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(14.dp),
@@ -319,7 +340,11 @@ fun PrCenterScreen(
                             item {
                                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                                     Text(
-                                        if (thRes == null) "正在拉取行内审阅讨论…" else "当前没有未解决的行内审阅讨论。",
+                                        when {
+                                            thRes == null && detailsError != null -> "拉取行内审阅讨论失败，请点击上方重试。"
+                                            thRes == null -> "正在拉取行内审阅讨论…"
+                                            else -> "当前没有未解决的行内审阅讨论。"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(14.dp),
@@ -368,9 +393,9 @@ fun PrCenterScreen(
             rpc = repository.rpc,
             profile = profile,
             workspaceId = workspace.workspaceId,
-            onSelectFilePath = {
+            onSelectFilePath = { path ->
                 showGuide = false
-                onOpenDiff()
+                onOpenDiff(path)
             },
             onDismiss = { showGuide = false },
         )
@@ -394,7 +419,10 @@ fun PrCenterScreen(
                             expectedHeadSha = mergeHeadSha,
                             method = method,
                         )
-                        if (!res.merged && res.message.isNotBlank()) notice = res.message
+                        // UX-P0-4: Never report green "合并完成" when Forge returns merged=false.
+                        if (!res.merged) {
+                            throw IllegalStateException(res.message.ifBlank { "PR 合并未完成（可能存在必检未通过或冲突）" })
+                        }
                     }
                 }
                 if (profile.requireBiometricForApprovals && activity != null) {

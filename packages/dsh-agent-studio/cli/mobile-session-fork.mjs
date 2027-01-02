@@ -61,10 +61,21 @@ export async function handleSessionFork(principal, input, signal, deps = {}) {
     console.warn('agent-studio: session.fork workspace lookup fallback:', err?.message ?? err);
   }
 
+  const sourceEnvId = resolved?.workspace?.workspace_id ?? resolved?.workspaceId ?? '';
   const envId = input?.environment_id
     ? text(input.environment_id, 'environment_id', 128)
-    : (resolved?.workspaceId ?? '');
+    : sourceEnvId;
   requireThat(Boolean(envId), 'workspace-required', 'could not resolve workspace for source session; specify environment_id');
+
+  // Guard against accidental cross-project context carry when forking into an explicit workspace.
+  let targetProjectId = resolved?.projectId ?? null;
+  if (projects && typeof projects.forWorkspace === 'function') {
+    const envProj = projects.forWorkspace(principal, envId)?.project_id ?? null;
+    if (input?.environment_id && resolved?.projectId && envProj && envProj !== resolved.projectId) {
+      throw new StudioError('cross-project-fork-forbidden', 'cannot fork session history across different projects');
+    }
+    targetProjectId = envProj ?? targetProjectId;
+  }
 
   const controller = getSessionController(ctx);
   let carriedMessages = [];
@@ -96,7 +107,7 @@ export async function handleSessionFork(principal, input, signal, deps = {}) {
     serverActor: 'owner',
     isResidentCaller: false,
     callerSessionId: sourceSid,
-    resolveConsistentProjectId: () => resolved?.projectId ?? null,
+    resolveConsistentProjectId: () => targetProjectId,
     onBeforeInitialPrompt: sid => { if (sid && store) markSessionForkCarry(store, sid); },
   });
 

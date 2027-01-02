@@ -1,5 +1,6 @@
 package ai.agentstudio.android.ui.workspaces
 
+import ai.agentstudio.android.data.AgentRunDto
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkspaceDto
@@ -7,7 +8,9 @@ import ai.agentstudio.android.data.WorkspacesSnapshot
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileGitOps
+import ai.agentstudio.android.util.MobileLiveOps
 import ai.agentstudio.android.util.MobileWireOps
+import ai.agentstudio.android.util.RunReplayEntry
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -45,18 +48,21 @@ fun WorkspacesScreen(
     var snapshot by remember(profile.id) { mutableStateOf(cachedPair?.first ?: WorkspacesSnapshot()) }
     var loading by remember { mutableStateOf(false) }
     var creatingChatFor by remember { mutableStateOf<String?>(null) }
+    var reconnectingWsId by remember { mutableStateOf<String?>(null) }
+    var replayTarget by remember { mutableStateOf<AgentRunDto?>(null) }
+    var noticeMsg by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     fun reload() {
         loading = true
         errorMsg = null
         scope.launch {
-            runCatching { repository.loadWorkspaces(profile) }
+            runCatching { MobileLiveOps.loadWorkspacesLive(repository.rpc, profile) }
                 .onSuccess {
                     snapshot = it
                     snapshotCache?.saveWorkspaces(profile.id, it)
                 }
-                .onFailure { errorMsg = it.message ?: "加载工作区失败" }
+                .onFailure { errorMsg = it.message ?: "加载工作区失败（显示本地缓存）" }
             loading = false
         }
     }
@@ -92,7 +98,26 @@ fun WorkspacesScreen(
                     }
                     TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
                 }
+                noticeMsg?.let { Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall) }
                 errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+
+            if (!loading && snapshot.workspaces.isEmpty()) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("尚未接入工作区", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "请在桌面端 Agent Studio「环境与主机」中添加执行主机或绑定 Git 仓库工作区，下拉即可自动同步到手机。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
 
             items(snapshot.workspaces, key = { it.workspaceId }) { ws ->
@@ -130,6 +155,25 @@ fun WorkspacesScreen(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            if (!connected) {
+                                FilledTonalButton(
+                                    enabled = reconnectingWsId == null,
+                                    onClick = {
+                                        reconnectingWsId = ws.workspaceId
+                                        errorMsg = null
+                                        noticeMsg = null
+                                        scope.launch {
+                                            runCatching { MobileLiveOps.reconnectWorkspaceLive(repository.rpc, profile, ws.workspaceId) }
+                                                .onSuccess {
+                                                    noticeMsg = "已触发 ${ws.name} 重连"
+                                                    reload()
+                                                }
+                                                .onFailure { errorMsg = it.message ?: "重连工作区失败" }
+                                            reconnectingWsId = null
+                                        }
+                                    },
+                                ) { Text(if (reconnectingWsId == ws.workspaceId) "重连中…" else "重连") }
+                            }
                             FilledTonalButton(
                                 enabled = connected && creatingChatFor == null,
                                 onClick = {
@@ -187,12 +231,9 @@ fun WorkspacesScreen(
                     }
                     Card(
                         onClick = {
-                            if (runSessionId != null) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenChat(runSessionId, runTitle)
-                            }
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (runSessionId != null) onOpenChat(runSessionId, runTitle) else replayTarget = run
                         },
-                        enabled = runSessionId != null,
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -216,6 +257,7 @@ fun WorkspacesScreen(
                                     )
                                 }
                             }
+                            TextButton(onClick = { replayTarget = run }) { Text("日志") }
                             if (runSessionId != null) {
                                 TextButton(onClick = { onOpenChat(runSessionId, runTitle) }) { Text("对话") }
                             }
@@ -225,7 +267,8 @@ fun WorkspacesScreen(
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         scope.launch {
                                             runCatching { repository.interruptRun(profile, run.runId) }
-                                            reload()
+                                                .onSuccess { reload() }
+                                                .onFailure { errorMsg = it.message ?: "停止运行失败" }
                                         }
                                     },
                                     colors = ButtonDefaults.textButtonColors(contentColor = StudioColors.Danger),
@@ -266,4 +309,61 @@ fun WorkspacesScreen(
         }
         }
     }
+
+    replayTarget?.let { targetRun ->
+        RunReplayDialog(
+            profile = profile,
+            repository = repository,
+            run = targetRun,
+            onDismiss = { replayTarget = null },
+        )
+    }
+}
+
+@Composable
+private fun RunReplayDialog(
+    profile: ConsoleProfile,
+    repository: StudioRepository,
+    run: AgentRunDto,
+    onDismiss: () -> Unit,
+) {
+    var entries by remember(run.runId) { mutableStateOf<List<RunReplayEntry>>(emptyList()) }
+    var loading by remember(run.runId) { mutableStateOf(true) }
+    var err by remember(run.runId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(run.runId) {
+        loading = true
+        err = null
+        runCatching { MobileLiveOps.loadRunReplayLive(repository.rpc, profile, run.runId) }
+            .onSuccess { entries = it }
+            .onFailure { err = it.message ?: "读取运行日志失败" }
+        loading = false
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(run.label?.ifBlank { null } ?: "${run.backend} · ${run.runId.take(8)}") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("${run.state} · ${run.backend}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                err?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                if (!loading && err == null && entries.isEmpty()) {
+                    Text("该运行暂无可回放事件日志。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else if (entries.isNotEmpty()) {
+                    LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(entries, key = { "${it.seq}-${it.kind}" }) { e ->
+                            Text(
+                                "[${e.kind}] ${e.text}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
+    )
 }

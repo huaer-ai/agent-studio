@@ -47,6 +47,7 @@ import ai.agentstudio.android.data.TriageItemDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.BiometricGate
 import ai.agentstudio.android.util.LocalSnapshotCache
+import ai.agentstudio.android.util.MobileLiveOps
 import ai.agentstudio.android.util.MobileWireOps
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -65,6 +66,7 @@ fun InboxScreen(
     refreshSignal: Int,
     snapshotCache: LocalSnapshotCache? = null,
     onBadgeCountChanged: (Int) -> Unit,
+    onOpenChat: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
@@ -76,8 +78,10 @@ fun InboxScreen(
     var syncedAtMs by remember(profile.id) { mutableStateOf(cachedPair?.second ?: 0L) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var noticeMsg by remember { mutableStateOf<String?>(null) }
     var busyKey by remember { mutableStateOf<String?>(null) }
     var driftConfirmCp by remember { mutableStateOf<Pair<CheckpointDto, String>?>(null) }
+    var cancelConfirmCp by remember { mutableStateOf<CheckpointDto?>(null) }
     var reloadJob by remember { mutableStateOf<Job?>(null) }
 
     LaunchedEffect(profile.id, cachedPair) {
@@ -86,10 +90,10 @@ fun InboxScreen(
         }
     }
 
-    fun reload() {
+    fun reload(clearError: Boolean = true) {
         reloadJob?.cancel()
         loading = true
-        errorMsg = null
+        if (clearError) errorMsg = null
         reloadJob = scope.launch {
             runCatching { MobileWireOps.loadInboxLive(repository.rpc, profile) }
                 .onSuccess {
@@ -98,7 +102,7 @@ fun InboxScreen(
                     snapshotCache?.saveInbox(profile.id, it)
                     onBadgeCountChanged(it.pendingApprovalRuns.size + it.checkpoints.size + it.triageItems.count { t -> t.priority == "urgent" })
                 }
-                .onFailure { errorMsg = it.message ?: "刷新收件箱失败" }
+                .onFailure { errorMsg = it.message ?: "刷新收件箱失败（当前显示本地缓存）" }
             loading = false
         }
     }
@@ -114,9 +118,9 @@ fun InboxScreen(
             errorMsg = null
             scope.launch {
                 runCatching { MobileWireOps.decideApprovalLive(repository.rpc, profile, run.runId, approvalId, normalized) }
+                    .onSuccess { reload() }
                     .onFailure { errorMsg = it.message ?: "审批提交失败" }
                 busyKey = null
-                reload()
             }
         }
         if (normalized == "allow" && profile.requireBiometricForApprovals) {
@@ -141,6 +145,7 @@ fun InboxScreen(
         errorMsg = null
         scope.launch {
             runCatching { MobileWireOps.actCheckpointLive(repository.rpc, profile, cp.checkpointId, resume = true, allowHeadDrift = allowDrift) }
+                .onSuccess { reload() }
                 .onFailure { err ->
                     val code = (err as? StudioRpcException)?.code
                     if (!allowDrift && code in DRIFT_ERROR_CODES) {
@@ -150,7 +155,6 @@ fun InboxScreen(
                     }
                 }
             busyKey = null
-            reload()
         }
     }
 
@@ -182,9 +186,8 @@ fun InboxScreen(
                     }
                     TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
                 }
-                errorMsg?.let {
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
+                noticeMsg?.let { Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall) }
+                errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
 
             if (snapshot.pendingApprovalRuns.isNotEmpty()) {
@@ -196,17 +199,18 @@ fun InboxScreen(
                     )
                 }
                 items(snapshot.pendingApprovalRuns, key = { it.runId }) { run ->
+                    val apId = run.pendingApprovalId
                     ApprovalCard(
                         run = run,
-                        busy = busyKey?.startsWith(run.pendingApprovalId ?: "") == true,
+                        busy = !apId.isNullOrEmpty() && busyKey?.startsWith(apId) == true,
                         onApprove = { runApproval(run, "allow") },
                         onDeny = { runApproval(run, "deny") },
                         onInterrupt = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             scope.launch {
                                 runCatching { repository.interruptRun(profile, run.runId) }
+                                    .onSuccess { reload() }
                                     .onFailure { errorMsg = it.message ?: "中断运行失败" }
-                                reload()
                             }
                         },
                     )
@@ -226,15 +230,7 @@ fun InboxScreen(
                         checkpoint = cp,
                         busy = busyKey == cp.checkpointId,
                         onResume = { resumeCheckpoint(cp, allowDrift = false) },
-                        onCancel = {
-                            busyKey = cp.checkpointId
-                            scope.launch {
-                                runCatching { MobileWireOps.actCheckpointLive(repository.rpc, profile, cp.checkpointId, resume = false) }
-                                    .onFailure { errorMsg = it.message ?: "取消检查点失败" }
-                                busyKey = null
-                                reload()
-                            }
-                        },
+                        onCancel = { cancelConfirmCp = cp },
                     )
                 }
             }
@@ -254,23 +250,32 @@ fun InboxScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
                                 runCatching { MobileWireOps.resolveTriageLive(repository.rpc, profile, item.triageId, "dismissed") }
+                                    .onSuccess { reload() }
                                     .onFailure { errorMsg = it.message ?: "忽略分诊失败" }
-                                reload()
                             }
                         },
                         onPromote = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            noticeMsg = null
+                            errorMsg = null
                             scope.launch {
-                                runCatching { MobileWireOps.resolveTriageLive(repository.rpc, profile, item.triageId, "promoted") }
-                                    .onFailure { errorMsg = it.message ?: "标记采纳失败" }
-                                reload()
+                                runCatching { MobileLiveOps.promoteTriageLive(repository.rpc, profile, item.triageId, "assistant") }
+                                    .onSuccess { res ->
+                                        reload()
+                                        when {
+                                            !res.sessionId.isNullOrBlank() -> onOpenChat(res.sessionId, item.title.ifBlank { "助手分诊处理" })
+                                            res.needsAssistantSession -> noticeMsg = "已转交分诊，请在桌面或助手页打开常驻助手会话继续处理"
+                                            else -> noticeMsg = res.message.ifBlank { "已转交个人助手跟进" }
+                                        }
+                                    }
+                                    .onFailure { errorMsg = it.message ?: "转交助手失败" }
                             }
                         },
                     )
                 }
             }
 
-            if (!loading && snapshot.pendingApprovalRuns.isEmpty() && snapshot.checkpoints.isEmpty() && snapshot.triageItems.isEmpty()) {
+            if (!loading && errorMsg == null && snapshot.pendingApprovalRuns.isEmpty() && snapshot.checkpoints.isEmpty() && snapshot.triageItems.isEmpty()) {
                 item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -319,6 +324,32 @@ fun InboxScreen(
             dismissButton = {
                 TextButton(onClick = { driftConfirmCp = null }) { Text("取消") }
             },
+        )
+    }
+
+    val pendingCancel = cancelConfirmCp
+    if (pendingCancel != null) {
+        AlertDialog(
+            onDismissRequest = { cancelConfirmCp = null },
+            title = { Text("确认取消过夜检查点？") },
+            text = { Text("将终止等待中的「${pendingCancel.title}」，操作不可撤销。", style = MaterialTheme.typography.bodySmall) },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Danger),
+                    onClick = {
+                        val cp = pendingCancel
+                        cancelConfirmCp = null
+                        busyKey = cp.checkpointId
+                        scope.launch {
+                            runCatching { MobileWireOps.actCheckpointLive(repository.rpc, profile, cp.checkpointId, resume = false) }
+                                .onSuccess { reload() }
+                                .onFailure { errorMsg = it.message ?: "取消检查点失败" }
+                            busyKey = null
+                        }
+                    },
+                ) { Text("确认取消") }
+            },
+            dismissButton = { TextButton(onClick = { cancelConfirmCp = null }) { Text("保留") } },
         )
     }
 }

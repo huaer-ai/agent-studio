@@ -395,6 +395,8 @@ export function mountOwnerRpc(ctx, channel, handler, { maxBodyBytes = DEFAULT_MA
       kind: 'prefix',
       path: channel,
       handler: async (req, res) => {
+        const fetchSite = String(req.headers?.['sec-fetch-site'] ?? '').trim().toLowerCase();
+        if (fetchSite === 'cross-site' || fetchSite === 'same-site') { res.writeHead(403); res.end('forbidden'); return; }
         const admission = ctx.connection.admit(req);
         if (admission?.peer?.principal?.kind !== 'owner' || 'rejection' in admission) {
           const status = typeof admission?.rejection === 'number' ? admission.rejection : 403;
@@ -462,10 +464,8 @@ export function mountOwnerRpc(ctx, channel, handler, { maxBodyBytes = DEFAULT_MA
           const result = await handler(endpoint, body.payload, abort.signal, admission.peer);
           sendJson(res, { type: 'server-response', rpcId: body.rpcId, result });
         } catch (handlerErr) {
-          if (!res.writableEnded) {
-            res.writeHead(500);
-            res.end(`handler failure: ${String(handlerErr)}`);
-          }
+          ctx.logger?.error?.('agent-studio RPC fallback error: %s', handlerErr?.message ?? handlerErr);
+          if (!res.writableEnded) { res.writeHead(500); res.end('internal server error'); }
         }
       },
     });

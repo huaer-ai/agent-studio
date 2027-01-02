@@ -275,10 +275,11 @@ class StudioEventsService : Service() {
             .setAutoCancel(true)
             .setContentIntent(openPi)
 
-        // I24: When biometric gate is enabled, Approve MUST open the app for BiometricPrompt verification.
-        if (profile.requireBiometricForApprovals) {
+        // I24 + P2-1: When biometric gate is enabled OR on API < 31 (where setAuthenticationRequired is a no-op),
+        // Approve MUST open the app for unlock/BiometricPrompt verification instead of executing from lockscreen.
+        if (profile.requireBiometricForApprovals || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             builder.addAction(
-                NotificationCompat.Action.Builder(0, "验证并批准", openPi)
+                NotificationCompat.Action.Builder(0, if (profile.requireBiometricForApprovals) "验证并批准" else "打开并批准", openPi)
                     .setAuthenticationRequired(true)
                     .build(),
             )
@@ -292,12 +293,26 @@ class StudioEventsService : Service() {
                     .build(),
             )
         }
-        builder.addAction(NotificationCompat.Action.Builder(0, "拒绝", denyPi).build())
+        builder.addAction(
+            NotificationCompat.Action.Builder(0, "拒绝", denyPi)
+                .setAuthenticationRequired(true)
+                .build(),
+        )
 
         getSystemService(NotificationManager::class.java)?.notify(notifId, builder.build())
     }
 
     private fun postApprovalSummary(consoleName: String, count: Int) {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_TARGET_TAB, "inbox")
+        }
+        val openPi = PendingIntent.getActivity(
+            this,
+            NOTIF_ID_APPROVAL_SUMMARY,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val summaryNotif = NotificationCompat.Builder(this, StudioApp.CHANNEL_APPROVALS)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("$consoleName · $count 项待审批")
@@ -306,6 +321,7 @@ class StudioEventsService : Service() {
             .setGroupSummary(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
+            .setContentIntent(openPi)
             .build()
         getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID_APPROVAL_SUMMARY, summaryNotif)
     }

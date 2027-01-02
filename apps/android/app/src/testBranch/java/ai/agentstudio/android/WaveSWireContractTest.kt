@@ -15,6 +15,7 @@ import ai.agentstudio.android.util.DiffLineKind
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MarkdownParser
 import ai.agentstudio.android.util.MdBlock
+import ai.agentstudio.android.util.MobileLiveOps
 import ai.agentstudio.android.util.MobileWireOps
 import ai.agentstudio.android.util.TerminalWsClient
 import ai.agentstudio.android.util.TerminalWsEvent
@@ -81,7 +82,7 @@ class WaveSWireContractTest {
                     path.endsWith("/git.diff") -> """{"path":"src/a.kt","staged":false,"text":"--- a/src/a.kt\n+++ b/src/a.kt\n@@ -1,2 +1,3 @@\n val a = 1\n+++x\n val b = 2\n","truncated":false}"""
                     path.endsWith("/terminal.read") -> """{"terminal":{"term_id":"tm1","state":"running","last_seq":5},"chunks":[{"seq":4,"data":"hello "},{"seq":5,"data":"world\n"}],"reset":false}"""
                     path.endsWith("/preview.list") -> """[{"preview_id":"pv1","workspace_id":"w1","target_port":3000,"url":"/agent-studio-preview/pv1/"}]"""
-                    path.endsWith("/memory.list") -> """{"entries":[{"memory_id":"m1","scope":"global","category":"preference","key":"assistant.soul","value":"Concise"}]}"""
+                    path.endsWith("/memory.list") -> """{"entries":[{"memory_id":"m1","scope":"global","category":"preference","key":"assistant_soul","value":"Concise"}]}"""
                     path.endsWith("/assistant.schedule.list") -> """{"available":true,"schedules":[{"schedule_id":"sc1","title":"Daily","prompt":"Check PRs","active":true,"schedule_label":"Every 60m"},{"schedule_id":"sc2","title":"Nightly","prompt":"Audit","active":false}]}"""
                     path.endsWith("/assistant.home.open") -> """{"session_id":"home-1"}"""
                     path.endsWith("/assistant.patrol.status") -> """{"patrol":{"enabled":true,"interval_minutes":15}}"""
@@ -303,6 +304,96 @@ class WaveSWireContractTest {
                 assertEquals("a".repeat(64), rel.sha256)
             } finally {
                 server.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun `Wave U1 enforces tokenless readyz probe, fail-closed loaders, and real triage promote RPC`() {
+        runBlocking {
+            // 1. Tokenless /readyz probe (SEC-P0-2): never sends /?token=
+            val probeServer = MockWebServer()
+            val probePaths = mutableListOf<String>()
+            probeServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val p = request.path.orEmpty()
+                    probePaths += p
+                    return if (p == "/readyz") {
+                        MockResponse().setResponseCode(200).setBody("""{"ok":true,"status":"ready"}""")
+                    } else {
+                        MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            probeServer.start()
+            try {
+                val origin = probeServer.url("/").toString().trimEnd('/')
+                val res = ConsoleChannelStore.probeOriginUnauthenticated(
+                    rpc = StudioRpcClient(),
+                    activeOrigin = origin,
+                    channel = ConsoleChannel(origin = origin, label = "LAN"),
+                )
+                assertTrue(res.reachable)
+                assertEquals(listOf("/readyz"), probePaths)
+                assertTrue(probePaths.none { it.contains("token=") })
+                // Also verify HTTPS->HTTP downgrade is refused by default
+                val blocked = ConsoleChannelStore.probeOriginUnauthenticated(
+                    rpc = StudioRpcClient(),
+                    activeOrigin = "https://studio.example.com",
+                    channel = ConsoleChannel(origin = origin, label = "LAN"),
+                )
+                assertFalse(blocked.reachable)
+            } finally {
+                probeServer.shutdown()
+            }
+
+            // 2. Fail-closed loadInboxLive / loadWorkspacesLive throw when all core RPCs return 500 (UX-P0-1)
+            val errServer = MockWebServer()
+            errServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val p = request.path.orEmpty()
+                    if (p.startsWith("/?token=")) {
+                        return MockResponse().setResponseCode(200)
+                            .addHeader("Set-Cookie", "dsh_session=ok; Path=/; HttpOnly")
+                    }
+                    return MockResponse().setResponseCode(500).setBody("""{"error":"down"}""")
+                }
+            }
+            errServer.start()
+            try {
+                val origin = errServer.url("/").toString().trimEnd('/')
+                val profile = ConsoleProfile(id = "c-err", name = "Err", origin = origin, token = "tok")
+                val rpc = StudioRpcClient()
+                assertTrue(runCatching { MobileWireOps.loadInboxLive(rpc, profile) }.isFailure)
+                assertTrue(runCatching { MobileLiveOps.loadWorkspacesLive(rpc, profile) }.isFailure)
+                assertTrue(runCatching { MobileWireOps.loadAssistantLive(rpc, profile) }.isFailure)
+            } finally {
+                errServer.shutdown()
+            }
+
+            // 3. Real triage.promote RPC + agent.replay log parsing (UX-P0-5 / P1-6)
+            val captured = mutableMapOf<String, String>()
+            withMockServer(
+                handler = { path, body ->
+                    captured[path] = body
+                    when {
+                        path.endsWith("/triage.promote") -> """{"promoted":true,"mode":"assistant","session_id":"sess-promote-1"}"""
+                        path.endsWith("/agent.replay") -> """{"events":[{"seq":1,"kind":"tool","data":{"text":"Authorization: Bearer secret_token_xyz999"}}]}"""
+                        else -> """{"ok":true}"""
+                    }
+                },
+            ) { rpc, profile ->
+                val promoted = MobileLiveOps.promoteTriageLive(rpc, profile, "tri-1", "assistant")
+                assertTrue(promoted.promoted)
+                assertEquals("sess-promote-1", promoted.sessionId)
+                val reqPayload = Json.parseToJsonElement(captured["/agent-studio-rpc/triage.promote"]!!)
+                    .jsonObject["payload"]!!.jsonObject
+                assertEquals("tri-1", reqPayload["triage_id"]?.jsonPrimitive?.content)
+                assertEquals("assistant", reqPayload["mode"]?.jsonPrimitive?.content)
+
+                val replay = MobileLiveOps.loadRunReplayLive(rpc, profile, "run-1")
+                assertEquals(1, replay.size)
+                assertFalse(replay[0].text.contains("secret_token_xyz999"))
             }
         }
     }

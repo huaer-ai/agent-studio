@@ -49,6 +49,7 @@ fun RaceAndVerifyScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     var showStartRace by remember { mutableStateOf(false) }
+    var pendingCleanupRace by remember { mutableStateOf<ParallelRaceDto?>(null) }
     var previewRaceId by remember { mutableStateOf<String?>(null) }
     var previewCand by remember { mutableStateOf<RaceCandidateDto?>(null) }
     var previewDiff by remember { mutableStateOf<RaceDiffResultDto?>(null) }
@@ -208,18 +209,7 @@ fun RaceAndVerifyScreen(
                             busy = busyAction != null,
                             onInspectDiff = { cand -> openCandidateDiff(race.raceId, cand) },
                             onAdopt = { cand -> adoptWinner(race.raceId, cand) },
-                            onCleanup = {
-                                busyAction = "clean:${race.raceId}"
-                                scope.launch {
-                                    runCatching { MobileMoatOps.cleanupRace(repository.rpc, profile, workspace.workspaceId, race.raceId) }
-                                        .onSuccess {
-                                            notice = "已清理竞速临时工作树"
-                                            reloadRaces()
-                                        }
-                                        .onFailure { errorMsg = it.message ?: "清理失败" }
-                                    busyAction = null
-                                }
-                            },
+                            onCleanup = { pendingCleanupRace = race },
                         )
                     }
                 } else {
@@ -229,12 +219,20 @@ fun RaceAndVerifyScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                val isSandbox = workspace.kind == "sandbox"
                                 Text("一次性只读容器校验 (:ro Verifier)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    "按内核不变量 I15：启动临时 --network none + Linux VFS :ro 只读挂载容器，独立审计代码且物理无法篡改工作区。",
+                                    "启动临时无外网 + 只读挂载容器，独立审计代码且物理无法篡改工作区。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                if (!isSandbox) {
+                                    Text(
+                                        "仅强隔离沙箱工作区支持 :ro 只读容器校验（当前工作区为主机目录，可在桌面端或改用沙箱工作区执行）。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StudioColors.Warn,
+                                    )
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -264,7 +262,7 @@ fun RaceAndVerifyScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                                 Button(
-                                    enabled = !verifierRunning && verifierPrompt.isNotBlank(),
+                                    enabled = isSandbox && !verifierRunning && verifierPrompt.isNotBlank(),
                                     onClick = {
                                         verifierRunning = true
                                         errorMsg = null
@@ -315,6 +313,26 @@ fun RaceAndVerifyScreen(
                             reloadRaces()
                         }
                         .onFailure { errorMsg = it.message ?: "发起竞速失败" }
+                    busyAction = null
+                }
+            },
+        )
+    }
+
+    pendingCleanupRace?.let { target ->
+        ConfirmRaceCleanupDialog(
+            racePrompt = target.prompt,
+            onDismiss = { pendingCleanupRace = null },
+            onConfirm = {
+                pendingCleanupRace = null
+                busyAction = "clean:${target.raceId}"
+                scope.launch {
+                    runCatching { MobileMoatOps.cleanupRace(repository.rpc, profile, workspace.workspaceId, target.raceId) }
+                        .onSuccess {
+                            notice = "已清理竞速临时工作树"
+                            reloadRaces()
+                        }
+                        .onFailure { errorMsg = it.message ?: "清理失败" }
                     busyAction = null
                 }
             },

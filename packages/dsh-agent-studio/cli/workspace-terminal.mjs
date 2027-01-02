@@ -47,7 +47,11 @@ export function isTrustedOrigin(req) {
   try {
     const u = new URL(origin);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    return u.host.toLowerCase() === String(host).toLowerCase();
+    if (u.host.toLowerCase() !== String(host).toLowerCase()) return false;
+    const fwdProto = String(headers['x-forwarded-proto'] ?? '').split(',', 1)[0].trim().toLowerCase();
+    const expectedHttps = Boolean(req?.socket?.encrypted) || fwdProto === 'https';
+    if (expectedHttps && u.protocol !== 'https:') return false;
+    return true;
   } catch {
     return false;
   }

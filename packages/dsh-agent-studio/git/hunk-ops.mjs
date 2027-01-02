@@ -83,7 +83,7 @@ export function buildSingleHunkPatch(diffText, hunkIndex) {
   return `${filteredHeader.join('\n')}\n${hunks[idx].lines.join('\n')}\n`;
 }
 
-async function runPipedGit(subprocess, cwd, gitArgs, { stdinText = '', timeoutMs = 20_000, maxBytes = 256 * 1024, signal } = {}) {
+async function runPipedGit(subprocess, cwd, gitArgs, { gitBin = 'git', stdinText = '', timeoutMs = 20_000, maxBytes = 256 * 1024, signal } = {}) {
   requireThat(Boolean(subprocess && typeof subprocess.spawn === 'function'), 'subprocess-unavailable', 'workspace subprocess runtime unavailable');
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -93,7 +93,7 @@ async function runPipedGit(subprocess, cwd, gitArgs, { stdinText = '', timeoutMs
   try {
     const hasStdin = typeof stdinText === 'string' && stdinText.length > 0;
     const handle = subprocess.spawn({
-      argv: ['git', ...BASE_CONFIG, ...gitArgs],
+      argv: [gitBin, ...BASE_CONFIG, ...gitArgs],
       cwd,
       env: GIT_SAFE_ENV,
       stdio: {
@@ -143,13 +143,15 @@ export async function applyWorkspaceHunk({ entry, gitSvc, path, hunk_index, acti
     const diffArgs = act === 'unstage'
       ? ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath]
       : ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath];
-    const diffRes = await runPipedGit(subprocess, cwd, diffArgs, { maxBytes: 512 * 1024, signal });
+    const gitBin = typeof gitSvc?.git === 'string' && gitSvc.git.trim() ? gitSvc.git.trim() : 'git';
+    const diffRes = await runPipedGit(subprocess, cwd, diffArgs, { gitBin, maxBytes: 512 * 1024, signal });
     requireThat(diffRes.exitCode === 0, 'git-diff-failed', redact(diffRes.stderr || 'git diff failed', []).trim().slice(0, 300));
     requireThat(!diffRes.truncated, 'diff-too-large', 'file diff exceeds 512 KiB limit; stage or revert the full file instead');
 
     const patch = buildSingleHunkPatch(diffRes.stdout, hunk_index);
     const wantHash = typeof expected_diff_hash === 'string' ? expected_diff_hash.trim().toLowerCase() : '';
     if (wantHash) {
+      requireThat(wantHash.length >= 12 && /^[0-9a-f]{12,64}$/.test(wantHash), 'invalid-input', 'expected_diff_hash must be 12..64 hex chars');
       const actualHash = createHash('sha256').update(patch.replace(/\r\n/g, '\n')).digest('hex');
       requireThat(actualHash.startsWith(wantHash), 'file-changed', 'hunk content changed before apply; refresh diff and retry');
     }
@@ -158,7 +160,7 @@ export async function applyWorkspaceHunk({ entry, gitSvc, path, hunk_index, acti
       : act === 'unstage'
         ? ['apply', '--cached', '-R', '--whitespace=nowarn', '-']
         : ['apply', '-R', '--whitespace=nowarn', '-'];
-    const applyRes = await runPipedGit(subprocess, cwd, applyArgs, { stdinText: patch, signal });
+    const applyRes = await runPipedGit(subprocess, cwd, applyArgs, { gitBin, stdinText: patch, signal });
     if (applyRes.exitCode !== 0) {
       throw new StudioError('hunk-apply-failed', redact(applyRes.stderr || applyRes.stdout || `git apply (${act}) failed`, []).trim().slice(0, 320));
     }

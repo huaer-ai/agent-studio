@@ -1,10 +1,12 @@
 package ai.agentstudio.android.service
 
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import androidx.core.app.NotificationCompat
 import ai.agentstudio.android.MainActivity
 import ai.agentstudio.android.StudioApp
 import ai.agentstudio.android.data.StudioRpcException
@@ -33,8 +35,10 @@ class ApprovalActionReceiver : BroadcastReceiver() {
 
         val app = context.applicationContext as? StudioApp ?: return
         val profile = app.consoleStore.state.value.profiles.firstOrNull { it.id == consoleId } ?: return
-        if (decision == "allow" && profile.requireBiometricForApprovals) {
-            // Defense-in-depth (I24): never allow lockscreen/background bypass when biometric gate is required.
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        val deviceLocked = keyguard?.isDeviceLocked == true
+        if (deviceLocked || (decision == "allow" && profile.requireBiometricForApprovals)) {
+            // Defense-in-depth (I24 / P2-1): never allow lockscreen/background bypass.
             val open = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(StudioEventsService.EXTRA_TARGET_TAB, "inbox")
@@ -55,8 +59,26 @@ class ApprovalActionReceiver : BroadcastReceiver() {
                 app.emitEventTick("approval_decided")
             } catch (err: Throwable) {
                 val http = (err as? StudioRpcException)?.httpStatus
+                val nm = context.getSystemService(NotificationManager::class.java)
                 if ((http == 404 || http == 409) && notifId >= 0) {
-                    context.getSystemService(NotificationManager::class.java)?.cancel(notifId)
+                    nm?.cancel(notifId)
+                } else if (notifId >= 0) {
+                    val open = Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        putExtra(StudioEventsService.EXTRA_TARGET_TAB, "inbox")
+                    }
+                    val openPi = PendingIntent.getActivity(
+                        context, notifId, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    val failNotif = NotificationCompat.Builder(context, StudioApp.CHANNEL_APPROVALS)
+                        .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                        .setContentTitle("${profile.name} · 审批提交失败")
+                        .setContentText("网络波动或会话过期，点击打开收件箱重试")
+                        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                        .setAutoCancel(true)
+                        .setContentIntent(openPi)
+                        .build()
+                    nm?.notify(notifId, failNotif)
                 }
             } finally {
                 pending.finish()
