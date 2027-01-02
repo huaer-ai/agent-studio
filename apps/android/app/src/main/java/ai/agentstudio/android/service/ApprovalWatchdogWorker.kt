@@ -14,10 +14,7 @@ import androidx.work.WorkerParameters
 import java.util.concurrent.TimeUnit
 
 /**
- * 24/7 zero-GMS WorkManager approval watchdog (N1 / I23 / I24).
- * Complements `StudioEventsService` foreground SSE by periodically recovering missed
- * pending approvals & sleeping checkpoints after Android 15 6h dataSync FGS timeout
- * or OEM aggressive background process kills.
+ * 24/7 zero-GMS WorkManager approval watchdog & cold widget sync (N1 / I23 / I24 / AA2-0).
  */
 class ApprovalWatchdogWorker(
     appContext: Context,
@@ -37,7 +34,6 @@ class ApprovalWatchdogWorker(
             StudioStatusWidgetProvider.requestUpdate(applicationContext)
             return Result.success()
         }
-        // When live SSE foreground service is actively connected, skip redundant polling to preserve battery.
         if (!forceRefresh && app.sseState.value == SseConnectionState.LIVE) {
             return Result.success()
         }
@@ -51,47 +47,51 @@ class ApprovalWatchdogWorker(
                 app.updateSseState(SseConnectionState.UNAUTHORIZED)
                 return Result.success()
             }
+            // Restore persisted widget snapshot so "正在同步控制台状态…" never sticks on failure/retry (AA2-0 P1-6).
+            StudioStatusWidgetProvider.requestUpdate(applicationContext)
             return Result.retry()
         }
 
         val snap = inboxRes.getOrNull() ?: return Result.success()
-        val urgentCount = snap.triageItems.count { it.priority == "urgent" }
-        val badgeCount = snap.pendingApprovalRuns.size + snap.checkpoints.size + urgentCount
-        app.updateLiveInboxBadge(badgeCount)
+        val urgentItems = snap.triageItems.filter { it.priority == "urgent" }
+        val urgentCount = urgentItems.size
+
+        // AA2-0 P1-6: on cold process start or manual widget refresh, also fetch active run count accurately.
+        val activeRunCount = if (forceRefresh || app.liveActiveRuns.value.isEmpty()) {
+            runCatching {
+                app.repository.loadWorkspaces(profile).runs.count { it.state == "running" }
+            }.getOrDefault(app.liveActiveRuns.value.size)
+        } else {
+            app.liveActiveRuns.value.size
+        }
 
         val widgetHeadline = snap.pendingApprovalRuns.firstOrNull()?.let { r ->
             "待审批: ${r.pendingApproval?.tool?.ifBlank { null } ?: r.label?.ifBlank { null } ?: r.backend}"
         } ?: snap.checkpoints.firstOrNull()?.let { cp ->
             "检查点: ${cp.title}"
-        } ?: snap.triageItems.firstOrNull { it.priority == "urgent" }?.let { t ->
+        } ?: urgentItems.firstOrNull()?.let { t ->
             "紧急分诊: ${t.title}"
         } ?: ""
-        WidgetStatusStore.save(
-            applicationContext,
-            WidgetStatusSnapshot(
-                consoleName = profile.name,
-                sseState = app.sseState.value.name,
-                pendingApprovals = snap.pendingApprovalRuns.size,
-                activeRuns = app.liveActiveRuns.value.size,
-                sleepingCheckpoints = snap.checkpoints.size,
-                urgentTriage = urgentCount,
-                headline = widgetHeadline,
-                updatedAtMs = System.currentTimeMillis(),
-            ),
+
+        app.updateLiveInboxBreakdown(
+            approvals = snap.pendingApprovalRuns.size,
+            checkpoints = snap.checkpoints.size,
+            urgentTriage = urgentCount,
+            activeRunsOverride = activeRunCount,
+            headlineOverride = widgetHeadline,
         )
-        StudioStatusWidgetProvider.requestUpdate(applicationContext)
 
         val activeIds = HashSet<String>()
         for (run in snap.pendingApprovalRuns) {
             val apId = run.pendingApprovalId?.takeIf { it.isNotBlank() } ?: continue
             activeIds.add(apId)
-            if (StudioEventsService.notifiedApprovalIds.add(apId)) {
+            if (StudioNotificationHelper.notifiedApprovalIds.add(apId)) {
                 val tool = run.pendingApproval?.tool?.ifBlank { null } ?: run.backend.ifBlank { "高危操作审批" }
                 val summary = run.pendingApproval?.command?.ifBlank { null }
                     ?: run.pendingApproval?.summary?.ifBlank { null }
                     ?: run.label?.ifBlank { null }
                     ?: "点击打开 Agent Studio 复核"
-                StudioEventsService.postRedactedApprovalNotification(
+                StudioNotificationHelper.postRedactedApprovalNotification(
                     context = applicationContext,
                     profile = profile,
                     runId = run.runId,
@@ -101,22 +101,32 @@ class ApprovalWatchdogWorker(
                 )
             }
         }
-        StudioEventsService.reconcileApprovalNotifications(applicationContext, profile.name, activeIds)
+        StudioNotificationHelper.reconcileApprovalNotifications(applicationContext, profile.name, activeIds)
 
         if (snap.checkpoints.isEmpty()) {
-            StudioEventsService.clearCheckpointReminder(applicationContext)
+            StudioNotificationHelper.clearCheckpointReminder(applicationContext)
         } else {
             val cpIds = snap.checkpoints.map { it.checkpointId }.toSet()
-            val hasNewCp = cpIds.any { StudioEventsService.notifiedCheckpointIds.add(it) }
-            StudioEventsService.notifiedCheckpointIds.retainAll(cpIds)
+            val hasNewCp = cpIds.any { StudioNotificationHelper.notifiedCheckpointIds.add(it) }
+            StudioNotificationHelper.notifiedCheckpointIds.retainAll(cpIds)
             if (hasNewCp) {
-                StudioEventsService.postCheckpointReminderNotification(
+                StudioNotificationHelper.postCheckpointReminderNotification(
                     context = applicationContext,
                     consoleName = profile.name,
                     count = snap.checkpoints.size,
                     sampleTitle = snap.checkpoints.first().title,
                 )
             }
+        }
+
+        for (t in urgentItems.take(3)) {
+            StudioNotificationHelper.postUrgentTriageNotification(
+                context = applicationContext,
+                profile = profile,
+                triageId = t.triageId,
+                rawTitle = t.title,
+                rawSummary = t.summary.orEmpty(),
+            )
         }
 
         return Result.success()

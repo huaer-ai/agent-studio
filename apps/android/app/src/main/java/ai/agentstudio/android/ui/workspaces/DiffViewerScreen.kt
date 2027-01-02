@@ -61,13 +61,10 @@ fun DiffViewerScreen(
     var statusNotice by remember { mutableStateOf<String?>(null) }
     var createdPr by remember { mutableStateOf<CreatedPrInfo?>(null) }
 
-    var showCommitDialog by remember { mutableStateOf(false) }
-    var showPrDialog by remember { mutableStateOf(false) }
-    var showGuideDialog by remember { mutableStateOf(false) }
-    var showCommitsHistory by remember { mutableStateOf(false) }
-    var showAnnotateDialog by remember { mutableStateOf(false) }
-    var showPushConfirm by remember { mutableStateOf(false) }
-    var revertHunkIndex by remember { mutableStateOf<Int?>(null) }
+    var showCommitDialog by remember { mutableStateOf(false) }; var showPrDialog by remember { mutableStateOf(false) }
+    var showGuideDialog by remember { mutableStateOf(false) }; var showCommitsHistory by remember { mutableStateOf(false) }
+    var showBranchDialog by remember { mutableStateOf(false) }; var showAnnotateDialog by remember { mutableStateOf(false) }
+    var showPushConfirm by remember { mutableStateOf(false) }; var revertHunkIndex by remember { mutableStateOf<Int?>(null) }
     var statusJob by remember { mutableStateOf<Job?>(null) }
     var diffJob by remember { mutableStateOf<Job?>(null) }
 
@@ -239,6 +236,7 @@ fun DiffViewerScreen(
                     },
                 ) { Text("拉取") }
                 FilledTonalButton(enabled = !loading, onClick = { showPrDialog = true }) { Text("创建 PR") }
+                OutlinedButton(enabled = !loading, onClick = { showBranchDialog = true }) { Text("切分支") }
                 OutlinedButton(enabled = !loading, onClick = { showGuideDialog = true }) { Text("审阅导览") }
                 OutlinedButton(enabled = !loading, onClick = { showCommitsHistory = true }) { Text("提交历史") }
             }
@@ -399,6 +397,13 @@ fun DiffViewerScreen(
     }
     if (showCommitsHistory) {
         CommitHistoryDialog(profile = profile, repository = repository, workspaceId = workspace.workspaceId, onDismiss = { showCommitsHistory = false })
+    }
+    if (showBranchDialog) {
+        GitBranchSwitcherDialog(
+            rpc = repository.rpc, profile = profile, workspaceId = workspace.workspaceId, currentBranch = branch,
+            onSwitched = { nextBranch -> showBranchDialog = false; statusNotice = "已切换到分支 $nextBranch"; reloadStatus() },
+            onDismiss = { showBranchDialog = false },
+        )
     }
     val activeFileForAnnotate = selectedFile
     if (showAnnotateDialog && activeFileForAnnotate != null && selectedLines.isNotEmpty()) {

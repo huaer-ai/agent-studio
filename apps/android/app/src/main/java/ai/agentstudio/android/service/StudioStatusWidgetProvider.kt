@@ -9,16 +9,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
-import androidx.work.Constraints
-import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
-import androidx.work.workDataOf
 
 /**
- * Native Android Home Screen AppWidget showing live sanitized Agent Studio status:
- * console name, SSE badge, pending approvals, active runs, checkpoints/triage, and 1-tap deep jumps (I22/I23).
+ * Native Android Home Screen AppWidget showing live sanitized Agent Studio status (I22 / I23 / AA2-0).
+ * Only handles `APPWIDGET_UPDATE`; manual refresh clicks route to non-exported `WidgetRefreshReceiver`.
  */
 class StudioStatusWidgetProvider : AppWidgetProvider() {
 
@@ -28,52 +22,30 @@ class StudioStatusWidgetProvider : AppWidgetProvider() {
         appWidgetIds: IntArray,
     ) {
         val snap = WidgetStatusStore.load(context)
+        val views = buildRemoteViews(context, snap)
         for (id in appWidgetIds) {
-            appWidgetManager.updateAppWidget(id, buildRemoteViews(context, snap))
-        }
-    }
-
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action != ACTION_WIDGET_REFRESH) return
-        val mgr = AppWidgetManager.getInstance(context)
-        val ids = mgr.getAppWidgetIds(ComponentName(context, StudioStatusWidgetProvider::class.java))
-        if (ids.isEmpty()) return
-
-        // Show immediate feedback on the widget, then run a one-time forced watchdog refresh.
-        val current = WidgetStatusStore.load(context)
-        val refreshing = current.copy(headline = "正在同步控制台状态…")
-        for (id in ids) {
-            mgr.updateAppWidget(id, buildRemoteViews(context, refreshing))
-        }
-        runCatching {
-            val req = OneTimeWorkRequestBuilder<ApprovalWatchdogWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setInputData(workDataOf(ApprovalWatchdogWorker.KEY_FORCE_REFRESH to true))
-                .build()
-            WorkManager.getInstance(context.applicationContext)
-                .enqueueUniqueWork(UNIQUE_REFRESH_WORK, ExistingWorkPolicy.REPLACE, req)
+            appWidgetManager.updateAppWidget(id, views)
         }
     }
 
     companion object {
-        const val ACTION_WIDGET_REFRESH = "ai.agentstudio.android.ACTION_WIDGET_REFRESH"
-        private const val UNIQUE_REFRESH_WORK = "agent_studio_widget_refresh_v1"
-
         private const val REQ_INBOX = 4101
         private const val REQ_WORKSPACES = 4102
-        private const val REQ_TASKS = 4103
+        private const val REQ_CHECKPOINTS = 4103
         private const val REQ_MUSE = 4104
         private const val REQ_REFRESH = 4105
 
         fun requestUpdate(context: Context) {
+            renderTransient(context, WidgetStatusStore.load(context))
+        }
+
+        internal fun renderTransient(context: Context, snapshot: WidgetStatusSnapshot) {
             runCatching {
                 val appCtx = context.applicationContext
                 val mgr = AppWidgetManager.getInstance(appCtx) ?: return
                 val ids = mgr.getAppWidgetIds(ComponentName(appCtx, StudioStatusWidgetProvider::class.java))
                 if (ids.isEmpty()) return
-                val snap = WidgetStatusStore.load(appCtx)
-                val views = buildRemoteViews(appCtx, snap)
+                val views = buildRemoteViews(appCtx, WidgetStatusStore.sanitizeWidgetSnapshot(snapshot))
                 for (id in ids) {
                     mgr.updateAppWidget(id, views)
                 }
@@ -103,7 +75,8 @@ class StudioStatusWidgetProvider : AppWidgetProvider() {
 
             views.setOnClickPendingIntent(R.id.widget_metric_approvals, tabPendingIntent(context, REQ_INBOX, "inbox"))
             views.setOnClickPendingIntent(R.id.widget_metric_runs, tabPendingIntent(context, REQ_WORKSPACES, "workspaces"))
-            views.setOnClickPendingIntent(R.id.widget_metric_checkpoints, tabPendingIntent(context, REQ_TASKS, "tasks"))
+            // AA2-0 P1-6: checkpoints & urgent triage live in the Inbox tab, not Tasks.
+            views.setOnClickPendingIntent(R.id.widget_metric_checkpoints, tabPendingIntent(context, REQ_CHECKPOINTS, "inbox"))
             views.setOnClickPendingIntent(R.id.widget_headline, tabPendingIntent(context, REQ_INBOX, "inbox"))
             views.setOnClickPendingIntent(R.id.widget_btn_muse, musePendingIntent(context))
             views.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshPendingIntent(context))
@@ -139,8 +112,8 @@ class StudioStatusWidgetProvider : AppWidgetProvider() {
         }
 
         private fun refreshPendingIntent(context: Context): PendingIntent {
-            val intent = Intent(context, StudioStatusWidgetProvider::class.java).apply {
-                action = ACTION_WIDGET_REFRESH
+            val intent = Intent(context, WidgetRefreshReceiver::class.java).apply {
+                action = WidgetRefreshReceiver.ACTION_REFRESH
             }
             return PendingIntent.getBroadcast(
                 context,

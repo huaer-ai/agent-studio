@@ -29,6 +29,8 @@ import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileTaskAutonomyOps
+import ai.agentstudio.android.util.OfflineOutboxStore
+import ai.agentstudio.android.util.OutboxItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -56,6 +58,8 @@ fun TasksScreen(
     repository: StudioRepository,
     refreshSignal: Int,
     snapshotCache: LocalSnapshotCache? = null,
+    outboxStore: OfflineOutboxStore? = null,
+    onOutboxEnqueued: () -> Unit = {},
     autoOpenCreate: Boolean = false,
     onAutoOpenCreateConsumed: () -> Unit = {},
     onOpenTask: (WorkTaskDto) -> Unit,
@@ -240,7 +244,14 @@ fun TasksScreen(
                                 scope.launch {
                                     runCatching { repository.updateTask(profile, task.taskId, status = nextStatus) }
                                         .onSuccess { reload() }
-                                        .onFailure { errorMsg = it.message ?: "更新任务状态失败" }
+                                        .onFailure { err ->
+                                            if (outboxStore != null && OfflineOutboxStore.isQueueableOfflineError(err)) {
+                                                outboxStore.enqueue(OutboxItem(consoleId = profile.id, kind = OfflineOutboxStore.KIND_TASK_UPDATE, targetId = task.taskId, status = nextStatus))
+                                                onOutboxEnqueued()
+                                                tasks = tasks.map { if (it.taskId == task.taskId) it.copy(status = nextStatus) else it }
+                                                noticeMsg = "离线已暂存状态变更，联网后自动同步"
+                                            } else errorMsg = err.message ?: "更新任务状态失败"
+                                        }
                                     busyTaskId = null
                                 }
                             },
@@ -286,7 +297,19 @@ fun TasksScreen(
                             notes = notes,
                         )
                     }.onSuccess { reload() }
-                        .onFailure { errorMsg = it.message ?: "创建任务失败" }
+                        .onFailure { err ->
+                            if (outboxStore != null && OfflineOutboxStore.isQueueableOfflineError(err)) {
+                                outboxStore.enqueue(
+                                    OutboxItem(
+                                        consoleId = profile.id, kind = OfflineOutboxStore.KIND_TASK_CREATE,
+                                        title = title, body = notes, status = status,
+                                        projectId = selectedProjectId?.takeIf { it != "__none__" },
+                                    ),
+                                )
+                                onOutboxEnqueued()
+                                noticeMsg = "离线已暂存新任务「$title」，联网后自动创建"
+                            } else errorMsg = err.message ?: "创建任务失败"
+                        }
                     creatingTask = false
                 }
             },

@@ -16,6 +16,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.CallSplit
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
@@ -53,6 +54,8 @@ fun SessionChatTopBar(
     onOpenModels: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenFork: () -> Unit,
+    voiceAutoSend: Boolean = false,
+    onToggleVoiceAutoSend: () -> Unit = {},
     onStop: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -116,6 +119,11 @@ fun SessionChatTopBar(
                         text = { Text("分叉会话") },
                         leadingIcon = { Icon(Icons.Default.CallSplit, contentDescription = null, modifier = Modifier.size(18.dp)) },
                         onClick = { menuExpanded = false; onOpenFork() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (voiceAutoSend) "语音自动发送：开" else "语音自动发送：关") },
+                        leadingIcon = { Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        onClick = { menuExpanded = false; onToggleVoiceAutoSend() },
                     )
                 }
             }
@@ -281,5 +289,20 @@ fun SessionChatDialogsHost(
                 if (res.sessionId.isNotBlank()) onOpenSession(res.sessionId, res.title)
             },
         )
+    }
+}
+
+@Composable
+fun OfflineOutboxStatusBanner(count: Int, onFlushNow: () -> Unit) {
+    if (count <= 0) return
+    Surface(color = StudioColors.Accent.copy(alpha = 0.14f), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("离线队列中有 $count 条待发送指令，恢复联网后自动送达", style = MaterialTheme.typography.labelMedium, color = StudioColors.Accent, modifier = Modifier.weight(1f))
+            TextButton(onClick = onFlushNow, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("立即同步") }
+        }
     }
 }

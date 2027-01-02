@@ -8,12 +8,12 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.TerminalSessionDto
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
-import ai.agentstudio.android.util.AnsiTextParser
 import ai.agentstudio.android.util.MobileScriptsOps
 import ai.agentstudio.android.util.TerminalTransportMode
 import ai.agentstudio.android.util.TerminalWsClient
 import ai.agentstudio.android.util.TerminalWsEvent
 import ai.agentstudio.android.util.TerminalWsHandle
+import ai.agentstudio.android.util.Vt100ScreenBuffer
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -64,7 +64,9 @@ fun TerminalScreen(
     var terminals by remember(workspace.workspaceId) { mutableStateOf<List<TerminalSessionDto>>(emptyList()) }
     var termId by remember(workspace.workspaceId) { mutableStateOf<String?>(null) }
     var lastSeq by remember(workspace.workspaceId) { mutableIntStateOf(0) }
-    var rawOutputBuf by remember(workspace.workspaceId) { mutableStateOf("") }
+    val vtBuffer = remember(workspace.workspaceId) { Vt100ScreenBuffer(cols = 96, rows = 28) }
+    var vtRenderTick by remember(workspace.workspaceId) { mutableIntStateOf(0) }
+    var rawKeyMode by remember(workspace.workspaceId) { mutableStateOf(false) }
     var commandInput by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var opening by remember { mutableStateOf(false) }
@@ -81,7 +83,8 @@ fun TerminalScreen(
     var lastRows by remember { mutableIntStateOf(28) }
 
     val defaultFg = Color(0xFFE5E7EB)
-    val styledOutput = remember(rawOutputBuf) { AnsiTextParser.toAnnotatedString(rawOutputBuf, defaultFg) }
+    val styledOutput = remember(vtRenderTick) { vtBuffer.renderAnnotatedString(defaultFg) }
+    val inAltScreen = remember(vtRenderTick) { vtBuffer.inAltScreen }
     val isNearBottom by remember {
         derivedStateOf { scrollState.maxValue <= 0 || scrollState.value >= scrollState.maxValue - 140 }
     }
@@ -98,7 +101,8 @@ fun TerminalScreen(
         wsHandle = null
         termId = id
         lastSeq = 0
-        rawOutputBuf = ""
+        vtBuffer.reset()
+        vtRenderTick += 1
         detectedPort = port
         transportMode = TerminalTransportMode.CONNECTING
         wsRetryNonce += 1
@@ -174,9 +178,11 @@ fun TerminalScreen(
                         ev.handle.sendResize(lastCols, lastRows)
                     }
                     is TerminalWsEvent.Init -> {
+                        if (lastSeq == 0) vtBuffer.reset()
                         if (ev.content.isNotEmpty()) {
                             if (isNearBottom) pendingAutoScroll = true
-                            rawOutputBuf = if (lastSeq == 0) ev.content.takeLast(40_000) else (rawOutputBuf + ev.content).takeLast(40_000)
+                            vtBuffer.feed(ev.content)
+                            vtRenderTick += 1
                         }
                         if (ev.lastSeq > lastSeq) lastSeq = ev.lastSeq
                         if (ev.detectedPort != null) detectedPort = ev.detectedPort
@@ -185,7 +191,8 @@ fun TerminalScreen(
                     is TerminalWsEvent.Chunk -> {
                         if (ev.data.isNotEmpty()) {
                             if (isNearBottom) pendingAutoScroll = true
-                            rawOutputBuf = (rawOutputBuf + ev.data).takeLast(40_000)
+                            vtBuffer.feed(ev.data)
+                            vtRenderTick += 1
                         }
                         if (ev.seq > lastSeq) lastSeq = ev.seq
                         if (ev.detectedPort != null) detectedPort = ev.detectedPort
@@ -215,10 +222,13 @@ fun TerminalScreen(
                     .onSuccess { res ->
                         if (res.reset) {
                             if (isNearBottom) pendingAutoScroll = true
-                            rawOutputBuf = res.content.takeLast(40_000)
+                            vtBuffer.reset()
+                            if (res.content.isNotEmpty()) vtBuffer.feed(res.content)
+                            vtRenderTick += 1
                         } else if (res.content.isNotEmpty()) {
                             if (isNearBottom) pendingAutoScroll = true
-                            rawOutputBuf = (rawOutputBuf + res.content).takeLast(40_000)
+                            vtBuffer.feed(res.content)
+                            vtRenderTick += 1
                         }
                         if (res.seq > lastSeq) lastSeq = res.seq
                         if (res.closed) transportMode = TerminalTransportMode.EXITED
@@ -283,6 +293,9 @@ fun TerminalScreen(
                         Text("${workspace.name} · 终端", maxLines = 1)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(statusLabel, style = MaterialTheme.typography.labelSmall, color = statusColor, fontWeight = FontWeight.SemiBold)
+                            if (inAltScreen) {
+                                Text("VT100·ALT", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent, fontWeight = FontWeight.SemiBold)
+                            }
                             termId?.let {
                                 Text(it.take(10), style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -309,7 +322,7 @@ fun TerminalScreen(
                             copiedNotice = true
                         },
                     ) { Text(if (copiedNotice) "已复制" else "复制") }
-                    TextButton(enabled = termId != null, onClick = { rawOutputBuf = "" }) { Text("清屏") }
+                    TextButton(enabled = termId != null, onClick = { vtBuffer.reset(); vtRenderTick += 1 }) { Text("清屏") }
                 },
             )
         },
@@ -393,6 +406,8 @@ fun TerminalScreen(
                 LaunchedEffect(termId, transportMode, estCols, estRows) {
                     lastCols = estCols
                     lastRows = estRows
+                    vtBuffer.resize(estCols, estRows)
+                    vtRenderTick += 1
                     if (transportMode == TerminalTransportMode.WEBSOCKET) {
                         wsHandle?.sendResize(estCols, estRows)
                     }
@@ -428,12 +443,14 @@ fun TerminalScreen(
 
             TerminalInputBar(
                 enabled = termId != null && transportMode != TerminalTransportMode.EXITED,
+                rawKeyMode = rawKeyMode,
+                onToggleRawKeyMode = { rawKeyMode = !rawKeyMode },
                 commandInput = commandInput,
                 onCommandChange = { commandInput = it },
                 onSendLine = { sendLine() },
                 onSendBytes = { sendBytes(it) },
                 onSendSignal = { sendSignal(it) },
-                onClearOutput = { rawOutputBuf = "" },
+                onClearOutput = { vtBuffer.reset(); vtRenderTick += 1 },
             )
         }
     }

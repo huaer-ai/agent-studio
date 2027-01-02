@@ -19,6 +19,7 @@ data class WidgetStatusSnapshot(
 )
 
 object WidgetStatusStore {
+    private val storeLock = Any()
     private const val PREFS_NAME = "studio_widget_status_v1"
     private const val KEY_CONSOLE_NAME = "console_name"
     private const val KEY_SSE_STATE = "sse_state"
@@ -29,7 +30,7 @@ object WidgetStatusStore {
     private const val KEY_HEADLINE = "headline"
     private const val KEY_UPDATED_AT = "updated_at_ms"
 
-    private val URL_RE = Regex("(?i)\\bhttps?://\\S+")
+    private val URL_RE = Regex("(?i)\\b(?:https?|wss?|agentstudio|ssh)://\\S+")
     private val VALID_SSE_STATES = setOf("IDLE", "CONNECTING", "LIVE", "RECONNECTING", "UNAUTHORIZED")
 
     /**
@@ -76,9 +77,9 @@ object WidgetStatusStore {
         }
     }
 
-    fun load(context: Context): WidgetStatusSnapshot {
+    fun load(context: Context): WidgetStatusSnapshot = synchronized(storeLock) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sanitizeWidgetSnapshot(
+        sanitizeWidgetSnapshot(
             WidgetStatusSnapshot(
                 consoleName = prefs.getString(KEY_CONSOLE_NAME, "").orEmpty(),
                 sseState = prefs.getString(KEY_SSE_STATE, "IDLE").orEmpty(),
@@ -92,7 +93,7 @@ object WidgetStatusStore {
         )
     }
 
-    fun save(context: Context, snapshot: WidgetStatusSnapshot) {
+    fun save(context: Context, snapshot: WidgetStatusSnapshot) = synchronized(storeLock) {
         val safe = sanitizeWidgetSnapshot(snapshot)
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_CONSOLE_NAME, safe.consoleName)
@@ -106,12 +107,12 @@ object WidgetStatusStore {
             .apply()
     }
 
-    fun update(context: Context, transform: (WidgetStatusSnapshot) -> WidgetStatusSnapshot) {
+    fun update(context: Context, transform: (WidgetStatusSnapshot) -> WidgetStatusSnapshot) = synchronized(storeLock) {
         val cur = load(context)
         save(context, transform(cur))
     }
 
-    fun clear(context: Context) {
+    fun clear(context: Context) = synchronized(storeLock) {
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
     }
 }

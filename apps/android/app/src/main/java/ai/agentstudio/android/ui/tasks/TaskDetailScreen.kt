@@ -49,6 +49,8 @@ import ai.agentstudio.android.data.WorkTaskDto
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.MobileTaskAutonomyOps
+import ai.agentstudio.android.util.OfflineOutboxStore
+import ai.agentstudio.android.util.OutboxItem
 import ai.agentstudio.android.util.TaskDetailBundleDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -64,6 +66,8 @@ fun TaskDetailScreen(
     repository: StudioRepository,
     initialTask: WorkTaskDto,
     refreshSignal: Int = 0,
+    outboxStore: OfflineOutboxStore? = null,
+    onOutboxEnqueued: () -> Unit = {},
     onOpenSession: (sessionId: String, title: String) -> Unit,
     onOpenDiff: (WorkspaceDto) -> Unit = {},
     onOpenPr: (WorkspaceDto) -> Unit = {},
@@ -153,7 +157,15 @@ fun TaskDetailScreen(
                 )
                 if (note != null) progressDraft = ""
                 setStatus("已保存", isErr = false)
-            }.onFailure { setStatus(it.message ?: "更新失败", isErr = true) }
+            }.onFailure { err ->
+                if (outboxStore != null && OfflineOutboxStore.isQueueableOfflineError(err)) {
+                    outboxStore.enqueue(OutboxItem(consoleId = profile.id, kind = OfflineOutboxStore.KIND_TASK_UPDATE, targetId = task.taskId, status = status, priority = priority, body = note.orEmpty()))
+                    onOutboxEnqueued()
+                    task = task.copy(status = status ?: task.status, priority = priority ?: task.priority, progressNote = note ?: task.progressNote)
+                    if (note != null) progressDraft = ""
+                    setStatus("离线已暂存修改，联网后自动同步", isErr = false)
+                } else setStatus(err.message ?: "更新失败", isErr = true)
+            }
             busy = false
         }
     }
@@ -406,7 +418,14 @@ fun TaskDetailScreen(
                                 detail = (detail ?: TaskDetailBundleDto(task = task)).copy(comments = list)
                                 clearDraft()
                             }
-                            .onFailure { setStatus(it.message ?: "发表评论失败", isErr = true) }
+                            .onFailure { err ->
+                                if (outboxStore != null && OfflineOutboxStore.isQueueableOfflineError(err)) {
+                                    outboxStore.enqueue(OutboxItem(consoleId = profile.id, kind = OfflineOutboxStore.KIND_TASK_COMMENT, targetId = task.taskId, body = body))
+                                    onOutboxEnqueued()
+                                    clearDraft()
+                                    setStatus("离线已暂存评论，联网后自动提交", isErr = false)
+                                } else setStatus(err.message ?: "发表评论失败", isErr = true)
+                            }
                         busy = false
                     }
                 },

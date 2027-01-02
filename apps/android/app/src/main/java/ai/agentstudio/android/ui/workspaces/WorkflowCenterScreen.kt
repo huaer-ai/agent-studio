@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -52,7 +53,16 @@ fun WorkflowCenterScreen(
     var playbooks by remember(profile.id) { mutableStateOf<List<PlaybookDto>>(emptyList()) }
     var workspaces by remember(profile.id) { mutableStateOf<List<WorkspaceDto>>(emptyList()) }
     var activeWorkflow by remember(profile.id) { mutableStateOf<WorkflowDetailDto?>(null) }
-    BackHandler(enabled = activeWorkflow != null) { activeWorkflow = null }
+    var loadAllJob by remember(profile.id) { mutableStateOf<Job?>(null) }
+    var loadAllSeq by remember(profile.id) { mutableIntStateOf(0) }
+    var loadDetailJob by remember(profile.id) { mutableStateOf<Job?>(null) }
+    var loadDetailSeq by remember(profile.id) { mutableIntStateOf(0) }
+    fun closeDetail() {
+        loadDetailJob?.cancel()
+        loadDetailSeq += 1
+        activeWorkflow = null
+    }
+    BackHandler(enabled = activeWorkflow != null) { closeDetail() }
     var launchTarget by remember { mutableStateOf<PlaybookDto?>(null) }
     var replayRunId by remember { mutableStateOf<String?>(null) }
     var pendingDriftResumeId by remember { mutableStateOf<String?>(null) }
@@ -64,7 +74,9 @@ fun WorkflowCenterScreen(
     var errMsg by remember { mutableStateOf<String?>(null) }
 
     fun reloadAll(silent: Boolean = false) {
-        scope.launch {
+        loadAllJob?.cancel()
+        val seq = ++loadAllSeq
+        loadAllJob = scope.launch {
             if (!silent) {
                 loading = true
                 errMsg = null
@@ -74,52 +86,61 @@ fun WorkflowCenterScreen(
                     val wfDef = async { MobileWorkflowOps.listWorkflows(repository.rpc, profile, limit = 50) }
                     val pbDef = async { runCatching { MobileWorkflowOps.listPlaybooks(repository.rpc, profile) }.getOrDefault(emptyList()) }
                     val wsDef = async { runCatching { repository.loadWorkspaces(profile).workspaces }.getOrDefault(emptyList()) }
-                    workflows = wfDef.await()
+                    val loadedWf = wfDef.await()
                     val loadedPb = pbDef.await()
-                    if (loadedPb.isNotEmpty() || playbooks.isEmpty()) playbooks = loadedPb
-                    workspaces = wsDef.await()
+                    val loadedWs = wsDef.await()
+                    if (seq == loadAllSeq) {
+                        workflows = loadedWf
+                        if (loadedPb.isNotEmpty() || playbooks.isEmpty()) playbooks = loadedPb
+                        workspaces = loadedWs
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                errMsg = e.message ?: "加载编排列表失败"
+                if (seq == loadAllSeq) errMsg = e.message ?: "加载编排列表失败"
             } finally {
-                loading = false
+                if (seq == loadAllSeq) loading = false
             }
         }
     }
 
     fun reloadDetail(wfId: String, silent: Boolean = false) {
-        scope.launch {
+        loadDetailJob?.cancel()
+        val seq = ++loadDetailSeq
+        loadDetailJob = scope.launch {
             if (!silent) {
                 loading = true
                 errMsg = null
             }
-            runCatching { MobileWorkflowOps.getWorkflow(repository.rpc, profile, wfId) }
-                .onSuccess { detail ->
-                    if (!silent || activeWorkflow?.workflowRunId == detail.workflowRunId) {
-                        activeWorkflow = detail
+            try {
+                runCatching { MobileWorkflowOps.getWorkflow(repository.rpc, profile, wfId) }
+                    .onSuccess { detail ->
+                        if (seq == loadDetailSeq && (!silent || activeWorkflow?.workflowRunId == detail.workflowRunId)) {
+                            activeWorkflow = detail
+                        }
+                        workflows = workflows.map { if (it.workflowRunId == detail.workflowRunId) detail else it }
                     }
-                    workflows = workflows.map { if (it.workflowRunId == detail.workflowRunId) detail else it }
-                }
-                .onFailure { err ->
-                    if (err is CancellationException) throw err
-                    errMsg = err.message ?: "读取编排详情失败"
-                }
-            loading = false
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (seq == loadDetailSeq) errMsg = err.message ?: "读取编排详情失败"
+                    }
+            } finally {
+                if (seq == loadDetailSeq) loading = false
+            }
         }
     }
 
-    LaunchedEffect(profile.id) {
+    LaunchedEffect(profile.id, profile.origin) {
         reloadAll()
         if (!initialWorkflowId.isNullOrBlank()) {
             reloadDetail(initialWorkflowId)
         }
     }
 
-    // Live 4-second poll while viewing an active workflow
+    // Live 4-second poll while viewing an active workflow (keyed on profile + origin, rethrows CancellationException).
     val watchingId = activeWorkflow?.takeIf { it.isActive }?.workflowRunId
-    LaunchedEffect(watchingId) {
+    LaunchedEffect(watchingId, profile.id, profile.origin) {
         if (watchingId == null) return@LaunchedEffect
         while (true) {
             delay(4_000L)
@@ -130,30 +151,38 @@ fun WorkflowCenterScreen(
                     }
                     workflows = workflows.map { if (it.workflowRunId == updated.workflowRunId) updated else it }
                 }
+                .onFailure { err -> if (err is CancellationException) throw err }
         }
     }
 
     fun performResume(wfId: String, allowHeadDrift: Boolean) {
+        if (actionBusy) return
         val runResume = {
-            actionBusy = true
-            errMsg = null
-            noticeMsg = null
-            scope.launch {
-                runCatching { MobileWorkflowOps.resumeWorkflow(repository.rpc, profile, wfId, allowHeadDrift) }
-                    .onSuccess { updated ->
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        activeWorkflow = updated
-                        noticeMsg = "已恢复编排执行"
-                        reloadAll(silent = true)
+            if (!actionBusy) {
+                actionBusy = true
+                errMsg = null
+                noticeMsg = null
+                scope.launch {
+                    try {
+                        runCatching { MobileWorkflowOps.resumeWorkflow(repository.rpc, profile, wfId, allowHeadDrift) }
+                            .onSuccess { updated ->
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                activeWorkflow = updated
+                                noticeMsg = "已恢复编排执行"
+                                reloadAll(silent = true)
+                            }
+                            .onFailure { err ->
+                                if (err is CancellationException) throw err
+                                if (!allowHeadDrift && MobileWorkflowOps.isHeadDriftError(err)) {
+                                    pendingDriftResumeId = wfId
+                                } else {
+                                    errMsg = err.message ?: "恢复编排失败"
+                                }
+                            }
+                    } finally {
+                        actionBusy = false
                     }
-                    .onFailure { err ->
-                        if (!allowHeadDrift && MobileWorkflowOps.isHeadDriftError(err)) {
-                            pendingDriftResumeId = wfId
-                        } else {
-                            errMsg = err.message ?: "恢复编排失败"
-                        }
-                    }
-                actionBusy = false
+                }
             }
         }
         if (profile.requireBiometricForApprovals) {
@@ -191,7 +220,7 @@ fun WorkflowCenterScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = { if (activeWorkflow != null) activeWorkflow = null else onBack() }) {
+                    IconButton(onClick = { if (activeWorkflow != null) closeDetail() else onBack() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
@@ -336,18 +365,26 @@ fun WorkflowCenterScreen(
             text = { Text("将中断当前阶段正在运行的 Agent 并取消该编排实例，确认继续？") },
             confirmButton = {
                 Button(
+                    enabled = !actionBusy,
                     onClick = {
+                        if (actionBusy) return@Button
                         pendingCancelId = null
                         actionBusy = true
                         scope.launch {
-                            runCatching { MobileWorkflowOps.cancelWorkflow(repository.rpc, profile, wfId) }
-                                .onSuccess { updated ->
-                                    activeWorkflow = updated
-                                    noticeMsg = "已取消编排"
-                                    reloadAll(silent = true)
-                                }
-                                .onFailure { errMsg = it.message ?: "取消编排失败" }
-                            actionBusy = false
+                            try {
+                                runCatching { MobileWorkflowOps.cancelWorkflow(repository.rpc, profile, wfId) }
+                                    .onSuccess { updated ->
+                                        activeWorkflow = updated
+                                        noticeMsg = "已取消编排"
+                                        reloadAll(silent = true)
+                                    }
+                                    .onFailure { err ->
+                                        if (err is CancellationException) throw err
+                                        errMsg = err.message ?: "取消编排失败"
+                                    }
+                            } finally {
+                                actionBusy = false
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Danger),

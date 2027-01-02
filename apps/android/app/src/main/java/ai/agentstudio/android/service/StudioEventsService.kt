@@ -14,10 +14,10 @@ import androidx.core.app.ServiceCompat
 import ai.agentstudio.android.MainActivity
 import ai.agentstudio.android.SseConnectionState
 import ai.agentstudio.android.StudioApp
-import ai.agentstudio.android.util.LiveRunSummary
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRpcException
-import ai.agentstudio.android.util.MobileWireOps
+import ai.agentstudio.android.util.LiveRunSummary
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,9 +39,8 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 
 /**
- * Foreground service keeping `/agent-studio-events` SSE stream connected for timely Android approval notifications.
- * - Strictly strips secrets before posting notifications (I17/I23) and enforces lockscreen biometric protection (I24).
- * - Cancels stale notifications once resolved elsewhere and implements Android 15 `onTimeout` cleanly.
+ * Foreground service keeping `/agent-studio-events` SSE stream connected for timely Android approval
+ * and run-completion notifications (I17 / I23 / I24 / Wave AA2-C).
  */
 class StudioEventsService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -52,6 +51,9 @@ class StudioEventsService : Service() {
     private var activeAttempt: Any? = null
     @Volatile
     private var backoffMs: Long = 1500L
+    @Volatile
+    private var trackedProfileId: String? = null
+    private val trackedRunning = ConcurrentHashMap<String, LiveRunSummary>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -70,7 +72,7 @@ class StudioEventsService : Service() {
         val monitorNotif = buildMonitorNotification(profile.name, "正在连接事件流…")
         ServiceCompat.startForeground(
             this,
-            NOTIF_ID_MONITOR,
+            StudioNotificationHelper.NOTIF_ID_MONITOR,
             monitorNotif,
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
@@ -83,7 +85,6 @@ class StudioEventsService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15 (API 35) 6h dataSync quota safeguard: hand off seamlessly to 24/7 WorkManager watchdog.
         activeAttempt = null
         activeSource?.cancel()
         activeSource = null
@@ -97,6 +98,7 @@ class StudioEventsService : Service() {
         activeSource = null
         watchJob?.cancel()
         serviceScope.cancel()
+        trackedRunning.clear()
         (application as? StudioApp)?.updateSseState(SseConnectionState.IDLE)
         super.onDestroy()
     }
@@ -157,7 +159,7 @@ class StudioEventsService : Service() {
                     continue
                 }
 
-                val closedSignal = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                val closedSignal = CompletableDeferred<Boolean>()
                 val attempt = Any()
                 activeAttempt = attempt
                 val listener = object : EventSourceListener() {
@@ -167,6 +169,9 @@ class StudioEventsService : Service() {
                         app.updateSseState(SseConnectionState.LIVE)
                         updateMonitorText(profile.name, "实时在线 · 等待审批与任务事件")
                         app.emitEventTick("open")
+                        if (app.outboxStore.countFor(profile.id) > 0) {
+                            OutboxFlushWorker.enqueueWhenConnected(applicationContext)
+                        }
                     }
 
                     override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
@@ -218,11 +223,19 @@ class StudioEventsService : Service() {
             val assistantObj = summaryObj["assistant"]?.let { runCatching { it.jsonObject }.getOrNull() }
             val sleepingCps = assistantObj?.get("sleeping_checkpoints")?.jsonPrimitive?.intOrNull ?: 0
             val urgentTriage = assistantObj?.get("urgent_triage")?.jsonPrimitive?.intOrNull ?: 0
-            app.updateLiveInboxBadge(pendingApprovals + sleepingCps + urgentTriage)
-            if (sleepingCps <= 0) clearCheckpointReminder(this)
+            app.updateLiveInboxBreakdown(
+                approvals = pendingApprovals,
+                checkpoints = sleepingCps,
+                urgentTriage = urgentTriage,
+            )
+            if (sleepingCps <= 0) StudioNotificationHelper.clearCheckpointReminder(this)
         }
         val activeRunsArr = obj["active_runs"]?.let { runCatching { it.jsonArray }.getOrNull() }
         if (activeRunsArr != null) {
+            if (trackedProfileId != profile.id) {
+                trackedRunning.clear()
+                trackedProfileId = profile.id
+            }
             val parsedRuns = activeRunsArr.mapNotNull { item ->
                 val rObj = runCatching { item.jsonObject }.getOrNull() ?: return@mapNotNull null
                 val rid = rObj["run_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -237,6 +250,21 @@ class StudioEventsService : Service() {
                     pendingApprovalId = rObj["pending_approval_id"]?.jsonPrimitive?.contentOrNull?.ifBlank { null },
                 )
             }
+            val currentIds = parsedRuns.map { it.runId }.toHashSet()
+            // Detect previously running tasks that just disappeared from active_runs -> notify with RemoteInput reply!
+            val finishedRuns = trackedRunning.entries.filter { it.key !in currentIds }.map { it.value }
+            for (done in finishedRuns) {
+                trackedRunning.remove(done.runId)
+                StudioNotificationHelper.postRunTerminalNotification(
+                    context = this,
+                    profile = profile,
+                    runId = done.runId,
+                    sessionId = done.sessionId,
+                    rawLabel = done.label.ifBlank { "${done.backend} 执行完成" },
+                    failed = done.state == "failed",
+                )
+            }
+            for (r in parsedRuns) trackedRunning[r.runId] = r
             app.updateLiveActiveRuns(parsedRuns)
         }
         val approvals = obj["pending_approvals"]?.let { runCatching { it.jsonArray }.getOrNull() }
@@ -248,7 +276,7 @@ class StudioEventsService : Service() {
                 val runId = aObj["run_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 if (approvalId.isEmpty() || runId.isEmpty()) continue
                 activeIds.add(approvalId)
-                if (notifiedApprovalIds.add(approvalId)) {
+                if (StudioNotificationHelper.notifiedApprovalIds.add(approvalId)) {
                     val tool = aObj["tool_name"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
                         ?: aObj["tool"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
                         ?: aObj["backend"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
@@ -259,27 +287,16 @@ class StudioEventsService : Service() {
                         ?: aObj["label"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
                         ?: wsName?.let { "工作区 $it 等待确认" }
                         ?: "点击打开 Agent Studio 复核"
-                    postApprovalNotification(profile, runId, approvalId, tool, summary)
+                    StudioNotificationHelper.postRedactedApprovalNotification(this, profile, runId, approvalId, tool, summary)
                 }
             }
-            reconcileApprovalNotifications(this, profile.name, activeIds)
+            StudioNotificationHelper.reconcileApprovalNotifications(this, profile.name, activeIds)
         }
     }
 
-    private fun postApprovalNotification(
-        profile: ConsoleProfile,
-        runId: String,
-        approvalId: String,
-        rawTitle: String,
-        rawSummary: String,
-    ) = postRedactedApprovalNotification(this, profile, runId, approvalId, rawTitle, rawSummary)
-
-    private fun postApprovalSummary(consoleName: String, count: Int) =
-        postApprovalSummaryNotification(this, consoleName, count)
-
     private fun updateMonitorText(consoleName: String, status: String) {
         getSystemService(NotificationManager::class.java)
-            ?.notify(NOTIF_ID_MONITOR, buildMonitorNotification(consoleName, status))
+            ?.notify(StudioNotificationHelper.NOTIF_ID_MONITOR, buildMonitorNotification(consoleName, status))
     }
 
     private fun buildMonitorNotification(consoleName: String, status: String): Notification {
@@ -306,114 +323,9 @@ class StudioEventsService : Service() {
         const val ACTION_START = "ai.agentstudio.android.action.START_EVENTS"
         const val ACTION_STOP = "ai.agentstudio.android.action.STOP_EVENTS"
         const val EXTRA_TARGET_TAB = "target_tab"
-        private const val GROUP_APPROVALS = "ai.agentstudio.android.GROUP_APPROVALS"
-        private const val NOTIF_ID_MONITOR = 1001
-        private const val NOTIF_ID_APPROVAL_SUMMARY = 1999
-        private const val NOTIF_ID_CHECKPOINT_REMINDER = 1998
-
-        // Shared deduplication sets between live SSE service and 24/7 WorkManager watchdog (P1-12).
-        internal val notifiedApprovalIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
-        internal val notifiedCheckpointIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
         fun approvalNotificationId(approvalId: String): Int =
-            2000 + (MobileWireOps.sha256Hex(approvalId).take(7).toInt(16) and 0x7FFFF)
-
-        internal fun reconcileApprovalNotifications(context: Context, consoleName: String, activeIds: Set<String>) {
-            val nm = context.getSystemService(NotificationManager::class.java)
-            val stale = notifiedApprovalIds.filter { it !in activeIds }
-            for (goneId in stale) {
-                notifiedApprovalIds.remove(goneId)
-                nm?.cancel(approvalNotificationId(goneId))
-            }
-            if (activeIds.size <= 1) {
-                nm?.cancel(NOTIF_ID_APPROVAL_SUMMARY)
-            } else {
-                postApprovalSummaryNotification(context, consoleName, activeIds.size)
-            }
-        }
-
-        internal fun clearCheckpointReminder(context: Context) {
-            notifiedCheckpointIds.clear()
-            context.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID_CHECKPOINT_REMINDER)
-        }
-
-        internal fun postRedactedApprovalNotification(
-            context: Context,
-            profile: ConsoleProfile,
-            runId: String,
-            approvalId: String,
-            rawTitle: String,
-            rawSummary: String,
-        ) {
-            val safeTitle = MobileWireOps.redactSecrets(rawTitle, 64).ifEmpty { "需要审批" }
-            val safeSummary = MobileWireOps.redactSecrets(rawSummary, 140).ifEmpty { "点击打开 Agent Studio 复核" }
-            val notifId = approvalNotificationId(approvalId)
-            val openIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra(EXTRA_TARGET_TAB, "inbox")
-            }
-            val openPi = PendingIntent.getActivity(context, notifId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            val denyPi = ApprovalActionReceiver.createPendingIntent(context, profile.id, runId, approvalId, "deny", notifId)
-            val builder = NotificationCompat.Builder(context, StudioApp.CHANNEL_APPROVALS)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("${profile.name} · $safeTitle")
-                .setContentText(safeSummary)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(safeSummary))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setGroup(GROUP_APPROVALS)
-                .setAutoCancel(true)
-                .setContentIntent(openPi)
-            if (profile.requireBiometricForApprovals || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                builder.addAction(
-                    NotificationCompat.Action.Builder(0, if (profile.requireBiometricForApprovals) "验证并批准" else "打开并批准", openPi)
-                        .setAuthenticationRequired(true).build(),
-                )
-            } else {
-                val allowPi = ApprovalActionReceiver.createPendingIntent(context, profile.id, runId, approvalId, "allow", notifId)
-                builder.addAction(NotificationCompat.Action.Builder(0, "批准", allowPi).setAuthenticationRequired(true).build())
-            }
-            builder.addAction(NotificationCompat.Action.Builder(0, "拒绝", denyPi).setAuthenticationRequired(true).build())
-            context.getSystemService(NotificationManager::class.java)?.notify(notifId, builder.build())
-        }
-
-        internal fun postApprovalSummaryNotification(context: Context, consoleName: String, count: Int) {
-            val openIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra(EXTRA_TARGET_TAB, "inbox")
-            }
-            val openPi = PendingIntent.getActivity(context, NOTIF_ID_APPROVAL_SUMMARY, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            val summaryNotif = NotificationCompat.Builder(context, StudioApp.CHANNEL_APPROVALS)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("$consoleName · $count 项待审批")
-                .setContentText("展开或点击打开收件箱逐项复核")
-                .setGroup(GROUP_APPROVALS)
-                .setGroupSummary(true)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setAutoCancel(true)
-                .setContentIntent(openPi)
-                .build()
-            context.getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID_APPROVAL_SUMMARY, summaryNotif)
-        }
-
-        internal fun postCheckpointReminderNotification(context: Context, consoleName: String, count: Int, sampleTitle: String) {
-            val safeTitle = MobileWireOps.redactSecrets(sampleTitle, 80).ifEmpty { "等待人工复核" }
-            val openIntent = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                putExtra(EXTRA_TARGET_TAB, "inbox")
-            }
-            val openPi = PendingIntent.getActivity(context, NOTIF_ID_CHECKPOINT_REMINDER, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            val notif = NotificationCompat.Builder(context, StudioApp.CHANNEL_APPROVALS)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("$consoleName · $count 个过夜检查点待复核")
-                .setContentText(safeTitle)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setAutoCancel(true)
-                .setContentIntent(openPi)
-                .build()
-            context.getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID_CHECKPOINT_REMINDER, notif)
-        }
+            StudioNotificationHelper.approvalNotificationId(approvalId)
 
         fun start(context: Context) {
             val intent = Intent(context, StudioEventsService::class.java).apply { action = ACTION_START }

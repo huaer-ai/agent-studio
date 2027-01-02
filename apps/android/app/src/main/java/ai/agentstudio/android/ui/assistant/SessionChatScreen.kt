@@ -31,7 +31,10 @@ import ai.agentstudio.android.util.ChatStreamClient
 import ai.agentstudio.android.util.ChatStreamEvent
 import ai.agentstudio.android.util.ImageEncoder
 import ai.agentstudio.android.util.LocalSnapshotCache
+import ai.agentstudio.android.util.OfflineOutboxStore
+import ai.agentstudio.android.util.OutboxItem
 import ai.agentstudio.android.util.StreamChatMessage
+import ai.agentstudio.android.util.VoiceTtsController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -45,12 +48,20 @@ fun SessionChatScreen(
     sessionId: String,
     initialTitle: String,
     snapshotCache: LocalSnapshotCache? = null,
+    outboxStore: OfflineOutboxStore? = null,
+    onOutboxEnqueued: () -> Unit = {},
     onBack: () -> Unit,
     onOpenSession: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val context = LocalContext.current; val scope = rememberCoroutineScope(); val listState = rememberLazyListState()
+    val tts = remember(context) { VoiceTtsController(context) }
+    val speakingKey by tts.speakingKey.collectAsState()
+    DisposableEffect(tts) { onDispose { tts.shutdown() } }
+    val outboxAll by (outboxStore?.items ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList<OutboxItem>()) }).collectAsState()
+    val sessionOutboxCount = remember(outboxAll, profile.id, sessionId) {
+        outboxAll.count { it.consoleId == profile.id && it.kind == OfflineOutboxStore.KIND_CHAT_SEND && it.targetId == sessionId }
+    }
+    var voiceAutoSend by remember(sessionId) { mutableStateOf(false) }
 
     var title by remember(sessionId) { mutableStateOf(initialTitle) }
     var messages by remember(sessionId) { mutableStateOf<List<StreamChatMessage>>(emptyList()) }
@@ -94,12 +105,13 @@ fun SessionChatScreen(
         }
     }
 
-    fun mapHistory(raw: List<ai.agentstudio.android.data.ChatMessageDto>): List<StreamChatMessage> = raw.map { m ->
-        StreamChatMessage(
-            seq = m.seq, role = m.role, text = m.text, reasoning = m.reasoning, images = m.images,
-            toolCalls = m.toolCalls, toolName = m.toolName, toolIsError = m.toolIsError,
-            interrupted = m.interrupted, timestampMs = m.timestampMs,
-        )
+    fun mapHistory(raw: List<ai.agentstudio.android.data.ChatMessageDto>) = raw.map { m ->
+        StreamChatMessage(m.seq, m.role, m.text, m.reasoning, m.images, m.toolCalls, m.toolName, m.toolIsError, m.interrupted, m.timestampMs)
+    }
+
+    fun isEchoedInRecent(item: PendingChatMessage): Boolean = messages.takeLast(3).any { m ->
+        m.role == "user" && ((item.text.isNotEmpty() && m.text.trim() == item.text) ||
+            (item.text.isEmpty() && item.images.isNotEmpty() && m.text.trim().isEmpty() && m.images.isNotEmpty()))
     }
 
     fun loadHistoryFallback(silent: Boolean = false) {
@@ -245,78 +257,6 @@ fun SessionChatScreen(
         }
     }
 
-    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        if (res.resultCode == Activity.RESULT_OK) {
-            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
-            if (spoken.isNotBlank()) draftText = if (draftText.isBlank()) spoken else "$draftText $spoken"
-        }
-    }
-
-    val photoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(4)) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
-            val added = mutableListOf<ChatImageUpload>()
-            val remainingSlots = (4 - attachments.size).coerceAtLeast(0)
-            for ((idx, uri) in uris.take(remainingSlots).withIndex()) {
-                ImageEncoder.encodeUri(context, uri, "gallery_${System.currentTimeMillis()}_$idx.jpg")
-                    .onSuccess { added += it }
-                    .onFailure { errorMsg = it.message }
-            }
-            if (added.isNotEmpty()) attachments = (attachments + added).take(4)
-        }
-    }
-
-    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        val uri = cameraUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
-        val tmpPath = cameraFilePath; cameraUriStr = null; cameraFilePath = null
-        if (!ok || uri == null) { tmpPath?.let { runCatching { File(it).delete() } }; return@rememberLauncherForActivityResult }
-        scope.launch {
-            try {
-                ImageEncoder.encodeUri(context, uri, "camera_${System.currentTimeMillis()}.jpg")
-                    .onSuccess { img -> attachments = (attachments + img).take(4) }
-                    .onFailure { errorMsg = it.message }
-            } finally {
-                tmpPath?.let { runCatching { File(it).delete() } }
-            }
-        }
-    }
-
-    fun launchCameraNow() {
-        runCatching {
-            val dir = File(context.cacheDir, "captures").apply { mkdirs() }
-            val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            cameraFilePath = file.absolutePath; cameraUriStr = uri.toString()
-            cameraLauncher.launch(uri)
-        }.onFailure { errorMsg = "无法启动相机：${it.message}" }
-    }
-
-    val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) launchCameraNow() else errorMsg = "需要相机权限才能拍照附图"
-    }
-
-    fun launchCamera() {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            launchCameraNow()
-        } else {
-            cameraPermLauncher.launch(Manifest.permission.CAMERA)
-        }
-    }
-
-    fun launchVoiceInput() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "说出要发给助手的指令…")
-        }
-        runCatching { voiceLauncher.launch(intent) }
-            .onFailure { errorMsg = "当前设备未安装系统语音识别服务" }
-    }
-
-    fun isEchoedInRecent(item: PendingChatMessage): Boolean = messages.takeLast(3).any { m ->
-        m.role == "user" && ((item.text.isNotEmpty() && m.text.trim() == item.text) ||
-            (item.text.isEmpty() && item.images.isNotEmpty() && m.text.trim().isEmpty() && m.images.isNotEmpty()))
-    }
-
     fun submitPending(item: PendingChatMessage) {
         sending = true; errorMsg = null; forceFollowBottom = true
         pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(failed = false, errorMessage = null) else it }
@@ -329,8 +269,14 @@ fun SessionChatScreen(
                     if (!streamConnected) loadHistoryFallback(silent = true)
                 }
                 .onFailure { err ->
-                    val msg = err.message ?: "发送失败"; errorMsg = msg
-                    pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(failed = true, errorMessage = msg) else it }
+                    if (outboxStore != null && item.images.isEmpty() && OfflineOutboxStore.isQueueableOfflineError(err)) {
+                        outboxStore.enqueue(OutboxItem(id = item.localId, consoleId = profile.id, kind = OfflineOutboxStore.KIND_CHAT_SEND, targetId = sessionId, body = item.text, mode = item.mode))
+                        pendingMessages = pendingMessages.filterNot { it.localId == item.localId }; onOutboxEnqueued()
+                        infoBanner = "网络离线，已加入持久化发件箱，恢复联网自动送达"
+                    } else {
+                        val msg = err.message ?: "发送失败"; errorMsg = msg
+                        pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(failed = true, errorMessage = msg) else it }
+                    }
                 }
             sending = false
         }
@@ -340,24 +286,71 @@ fun SessionChatScreen(
         if (sending) return
         val clean = promptText.trim()
         if (clean.isEmpty() && imgs.isEmpty()) return
-        val entry = PendingChatMessage(
-            localId = "opt-${UUID.randomUUID()}",
-            text = clean,
-            images = imgs,
-            mode = sendMode,
-        )
-        draftText = ""
-        snapshotCache?.saveDraft(profile.id, sessionId, "")
-        attachments = emptyList()
+        val entry = PendingChatMessage("opt-${UUID.randomUUID()}", clean, imgs, sendMode)
+        draftText = ""; snapshotCache?.saveDraft(profile.id, sessionId, ""); attachments = emptyList()
         pendingMessages = pendingMessages + entry
         submitPending(entry)
     }
 
-    fun stopTurn() {
-        scope.launch {
-            runCatching { repository.cancelChatTurn(profile, sessionId) }
-            running = false; streamingLive = false
+    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty().trim()
+            if (spoken.isNotBlank()) {
+                val merged = if (draftText.isBlank()) spoken else "$draftText $spoken"
+                if (voiceAutoSend) sendPromptText(merged, attachments) else draftText = merged
+            }
         }
+    }
+
+    val photoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(4)) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val added = mutableListOf<ChatImageUpload>()
+            for ((idx, uri) in uris.take((4 - attachments.size).coerceAtLeast(0)).withIndex()) {
+                ImageEncoder.encodeUri(context, uri, "gallery_${System.currentTimeMillis()}_$idx.jpg")
+                    .onSuccess { added += it }.onFailure { errorMsg = it.message }
+            }
+            if (added.isNotEmpty()) attachments = (attachments + added).take(4)
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val uri = cameraUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val tmpPath = cameraFilePath; cameraUriStr = null; cameraFilePath = null
+        if (!ok || uri == null) { tmpPath?.let { runCatching { File(it).delete() } }; return@rememberLauncherForActivityResult }
+        scope.launch {
+            try {
+                ImageEncoder.encodeUri(context, uri, "camera_${System.currentTimeMillis()}.jpg")
+                    .onSuccess { img -> attachments = (attachments + img).take(4) }.onFailure { errorMsg = it.message }
+            } finally { tmpPath?.let { runCatching { File(it).delete() } } }
+        }
+    }
+
+    fun launchCameraNow() {
+        runCatching {
+            val file = File(File(context.cacheDir, "captures").apply { mkdirs() }, "capture_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            cameraFilePath = file.absolutePath; cameraUriStr = uri.toString(); cameraLauncher.launch(uri)
+        }.onFailure { errorMsg = "无法启动相机：${it.message}" }
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) launchCameraNow() else errorMsg = "需要相机权限才能拍照附图"
+    }
+    fun launchCamera() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) launchCameraNow()
+        else cameraPermLauncher.launch(Manifest.permission.CAMERA)
+    }
+    fun launchVoiceInput() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "说出要发给助手的指令…")
+        }
+        runCatching { voiceLauncher.launch(intent) }.onFailure { errorMsg = "当前设备未安装系统语音识别服务" }
+    }
+
+    fun stopTurn() {
+        scope.launch { runCatching { repository.cancelChatTurn(profile, sessionId) }; running = false; streamingLive = false }
     }
 
     fun retryAllFailed() {
@@ -388,14 +381,15 @@ fun SessionChatScreen(
             SessionChatTopBar(
                 title = title, sessionId = sessionId, running = running, streamConnected = streamConnected,
                 onBack = onBack, onOpenModels = { showModelDialog = true }, onOpenQueue = { showQueueDialog = true },
-                onOpenFork = { showForkDialog = true }, onStop = { stopTurn() },
+                onOpenFork = { showForkDialog = true }, voiceAutoSend = voiceAutoSend,
+                onToggleVoiceAutoSend = { voiceAutoSend = !voiceAutoSend; infoBanner = if (voiceAutoSend) "已开启语音识别后自动发送" else "已关闭语音自动发送" },
+                onStop = { stopTurn() },
             )
         },
     ) { padding ->
-        Column(
-            Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
-        ) {
+        Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            OfflineOutboxStatusBanner(count = sessionOutboxCount, onFlushNow = { onOutboxEnqueued(); infoBanner = "正在尝试同步离线发件箱…" })
             val failedCount = pendingMessages.count { it.failed }
             if ((streamConnected || pollingMode) && failedCount > 0) {
                 OfflineReconnectRetryBanner(failedCount = failedCount, busy = sending, onRetryAll = { retryAllFailed() })
@@ -426,7 +420,12 @@ fun SessionChatScreen(
                         }
                         itemsIndexed(messages, key = { idx, it ->
                             if (it.seq > 0) "s_${it.seq}_${it.role}" else "t_${idx}_${it.role}_${it.timestampMs}"
-                        }) { _, msg -> RichMessageBubble(msg, profile = profile, rpc = repository.rpc, sessionId = sessionId) }
+                        }) { _, msg ->
+                            RichMessageBubble(
+                                msg, profile = profile, rpc = repository.rpc, sessionId = sessionId,
+                                speakingKey = speakingKey, onToggleSpeak = { key, txt -> tts.toggleSpeak(key, txt) },
+                            )
+                        }
                         items(pendingMessages, key = { it.localId }) { pending ->
                             OptimisticUserBubble(
                                 pending = pending, retrying = sending, onRetry = { submitPending(pending) },

@@ -336,6 +336,8 @@ fun PairingScreen(
                 }
                 storeState.activeProfile?.let { active ->
                     HorizontalDivider()
+                    NotificationSettingsCard()
+                    HorizontalDivider()
                     AppUpdateCard(profile = active, rpc = repository.rpc)
                 }
             }
