@@ -26,8 +26,48 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayInputStream
 import java.net.URI
+
+private fun isValidSandboxPreviewPort(port: Int?): Boolean =
+    port != null && port in 1024..65535 && port != 18080
+
+/** Normalize Mode 5B relative or mismatched-origin preview URLs onto the active console origin. */
+internal fun resolvePreviewTargetUrl(rawUrl: String, consoleOrigin: String): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return ""
+    val baseOrigin = consoleOrigin.trimEnd('/')
+    if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+        return "$baseOrigin/${trimmed.trimStart('/')}"
+    }
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+    val rawPath = uri.rawPath.orEmpty()
+    if (rawPath.startsWith("/__agent-studio-preview/") || rawPath.startsWith("/agent-studio-preview/")) {
+        val querySuffix = uri.rawQuery?.let { "?$it" }.orEmpty()
+        val fragSuffix = uri.rawFragment?.let { "#$it" }.orEmpty()
+        return "$baseOrigin$rawPath$querySuffix$fragSuffix"
+    }
+    return trimmed
+}
+
+/** Reject path-traversal attempts (`..`, `%2e`, `%2f`, `\`) and enforce origin + Mode 5B prefix confinement. */
+internal fun isAllowedPreviewRequest(rawUrl: String?, allowedTargetOrigin: String?, requiredPathPrefix: String?): Boolean {
+    val urlStr = rawUrl?.trim().orEmpty()
+    if (urlStr.isEmpty()) return false
+    val destOrigin = MobileWireOps.canonicalOrigin(urlStr) ?: return false
+    if (destOrigin != allowedTargetOrigin) return false
+    val prefix = requiredPathPrefix ?: return true
+    val lower = urlStr.lowercase()
+    if (lower.contains("..") || lower.contains("%2e") || lower.contains("%2f") || lower.contains("\\") || lower.contains("%5c")) {
+        return false
+    }
+    val destPath = runCatching { URI(urlStr).normalize().rawPath }.getOrNull().orEmpty()
+    val prefixNoSlash = prefix.trimEnd('/')
+    return destPath == prefixNoSlash || destPath.startsWith(prefix)
+}
 
 /**
  * Zero-hole Port Preview via `/__agent-studio-preview/<id>` / `/agent-studio-preview/<id>` (Mode 5B)
@@ -49,6 +89,8 @@ fun PreviewWebScreen(
     val scope = rememberCoroutineScope()
     var previews by remember { mutableStateOf<List<PreviewSessionDto>>(emptyList()) }
     var activePreview by remember { mutableStateOf<PreviewSessionDto?>(null) }
+    var handoffUrls by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var closingId by remember { mutableStateOf<String?>(null) }
     var portInput by remember(initialPort) { mutableStateOf((initialPort ?: 3000).toString()) }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -99,11 +141,23 @@ fun PreviewWebScreen(
     }
 
     fun openPort(port: Int) {
+        if (!isValidSandboxPreviewPort(port)) {
+            errorMsg = "端口必须在 1024–65535 之间且不能为 18080"
+            return
+        }
         loading = true
         errorMsg = null
         scope.launch {
             runCatching { repository.openPreview(profile, workspace.workspaceId, port) }
-                .onSuccess { reload(selectPort = port, clearError = true) }
+                .onSuccess { el ->
+                    val obj = el as? JsonObject
+                    val pid = obj?.get("preview_id")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val handoff = obj?.get("handoff_url")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (pid.isNotBlank() && handoff.isNotBlank()) {
+                        handoffUrls = handoffUrls + (pid to handoff)
+                    }
+                    reload(selectPort = port, clearError = true)
+                }
                 .onFailure {
                     errorMsg = it.message ?: "打开预览失败"
                     loading = false
@@ -112,9 +166,9 @@ fun PreviewWebScreen(
     }
 
     LaunchedEffect(profile.id, profile.origin, workspace.workspaceId, initialPort) {
-        if (initialPort != null && initialPort in 1..65535 && !autoOpenedInitialPort) {
+        if (isValidSandboxPreviewPort(initialPort) && !autoOpenedInitialPort) {
             autoOpenedInitialPort = true
-            openPort(initialPort)
+            openPort(initialPort!!)
         } else {
             reload()
         }
@@ -154,7 +208,7 @@ fun PreviewWebScreen(
                     modifier = Modifier.weight(1f),
                 )
                 Button(
-                    enabled = !loading && (portInput.toIntOrNull() in 1..65535),
+                    enabled = !loading && isValidSandboxPreviewPort(portInput.toIntOrNull()),
                     onClick = { portInput.toIntOrNull()?.let { openPort(it) } },
                 ) { Text("打开隧道") }
             }
@@ -175,11 +229,18 @@ fun PreviewWebScreen(
                             label = { Text(":${p.targetPort}") },
                             trailingIcon = {
                                 IconButton(
+                                    enabled = closingId == null && !loading,
                                     onClick = {
+                                        if (closingId != null) return@IconButton
+                                        closingId = p.previewId
                                         scope.launch {
                                             runCatching { repository.closePreview(profile, p.previewId) }
-                                                .onSuccess { reload() }
+                                                .onSuccess {
+                                                    handoffUrls = handoffUrls - p.previewId
+                                                    reload()
+                                                }
                                                 .onFailure { errorMsg = it.message ?: "关闭预览失败" }
+                                            closingId = null
                                         }
                                     },
                                     modifier = Modifier.size(18.dp),
@@ -192,59 +253,44 @@ fun PreviewWebScreen(
 
             val current = activePreview
             if (current != null && current.url.isNotBlank()) {
-                val targetUrl = remember(current.url, profile.origin) {
-                    if (current.url.startsWith("http://", ignoreCase = true) || current.url.startsWith("https://", ignoreCase = true)) {
-                        current.url
-                    } else {
-                        "${profile.origin}/${current.url.trimStart('/')}"
-                    }
+                val baseTargetUrl = remember(current.url, profile.origin) {
+                    resolvePreviewTargetUrl(current.url, profile.origin)
                 }
-                val allowedTargetOrigin = remember(targetUrl) { MobileWireOps.canonicalOrigin(targetUrl) }
+                val initialLoadUrl = remember(current.previewId, baseTargetUrl, handoffUrls) {
+                    val handoff = handoffUrls[current.previewId]
+                    if (!handoff.isNullOrBlank()) resolvePreviewTargetUrl(handoff, profile.origin) else baseTargetUrl
+                }
+                val allowedTargetOrigin = remember(baseTargetUrl) { MobileWireOps.canonicalOrigin(baseTargetUrl) }
                 val sameAsConsole = allowedTargetOrigin != null && allowedTargetOrigin == consoleCanonicalOrigin
                 // SEC-P0-3: In Mode 5B (same origin as console), strictly lock requests to this preview's path prefix!
-                val requiredPathPrefix = remember(targetUrl, sameAsConsole, current.previewId) {
+                val requiredPathPrefix = remember(baseTargetUrl, sameAsConsole, current.previewId) {
                     if (!sameAsConsole) {
                         null
                     } else {
-                        val rawPath = runCatching { URI(targetUrl).rawPath }.getOrNull().orEmpty()
-                        val normalized = when {
+                        val rawPath = runCatching { URI(baseTargetUrl).rawPath }.getOrNull().orEmpty()
+                        when {
                             rawPath.startsWith("/__agent-studio-preview/") -> "/__agent-studio-preview/${current.previewId}/"
                             rawPath.startsWith("/agent-studio-preview/") -> "/agent-studio-preview/${current.previewId}/"
                             else -> "/__agent-studio-preview/${current.previewId}/"
                         }
-                        normalized
                     }
                 }
                 val cookies = remember(profile.origin, current.previewId, sameAsConsole) {
                     if (sameAsConsole) repository.rpc.cookieJar.cookiesForOrigin(profile.origin) else emptyList()
                 }
 
-                fun isAllowedPreviewUrl(rawUrl: String?): Boolean {
-                    val urlStr = rawUrl?.trim().orEmpty()
-                    val destOrigin = MobileWireOps.canonicalOrigin(urlStr) ?: return false
-                    if (destOrigin != allowedTargetOrigin) return false
-                    val prefix = requiredPathPrefix ?: return true
-                    val destPath = runCatching { URI(urlStr).rawPath }.getOrNull().orEmpty()
-                    val prefixNoSlash = prefix.trimEnd('/')
-                    return destPath == prefixNoSlash || destPath.startsWith(prefix)
-                }
-
-                key(current.previewId, targetUrl) {
+                key(current.previewId, baseTargetUrl) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            clearWebCookies()
-                            val cm = CookieManager.getInstance()
-                            cm.setAcceptCookie(true)
-                            if (sameAsConsole) {
-                                for (c in cookies) {
-                                    val secureFlag = if (profile.origin.startsWith("https://", ignoreCase = true)) "; Secure" else ""
-                                    val scopedPath = requiredPathPrefix ?: c.path
-                                    cm.setCookie(profile.origin, "${c.name}=${c.value}; Path=$scopedPath; HttpOnly$secureFlag")
-                                }
+                        onRelease = { wv ->
+                            runCatching {
+                                wv.stopLoading()
+                                wv.destroy()
                             }
-                            cm.flush()
-                            WebView(ctx).apply {
+                            if (webViewRef === wv) webViewRef = null
+                        },
+                        factory = { ctx ->
+                            val wv = WebView(ctx).apply {
                                 settings.javaScriptEnabled = true
                                 // Disable shared origin DOM storage in Mode 5B so preview JS cannot touch console storage.
                                 settings.domStorageEnabled = !sameAsConsole
@@ -252,14 +298,14 @@ fun PreviewWebScreen(
                                 settings.allowContentAccess = false
                                 webViewClient = object : WebViewClient() {
                                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
-                                        !isAllowedPreviewUrl(request?.url?.toString())
+                                        !isAllowedPreviewRequest(request?.url?.toString(), allowedTargetOrigin, requiredPathPrefix)
 
                                     override fun shouldInterceptRequest(
                                         view: WebView?,
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val reqUrl = request?.url?.toString()
-                                        if (!isAllowedPreviewUrl(reqUrl)) {
+                                        if (!isAllowedPreviewRequest(reqUrl, allowedTargetOrigin, requiredPathPrefix)) {
                                             return WebResourceResponse(
                                                 "text/plain",
                                                 "utf-8",
@@ -276,9 +322,27 @@ fun PreviewWebScreen(
                                         canWebGoBack = view?.canGoBack() == true
                                     }
                                 }
-                                loadUrl(targetUrl)
-                                webViewRef = this
                             }
+                            webViewRef = wv
+                            // Chain removeAllCookies callback before setCookie/flush/loadUrl so Mode 5B cookies are never wiped mid-load.
+                            val cm = CookieManager.getInstance()
+                            cm.setAcceptCookie(true)
+                            cm.removeAllCookies {
+                                if (sameAsConsole) {
+                                    val secureFlag = if (profile.origin.startsWith("https://", ignoreCase = true)) "; Secure" else ""
+                                    val scopedPath = requiredPathPrefix ?: "/"
+                                    for (c in cookies) {
+                                        cm.setCookie(profile.origin, "${c.name}=${c.value}; Path=$scopedPath; HttpOnly$secureFlag")
+                                    }
+                                }
+                                cm.flush()
+                                wv.post {
+                                    if (webViewRef === wv) {
+                                        wv.loadUrl(initialLoadUrl)
+                                    }
+                                }
+                            }
+                            wv
                         },
                     )
                 }

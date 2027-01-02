@@ -32,7 +32,7 @@ enum class TerminalTransportMode {
 }
 
 sealed class TerminalWsEvent {
-    data object Connected : TerminalWsEvent()
+    data class Connected(val handle: TerminalWsHandle) : TerminalWsEvent()
     data class Init(
         val content: String,
         val lastSeq: Int,
@@ -171,7 +171,6 @@ object TerminalWsClient {
         profile: ConsoleProfile,
         termId: String,
         afterSeq: Int = 0,
-        onHandle: (TerminalWsHandle?) -> Unit,
     ): Flow<TerminalWsEvent> = callbackFlow {
         val authErr = runCatching {
             if (!rpc.cookieJar.hasCookiesFor(profile.origin)) {
@@ -200,8 +199,7 @@ object TerminalWsClient {
             req,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    onHandle(TerminalWsHandle(webSocket))
-                    trySend(TerminalWsEvent.Connected)
+                    trySend(TerminalWsEvent.Connected(TerminalWsHandle(webSocket)))
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -209,18 +207,15 @@ object TerminalWsClient {
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    onHandle(null)
                     webSocket.close(1000, null)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    onHandle(null)
                     trySend(TerminalWsEvent.Disconnected(code, reason))
                     close()
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    onHandle(null)
                     val httpCode = response?.code ?: 0
                     if (httpCode == 401 || httpCode == 403) {
                         rpc.cookieJar.clearHost(profile.origin)
@@ -232,7 +227,6 @@ object TerminalWsClient {
         )
 
         awaitClose {
-            onHandle(null)
             runCatching { socket.close(1000, "screen closed") }
             runCatching { socket.cancel() }
         }

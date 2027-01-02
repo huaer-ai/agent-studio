@@ -144,6 +144,7 @@ object MobileSessionOps {
         note: String = "",
         backend: String? = null,
         model: String? = null,
+        reasoningEffort: String? = null,
     ): ForkedSessionResult {
         val el = rpc.callRaw(
             profile,
@@ -154,6 +155,7 @@ object MobileSessionOps {
                 if (note.isNotBlank()) put("note", note.trim())
                 if (!backend.isNullOrBlank()) put("backend", backend)
                 if (!model.isNullOrBlank()) put("model", model)
+                if (!reasoningEffort.isNullOrBlank()) put("reasoning_effort", reasoningEffort)
             },
         ).jsonObject
         return ForkedSessionResult(

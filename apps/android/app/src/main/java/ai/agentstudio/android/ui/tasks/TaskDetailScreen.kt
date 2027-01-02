@@ -57,12 +57,13 @@ fun TaskDetailScreen(
 ) {
     val scope = rememberCoroutineScope()
     var task by remember(initialTask.taskId) { mutableStateOf(initialTask) }
-    var progressDraft by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
-    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var progressDraft by remember(initialTask.taskId) { mutableStateOf("") }
+    var busy by remember(initialTask.taskId) { mutableStateOf(false) }
+    var confirmDelete by remember(initialTask.taskId) { mutableStateOf(false) }
+    var statusMsg by remember(initialTask.taskId) { mutableStateOf<String?>(null) }
 
     fun updateField(status: String? = null, priority: String? = null, note: String? = null) {
+        if (busy) return
         busy = true
         statusMsg = null
         scope.launch {
@@ -99,12 +100,15 @@ fun TaskDetailScreen(
                 actions = {
                     if (!confirmDelete) {
                         TextButton(
+                            enabled = !busy,
                             onClick = { confirmDelete = true },
                             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
                         ) { Text("移除") }
                     } else {
                         TextButton(
+                            enabled = !busy,
                             onClick = {
+                                if (busy) return@TextButton
                                 busy = true
                                 scope.launch {
                                     runCatching { repository.removeTask(profile, task.taskId) }
@@ -150,6 +154,11 @@ fun TaskDetailScreen(
 
             Text("状态", style = MaterialTheme.typography.labelLarge)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val allowedStatuses = when (task.status) {
+                    "done" -> setOf("done", "todo", "in_progress")
+                    "cancelled" -> setOf("cancelled", "todo")
+                    else -> setOf("todo", "in_progress", "waiting_human", "blocked", "done", "cancelled")
+                }
                 val statuses = listOf(
                     "todo" to "待办",
                     "in_progress" to "进行中",
@@ -159,10 +168,11 @@ fun TaskDetailScreen(
                     "cancelled" to "已取消",
                 )
                 for ((code, label) in statuses) {
+                    val canSelect = !busy && (code in allowedStatuses)
                     FilterChip(
                         selected = task.status == code,
-                        enabled = !busy,
-                        onClick = { updateField(status = code) },
+                        enabled = canSelect,
+                        onClick = { if (code != task.status && canSelect) updateField(status = code) },
                         label = { Text(label) },
                     )
                 }
@@ -174,7 +184,7 @@ fun TaskDetailScreen(
                     FilterChip(
                         selected = task.priority == code,
                         enabled = !busy,
-                        onClick = { updateField(priority = code) },
+                        onClick = { if (code != task.priority) updateField(priority = code) },
                         label = { Text(label) },
                     )
                 }

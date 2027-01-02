@@ -10,7 +10,6 @@ import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.CreatedPrInfo
 import ai.agentstudio.android.util.DiffHunkParser
 import ai.agentstudio.android.util.MobileGitOps
-import ai.agentstudio.android.util.MobileWireOps
 import androidx.compose.animation.*
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -32,6 +31,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -67,6 +68,8 @@ fun DiffViewerScreen(
     var showAnnotateDialog by remember { mutableStateOf(false) }
     var showPushConfirm by remember { mutableStateOf(false) }
     var revertHunkIndex by remember { mutableStateOf<Int?>(null) }
+    var statusJob by remember { mutableStateOf<Job?>(null) }
+    var diffJob by remember { mutableStateOf<Job?>(null) }
 
     val parsedHunks = remember(rawDiff) { DiffHunkParser.parse(rawDiff) }
     val allParsedLines = remember(parsedHunks) { parsedHunks.flatMap { it.lines } }
@@ -75,31 +78,31 @@ fun DiffViewerScreen(
     }
 
     fun loadFileDiff(file: GitStatusFileDto) {
+        diffJob?.cancel()
         selectedFile = file
         selectedLineKeys = emptySet()
         loading = true
         errorMsg = null
-        scope.launch {
+        diffJob = scope.launch {
             runCatching {
-                repository.loadGitDiff(
-                    profile = profile,
-                    workspaceId = workspace.workspaceId,
-                    filePath = file.path,
-                    staged = file.staged,
-                    untracked = file.untracked,
-                )
+                repository.loadGitDiff(profile, workspace.workspaceId, file.path, staged = file.staged, untracked = file.untracked)
             }.onSuccess { res ->
-                rawDiff = res.unifiedDiff
-            }.onFailure { errorMsg = it.message ?: "读取 Diff 失败" }
-            loading = false
+                if (selectedFile?.path == file.path && selectedFile?.staged == file.staged) rawDiff = res.unifiedDiff
+            }.onFailure {
+                if (it is CancellationException) throw it
+                errorMsg = it.message ?: "读取 Diff 失败"
+            }
+            if (selectedFile?.path == file.path && selectedFile?.staged == file.staged) loading = false
         }
     }
 
     fun reloadStatus() {
+        statusJob?.cancel()
+        diffJob?.cancel()
         loading = true
         errorMsg = null
         selectedLineKeys = emptySet()
-        scope.launch {
+        statusJob = scope.launch {
             runCatching { repository.loadGitStatus(profile, workspace.workspaceId) }
                 .onSuccess { st ->
                     branch = st.branch
@@ -108,15 +111,15 @@ fun DiffViewerScreen(
                     val next = st.allFiles.firstOrNull { it.path == prev?.path && it.staged == prev?.staged }
                         ?: initialFilePath?.let { want -> st.allFiles.firstOrNull { it.path == want } }
                         ?: st.allFiles.firstOrNull()
-                    if (next != null) {
-                        loadFileDiff(next)
-                    } else {
-                        selectedFile = null
-                        rawDiff = ""
-                        loading = false
+                    if (next != null) loadFileDiff(next) else {
+                        selectedFile = null; rawDiff = ""; loading = false
                     }
                 }
-                .onFailure { errorMsg = it.message ?: "读取 Git 状态失败"; loading = false }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    errorMsg = it.message ?: "读取 Git 状态失败"
+                    loading = false
+                }
         }
     }
 
@@ -244,25 +247,8 @@ fun DiffViewerScreen(
                 Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
             }
             createdPr?.let { pr ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = StudioColors.Ok.copy(alpha = 0.14f)),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("已创建 PR #${pr.number}", fontWeight = FontWeight.SemiBold, color = StudioColors.Ok)
-                            if (pr.url.isNotBlank()) Text(pr.url, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
-                        }
-                        if (MobileWireOps.isSafeHttpUrl(pr.url)) {
-                            TextButton(onClick = {
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(pr.url))) }
-                            }) { Text("打开") }
-                        }
-                    }
+                CreatedPrBanner(pr = pr) { linkUrl ->
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(linkUrl))) }
                 }
             }
             errorMsg?.let {
@@ -392,7 +378,11 @@ fun DiffViewerScreen(
             workspaceId = workspace.workspaceId,
             branch = branch,
             onDismiss = { showPrDialog = false },
-            onCreated = { pr -> showPrDialog = false; createdPr = pr; statusNotice = "PR #${pr.number} 创建成功" },
+            onCreated = { pr ->
+                showPrDialog = false
+                createdPr = pr
+                statusNotice = if (pr.created && !pr.needsToken && pr.number > 0) "PR #${pr.number} 创建成功" else "分支已推送，可打开对比页完成创建"
+            },
         )
     }
     if (showGuideDialog) {

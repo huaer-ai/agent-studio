@@ -13,10 +13,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -75,7 +75,7 @@ fun SessionChatScreen(
     var attachments by remember { mutableStateOf<List<ChatImageUpload>>(emptyList()) }
     var pendingMessages by remember(sessionId) { mutableStateOf<List<PendingChatMessage>>(emptyList()) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
-    var cameraUri by remember { mutableStateOf<Uri?>(null) }
+    var cameraUriStr by rememberSaveable { mutableStateOf<String?>(null) }
     var forceFollowBottom by remember(sessionId) { mutableStateOf(true) }
 
     val hasLiveBubble = streamingLive && (liveText.isNotBlank() || liveReasoning.isNotBlank() || liveToolCalls.isNotEmpty())
@@ -104,27 +104,34 @@ fun SessionChatScreen(
 
     fun mapHistory(raw: List<ai.agentstudio.android.data.ChatMessageDto>): List<StreamChatMessage> = raw.map { m ->
         StreamChatMessage(
-            seq = m.seq, role = m.role, text = m.text, images = m.images,
+            seq = m.seq, role = m.role, text = m.text, reasoning = m.reasoning, images = m.images,
             toolCalls = m.toolCalls, toolName = m.toolName, toolIsError = m.toolIsError,
             interrupted = m.interrupted, timestampMs = m.timestampMs,
         )
     }
 
-    fun loadHistoryFallback() {
+    fun loadHistoryFallback(silent: Boolean = false) {
         scope.launch {
-            loading = true
+            if (!silent) loading = true
             runCatching { repository.loadChatHistory(profile, sessionId) }
                 .onSuccess { page ->
                     if (page.title.isNotBlank()) title = page.title
                     running = page.running
-                    hasMore = page.hasMore
-                    nextBeforeSeq = page.nextBeforeSeq
-                    messages = mapHistory(page.messages)
+                    val incoming = mapHistory(page.messages)
+                    val firstInSeq = incoming.firstOrNull { it.seq > 0 }?.seq
+                    val preservedOlder = if (firstInSeq != null) messages.filter { it.seq in 1 until firstInSeq } else emptyList()
+                    if (preservedOlder.isNotEmpty()) {
+                        messages = preservedOlder + incoming
+                    } else {
+                        hasMore = page.hasMore
+                        nextBeforeSeq = page.nextBeforeSeq
+                        messages = incoming
+                    }
                     pendingMessages = pendingMessages.filterNot { it.sent }
                     errorMsg = null
                 }
-                .onFailure { errorMsg = it.message ?: "读取对话历史失败" }
-            loading = false
+                .onFailure { if (!silent) errorMsg = it.message ?: "读取对话历史失败" }
+            if (!silent) loading = false
         }
     }
 
@@ -157,10 +164,16 @@ fun SessionChatScreen(
                 when (ev) {
                     is ChatStreamEvent.Snapshot -> {
                         gotFrame = true; streamConnected = true; backoffMs = 1500L; errorMsg = null
-                        messages = ev.data.messages
+                        val firstSnapSeq = ev.data.messages.firstOrNull { it.seq > 0 }?.seq
+                        val preservedOlder = if (firstSnapSeq != null) messages.filter { it.seq in 1 until firstSnapSeq } else emptyList()
+                        if (preservedOlder.isNotEmpty()) {
+                            messages = preservedOlder + ev.data.messages
+                        } else {
+                            messages = ev.data.messages
+                            hasMore = ev.data.hasMore
+                            nextBeforeSeq = ev.data.nextBeforeSeq ?: ev.data.messages.firstOrNull { it.seq > 0 }?.seq
+                        }
                         pendingMessages = pendingMessages.filterNot { it.sent }
-                        hasMore = ev.data.hasMore
-                        nextBeforeSeq = ev.data.nextBeforeSeq ?: ev.data.messages.firstOrNull { it.seq > 0 }?.seq
                         running = ev.data.running
                         val active = ev.data.activeStream
                         if (active != null) {
@@ -191,7 +204,11 @@ fun SessionChatScreen(
                         messages = if (idx >= 0) messages.toMutableList().apply { set(idx, incoming) } else messages + incoming
                         if (incoming.role == "user") {
                             val echoed = incoming.text.trim()
-                            pendingMessages = pendingMessages.filterNot { it.sent || (echoed.isNotEmpty() && it.text == echoed) }
+                            pendingMessages = pendingMessages.filterNot { p ->
+                                p.sent ||
+                                    (echoed.isNotEmpty() && p.text == echoed) ||
+                                    (echoed.isEmpty() && incoming.images.isNotEmpty() && p.text.isEmpty() && p.images.isNotEmpty())
+                            }
                         }
                         if (incoming.role == "assistant") {
                             pendingMessages = pendingMessages.filterNot { it.sent }
@@ -209,15 +226,15 @@ fun SessionChatScreen(
                 }
             }
             if (usePollingFallback) break
-            if (!gotFrame) loadHistoryFallback()
+            if (!gotFrame) loadHistoryFallback(silent = messages.isNotEmpty())
             delay(backoffMs)
             backoffMs = (backoffMs * 2).coerceAtMost(12_000L)
         }
         if (usePollingFallback) {
-            loadHistoryFallback()
+            loadHistoryFallback(silent = messages.isNotEmpty())
             while (true) {
                 delay(if (running) 2200L else 6000L)
-                loadHistoryFallback()
+                loadHistoryFallback(silent = true)
             }
         }
     }
@@ -256,7 +273,7 @@ fun SessionChatScreen(
     }
 
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-        val uri = cameraUri
+        val uri = cameraUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
         if (!ok || uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             ImageEncoder.encodeUri(context, uri, "camera_${System.currentTimeMillis()}.jpg")
@@ -270,7 +287,7 @@ fun SessionChatScreen(
             val dir = File(context.cacheDir, "captures").apply { mkdirs() }
             val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            cameraUri = uri
+            cameraUriStr = uri.toString()
             cameraLauncher.launch(uri)
         }.onFailure { errorMsg = "无法启动相机：${it.message}" }
     }
@@ -306,7 +323,12 @@ fun SessionChatScreen(
         scope.launch {
             runCatching { repository.sendChatPrompt(profile, sessionId, item.text, item.images, mode = item.mode) }
                 .onSuccess {
-                    val alreadyEchoed = messages.takeLast(3).any { it.role == "user" && it.text.trim() == item.text && item.text.isNotEmpty() }
+                    val alreadyEchoed = messages.takeLast(3).any { m ->
+                        m.role == "user" && (
+                            (item.text.isNotEmpty() && m.text.trim() == item.text) ||
+                                (item.text.isEmpty() && item.images.isNotEmpty() && m.text.trim().isEmpty() && m.images.isNotEmpty())
+                            )
+                    }
                     pendingMessages = if (alreadyEchoed) {
                         pendingMessages.filterNot { it.localId == item.localId }
                     } else {
@@ -315,7 +337,7 @@ fun SessionChatScreen(
                         }
                     }
                     running = true
-                    if (!streamConnected) loadHistoryFallback()
+                    if (!streamConnected) loadHistoryFallback(silent = true)
                 }
                 .onFailure { err ->
                     val msg = err.message ?: "发送失败"
@@ -329,6 +351,7 @@ fun SessionChatScreen(
     }
 
     fun sendPromptText(promptText: String, imgs: List<ChatImageUpload>) {
+        if (sending) return
         val clean = promptText.trim()
         if (clean.isEmpty() && imgs.isEmpty()) return
         val entry = PendingChatMessage(
@@ -355,15 +378,9 @@ fun SessionChatScreen(
     Scaffold(
         topBar = {
             SessionChatTopBar(
-                title = title,
-                sessionId = sessionId,
-                running = running,
-                streamConnected = streamConnected,
-                onBack = onBack,
-                onOpenModels = { showModelDialog = true },
-                onOpenQueue = { showQueueDialog = true },
-                onOpenFork = { showForkDialog = true },
-                onStop = { stopTurn() },
+                title = title, sessionId = sessionId, running = running, streamConnected = streamConnected,
+                onBack = onBack, onOpenModels = { showModelDialog = true }, onOpenQueue = { showQueueDialog = true },
+                onOpenFork = { showForkDialog = true }, onStop = { stopTurn() },
             )
         },
     ) { padding ->
@@ -383,10 +400,8 @@ fun SessionChatScreen(
                     EmptyChatStarterView(title = title, onPickPrompt = { starter -> sendPromptText(starter, emptyList()) })
                 } else {
                     LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(top = 10.dp, bottom = 18.dp),
+                        state = listState, modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(top = 10.dp, bottom = 18.dp),
                     ) {
                         if (hasMore) {
                             item(key = "load-older-messages") {
@@ -397,14 +412,12 @@ fun SessionChatScreen(
                                 }
                             }
                         }
-                        itemsIndexed(messages, key = { idx, it -> "${it.seq}_${it.role}_$idx" }) { _, msg ->
-                            RichMessageBubble(msg)
-                        }
+                        items(messages, key = {
+                            if (it.seq > 0) "s_${it.seq}_${it.role}" else "t_${it.role}_${it.timestampMs}_${it.text.hashCode()}"
+                        }) { msg -> RichMessageBubble(msg) }
                         items(pendingMessages, key = { it.localId }) { pending ->
                             OptimisticUserBubble(
-                                pending = pending,
-                                retrying = sending,
-                                onRetry = { submitPending(pending) },
+                                pending = pending, retrying = sending, onRetry = { submitPending(pending) },
                                 onDiscard = { pendingMessages = pendingMessages.filterNot { it.localId == pending.localId } },
                             )
                         }
@@ -417,38 +430,25 @@ fun SessionChatScreen(
                 }
 
                 ChatScrollToBottomPill(
-                    visible = !isNearBottom && totalItems > 0,
-                    hasLiveBubble = hasLiveBubble,
+                    visible = !isNearBottom && totalItems > 0, hasLiveBubble = hasLiveBubble,
                     onClick = { scope.launch { if (totalItems > 0) runCatching { listState.animateScrollToItem(totalItems - 1) } } },
                 )
             }
 
             ChatComposerBar(
-                draftText = draftText,
-                onDraftChange = { draftText = it },
-                attachments = attachments,
+                draftText = draftText, onDraftChange = { draftText = it }, attachments = attachments,
                 onRemoveAttachment = { idx -> attachments = attachments.filterIndexed { i, _ -> i != idx } },
-                running = running,
-                sending = sending,
-                sendMode = sendMode,
-                onSendModeChange = { sendMode = it },
+                running = running, sending = sending, sendMode = sendMode, onSendModeChange = { sendMode = it },
                 onVoiceClick = { launchVoiceInput() },
                 onPhotoClick = { photoLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                onCameraClick = { launchCamera() },
-                onSendClick = { sendPromptText(draftText, attachments) },
-                onStopClick = { stopTurn() },
+                onCameraClick = { launchCamera() }, onSendClick = { sendPromptText(draftText, attachments) }, onStopClick = { stopTurn() },
             )
         }
     }
 
     SessionChatDialogsHost(
-        profile = profile,
-        repository = repository,
-        sessionId = sessionId,
-        title = title,
-        showModelDialog = showModelDialog,
-        showQueueDialog = showQueueDialog,
-        showForkDialog = showForkDialog,
+        profile = profile, repository = repository, sessionId = sessionId, title = title,
+        showModelDialog = showModelDialog, showQueueDialog = showQueueDialog, showForkDialog = showForkDialog,
         onDismissAll = { showModelDialog = false; showQueueDialog = false; showForkDialog = false },
         onModelSwitched = { msg -> infoBanner = msg },
         onSteered = { running = true; infoBanner = "已插队发送排队指令" },

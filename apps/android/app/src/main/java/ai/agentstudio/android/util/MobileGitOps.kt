@@ -8,6 +8,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -72,6 +73,9 @@ data class CreatedPrInfo(
     val url: String,
     val branch: String,
     val base: String,
+    val created: Boolean = true,
+    val needsToken: Boolean = false,
+    val compareUrl: String = "",
 )
 
 data class CreatedSessionInfo(
@@ -182,11 +186,17 @@ object MobileGitOps {
                 put("push", true)
             },
         ).jsonObject
+        val num = el["pr_number"]?.jsonPrimitive?.intOrNull ?: 0
+        val needsToken = el["needs_token"]?.jsonPrimitive?.booleanOrNull ?: false
+        val created = el["created"]?.jsonPrimitive?.booleanOrNull ?: (!needsToken && num > 0)
         return CreatedPrInfo(
-            number = el["pr_number"]?.jsonPrimitive?.intOrNull ?: 0,
+            number = num,
             url = el["url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             branch = el["branch"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             base = el["base"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            created = created,
+            needsToken = needsToken,
+            compareUrl = el["compare_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
         )
     }
 

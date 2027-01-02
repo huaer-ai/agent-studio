@@ -5,11 +5,14 @@ import ai.agentstudio.android.data.StudioRpcClient
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.CreatedPrInfo
 import ai.agentstudio.android.util.MobileGitOps
+import ai.agentstudio.android.util.MobileWireOps
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
@@ -198,4 +201,35 @@ fun PushConfirmDialog(
         confirmButton = { Button(onClick = onConfirm) { Text("确认推送") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
+}
+
+@Composable
+fun CreatedPrBanner(
+    pr: CreatedPrInfo,
+    onOpenUrl: (String) -> Unit,
+) {
+    val isCreated = pr.created && !pr.needsToken && pr.number > 0
+    val linkUrl = if (isCreated) pr.url else pr.compareUrl.ifBlank { pr.url }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = (if (isCreated) StudioColors.Ok else StudioColors.Warn).copy(alpha = 0.14f)),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (isCreated) "已创建 PR #${pr.number}" else "分支已推送（需配置 AGENT_STUDIO_GIT_TOKEN 自动建 PR）",
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isCreated) StudioColors.Ok else StudioColors.Warn,
+                )
+                if (linkUrl.isNotBlank()) Text(linkUrl, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+            }
+            if (MobileWireOps.isSafeHttpUrl(linkUrl)) {
+                TextButton(onClick = { onOpenUrl(linkUrl) }) { Text(if (isCreated) "打开" else "打开对比页创建") }
+            }
+        }
+    }
 }
