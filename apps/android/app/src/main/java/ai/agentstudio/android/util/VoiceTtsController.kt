@@ -109,7 +109,8 @@ class VoiceTtsController(context: Context) {
         private val CODE_BLOCK_RE = Regex("```[\\s\\S]*?```")
         private val MD_LINK_RE = Regex("\\[([^\\]]+)]\\([^)]+\\)")
         private val URL_RE = Regex("(?i)\\b(?:https?|wss?|agentstudio|ssh)://\\S+")
-        private val MD_SYNTAX_RE = Regex("[`*_#>~|]+")
+        private val MD_HEADING_QUOTE_RE = Regex("(?m)^(?:\\s*#{1,6}\\s+|\\s*>\\s*)")
+        private val MD_SYNTAX_RE = Regex("[`*_~|]+")
 
         fun containsCjk(text: String): Boolean = text.any { ch ->
             val code = ch.code
@@ -122,6 +123,7 @@ class VoiceTtsController(context: Context) {
             var s = CODE_BLOCK_RE.replace(markdown, "，代码片段已略，")
             s = MD_LINK_RE.replace(s) { it.groupValues[1] }
             s = URL_RE.replace(s, "")
+            s = MD_HEADING_QUOTE_RE.replace(s, "")
             s = MD_SYNTAX_RE.replace(s, " ")
             s = MobileWireOps.redactSecrets(s, maxChars)
             return s.replace(Regex("\\s+"), " ").trim()
