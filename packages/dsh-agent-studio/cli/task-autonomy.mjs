@@ -28,6 +28,13 @@ export const TASK_AUTONOMY_RPC_METHODS = Object.freeze([
 
 // P1-5: Guard against overlapping concurrent `task.dispatch` calls for the same task.
 const DISPATCH_IN_FLIGHT = new Set();
+const MULTILINE_CTRL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+
+function multilineText(raw, field, maxLen) {
+  requireThat(typeof raw === 'string' && !MULTILINE_CTRL_RE.test(raw), 'invalid-input', `${field} must be a valid string`);
+  requireThat(raw.length <= maxLen, 'invalid-input', `${field} exceeds ${maxLen} chars`);
+  return raw;
+}
 
 /**
  * Reconcile an autonomously dispatched task once its bound run reaches a terminal state:
@@ -180,7 +187,7 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
     const comment = appendComment(collab, {
       author_kind: 'owner',
       author_label: input.author_label ? text(input.author_label, 'author_label', 64) : 'Owner',
-      body: text(input.body, 'body', MAX_COMMENT_CHARS),
+      body: multilineText(input.body, 'body', MAX_COMMENT_CHARS),
     });
     const saved = saveTaskCollab(store, principal, tid, collab);
     return { task_id: tid, comment, comments: saved.comments };
@@ -222,7 +229,7 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
     const backend = text(input.backend, 'backend', 64);
     let requestedModel = input.model ? text(input.model, 'model', 160) : '';
     const reasoningEffort = input.reasoning_effort ? text(input.reasoning_effort, 'reasoning_effort', 32) : '';
-    const extraPrompt = input.extra_prompt ? text(input.extra_prompt, 'extra_prompt', 4000).trim() : '';
+    const extraPrompt = input.extra_prompt ? multilineText(input.extra_prompt, 'extra_prompt', 4000).trim() : '';
     const autoReviewGate = input.auto_review_gate !== false;
 
     const flightKey = `${principal}:${tid}`;

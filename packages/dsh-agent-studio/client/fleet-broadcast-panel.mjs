@@ -27,12 +27,13 @@ export function createFleetBroadcastPanel({ React, call, Badge, Button, Problem,
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function FleetBroadcastPanel({ t, workspaces = [], hostName, openSession }) {
+  return function FleetBroadcastPanel({ t, workspaces = [], hostName, openSession, onRefreshWorkspaces = null }) {
     const connected = workspaces.filter(w => w && w.state === 'ready' && w.connection?.state === 'connected');
     const [selectedIds, setSelectedIds] = useState([]);
     const [hostFilter, setHostFilter] = useState('');
     const [prompt, setPrompt] = useState('');
     const [backend, setBackend] = useState('claude-code');
+    const [backendOpts, setBackendOpts] = useState(FB_BACKENDS);
     const [model, setModel] = useState('');
     const [label, setLabel] = useState('');
     const [isolateWorktree, setIsolateWorktree] = useState(false);
@@ -43,6 +44,7 @@ export function createFleetBroadcastPanel({ React, call, Badge, Button, Problem,
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
     const reqSeqRef = useRef(0);
+    const opNonceRef = useRef(0);
 
     const loadBroadcasts = async (silent = false) => {
       const seq = ++reqSeqRef.current;
@@ -62,6 +64,13 @@ export function createFleetBroadcastPanel({ React, call, Badge, Button, Problem,
     useEffect(() => {
       aliveRef.current = true;
       void loadBroadcasts(false);
+      void call('harness.list', {}).then(res => {
+        if (!aliveRef.current) return;
+        const extra = (Array.isArray(res?.harnesses) ? res.harnesses : [])
+          .filter(x => x?.id)
+          .map(x => ({ id: x.id.startsWith('harness:') ? x.id : `harness:${x.id}`, label: x.name || x.id }));
+        if (extra.length > 0) setBackendOpts([...FB_BACKENDS, ...extra]);
+      }).catch(err => { console.debug?.('harness.list unavailable:', err?.message ?? err); });
       return () => { aliveRef.current = false; };
     }, []);
 
@@ -72,10 +81,10 @@ export function createFleetBroadcastPanel({ React, call, Badge, Button, Problem,
       return () => clearInterval(timer);
     }, [hasRunning]);
 
-    const connectedIdSet = new Set(connected.map(w => w.workspace_id));
-    const activeSelected = selectedIds.filter(id => connectedIdSet.has(id));
     const hostIds = [...new Set(connected.map(w => w.host_id).filter(Boolean))];
     const shownWs = hostFilter ? connected.filter(w => w.host_id === hostFilter) : connected;
+    const shownIdSet = new Set(shownWs.map(w => w.workspace_id));
+    const activeSelected = selectedIds.filter(id => shownIdSet.has(id));
 
     const toggleWs = id => setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id].slice(0, 12)));
 
@@ -83,8 +92,10 @@ export function createFleetBroadcastPanel({ React, call, Badge, Button, Problem,
       ev?.preventDefault?.();
       if (submitting || activeSelected.length === 0 || !prompt.trim()) return;
       setSubmitting(true); setError(null);
+      const opId = `fb:${Date.now()}:${++opNonceRef.current}`;
       try {
         await call('fleet.broadcast.start', {
+          op_id: opId,
           prompt: prompt.trim(),
           workspace_ids: activeSelected,
           backend,
@@ -95,6 +106,7 @@ export function createFleetBroadcastPanel({ React, call, Badge, Button, Problem,
         if (!aliveRef.current) return;
         setPrompt(''); setLabel('');
         await loadBroadcasts(true);
+        if (isolateWorktree && typeof onRefreshWorkspaces === 'function') void onRefreshWorkspaces();
       } catch (err) {
         if (aliveRef.current) setError(err);
       } finally {
@@ -169,8 +181,8 @@ export function createFleetBroadcastPanel({ React, call, Badge, Button, Problem,
           'data-testid': 'fb-prompt',
         }),
         h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
-          h('select', { className: 'as-input', style: { width: '140px' }, value: backend, onChange: e => setBackend(e.target.value), 'data-testid': 'fb-backend' },
-            ...FB_BACKENDS.map(b => h('option', { key: b.id, value: b.id }, b.label))),
+          h('select', { className: 'as-input', style: { width: '160px' }, value: backend, onChange: e => setBackend(e.target.value), 'data-testid': 'fb-backend' },
+            ...backendOpts.map(b => h('option', { key: b.id, value: b.id }, b.label))),
           h('input', { className: 'as-input', style: { width: '160px' }, value: model, placeholder: t.fbModelPlaceholder ?? 'Model (optional)', onChange: e => setModel(e.target.value), 'data-testid': 'fb-model' }),
           h('input', { className: 'as-input as-grow', style: { minWidth: '140px' }, value: label, placeholder: t.fbLabelPlaceholder ?? 'Label (optional)', onChange: e => setLabel(e.target.value), 'data-testid': 'fb-label' })),
         h('div', { className: 'as-row', style: { justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' } },

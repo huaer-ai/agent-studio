@@ -427,7 +427,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       return h('div', { className: 'as-section' }, subSwitch, h(ProjectsPanel, { t, workspaces: data.workspaces ?? [], run, busy, onDataMutated: load }));
     }
     if (subView === 'broadcast') {
-      return h('div', { className: 'as-section' }, subSwitch, h(FleetBroadcastPanel, { t, workspaces: data.workspaces ?? [], hostName, openSession }));
+      return h('div', { className: 'as-section' }, subSwitch, h(FleetBroadcastPanel, { t, workspaces: data.workspaces ?? [], hostName, openSession, onRefreshWorkspaces: load }));
     }
     return h('div', { className: 'as-section' },
       subSwitch,

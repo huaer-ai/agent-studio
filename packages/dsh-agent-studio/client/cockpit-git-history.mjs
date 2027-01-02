@@ -1,5 +1,6 @@
-// v2.8 Git Commit History Browser & Hunk-Level Stage/Unstage/Revert Controls for CockpitDiffDrawer.
+// v2.8 / Wave AA1-A: Git Commit DAG Graph Browser, Cherry-pick/Revert & Hunk Controls.
 // Inlined into workspaces-tab.mjs via assets.mjs (`cgh` / `CGH_` prefix).
+import { gspComputeGraphLanes, gspRenderGraphCell } from './git-stash-panel.mjs';
 
 export function cghMergeFileList(gitStatus, initialDiff) {
   const stats = new Map();
@@ -88,9 +89,12 @@ export function createCommitHistorySection({ React, call, Button }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CommitHistorySection({ t, workspaceId, onSendPrompt, onError, onFeedback }) {
+  return function CommitHistorySection({ t, workspaceId, onSendPrompt, onMutated, onError, onFeedback }) {
     const [commits, setCommits] = useState([]);
+    const [graphEntries, setGraphEntries] = useState([]);
     const [loading, setLoading] = useState(true);
+    const [opBusy, setOpBusy] = useState(null);
+    const [confirmOp, setConfirmOp] = useState(null);
     const [selectedHash, setSelectedHash] = useState(null);
     const [detail, setDetail] = useState(null);
     const [detailLoading, setDetailLoading] = useState(false);
@@ -102,13 +106,32 @@ export function createCommitHistorySection({ React, call, Button }) {
       if (!workspaceId) return;
       setLoading(true);
       try {
-        const res = await call('git.commits', { workspace_id: workspaceId, limit: 25 });
-        if (aliveRef.current) setCommits(Array.isArray(res?.commits) ? res.commits : []);
+        const [logRes, graphRes] = await Promise.all([
+          call('git.commits', { workspace_id: workspaceId, limit: 30 }),
+          call('git.graph', { workspace_id: workspaceId, count: 30 }).catch(err => { console.debug?.('git.graph unavailable:', err?.message ?? err); return null; }),
+        ]);
+        if (!aliveRef.current) return;
+        setCommits(Array.isArray(logRes?.commits) ? logRes.commits : []);
+        setGraphEntries(Array.isArray(graphRes?.entries) ? graphRes.entries : []);
       } catch (err) {
         if (aliveRef.current) onError?.(err);
       } finally {
         if (aliveRef.current) setLoading(false);
       }
+    };
+
+    const runCommitOp = async (kind, hash) => {
+      if (opBusy || !workspaceId || !hash) return;
+      setOpBusy(`${kind}:${hash}`); setConfirmOp(null); onError?.(null); onFeedback?.(null);
+      try {
+        const rpc = kind === 'cherry_pick' ? 'git.cherry_pick' : 'git.revert';
+        const res = await call(rpc, { workspace_id: workspaceId, hash });
+        if (!aliveRef.current) return;
+        onFeedback?.(kind === 'cherry_pick' ? `Cherry-picked ${hash.slice(0, 7)}.` : `Reverted ${hash.slice(0, 7)}.`);
+        await loadLog();
+        await onMutated?.(res?.status);
+      } catch (err) { if (aliveRef.current) onError?.(err); }
+      finally { if (aliveRef.current) setOpBusy(null); }
     };
 
     const loadCommit = async (hash, filePath = '') => {
@@ -168,6 +191,15 @@ export function createCommitHistorySection({ React, call, Button }) {
     const visibleCommits = cq
       ? commits.filter(c => String(c.short_hash ?? '').toLowerCase().includes(cq) || String(c.subject ?? '').toLowerCase().includes(cq) || String(c.author ?? '').toLowerCase().includes(cq))
       : commits;
+    const laneByHash = new Map();
+    if (!cq && graphEntries.length > 0) {
+      const layouts = gspComputeGraphLanes(graphEntries);
+      graphEntries.forEach((ge, idx) => {
+        const k = ge.hashFull || ge.hash;
+        if (k) laneByHash.set(k, layouts[idx]);
+        if (ge.hash) laneByHash.set(ge.hash, layouts[idx]);
+      });
+    }
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '4px' }, 'data-testid': 'git-history-list' },
       commits.length >= 6 ? h('input', {
         className: 'as-input', style: { padding: '4px 8px', fontSize: '12px' },
@@ -177,6 +209,7 @@ export function createCommitHistorySection({ React, call, Button }) {
       visibleCommits.length === 0 ? h('div', { className: 'as-muted', style: { padding: '6px 2px' }, 'data-testid': 'git-history-no-matches' }, t.noMatches ?? 'No matching commits.') : null,
       ...visibleCommits.map(c => {
         const expanded = selectedHash === c.hash;
+        const graphLayout = laneByHash.get(c.hash) ?? laneByHash.get(c.short_hash) ?? null;
         return h('div', { key: c.hash, className: 'as-diff-file', 'data-expanded': String(expanded) },
           h('div', {
             className: 'as-list-row as-diff-row',
@@ -186,6 +219,7 @@ export function createCommitHistorySection({ React, call, Button }) {
             onClick: () => toggleCommit(c.hash),
             onKeyDown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleCommit(c.hash); } },
           },
+            graphLayout ? gspRenderGraphCell(h, graphLayout) : null,
             h('span', { style: { opacity: 0.7, flex: 'none' } }, expanded ? '▾' : '▸'),
             h('code', { className: 'as-chip as-mono', style: { fontSize: '11px', flex: 'none' } }, c.short_hash),
             ...c.refs.slice(0, 2).map(ref => h('span', {
@@ -201,12 +235,19 @@ export function createCommitHistorySection({ React, call, Button }) {
             detailLoading && !detail
               ? h('div', { className: 'as-muted', style: { padding: '6px' } }, t.loading ?? 'Loading…')
               : detail ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-                  h('div', { className: 'as-row', style: { justifyContent: 'space-between', alignItems: 'center' } },
+                  h('div', { className: 'as-row', style: { justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '4px' } },
                     h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${detail.author} · ${detail.date.slice(0, 19).replace('T', ' ')}`),
-                    onSendPrompt ? h(Button, {
-                      label: `${t.gitCommitSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost',
-                      onClick: () => void sendCommitToAgent(), testId: 'git-commit-send-agent',
-                    }) : null),
+                    h('div', { className: 'as-actions', style: { gap: '4px' } },
+                      confirmOp === `cp:${c.hash}`
+                        ? h(Button, { label: 'Cherry-pick?', small: true, variant: 'primary', disabled: Boolean(opBusy), onClick: () => void runCommitOp('cherry_pick', c.hash), testId: `git-cherry-pick-confirm-${c.short_hash}` })
+                        : h(Button, { label: 'Cherry-pick', small: true, variant: 'ghost', disabled: Boolean(opBusy), onClick: () => setConfirmOp(`cp:${c.hash}`), testId: `git-cherry-pick-${c.short_hash}` }),
+                      confirmOp === `rv:${c.hash}`
+                        ? h(Button, { label: 'Revert?', small: true, danger: true, disabled: Boolean(opBusy), onClick: () => void runCommitOp('revert', c.hash), testId: `git-revert-confirm-${c.short_hash}` })
+                        : h(Button, { label: 'Revert', small: true, variant: 'ghost', disabled: Boolean(opBusy), onClick: () => setConfirmOp(`rv:${c.hash}`), testId: `git-revert-${c.short_hash}` }),
+                      onSendPrompt ? h(Button, {
+                        label: `${t.gitCommitSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost',
+                        onClick: () => void sendCommitToAgent(), testId: 'git-commit-send-agent',
+                      }) : null)),
                   detail.body ? h('pre', { className: 'as-mono', style: { margin: 0, fontSize: '11.5px', whiteSpace: 'pre-wrap', opacity: 0.85 } }, detail.body) : null,
                   detail.files?.length > 0 ? h('div', { className: 'as-chips' },
                     h('button', {

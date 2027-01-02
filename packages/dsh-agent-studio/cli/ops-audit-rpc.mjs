@@ -21,7 +21,7 @@ const DEFAULT_BACKUP_KEEP = 15;
 const MAX_BACKUP_KEEP = 50;
 const MAX_AUDIT_LIMIT = 500;
 const SENSITIVE_KEY_RE = /(?:token|secret|password|api[_-]?key|authorization|cookie|private[_-]?key)/i;
-const SENSITIVE_VALUE_RE = /(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|rk)[-_][A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|https?:\/\/[^/\s:@]+:[^/\s@]+@|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$))/gi;
+const SENSITIVE_VALUE_RE = /(?:(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|rk)[-_][A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|https?:\/\/[^/\s:@]+:[^/\s@]+@|\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|private[_-]?key)\s*[:=]\s*[^\s'";,]{6,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$))/gi;
 const BACKUP_SCHEDULE_KEY = 'studio_backup_schedule';
 const ALLOWED_INTERVAL_HOURS = new Set([6, 12, 24, 168]);
 const SCHEDULER_TICK_MS = 15 * 60 * 1000;
@@ -69,7 +69,7 @@ function parseDetailsJson(raw) {
 const APPROVAL_CATEGORY_SQL = "(action IN ('im.callback.approved','im.callback.denied','im.callback.failed','autopilot.release','checkpoint.park','checkpoint.resume','checkpoint.cancel','workflow.resume','triage.promote') OR (action = 'agent.control' AND (outcome IN ('approve','approved','denied') OR details_json LIKE '%\"approval_id\"%' OR details_json LIKE '%\"command\":\"approve\"%')))";
 
 export function listAuditEvents(principal, input, { store }) {
-  fields(input ?? {}, ['action', 'outcome', 'query', 'category', 'limit', 'before_created_at'], []);
+  fields(input ?? {}, ['action', 'outcome', 'query', 'category', 'limit', 'before_created_at', 'before_event_id'], []);
   requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
 
   const rawLimit = input?.limit === undefined ? 50 : Number(input.limit);
@@ -82,6 +82,9 @@ export function listAuditEvents(principal, input, { store }) {
   const before = input?.before_created_at !== undefined && String(input.before_created_at).trim() !== ''
     ? text(input.before_created_at, 'before_created_at', 64).trim()
     : null;
+  const beforeEventId = input?.before_event_id !== undefined && String(input.before_event_id).trim() !== ''
+    ? text(input.before_event_id, 'before_event_id', 96).trim()
+    : null;
 
   const where = ['principal_id = ?'];
   const params = [principal];
@@ -91,19 +94,28 @@ export function listAuditEvents(principal, input, { store }) {
     else { where.push('action = ?'); params.push(action); }
   }
   if (outcome) { where.push('outcome = ?'); params.push(outcome); }
-  if (before) { where.push('created_at < ?'); params.push(before); }
+  if (before && beforeEventId) {
+    where.push('(created_at < ? OR (created_at = ? AND event_id < ?))');
+    params.push(before, before, beforeEventId);
+  } else if (before) {
+    where.push('created_at < ?');
+    params.push(before);
+  }
 
-  const sql = `SELECT event_id, action, resource_id, outcome, details_json, created_at FROM audit_events WHERE ${where.join(' AND ')} ORDER BY created_at DESC, rowid DESC LIMIT ?`;
+  const sql = `SELECT event_id, action, resource_id, outcome, details_json, created_at FROM audit_events WHERE ${where.join(' AND ')} ORDER BY created_at DESC, event_id DESC LIMIT ?`;
   const toEvent = row => ({
     event_id: row.event_id, action: row.action, resource_id: row.resource_id, outcome: row.outcome,
     details: parseDetailsJson(row.details_json), created_at: row.created_at,
   });
-  let events, hasMore, nextBeforeCreatedAt = null;
+  let events, hasMore, nextBeforeCreatedAt = null, nextBeforeEventId = null;
   if (!query) {
     const rows = store.db.prepare(sql).all(...params, rawLimit + 1);
     hasMore = rows.length > rawLimit;
     events = (hasMore ? rows.slice(0, rawLimit) : rows).map(toEvent);
-    nextBeforeCreatedAt = hasMore && events.length > 0 ? events[events.length - 1].created_at : null;
+    if (hasMore && events.length > 0) {
+      nextBeforeCreatedAt = events[events.length - 1].created_at;
+      nextBeforeEventId = events[events.length - 1].event_id;
+    }
   } else {
     // Filter post-redaction so `query` cannot act as a SQL oracle for redacted secret substrings.
     const needle = query.toLowerCase();
@@ -122,9 +134,9 @@ export function listAuditEvents(principal, input, { store }) {
     const windowExhausted = !overflowMatches && rows.length === fetchLimit;
     hasMore = overflowMatches || windowExhausted;
     events = overflowMatches ? matched.slice(0, rawLimit) : matched;
-    nextBeforeCreatedAt = overflowMatches
-      ? events[events.length - 1].created_at
-      : (windowExhausted ? rows[rows.length - 1]?.created_at ?? null : null);
+    const cursorRow = overflowMatches ? events[events.length - 1] : (windowExhausted ? rows[rows.length - 1] : null);
+    nextBeforeCreatedAt = cursorRow?.created_at ?? null;
+    nextBeforeEventId = cursorRow?.event_id ?? null;
   }
 
   const totalCount = store.db.prepare('SELECT COUNT(*) AS n FROM audit_events WHERE principal_id = ?').get(principal)?.n ?? 0;
@@ -137,6 +149,7 @@ export function listAuditEvents(principal, input, { store }) {
     events,
     has_more: hasMore,
     next_before_created_at: nextBeforeCreatedAt,
+    next_before_event_id: nextBeforeEventId,
     total_count: totalCount,
     facets: { actions, outcomes },
   };

@@ -166,7 +166,17 @@ export function collectTaskRunsAndArtifacts(principal, task, { coordinator, runL
     ? (() => { try { return workflowEngine.getRun(principal, task.workflow_run_id); } catch { return null; } })()
     : null;
   const wfSessionId = task.workflow_run_id ? `wf-${task.workflow_run_id}` : '';
-  const wfRunIds = new Set((Array.isArray(wf?.stages) ? wf.stages : []).map(s => s?.run_id).filter(Boolean));
+  const wfRunIds = new Set();
+  for (const s of Array.isArray(wf?.stages) ? wf.stages : []) {
+    if (s?.remote_run_id) wfRunIds.add(s.remote_run_id);
+    if (s?.run_id) wfRunIds.add(s.run_id);
+    if (s?.tasks && typeof s.tasks === 'object') {
+      for (const sub of Object.values(s.tasks)) {
+        if (sub?.remote_run_id) wfRunIds.add(sub.remote_run_id);
+        if (sub?.run_id) wfRunIds.add(sub.run_id);
+      }
+    }
+  }
   const addRun = r => {
     if (!r?.run_id) return;
     byId.set(r.run_id, mergeRunFields(byId.get(r.run_id), r));
@@ -285,6 +295,7 @@ export function reconcilePrEventForTask(principal, prEvent, { store, assistantTa
           }, { actor: 'assistant_action', triageMode: false });
         } catch (err) {
           console.warn('agent-studio: PR->task review transition skipped:', err?.message ?? err);
+          continue;
         }
       }
       appendComment(collab, { author_kind: 'system', author_label: 'PR / CI', body });

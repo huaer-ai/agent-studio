@@ -2,9 +2,10 @@
 // Quick Commit/Push & Undoable Turn Git Checkpoints Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
 import { cdhRenderDiffExpandBar, cdhRenderSplitDiff, createBranchPanel, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
-import { cdrgPickLineOrRange, cdrgRenderUnifiedDiff } from './cockpit-diff-range.mjs';
+import { cdrgPickLineOrRange, cdrgRenderCommitBar, cdrgRenderUnifiedDiff } from './cockpit-diff-range.mjs';
 import { cdrAnnotateUnifiedLines, cdrDeliverPrompt, cdrFormatReviewPrompt, cdrIsDiffPlumbingHeader, cdrLoadReviewDraft, cdrRenderInlineComments, cdrSaveReviewDraft, createDiffReviewBar, createInlineCommentBox } from './cockpit-diff-review.mjs';
 import { cghMergeFileList, cghRenderHunkControls, createCommitHistorySection } from './cockpit-git-history.mjs';
+import { createStashPanel } from './git-stash-panel.mjs';
 
 const CD_MAX_DIFF_LINES = 400;
 
@@ -14,6 +15,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
   const CheckpointsSection = createCheckpointsSection({ React, call, Button });
   const CommitHistorySection = createCommitHistorySection({ React, call, Button });
   const BranchPanel = createBranchPanel({ React, call, Button });
+  const StashPanel = createStashPanel({ React, call, Button });
   const DiffReviewBar = createDiffReviewBar({ React, Button });
   const InlineCommentBox = createInlineCommentBox({ React, Button });
 
@@ -24,6 +26,8 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [checkpoints, setCheckpoints] = useState([]);
     const [cpLoading, setCpLoading] = useState(false);
     const [branchOpen, setBranchOpen] = useState(false);
+    const [stashOpen, setStashOpen] = useState(false);
+    const [prBinding, setPrBinding] = useState(null);
     const [branches, setBranches] = useState([]);
     const [branchesLoading, setBranchesLoading] = useState(false);
     const [busy, setBusy] = useState(null);
@@ -76,7 +80,19 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       finally { if (aliveRef.current && branchSeqRef.current === seq) setBranchesLoading(false); }
     };
 
-    const toggleBranches = () => { const next = !branchOpen; setBranchOpen(next); if (next) void loadBranches(); };
+    const toggleBranches = () => { const next = !branchOpen; setBranchOpen(next); if (next) { setStashOpen(false); void loadBranches(); } };
+    useEffect(() => {
+      let gone = false;
+      setPrBinding(null);
+      if (!workspaceId) return undefined;
+      void call('pr.list', { environment_id: workspaceId }).then(res => {
+        if (gone) return;
+        const list = Array.isArray(res?.bindings) ? res.bindings : (Array.isArray(res) ? res : []);
+        const open = list.find(b => b && b.state !== 'closed' && b.state !== 'merged') ?? list[0] ?? null;
+        setPrBinding(open);
+      }).catch(err => { console.debug?.('pr.list unavailable:', err?.message ?? err); });
+      return () => { gone = true; };
+    }, [workspaceId, refreshTick]);
 
     const suggestCommit = async () => {
       const targetWs = workspaceId;
@@ -226,6 +242,27 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       } catch (err) { if (aliveRef.current && wsIdRef.current === targetWs) setError(err); }
       finally { if (aliveRef.current && wsIdRef.current === targetWs) setSendingReview(false); }
     };
+    const submitPrReview = async (event, summaryBody) => {
+      if (!prBinding?.binding_id || sendingReview) return false;
+      const targetWs = workspaceId;
+      setSendingReview(true); setError(null); setFeedback(null);
+      try {
+        const res = await call('pr.review.submit', {
+          binding_id: prBinding.binding_id, event,
+          ...(summaryBody ? { body: summaryBody } : {}),
+          ...(prBinding.last_head_sha ? { expected_head_sha: prBinding.last_head_sha } : {}),
+          comments: reviewComments.map(c => ({
+            path: c.path, body: `${c.tag ? `[${String(c.tag).toUpperCase()}] ` : ''}${c.body}`,
+            ...(c.line ? { line: c.line } : {}), ...(c.endLine ? { end_line: c.endLine } : {}), ...(c.side ? { side: c.side } : {}),
+          })),
+        });
+        if (!aliveRef.current || wsIdRef.current !== targetWs) return true;
+        setReviewComments([]); setCommentTarget(null); setEditingCommentId(null);
+        setFeedback(`PR #${prBinding.pr_number} review (${res?.event ?? event}) submitted.`);
+        return true;
+      } catch (err) { if (aliveRef.current && wsIdRef.current === targetWs) setError(err); return false; }
+      finally { if (aliveRef.current && wsIdRef.current === targetWs) setSendingReview(false); }
+    };
     const jumpToCommentFile = path => { const match = files.find(it => it.path === path); if (match && selectedPath !== match.path) toggleFile(match); };
     const editingItem = editingCommentId ? reviewComments.find(c => c.id === editingCommentId) : null;
     const renderLineComments = list => cdrRenderInlineComments(h, Button, list, removeReviewComment, t, startEditComment);
@@ -262,6 +299,10 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
           type: 'button', className: 'as-chip as-mono as-topo-linkchip', 'aria-expanded': String(branchOpen),
           onClick: toggleBranches, 'data-testid': 'cockpit-branch-toggle',
         }, `⎇ ${branch.head} ${branchOpen ? '▴' : '▾'}`) : null,
+        isRepo ? h('button', {
+          type: 'button', className: 'as-chip as-topo-linkchip', 'aria-expanded': String(stashOpen),
+          onClick: () => { setStashOpen(v => !v); setBranchOpen(false); }, 'data-testid': 'cockpit-stash-toggle',
+        }, `Stash ${stashOpen ? '▴' : '▾'}`) : null,
         branch && (branch.ahead > 0 || branch.behind > 0)
           ? h('span', { className: 'as-chip as-mono', 'data-tone': branch.ahead > 0 ? 'ok' : 'warn' },
               `${branch.ahead > 0 ? `↑${branch.ahead}` : ''}${branch.ahead > 0 && branch.behind > 0 ? ' ' : ''}${branch.behind > 0 ? `↓${branch.behind}` : ''}`) : null,
@@ -285,27 +326,29 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       error ? h(Problem, { t, error, testId: 'cockpit-diff-error' }) : null,
       feedback ? h('div', { className: 'as-note as-row', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-diff-feedback' }, h('span', { className: 'as-grow' }, feedback), h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => setFeedback(null), testId: 'cockpit-diff-feedback-dismiss' })) : null,
       tab === 'changes' ? h(DiffReviewBar, {
-        t, comments: reviewComments, sending: sendingReview,
-        onSend: mode => void sendReviewToAgent(mode),
-        onRemove: removeReviewComment,
-        onEdit: startEditComment,
+        t, comments: reviewComments, sending: sendingReview, prBinding,
+        onSend: mode => void sendReviewToAgent(mode), onSubmitPrReview: submitPrReview,
+        onRemove: removeReviewComment, onEdit: startEditComment,
         onClear: () => { setReviewComments([]); setCommentTarget(null); setEditingCommentId(null); },
         onJumpFile: jumpToCommentFile,
       }) : null,
       branchOpen && isRepo ? h(BranchPanel, {
         t, workspaceId, branches, loading: branchesLoading, busy, setBusy,
-        onSwitched: async st => {
-          setBranchOpen(false);
-          if (st?.repository !== undefined) setStatus(st); else await loadStatus(false);
-          setSelectedPath(null); setFileDiff(null);
-          await onChanged?.(true);
-        },
+        onSwitched: async st => { setBranchOpen(false); if (st?.repository !== undefined) setStatus(st); else await loadStatus(false); setSelectedPath(null); setFileDiff(null); await onChanged?.(true); },
+        onError: setError, onFeedback: setFeedback,
+      }) : null,
+      stashOpen && isRepo ? h(StashPanel, {
+        t, workspaceId, busy, setBusy,
+        onMutated: async st => { if (st?.repository !== undefined) setStatus(st); else await loadStatus(false); setSelectedPath(null); setFileDiff(null); await onChanged?.(true); },
         onError: setError, onFeedback: setFeedback,
       }) : null,
 
       !isRepo ? h('div', { className: 'as-muted' }, t.cockpitNotGitRepo ?? 'Not a Git repository.')
         : tab === 'history'
-          ? h(CommitHistorySection, { t, workspaceId, onSendPrompt, onError: setError, onFeedback: setFeedback })
+          ? h(CommitHistorySection, {
+              t, workspaceId, onSendPrompt, onError: setError, onFeedback: setFeedback,
+              onMutated: async st => { if (st?.repository !== undefined) setStatus(st); else await loadStatus(false); await onChanged?.(true); },
+            })
         : tab === 'checkpoints'
           ? h(CheckpointsSection, {
               t, workspaceId, checkpoints, loading: cpLoading, busy, setBusy,
@@ -389,7 +432,10 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                         h(Button, { label: t.cockpitDiffUnified ?? 'Unified', small: true, pressed: diffMode === 'unified', onClick: () => setDiffMode('unified'), testId: 'cockpit-diff-mode-unified' }),
                         h(Button, { label: t.cockpitDiffSplit ?? 'Split', small: true, pressed: diffMode === 'split', onClick: () => setDiffMode('split'), testId: 'cockpit-diff-mode-split' }))),
                     diffLoading ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.loading ?? 'Loading…')
-                      : shownLines.length === 0 ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.cockpitDiffEmpty ?? 'No text diff available.')
+                      : shownLines.length === 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                          renderLineComments(reviewComments.filter(c => c.path === f.path && !c.line)),
+                          commentTarget && commentTarget.path === f.path && !commentTarget.line ? renderComposer() : null,
+                          h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.cockpitDiffEmpty ?? 'No text diff available.'))
                       : h(React.Fragment, null,
                           h('div', { className: 'as-muted', style: { fontSize: '11px', marginBottom: '4px' } }, t.diffReviewHint ?? 'Click any diff line to comment (Shift+click for multi-line range).'),
                           diffMode === 'split'
@@ -409,49 +455,11 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                           }))) : null);
               }))),
 
-      tab === 'changes' && isRepo ? h('form', {
-        className: 'as-row', style: { marginTop: '6px', flexWrap: 'wrap', gap: '4px' }, onSubmit: submitCommit, 'data-testid': 'cockpit-commit-form',
-      },
-        files.length > 0 || commitAmend ? h(React.Fragment, null,
-          h('input', {
-            className: 'as-input as-grow', style: { minWidth: '140px' }, value: commitMsg, disabled: Boolean(busy),
-            placeholder: t.cockpitCommitPlaceholder ?? 'Commit message…',
-            onChange: e => setCommitMsg(e.target.value), 'data-testid': 'cockpit-commit-input',
-          }),
-          h('label', { className: 'as-row', style: { gap: '3px', fontSize: '11px', cursor: 'pointer', flex: 'none' } },
-            h('input', { type: 'checkbox', checked: commitAmend, disabled: Boolean(busy), onChange: e => setCommitAmend(e.target.checked), 'data-testid': 'cockpit-commit-amend' }),
-            h('span', null, t.cockpitAmendLabel ?? 'Amend')),
-          h(Button, {
-            label: busy === 'suggest' ? (t.loading ?? '…') : `${t.cockpitSuggestCommitBtn ?? 'Suggest'}`,
-            small: true, variant: 'ghost', disabled: Boolean(busy),
-            onClick: suggestCommit, testId: 'cockpit-suggest-commit',
-          }),
-          h(Button, {
-            label: busy === 'commit' ? (t.loading ?? '…') : (commitAmend ? (t.cockpitAmendCommitBtn ?? 'Amend commit') : (stagedFiles.length > 0
-              ? (t.cockpitCommitStagedBtn ? t.cockpitCommitStagedBtn(stagedFiles.length) : `Commit (${stagedFiles.length})`)
-              : (t.cockpitStageCommitBtn ?? 'Stage & Commit'))),
-            small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !commitMsg.trim(),
-            testId: 'cockpit-commit-btn',
-          })) : h(React.Fragment, null,
-            h('label', { className: 'as-row', style: { gap: '3px', fontSize: '11px', cursor: 'pointer', flex: 'none' } },
-              h('input', { type: 'checkbox', checked: commitAmend, disabled: Boolean(busy), onChange: e => setCommitAmend(e.target.checked), 'data-testid': 'cockpit-commit-amend' }),
-              h('span', null, t.cockpitAmendLabel ?? 'Amend')),
-            h('span', { className: 'as-grow' })),
-        branch?.behind > 0 ? h(Button, {
-          label: busy === 'pull' ? (t.loading ?? '…') : `${t.cockpitPullBtn ?? 'Pull'} ↓${branch.behind}`,
-          small: true, disabled: Boolean(busy),
-          onClick: () => runGitAction('pull', () => call('git.pull', { workspace_id: workspaceId }), t.cockpitPullDone ?? 'Pulled from remote.'),
-          testId: 'cockpit-pull-btn',
-        }) : null,
-        (branch?.ahead > 0 || (branch?.head && branch.head !== 'HEAD' && !branch?.upstream)) ? h(Button, {
-          label: busy === 'push' ? (t.loading ?? '…') : (branch?.upstream ? `${t.cockpitPushBtn ?? 'Push'} ↑${branch.ahead}` : `${t.cockpitPushBtn ?? 'Push'} -u`),
-          small: true, disabled: Boolean(busy),
-          onClick: () => runGitAction('push', () => call('git.push', { workspace_id: workspaceId, set_upstream: !branch?.upstream }), t.cockpitPushDone ?? 'Pushed to remote.'),
-          testId: 'cockpit-push-btn',
-        }) : null,
-        onOpenPrTab && branch?.head && branch.head !== 'HEAD' ? h(Button, {
-          label: `${t.cockpitOpenPrBtn ?? 'PR →'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
-          onClick: onOpenPrTab, testId: 'cockpit-diff-open-pr',
-        }) : null) : null);
+      tab === 'changes' && isRepo ? cdrgRenderCommitBar(h, React.Fragment, Button, {
+        t, files, stagedFiles, branch, busy, commitMsg, setCommitMsg, commitAmend, setCommitAmend,
+        submitCommit, suggestCommit, onOpenPrTab,
+        onPull: () => runGitAction('pull', () => call('git.pull', { workspace_id: workspaceId }), t.cockpitPullDone ?? 'Pulled from remote.'),
+        onPush: () => runGitAction('push', () => call('git.push', { workspace_id: workspaceId, set_upstream: !branch?.upstream }), t.cockpitPushDone ?? 'Pushed to remote.'),
+      }) : null);
   };
 }

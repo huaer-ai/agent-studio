@@ -20,6 +20,8 @@ import { STUDIO_UX_RPC_METHODS, dispatchStudioUxRpc, isStudioUxRpc } from './stu
 import { RACE_VERIFY_RPC_METHODS, dispatchRaceVerifyRpc } from './parallel-race-verify.mjs';
 import { WORKTREE_CACHE_RPC_METHODS, deleteWorktreeCache, dispatchWorktreeCacheRpc } from './worktree-cache.mjs';
 import { FLEET_BROADCAST_RPC_METHODS, dispatchFleetBroadcastRpc } from './fleet-broadcast.mjs';
+import { GIT_ADVANCED_RPC_METHODS, dispatchGitAdvancedRpc, isGitAdvancedRpc } from './git-advanced-rpc.mjs';
+import { PR_REVIEW_SUBMIT_METHODS, submitPrReview } from './pr-review-submit.mjs';
 import { buildSuperAgentResumeSummary, ensureSuperAgentWorkspace } from './super-agent-cockpit.mjs';
 
 export const V07_RPC_METHODS = new Set([
@@ -52,6 +54,8 @@ export const V07_RPC_METHODS = new Set([
   ...RACE_VERIFY_RPC_METHODS,
   ...WORKTREE_CACHE_RPC_METHODS,
   ...FLEET_BROADCAST_RPC_METHODS,
+  ...GIT_ADVANCED_RPC_METHODS,
+  ...PR_REVIEW_SUBMIT_METHODS,
   ...STUDIO_UX_RPC_METHODS,
 ]);
 
@@ -181,6 +185,8 @@ async function handleBatchRemoveWorktrees(principal, input, signal, { workspaces
 
 export async function dispatchV07Rpc(method, input, signal, principal, deps) {
   if (RACE_VERIFY_RPC_METHODS.includes(method)) return dispatchRaceVerifyRpc(method, input, signal, principal, deps);
+  if (isGitAdvancedRpc(method)) return dispatchGitAdvancedRpc(method, input, signal, principal, deps);
+  if (method === 'pr.review.submit') return submitPrReview(principal, input, { ...deps, signal });
   if (isStudioUxRpc(method)) return dispatchStudioUxRpc(method, input, signal, principal, deps);
   const { hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store } = deps;
   const journal = runLineage?.journal ?? null;

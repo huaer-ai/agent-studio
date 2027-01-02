@@ -620,3 +620,7 @@ button.as-mc-artifact-row:hover,button.as-mc-log-row:hover{background:var(--as-h
 .as-bcast-ws-item[data-selected="true"]{border-color:var(--as-accent);background:color-mix(in srgb,var(--as-accent) 10%,var(--as-surface-card))}
 .as-bcast-progress{height:5px;border-radius:999px;background:var(--as-soft);overflow:hidden}
 .as-bcast-progress-fill{height:100%;background:var(--as-accent);transition:width .25s ease}
+.as-tok-kw{color:#c084fc;font-weight:500}.as-tok-str{color:#86efac}.as-tok-cmt{color:var(--as-muted);font-style:italic}.as-tok-num{color:#fbbf24}.as-tok-fn{color:#60a5fa}.as-tok-key{color:#67e8f9}
+@media (prefers-color-scheme:light){.as-tok-kw{color:#7e22ce}.as-tok-str{color:#15803d}.as-tok-num{color:#b45309}.as-tok-fn{color:#1d4ed8}.as-tok-key{color:#0e7490}}
+.as-wd-add{background:rgba(46,160,67,.36);color:inherit;border-radius:2px;padding:0 1px}
+.as-wd-del{background:rgba(248,81,73,.36);color:inherit;border-radius:2px;padding:0 1px}

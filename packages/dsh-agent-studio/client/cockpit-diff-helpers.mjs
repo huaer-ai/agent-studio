@@ -1,5 +1,6 @@
-// v1.6 Split (Side-by-Side) Diff Parser/Renderer & Turn Git Checkpoints Section for CockpitDiffDrawer.
+// v1.6 / Wave AA1: Split (Side-by-Side) Diff Parser/Renderer (with syntax + word diff) & Turn Checkpoints / Branch Panel.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cdh` / `CDH_`.
+import { cdsComputeWordDiff, cdsLangForPath, cdsRenderCode } from './cockpit-diff-syntax.mjs';
 
 const CDH_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
@@ -91,6 +92,7 @@ export function cdhParseSplitRows(lines) {
 
 export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath, comments = [], activeTarget = null, onPickLine, renderComposer, renderComments, renderHunkControls }) {
   const rows = cdhParseSplitRows(lines);
+  const lang = cdsLangForPath(filePath);
   const inRange = (side, no) => Boolean(activeTarget && activeTarget.path === filePath && activeTarget.side === side && activeTarget.line && no >= activeTarget.line && no <= (activeTarget.endLine ?? activeTarget.line));
   const fileComments = comments.filter(c => c.path === filePath && !c.line);
   const fileComposerHere = Boolean(activeTarget && activeTarget.path === filePath && !activeTarget.line);
@@ -105,6 +107,9 @@ export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath
       }
       const leftOk = Boolean(onPickLine && filePath && row.leftNo && row.leftKind !== 'pad');
       const rightOk = Boolean(onPickLine && filePath && row.rightNo && row.rightKind !== 'pad');
+      const wd = row.leftKind === 'del' && row.rightKind === 'add' ? cdsComputeWordDiff(row.leftText, row.rightText) : null;
+      const leftContent = row.leftKind === 'pad' ? ' ' : (row.leftText ? cdsRenderCode(h, row.leftText, lang, wd ? { mode: 'del', segs: wd.oldSegs } : null) : ' ');
+      const rightContent = row.rightKind === 'pad' ? ' ' : (row.rightText ? cdsRenderCode(h, row.rightText, lang, wd ? { mode: 'add', segs: wd.newSegs } : null) : ' ');
       const rowComments = comments.filter(c =>
         c.path === filePath
         && ((c.side === 'old' && (c.endLine ?? c.line) === row.leftNo) || (c.side !== 'old' && c.line && (c.endLine ?? c.line) === row.rightNo)));
@@ -120,7 +125,7 @@ export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath
           'data-testid': leftOk ? `diff-split-old-${row.leftNo}` : undefined,
           onClick: leftOk ? ev => onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }, Boolean(ev?.shiftKey), rows) : undefined,
           onKeyDown: leftOk ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }, Boolean(e.shiftKey), rows); } } : undefined,
-        }, row.leftText || ' '),
+        }, leftContent),
         h('span', { className: 'as-split-no', 'data-kind': row.rightKind }, row.rightNo),
         h('span', {
           className: 'as-split-cell', 'data-kind': row.rightKind, 'data-commentable': rightOk ? 'true' : undefined,
@@ -129,7 +134,7 @@ export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath
           'data-testid': rightOk ? `diff-split-new-${row.rightNo}` : undefined,
           onClick: rightOk ? ev => onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }, Boolean(ev?.shiftKey), rows) : undefined,
           onKeyDown: rightOk ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }, Boolean(e.shiftKey), rows); } } : undefined,
-        }, row.rightText || ' '))];
+        }, rightContent))];
       if (rowComments.length > 0 && renderComments) {
         nodes.push(h('div', { key: `c-${idx}` }, renderComments(rowComments)));
       }
@@ -269,6 +274,7 @@ export function createBranchPanel({ React, call, Button }) {
   return function BranchPanel({ t, workspaceId, branches, loading, busy, setBusy, onSwitched, onError, onFeedback }) {
     const [newName, setNewName] = useState('');
     const [filter, setFilter] = useState('');
+    const [confirmDel, setConfirmDel] = useState(null);
     const all = Array.isArray(branches) ? branches : [];
     const localList = all.filter(b => !b.remote);
     const localNames = new Set(localList.map(b => b.name));
@@ -276,6 +282,18 @@ export function createBranchPanel({ React, call, Button }) {
     const list = [...localList, ...remoteList];
     const fq = filter.trim().toLowerCase();
     const visible = fq ? list.filter(b => String(b.name ?? '').toLowerCase().includes(fq) || String(b.commit ?? '').toLowerCase().includes(fq)) : list;
+
+    const deleteBranch = async branch => {
+      if (!branch || busy || !workspaceId) return;
+      setBusy(`del-branch:${branch}`); onError?.(null); onFeedback?.(null);
+      try {
+        await call('git.branch.delete', { workspace_id: workspaceId, branch });
+        setConfirmDel(null);
+        onFeedback?.(`Deleted branch ${branch}.`);
+        await onSwitched?.(null);
+      } catch (err) { onError?.(err); }
+      finally { setBusy(null); }
+    };
 
     const switchTo = async (branch, create = false, track = false) => {
       const clean = String(branch ?? '').trim();
@@ -321,11 +339,16 @@ export function createBranchPanel({ React, call, Button }) {
               h('span', { className: 'as-name', style: b.current ? { fontWeight: 600 } : undefined }, b.name),
               b.remote ? h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px' } }, t.branchRemoteTag ?? 'remote') : null,
               b.commit ? h('span', { className: 'as-muted' }, b.commit) : null,
-              !b.current ? h(Button, {
-                label: b.remote ? (t.cockpitCheckoutRemoteBtn ?? 'Checkout') : (t.cockpitSwitchBranchBtn ?? 'Switch'),
-                small: true, variant: 'ghost', disabled: Boolean(busy),
-                onClick: () => switchTo(b.name, false, Boolean(b.remote)), testId: `cockpit-switch-${b.name}`,
-              }) : h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10px', padding: '0 6px' } }, t.cockpitCurrentBranch ?? 'Current')))));
+              !b.current ? h('div', { className: 'as-actions', style: { flex: 'none', gap: '3px' } },
+                h(Button, {
+                  label: b.remote ? (t.cockpitCheckoutRemoteBtn ?? 'Checkout') : (t.cockpitSwitchBranchBtn ?? 'Switch'),
+                  small: true, variant: 'ghost', disabled: Boolean(busy),
+                  onClick: () => switchTo(b.name, false, Boolean(b.remote)), testId: `cockpit-switch-${b.name}`,
+                }),
+                !b.remote ? (confirmDel === b.name
+                  ? h(Button, { label: 'Del?', small: true, danger: true, disabled: Boolean(busy), onClick: () => void deleteBranch(b.name), testId: `cockpit-del-branch-confirm-${b.name}` })
+                  : h(Button, { label: '×', small: true, variant: 'ghost', disabled: Boolean(busy), onClick: () => setConfirmDel(b.name), testId: `cockpit-del-branch-${b.name}` })) : null)
+                : h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10px', padding: '0 6px' } }, t.cockpitCurrentBranch ?? 'Current')))));
   };
 }
 

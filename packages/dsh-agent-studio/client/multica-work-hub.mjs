@@ -49,7 +49,7 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const MulticaTaskDetail = createMulticaTaskDetail({ React, call, Badge, Button });
-  const MulticaKanban = createMulticaKanban({ React });
+  const MulticaKanban = createMulticaKanban({ React, call });
   const MulticaWorkInbox = createMulticaWorkInbox({ React, Badge, Button, Empty });
   const MulticaProjectBar = createMulticaProjectBar({ React, Button });
   const readDisplayMode = () => {

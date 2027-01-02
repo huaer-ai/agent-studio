@@ -184,11 +184,15 @@ export function createInlineCommentBox({ React, Button }) {
     const [text, setText] = useState(initialBody);
     const [tag, setTag] = useState(initialTag);
     const inputRef = useRef(null);
+    const prevPathRef = useRef(target?.path);
     useEffect(() => {
-      setText(initialBody);
-      setTag(initialTag);
+      if (prevPathRef.current !== target?.path || isEditing) {
+        prevPathRef.current = target?.path;
+        setText(initialBody);
+        setTag(initialTag);
+      }
       inputRef.current?.focus?.();
-    }, [target?.path, target?.line, target?.endLine, target?.side, initialBody, initialTag]);
+    }, [target?.path, target?.line, target?.endLine, target?.side, isEditing, initialBody, initialTag]);
 
     const submit = ev => {
       ev?.preventDefault?.();
@@ -254,14 +258,19 @@ export function cdrRenderInlineComments(h, Button, list, onRemove, t, onEdit = n
 
 export function createDiffReviewBar({ React, Button }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect, useRef } = React;
 
-  return function DiffReviewBar({ t, comments, sending, onSend, onRemove, onEdit, onClear, onJumpFile }) {
+  return function DiffReviewBar({ t, comments, sending, prBinding = null, onSend, onSubmitPrReview = null, onRemove, onEdit, onClear, onJumpFile }) {
     const zh = /[\u4e00-\u9fff]/.test(String(t?.cockpitChangesTab ?? ''));
     const [expanded, setExpanded] = useState(false);
     const [showPreview, setShowPreview] = useState(false);
+    const [prReviewOpen, setPrReviewOpen] = useState(false);
+    const [prEvent, setPrEvent] = useState('COMMENT');
+    const [prSummary, setPrSummary] = useState('');
     const [mode, setMode] = useState('queue');
     const [copied, setCopied] = useState(false);
+    const copyTimerRef = useRef(null);
+    useEffect(() => () => { if (copyTimerRef.current) clearTimeout(copyTimerRef.current); }, []);
     const list = Array.isArray(comments) ? comments : [];
     if (list.length === 0) return null;
     const fileCount = new Set(list.map(c => c.path)).size;
@@ -272,8 +281,16 @@ export function createDiffReviewBar({ React, Button }) {
       try {
         await globalThis.navigator.clipboard.writeText(md);
         setCopied(true);
-        setTimeout(() => setCopied(false), 1600);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => { copyTimerRef.current = null; setCopied(false); }, 1600);
       } catch (err) { void err; }
+    };
+
+    const submitPr = async ev => {
+      ev?.preventDefault?.();
+      if (!onSubmitPrReview || sending) return;
+      const ok = await onSubmitPrReview(prEvent, prSummary.trim());
+      if (ok !== false) { setPrReviewOpen(false); setPrSummary(''); }
     };
 
     return h('div', { className: 'as-diff-review-bar', 'data-testid': 'diff-review-bar' },
@@ -288,6 +305,11 @@ export function createDiffReviewBar({ React, Button }) {
             h(Button, { label: zh ? '插队' : 'Steer', small: true, pressed: mode === 'steer', disabled: sending, onClick: () => setMode('steer'), testId: 'diff-review-mode-steer' })),
           h(Button, { label: showPreview ? (zh ? '隐藏预览' : 'Hide MD') : (zh ? '预览' : 'Preview'), small: true, variant: 'ghost', onClick: () => setShowPreview(v => !v), testId: 'diff-review-preview-toggle' }),
           h(Button, { label: copied ? (zh ? '已复制' : 'Copied') : (zh ? '复制 MD' : 'Copy MD'), small: true, variant: 'ghost', onClick: () => void copyMd(), testId: 'diff-review-copy-md' }),
+          prBinding && onSubmitPrReview ? h(Button, {
+            label: zh ? `提交 PR #${prBinding.pr_number} 评审` : `Submit PR #${prBinding.pr_number}`,
+            small: true, variant: 'ghost', pressed: prReviewOpen, disabled: sending,
+            onClick: () => setPrReviewOpen(v => !v), testId: 'diff-review-pr-toggle',
+          }) : null,
           h(Button, { label: t.diffReviewClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: sending, onClick: onClear, testId: 'diff-review-clear' }),
           h(Button, {
             label: sending
@@ -295,6 +317,17 @@ export function createDiffReviewBar({ React, Button }) {
               : `${t.diffReviewSendBtn ? t.diffReviewSendBtn(list.length) : `Send ${list.length} to Agent`}`,
             small: true, variant: 'primary', disabled: sending, onClick: () => onSend?.(mode), testId: 'diff-review-send',
           }))),
+      prReviewOpen && prBinding ? h('form', { className: 'as-row', style: { gap: '4px', marginTop: '5px', flexWrap: 'wrap' }, onSubmit: submitPr, 'data-testid': 'diff-review-pr-form' },
+        h('select', { className: 'as-input', style: { width: '140px', padding: '3px 6px', fontSize: '11.5px' }, value: prEvent, onChange: e => setPrEvent(e.target.value), 'data-testid': 'diff-review-pr-event' },
+          h('option', { value: 'COMMENT' }, zh ? '仅评论 (Comment)' : 'Comment'),
+          h('option', { value: 'REQUEST_CHANGES' }, zh ? '请求修改 (Request Changes)' : 'Request Changes'),
+          h('option', { value: 'APPROVE' }, zh ? '批准 (Approve)' : 'Approve')),
+        h('input', {
+          className: 'as-input as-grow', style: { padding: '3px 8px', fontSize: '11.5px', minWidth: '140px' },
+          value: prSummary, disabled: sending, placeholder: zh ? 'PR 评审总评（可选）…' : 'Review summary (optional)…',
+          onChange: e => setPrSummary(e.target.value), 'data-testid': 'diff-review-pr-summary',
+        }),
+        h(Button, { label: sending ? '…' : (zh ? '发布评审' : 'Post Review'), small: true, variant: 'primary', submit: true, disabled: sending, testId: 'diff-review-pr-submit' })) : null,
       showPreview ? h('pre', { className: 'as-diff-view as-mono', style: { maxHeight: '140px', marginTop: '4px', fontSize: '11px', whiteSpace: 'pre-wrap' }, 'data-testid': 'diff-review-preview' }, cdrFormatReviewPrompt(list)) : null,
       expanded ? h('div', { className: 'as-scroll', style: { maxHeight: '150px', display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' } },
         ...list.map(c => h('div', { key: c.id, className: 'as-list-row', style: { fontSize: '11.5px', minHeight: '26px' } },

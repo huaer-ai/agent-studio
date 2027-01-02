@@ -28,6 +28,7 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
     const [dispatchOpen, setDispatchOpen] = useState(false);
     const [wsPick, setWsPick] = useState(() => pickConnected(task.environment_id));
     const [backendPick, setBackendPick] = useState('codex');
+    const [backendOpts, setBackendOpts] = useState(MA_BACKENDS);
     const [extraPrompt, setExtraPrompt] = useState('');
     const [autoReviewGate, setAutoReviewGate] = useState(true);
     const [subDraft, setSubDraft] = useState('');
@@ -39,6 +40,13 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
     const aliveRef = useRef(true);
     useEffect(() => {
       aliveRef.current = true;
+      void call('harness.list', {}).then(res => {
+        if (!aliveRef.current) return;
+        const extra = (Array.isArray(res?.harnesses) ? res.harnesses : [])
+          .filter(x => x?.id)
+          .map(x => ({ id: x.id.startsWith('harness:') ? x.id : `harness:${x.id}`, label: x.name || x.id }));
+        if (extra.length > 0) setBackendOpts([...MA_BACKENDS, ...extra]);
+      }).catch(err => { console.debug?.('harness.list unavailable:', err?.message ?? err); });
       return () => { aliveRef.current = false; };
     }, []);
     useEffect(() => {
@@ -175,8 +183,8 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
           h('div', { className: 'as-row', style: { gap: '6px' } },
             h('select', { className: 'as-input as-grow', value: pickConnected(wsPick), onChange: e => setWsPick(e.target.value), 'data-testid': 'ma-ws-select' },
               ...connectedWs.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.name}${w.kind === 'sandbox' ? ' [Sandbox]' : ''}`))),
-            h('select', { className: 'as-input', style: { width: '140px', flex: 'none' }, value: backendPick, onChange: e => setBackendPick(e.target.value), 'data-testid': 'ma-backend-select' },
-              ...MA_BACKENDS.map(b => h('option', { key: b.id, value: b.id }, b.label)))),
+            h('select', { className: 'as-input', style: { width: '160px', flex: 'none' }, value: backendPick, onChange: e => setBackendPick(e.target.value), 'data-testid': 'ma-backend-select' },
+              ...backendOpts.map(b => h('option', { key: b.id, value: b.id }, b.label)))),
           h('textarea', {
             className: 'as-input', rows: 2, value: extraPrompt,
             placeholder: zh ? '补充执行要求（可选，系统会自动附带任务规格、子任务与最近评论）…' : 'Extra instruction (optional; spec, subtasks & comments are included)…',
