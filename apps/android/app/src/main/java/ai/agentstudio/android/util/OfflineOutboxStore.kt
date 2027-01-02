@@ -142,12 +142,13 @@ class OfflineOutboxStore(context: Context) {
         /** True when a failure is a transient connectivity/5xx issue that should be queued offline. */
         fun isQueueableOfflineError(err: Throwable?): Boolean {
             if (err == null) return false
-            if (err is java.io.IOException) return true
+            // Check StudioRpcException FIRST because it subclasses IOException.
             val rpcErr = err as? ai.agentstudio.android.data.StudioRpcException
             if (rpcErr != null) {
                 val status = rpcErr.httpStatus
                 return status == 0 || status >= 500 || status == 408
             }
+            if (err is java.io.IOException) return true
             val msg = err.message.orEmpty().lowercase()
             return msg.contains("timeout") || msg.contains("connect") || msg.contains("network") ||
                 msg.contains("unable to resolve host") || msg.contains("socket")

@@ -160,7 +160,7 @@ class WaveAA2AndroidSuperAppTest {
     }
 
     @Test
-    fun `AA2-0 and AA2-C MobileFilesOps handles split UTF-8 CJK chunks, version, file.search, and CAS file.upload`() {
+    fun `AA2-0 and AA2-C MobileFilesOps handles split UTF-8 CJK chunks, version, file search, and CAS file upload`() {
         val cjkText = "你好世界🚀Agent Studio 代码编辑测试\n第二行内容"
         val fullBytes = cjkText.toByteArray(Charsets.UTF_8)
         // Deliberately split right inside a 3-byte CJK / 4-byte emoji UTF-8 sequence!
@@ -221,6 +221,7 @@ class WaveAA2AndroidSuperAppTest {
 
             val written = MobileFilesOps.saveFileCas(rpc, profile, "ws-1", "src/App.kt", "fun ok() = true\n", expectedVersion = JsonPrimitive("v-42"))
             assertEquals(18L, written)
+            assertEquals(2, seenVersions.size)
             assertEquals(listOf("begin:src/App.kt:overwrite=true", "chunk", "commit"), uploadCalls)
             assertEquals("fun ok() = true\n", String(Base64.getDecoder().decode(uploadedB64), Charsets.UTF_8))
         }
