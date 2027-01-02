@@ -1,6 +1,6 @@
 // Owner-only Session Fork (`session.fork`) & Live Model Catalog (`session.models.available`, Wave M).
 // Enables T3-Code-grade thread forking with bounded context carry and mid-session cross-provider switching on Mobile & Desktop.
-import { requireThat, text } from '../store.mjs';
+import { StudioError, requireThat, text } from '../store.mjs';
 import { scrubOutput } from './code-agents-auth.mjs';
 import { handleCreateManagedSession } from './session-managed-rpc.mjs';
 import { resolveSessionWorkspaceAndProject } from './budget-ledger.mjs';
@@ -69,8 +69,11 @@ export async function handleSessionFork(principal, input, signal, deps = {}) {
 
   // Guard against accidental cross-project context carry when forking into an explicit workspace.
   let targetProjectId = resolved?.projectId ?? null;
-  if (projects && typeof projects.forWorkspace === 'function') {
-    const envProj = projects.forWorkspace(principal, envId)?.project_id ?? null;
+  const resolveProj = typeof projects?.resolveForWorkspace === 'function'
+    ? () => projects.resolveForWorkspace(principal, envId, { workspaces })
+    : (typeof projects?.forWorkspace === 'function' ? () => projects.forWorkspace(principal, envId) : null);
+  if (resolveProj) {
+    const envProj = resolveProj()?.project_id ?? null;
     if (input?.environment_id && resolved?.projectId && envProj && envProj !== resolved.projectId) {
       throw new StudioError('cross-project-fork-forbidden', 'cannot fork session history across different projects');
     }

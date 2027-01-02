@@ -6,7 +6,7 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'profile.apply', 'profile.create', 'profile.update', 'profile.remove', 'profile.import',
   'profile.quick_setup', 'profile.test_provider',
   'credential.set', 'credential.unset',
-  'host.register', 'host.remove', 'host.profile', 'host.bootstrap_token', 'host.daemon.upgrade',
+  'host.register', 'host.remove', 'host.profile', 'host.tags', 'host.bootstrap_token', 'host.daemon.upgrade',
   'host.mkdir', 'host.git.clone', 'host.docker.pull', 'host.sandbox.prewarm', 'host.sandbox.prewarm_policy',
   'project.create', 'project.update', 'project.archive', 'project.bind_workspace', 'project.unbind_workspace',
   'playbook.register', 'playbook.import', 'playbook.remove', 'workflow.resume',
@@ -17,8 +17,10 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'session.chat.history', 'session.chat.send', 'session.chat.cancel', 'session.fork', 'mobile.pair.info',
   'mobile.channels.list', 'mobile.channels.save',
   'terminal.open', 'terminal.write', 'terminal.resize', 'terminal.signal', 'terminal.close',
-  'dsh.models.upsert', 'agent_auth.login_start', 'agent_auth.login_submit', 'agent_auth.logout',
-  'agent_auth.adopt_cluster', 'agent_auth.pool.add', 'agent_auth.pool.remove', 'agent_auth.pool.update',
+  'dsh.models.upsert', 'dsh.models.sync_toggle',
+  'agent_auth.login_start', 'agent_auth.login_submit', 'agent_auth.login_cancel', 'agent_auth.logout',
+  'agent_auth.adopt_cluster', 'agent_auth.refresh_cluster',
+  'agent_auth.pool.save_slot', 'agent_auth.pool.activate', 'agent_auth.pool.failover', 'agent_auth.pool.remove_slot',
   'skills.save', 'skills.remove', 'skills.sync_workspace', 'queue.mutate',
   'mission.steer', 'mission.abort',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove',
@@ -86,7 +88,7 @@ export function assertOwnerGovernanceAllowed(method, via, { store, principal, in
       { store, principal },
     );
   }
-  if (method === 'host.refresh' && (args.profile_id !== undefined || args.executables !== undefined || args.install_root !== undefined || args.node !== undefined)) {
+  if (method === 'host.refresh' && (args.profile_id !== undefined || args.executables !== undefined || args.install_root !== undefined || args.node !== undefined || args.source !== undefined)) {
     rejectGovernance(
       method,
       'owner-only-governance',

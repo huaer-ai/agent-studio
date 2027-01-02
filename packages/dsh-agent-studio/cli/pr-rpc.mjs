@@ -1,6 +1,8 @@
 // Owner RPC & Layer 2 orchestrator handlers for Phase B M4 PR / CI / Review Comment Reactions (`pr.*`).
-import { StudioError, fields, requireThat, text } from '../store.mjs';
+import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
+import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
 import { attachTaskArtifact, validateTaskArtifactLink } from './assistant-tasks-rpc.mjs';
+import { parseForgeRemote } from './pr-delivery.mjs';
 
 const CONTROL_ALIASES = new Map([
   ['pr.pause', 'pause'],
@@ -11,7 +13,30 @@ const CONTROL_ALIASES = new Map([
   ['pr.unbind', 'unbind'],
 ]);
 
-export async function dispatchPrRpc(method, input, signal, principal, { prReactions, assistantTasks, projects, workspaces, via = null }) {
+async function inferRemoteForBind(principal, envId, { workspaces, git, signal }) {
+  if (!git || !workspaces?.get) return null;
+  let ws = null;
+  try { ws = workspaces.get(principal, envId); } catch (err) {
+    console.warn('agent-studio: pr.bind workspace lookup skipped:', err?.message ?? err);
+    return null;
+  }
+  if (!ws || ws.state !== EnvironmentState.ready || ws.connection?.state !== ChannelState.connected) return null;
+  try {
+    const gitSvc = git.for(ws.anchor_path);
+    if (typeof gitSvc?.run !== 'function') return null;
+    const opts = { cwd: gitSvc.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 16 * 1024, signal };
+    const remoteRes = await gitSvc.run([gitSvc.git || 'git', ...BASE_CONFIG, 'remote', 'get-url', 'origin'], opts);
+    const parsed = remoteRes.exitCode === 0 ? parseForgeRemote(remoteRes.stdout) : null;
+    const brRes = await gitSvc.run([gitSvc.git || 'git', ...BASE_CONFIG, 'rev-parse', '--abbrev-ref', 'HEAD'], opts);
+    const branch = brRes.exitCode === 0 ? brRes.stdout.trim() : '';
+    return { ...(parsed || {}), ...(branch && branch !== 'HEAD' ? { branch } : {}) };
+  } catch (err) {
+    console.warn('agent-studio: pr.bind remote inference skipped:', err?.message ?? err);
+    return null;
+  }
+}
+
+export async function dispatchPrRpc(method, input, signal, principal, { prReactions, assistantTasks, projects, workspaces, git = null, via = null }) {
   if (!method.startsWith('pr.')) return undefined;
   requireThat(Boolean(prReactions), 'pr-reactions-unavailable', 'PR reaction service is not mounted');
 
@@ -20,14 +45,20 @@ export async function dispatchPrRpc(method, input, signal, principal, { prReacti
     const envId = text(input.environment_id ?? input.workspace_id, 'environment_id');
     const taskId = input.task_id ? text(input.task_id, 'task_id', 128) : null;
     if (taskId) validateTaskArtifactLink(principal, { taskId, environmentId: envId, assistantTasks, projects, workspaces });
+    const needsRemote = !input.pr_url && (!input.host || !input.repo);
+    const inferred = needsRemote ? await inferRemoteForBind(principal, envId, { workspaces, git, signal }) : null;
+    const provider = input.provider !== undefined ? text(input.provider, 'provider', 20) : inferred?.provider;
+    const host = input.host !== undefined ? text(input.host, 'host', 256) : inferred?.host;
+    const repo = input.repo !== undefined ? text(input.repo, 'repo', 300) : inferred?.repo;
+    const branch = input.branch !== undefined ? text(input.branch, 'branch', 200) : (!input.pr_url && input.pr_number === undefined ? inferred?.branch : undefined);
     const bound = await prReactions.bind(principal, {
       environment_id: envId,
-      ...(input.provider !== undefined ? { provider: text(input.provider, 'provider', 20) } : {}),
-      ...(input.host !== undefined ? { host: text(input.host, 'host', 256) } : {}),
-      ...(input.repo !== undefined ? { repo: text(input.repo, 'repo', 300) } : {}),
+      ...(provider ? { provider } : {}),
+      ...(host ? { host } : {}),
+      ...(repo ? { repo } : {}),
       ...(input.pr_number !== undefined ? { pr_number: input.pr_number } : {}),
       ...(input.pr_url !== undefined ? { pr_url: text(input.pr_url, 'pr_url', 512) } : {}),
-      ...(input.branch !== undefined ? { branch: text(input.branch, 'branch', 200) } : {}),
+      ...(branch ? { branch } : {}),
       ...(input.policy !== undefined ? { policy: input.policy } : {}),
     }, { signal });
     if (taskId && bound?.binding_id) {

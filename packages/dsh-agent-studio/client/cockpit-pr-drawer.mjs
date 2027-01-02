@@ -240,7 +240,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
             small: true, pressed: subTab === 'pr', onClick: () => setSubTab('pr'), testId: 'cockpit-pr-subtab-pr',
           }),
           h(Button, {
-            label: `${t.cockpitPrSubTabGuide ?? '审阅导览'}`,
+            label: `${t.cockpitPrSubTabGuide ?? 'Review Guide'}`,
             small: true, pressed: subTab === 'guide', onClick: () => setSubTab('guide'), testId: 'cockpit-pr-subtab-guide',
           }),
           h(Button, {

@@ -197,7 +197,7 @@ export function createStudioTriageBridge(ctx, {
     return { llm, selected, provider, model, source: 'dsh_auxiliary' };
   }
 
-  async function runTriage({ systemPrompt, userPrompt, project_id = null, environment_id = null, signal } = {}) {
+  async function streamZeroToolText({ systemPrompt, userPrompt, project_id = null, environment_id = null, maxTokens = 1024, signal } = {}) {
     const { llm, selected, provider, model } = await resolveValidRoute(signal);
     const userMsg = {
       role: 'user',
@@ -207,8 +207,8 @@ export function createStudioTriageBridge(ctx, {
       { project_id, environment_id, source: 'auxiliary_triage' },
       async () => {
         if (typeof llm.prepareCall === 'function') {
-          const call = await llm.prepareCall({ provider, model, maxTokens: 1024 }, signal, selected.configure);
-          const baseConfig = call?.config && typeof call.config === 'object' ? call.config : { provider, model, maxTokens: 1024 };
+          const call = await llm.prepareCall({ provider, model, maxTokens }, signal, selected.configure);
+          const baseConfig = call?.config && typeof call.config === 'object' ? call.config : { provider, model, maxTokens };
           // Omit `tools` (matches DSH dsh-session-title-llm): zero tools available AND avoids serializing `"tools": []` in dsh-llm-deepseek.
           return call.stream({ ...baseConfig, system: systemPrompt, messages: [userMsg], signal });
         }
@@ -231,6 +231,11 @@ export function createStudioTriageBridge(ctx, {
       else if (chunk?.type === 'text' && typeof chunk.text === 'string') output += chunk.text;
       else if (typeof chunk?.delta === 'string') output += chunk.delta;
     }
+    return { output, provider, model };
+  }
+
+  async function runTriage({ systemPrompt, userPrompt, project_id = null, environment_id = null, signal } = {}) {
+    const { output, provider, model } = await streamZeroToolText({ systemPrompt, userPrompt, project_id, environment_id, maxTokens: 1024, signal });
     const parsed = parseTriageJson(output);
     if (!parsed) throw new StudioError('triage-malformed-output', 'studio-triage model returned non-JSON output');
     return {
@@ -240,6 +245,23 @@ export function createStudioTriageBridge(ctx, {
       requires_human: Boolean(parsed.requires_human),
       model: `${provider}/${model}`,
     };
+  }
+
+  async function runJsonPrompt({ systemPrompt, userPrompt, project_id = null, environment_id = null, maxTokens = 768, signal } = {}) {
+    const { output } = await streamZeroToolText({ systemPrompt, userPrompt, project_id, environment_id, maxTokens, signal });
+    const trimmed = String(output ?? '').trim();
+    const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const candidate = fence ? fence[1].trim() : trimmed;
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try {
+      const parsed = JSON.parse(candidate.slice(start, end + 1));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch (err) {
+      logger?.debug?.('agent-studio: runJsonPrompt JSON parse skipped: %s', err?.message ?? err);
+      return null;
+    }
   }
 
   async function getStatus(signal) {
@@ -278,6 +300,7 @@ export function createStudioTriageBridge(ctx, {
 
   return {
     runTriage,
+    runJsonPrompt,
     getStatus,
     ready: () => bindPromise,
     isBound: () => Boolean(slot),

@@ -96,13 +96,22 @@ cleanup() {
 }
 trap cleanup INT TERM
 
+PROBE_HOST="$HOST"
+if [[ "$PROBE_HOST" == "0.0.0.0" ]]; then
+  PROBE_HOST="127.0.0.1"
+elif [[ "$PROBE_HOST" == "::" ]]; then
+  PROBE_HOST="[::1]"
+elif [[ "$PROBE_HOST" == *:* && "$PROBE_HOST" != \[*\] ]]; then
+  PROBE_HOST="[${PROBE_HOST}]"
+fi
+
 READY=0
 for _ in $(seq 1 45); do
   if ! kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     echo "[quickstart] Agent Studio exited prematurely." >&2
     exit 1
   fi
-  if curl -fsS "http://${HOST}:${PORT}/readyz" >/dev/null 2>&1; then
+  if curl --noproxy '*' -fsS "http://${PROBE_HOST}:${PORT}/readyz" >/dev/null 2>&1; then
     READY=1
     break
   fi

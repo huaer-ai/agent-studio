@@ -8,7 +8,7 @@ import { twsConnectTerminal } from './terminal-ws-client.mjs';
 
 export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
-  const { useState, useEffect, useRef } = React;
+  const { useState, useEffect, useRef, useMemo = fn => fn() } = React;
 
   return function CockpitTerminalDrawer({ t, workspace, onOpenPreviewPort, onSendPrompt, onClose }) {
     const [terms, setTerms] = useState([]);
@@ -249,9 +249,9 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
     const activeEntry = activeId ? getBufEntry(activeId) : null;
     const isRunning = activeTerm?.state === 'running';
-    const lines = activeEntry ? taRenderSpans(activeEntry.buf) : [[]];
+    const lines = useMemo(() => (activeEntry ? taRenderSpans(activeEntry.buf) : [[]]), [activeId, renderTick]);
+    const matchCount = useMemo(() => (searchOpen && activeTerm ? ctmCountSearchMatches(lines, searchQuery) : 0), [searchOpen, Boolean(activeTerm), lines, searchQuery]);
     const cursor = activeEntry && isRunning ? { ...taCursorPos(activeEntry.buf), focused } : null;
-    void renderTick;
 
     const handleKeyDown = ev => {
       if (!activeId || !isRunning || composingRef.current || ev.isComposing || ev.keyCode === 229) return;
@@ -418,7 +418,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
       error ? h(Problem, { t, error, testId: 'terminal-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'terminal-feedback' }, feedback) : null,
-      searchOpen && activeTerm ? ctmRenderSearchBar({ React, Button, t, query: searchQuery, setQuery: setSearchQuery, matchCount: ctmCountSearchMatches(lines, searchQuery), onClose: () => { setSearchOpen(false); setSearchQuery(''); } }) : null,
+      searchOpen && activeTerm ? ctmRenderSearchBar({ React, Button, t, query: searchQuery, setQuery: setSearchQuery, matchCount, onClose: () => { setSearchOpen(false); setSearchQuery(''); } }) : null,
 
       loading && !activeTerm
         ? h('div', { className: 'as-muted', style: { padding: '12px 4px' } }, t.terminalConnecting ?? 'Starting interactive PTY shell…')

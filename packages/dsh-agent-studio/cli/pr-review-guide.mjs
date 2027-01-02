@@ -1,7 +1,7 @@
 // Guided PR & Workspace Diff Review Tour (`pr.review_guide`, Wave M).
 // Produces an instant, deterministic, risk-prioritized review walkthrough across Desktop PR Drawer & Native Android.
 import { ChannelState, EnvironmentState, requireThat, text } from '../store.mjs';
-import { BASE_CONFIG, BASE_ENV } from '../git/git-parse.mjs';
+import { BASE_CONFIG, BASE_ENV, BRANCH } from '../git/git-parse.mjs';
 
 const SECURITY_KERNEL_RE = /(?:^|\/)(?:\.github\/workflows\/|kernel\.yaml$|KERNEL\.md$|AndroidManifest\.xml$|network_security_config\.xml$|store-migrations\.|governance-guard\.|audit-hygiene\.|egress\/|sandbox\/|verifier|auth|security|secret|crypto|permission|policy|guard|ssrf)/i;
 const TEST_RE = /(?:^|\/)(?:acceptance\/|test\/|tests\/|__tests__\/)|(?:\.test\.|_test\.go$|Test\.kt$|Test\.java$|\.spec\.)/i;
@@ -157,12 +157,28 @@ export function buildGuideFromEntries(entries = [], { branch = '', base = '', co
   };
 }
 
+function sanitizeRefName(raw, fallback = '') {
+  const clean = String(raw ?? '').trim().replace(/^origin\//, '');
+  if (!clean || clean.startsWith('-') || !BRANCH.test(clean)) return fallback;
+  return clean;
+}
+
 async function runGit(gitSvc, args, { signal } = {}) {
-  const exec = gitSvc?.exec ?? gitSvc?._exec;
-  if (typeof exec !== 'function') return { exitCode: 1, stdout: '' };
   try {
+    if (typeof gitSvc?.run === 'function') {
+      const bin = gitSvc.git || 'git';
+      return await gitSvc.run([bin, ...BASE_CONFIG, ...args], {
+        cwd: gitSvc.root,
+        env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' },
+        maxBytes: 256 * 1024,
+        signal,
+      });
+    }
+    const exec = gitSvc?.exec ?? gitSvc?._exec;
+    if (typeof exec !== 'function') return { exitCode: 1, stdout: '' };
     return await exec([...BASE_CONFIG, ...args], { env: BASE_ENV, signal });
-  } catch {
+  } catch (err) {
+    console.warn('agent-studio: pr.review_guide git step skipped:', err?.message ?? err);
     return { exitCode: 1, stdout: '' };
   }
 }
@@ -227,25 +243,32 @@ export async function generateWorkspaceReviewGuide(principal, input, { workspace
   const gitSvc = git.for(ws.anchor_path);
   if (typeof gitSvc?.guard === 'function') await gitSvc.guard(signal, { fresh: true });
 
-  const status = typeof gitSvc.status === 'function' ? await gitSvc.status(signal) : { branch: '', staged: [], unstaged: [], untracked: [] };
-  const branch = String(status?.branch || ws?.worktree?.branch || '');
-  let base = input?.base ? text(input.base, 'base', 128) : '';
-  if (!base) {
+  const status = typeof gitSvc.status === 'function' ? await gitSvc.status(signal) : { branch: '', entries: [], staged: [], unstaged: [], untracked: [] };
+  const rawBranch = typeof status?.branch === 'string'
+    ? status.branch
+    : (status?.branch?.detached ? 'HEAD' : (status?.branch?.head || ''));
+  const branch = String(rawBranch || ws?.worktree?.branch || '').trim();
+  let base = '';
+  if (input?.base !== undefined && input?.base !== null && String(input.base).trim() !== '') {
+    const rawBase = text(input.base, 'base', 128);
+    requireThat(!rawBase.startsWith('-') && BRANCH.test(rawBase), 'invalid-input', 'base must be a valid branch name');
+    base = rawBase;
+  } else {
     const sym = await runGit(gitSvc, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { signal });
-    base = sym.exitCode === 0 && sym.stdout.trim() ? sym.stdout.trim().replace(/^origin\//, '') : 'main';
+    base = sym.exitCode === 0 ? sanitizeRefName(sym.stdout, 'main') : 'main';
   }
 
   const byPath = new Map();
   let scope = 'working_tree';
   const commits = [];
 
-  if (branch && branch !== base && branch !== 'HEAD') {
-    let num = await runGit(gitSvc, ['diff', '--numstat', `origin/${base}...HEAD`], { signal });
-    if (num.exitCode !== 0) num = await runGit(gitSvc, ['diff', '--numstat', `${base}...HEAD`], { signal });
+  if (branch && branch !== base && branch !== 'HEAD' && branch !== '(detached)') {
+    let num = await runGit(gitSvc, ['diff', '--numstat', `origin/${base}...HEAD`, '--'], { signal });
+    if (num.exitCode !== 0) num = await runGit(gitSvc, ['diff', '--numstat', `${base}...HEAD`, '--'], { signal });
     if (num.exitCode === 0 && num.stdout.trim()) {
       scope = 'branch_vs_base';
       for (const [p, v] of parseNumstat(num.stdout)) byPath.set(p, { ...v, status: 'M' });
-      const logRes = await runGit(gitSvc, ['log', '--oneline', '-n', '10', `${base}..HEAD`], { signal });
+      const logRes = await runGit(gitSvc, ['log', '--oneline', '-n', '10', `${base}..HEAD`, '--'], { signal });
       if (logRes.exitCode === 0) {
         for (const l of logRes.stdout.split('\n')) if (l.trim()) commits.push(l.trim());
       }
@@ -253,18 +276,24 @@ export async function generateWorkspaceReviewGuide(principal, input, { workspace
   }
 
   // Merge live staged + unstaged + untracked changes so mid-work review guide always works too
-  const wtNum = await runGit(gitSvc, ['diff', '--numstat', 'HEAD'], { signal });
+  const wtNum = await runGit(gitSvc, ['diff', '--numstat', 'HEAD', '--'], { signal });
   if (wtNum.exitCode === 0 && wtNum.stdout.trim()) {
     for (const [p, v] of parseNumstat(wtNum.stdout)) {
       if (!byPath.has(p)) byPath.set(p, { ...v, status: 'M' });
     }
   }
-  for (const f of [...(status?.staged ?? []), ...(status?.unstaged ?? []), ...(status?.untracked ?? [])]) {
+  const statusItems = [
+    ...(Array.isArray(status?.entries) ? status.entries : []),
+    ...(Array.isArray(status?.staged) ? status.staged : []),
+    ...(Array.isArray(status?.unstaged) ? status.unstaged : []),
+    ...(Array.isArray(status?.untracked) ? status.untracked : []),
+  ];
+  for (const f of statusItems) {
     const p = String(f?.path ?? '').trim();
-    if (!p) continue;
-    if (!byPath.has(p)) {
-      byPath.set(p, { path: p, insertions: 0, deletions: 0, status: f.untracked ? '?' : (f.status || 'M') });
-    }
+    if (!p || byPath.has(p)) continue;
+    const isUntracked = f.untracked === true || f.kind === 'untracked';
+    const stCode = isUntracked ? '?' : (f.status || (f.kind === 'added' ? 'A' : f.kind === 'deleted' ? 'D' : f.kind === 'renamed' ? 'R' : 'M'));
+    byPath.set(p, { path: p, insertions: 0, deletions: 0, status: stCode });
   }
 
   const baseGuide = {

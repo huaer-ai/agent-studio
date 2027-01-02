@@ -71,6 +71,7 @@ export function handleTerminalUpgrade(req, socket, head, { admit, manager = shar
   let hb = null;
   let detach = null;
   let peerSignal = null;
+  let onData = null;
 
   const sendRaw = frame => {
     if (closed || socket.destroyed || !socket.writable) { cleanup(); return; }
@@ -85,7 +86,7 @@ export function handleTerminalUpgrade(req, socket, head, { admit, manager = shar
     closed = true;
     if (hb !== null) { clearInterval(hb); hb = null; }
     detach?.();
-    socket.off?.('data', onData);
+    if (onData) socket.off?.('data', onData);
     socket.off?.('close', cleanup);
     socket.off?.('end', cleanup);
     peerSignal?.removeEventListener?.('abort', onPeerAbort);
@@ -227,7 +228,7 @@ export function handleTerminalUpgrade(req, socket, head, { admit, manager = shar
     }
   };
 
-  const onData = chunk => {
+  onData = chunk => {
     if (closed) return;
     rxBuf = rxBuf.length > 0 ? Buffer.concat([rxBuf, chunk]) : Buffer.from(chunk);
     processBuffer();

@@ -150,5 +150,9 @@ export function publishMutatingRpcEvent(hub, method, input, value) {
     if (method === 'inbox.settle' && Array.isArray(value?.settled_triage_ids) && value.settled_triage_ids.length > 0) {
       hub.publish({ topic: 'assistant', action: 'triage_settled', resource_id: value.settled_triage_ids[0] });
     }
+    const cardTriageId = value?.triage_item?.triage_id ?? value?.decision_card?.triage_item?.triage_id ?? null;
+    if ((method === 'race.verify' || method === 'race.decision_card') && cardTriageId) {
+      hub.publish({ topic: 'assistant', action: 'triage_ingested', resource_id: cardTriageId });
+    }
   } catch (err) { console.warn('owner_events publish failed:', err?.message ?? err); }
 }

@@ -3,7 +3,7 @@
 // ranks candidates deterministically, and emits a secret-redacted Morning Decision Card into the Attention Inbox.
 import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
 import { redact } from '../git/git-parse.mjs';
-import { loadWorkspaceRaces, saveWorkspaceRaces } from './parallel-race.mjs';
+import { loadWorkspaceRaces, mutateWorkspaceRace } from './parallel-race.mjs';
 
 export const RACE_VERIFY_RPC_METHODS = Object.freeze([
   'race.verify',
@@ -97,18 +97,59 @@ function findRaceRecord(store, workspaceId, raceId) {
   return { races, idx, race: races[idx] };
 }
 
-export async function emitRaceDecisionCard(principal, input, { workspaces, projects, assistantTriage, store, signal } = {}) {
+function enrichCandidatesForRanking(principal, race, { coordinator, runLineage } = {}) {
+  const rawLive = coordinator?.list?.(principal) ?? [];
+  const decorated = runLineage?.decorateRuns ? runLineage.decorateRuns(rawLive) : rawLive;
+  const liveById = new Map(decorated.map(r => [r.run_id ?? r.id, r]));
+  return (race.candidates ?? []).map(c => {
+    let run = c.run_id ? (liveById.get(c.run_id) ?? null) : null;
+    if (!run && c.run_id && runLineage?.journal?.hasTables?.() && typeof runLineage.journal.getRun === 'function') {
+      try { run = runLineage.journal.getRun(principal, c.run_id); }
+      catch (err) { console.warn('race verify run lookup skipped:', err?.message ?? err); }
+    }
+    return {
+      ...c,
+      state: c.spawn_error ? 'failed' : (run?.state ?? c.state ?? (c.removed ? 'removed' : 'unknown')),
+      diff_summary: run?.diff_summary ?? c.diff_summary ?? null,
+      usage_summary: run?.usage_summary ?? c.usage_summary ?? null,
+    };
+  });
+}
+
+function resolveDefaultVerifierBackend(srcWs, race, daemons) {
+  const supported = ['codex', 'claude-code', 'opencode', 'agy'];
+  const info = daemons?.getClient?.(srcWs.host_id)?.sandboxInfo ?? null;
+  const installed = supported.filter(b => {
+    const t = info?.tools?.[b] ?? info?.clis?.[b];
+    return t === true || t?.installed === true || t?.available === true;
+  });
+  const candBackends = new Set((race.candidates ?? []).map(c => String(c?.backend ?? '')).filter(Boolean));
+  if (installed.length > 0) {
+    return installed.find(b => !candBackends.has(b)) ?? installed[0];
+  }
+  const candSupported = supported.find(b => candBackends.has(b));
+  return candSupported ?? 'codex';
+}
+
+export async function emitRaceDecisionCard(principal, input, { workspaces, projects, assistantTriage, coordinator, runLineage, store, signal } = {}) {
   fields(input, ['workspace_id', 'race_id'], ['workspace_id', 'race_id']);
   const wsId = text(input.workspace_id, 'workspace_id');
   const raceId = text(input.race_id, 'race_id');
   const ws = workspaces.get(principal, wsId);
-  const { races, idx, race } = findRaceRecord(store, wsId, raceId);
-  const built = buildRaceDecisionSummary(race, ws.name);
-  race.recommended_candidate_id = built.recommendedCandidateId;
+  const { race } = findRaceRecord(store, wsId, raceId);
+  const enrichedRace = { ...race, candidates: enrichCandidatesForRanking(principal, race, { coordinator, runLineage }) };
+  const built = buildRaceDecisionSummary(enrichedRace, ws.name);
 
   let triageItem = null;
   if (assistantTriage && typeof assistantTriage.ingestEvent === 'function') {
-    const project = projects?.findByWorkspace?.(principal, wsId) ?? null;
+    const project = projects?.resolveForWorkspace?.(principal, wsId, { workspaces })
+      ?? projects?.findByWorkspace?.(principal, wsId)
+      ?? null;
+    try {
+      assistantTriage.autoResolveByDedupePrefix?.(principal, `race-decision:${raceId}`, { state: 'dismissed' });
+    } catch (err) {
+      console.warn('race.decision_card prior triage dismiss skipped:', err?.message ?? err);
+    }
     const ingested = await assistantTriage.ingestEvent(principal, {
       source_kind: 'run_terminal',
       ...(project?.project_id ? { project_id: project.project_id } : {}),
@@ -122,7 +163,7 @@ export async function emitRaceDecisionCard(principal, input, { workspaces, proje
         workspace_name: ws.name,
         recommended_candidate_id: built.recommendedCandidateId,
         summary: built.summary,
-        candidates: (race.candidates ?? []).map(c => ({
+        candidates: enrichedRace.candidates.map(c => ({
           id: c.id,
           label: c.label || c.backend,
           backend: c.backend,
@@ -133,13 +174,15 @@ export async function emitRaceDecisionCard(principal, input, { workspaces, proje
       },
     }, { signal });
     triageItem = ingested?.item ?? null;
-    if (triageItem?.triage_id) {
-      race.decision_card_triage_id = triageItem.triage_id;
-      race.decision_card_at = new Date().toISOString();
-    }
   }
-  races[idx] = race;
-  saveWorkspaceRaces(store, wsId, races);
+  mutateWorkspaceRace(store, wsId, raceId, fresh => {
+    fresh.recommended_candidate_id = built.recommendedCandidateId;
+    if (triageItem?.triage_id) {
+      fresh.decision_card_triage_id = triageItem.triage_id;
+      fresh.decision_card_at = new Date().toISOString();
+    }
+    return fresh;
+  });
   store?.audit?.(principal, 'race.decision_card', raceId, 'ok', {
     workspace_id: wsId,
     recommended_candidate_id: built.recommendedCandidateId,
@@ -158,12 +201,11 @@ export async function emitRaceDecisionCard(principal, input, { workspaces, proje
 /** Run isolated Linux VFS :ro Verifier on one or all completed candidates of a Parallel Race and emit Morning Decision Card. */
 export async function verifyRaceCandidates(principal, input, deps = {}) {
   fields(input, ['workspace_id', 'race_id', 'candidate_id', 'backend', 'model', 'prompt', 'emit_decision_card'], ['workspace_id', 'race_id']);
-  const { workspaces, autopilot, dshModelSync, store, signal } = deps;
+  const { workspaces, autopilot, dshModelSync, daemons, coordinator, runLineage, store, signal } = deps;
   requireThat(Boolean(autopilot && typeof autopilot.runStandaloneVerifier === 'function'), 'autopilot-unavailable', ':ro Verifier runtime is unavailable');
   const wsId = text(input.workspace_id, 'workspace_id');
   const raceId = text(input.race_id, 'race_id');
   const onlyCandId = input.candidate_id ? text(input.candidate_id, 'candidate_id', 64) : null;
-  const backend = input.backend ? text(input.backend, 'backend', 64) : 'codex';
   const model = input.model ? text(input.model, 'model', 160) : '';
   const prompt = input.prompt ? text(input.prompt, 'prompt', 4000) : DEFAULT_VERIFY_PROMPT;
   const emitCard = input.emit_decision_card !== false;
@@ -174,7 +216,8 @@ export async function verifyRaceCandidates(principal, input, deps = {}) {
     await dshModelSync.refresh().catch(err => console.warn('race.verify dshModelSync refresh skipped:', err?.message ?? err));
   }
 
-  const { races, idx, race } = findRaceRecord(store, wsId, raceId);
+  const { race } = findRaceRecord(store, wsId, raceId);
+  const backend = input.backend ? text(input.backend, 'backend', 64) : resolveDefaultVerifierBackend(srcWs, race, daemons);
   const targets = (race.candidates ?? []).filter(c => {
     if (!c || c.removed || !c.workspace_id) return false;
     if (onlyCandId && c.id !== onlyCandId) return false;
@@ -194,16 +237,21 @@ export async function verifyRaceCandidates(principal, input, deps = {}) {
       prompt,
     }, { signal });
     const normalized = normalizeVerifierResult(rawVer, backend);
-    cand.verifier_result = normalized;
-    races[idx] = race;
-    saveWorkspaceRaces(store, wsId, races);
+    mutateWorkspaceRace(store, wsId, raceId, fresh => {
+      const hit = (fresh.candidates ?? []).find(x => x.id === cand.id);
+      if (hit) hit.verifier_result = normalized;
+      return fresh;
+    });
     results.push({ candidate_id: cand.id, label: cand.label || cand.backend, verifier_result: normalized });
   }
 
-  const ranked = rankRaceCandidates(race.candidates);
-  race.recommended_candidate_id = ranked.recommendedCandidateId;
-  races[idx] = race;
-  saveWorkspaceRaces(store, wsId, races);
+  const latestRace = findRaceRecord(store, wsId, raceId).race;
+  const enrichedCands = enrichCandidatesForRanking(principal, latestRace, { coordinator, runLineage });
+  const ranked = rankRaceCandidates(enrichedCands);
+  mutateWorkspaceRace(store, wsId, raceId, fresh => {
+    fresh.recommended_candidate_id = ranked.recommendedCandidateId;
+    return fresh;
+  });
 
   let decisionCard = null;
   if (emitCard) {
