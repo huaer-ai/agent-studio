@@ -57,6 +57,7 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkTaskDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -91,16 +92,19 @@ fun TasksScreen(
     var tasks by remember(profile.id) { mutableStateOf(cached?.tasks ?: emptyList()) }
     var projects by remember(profile.id) { mutableStateOf(cached?.projects ?: emptyList()) }
     var selectedProjectId by remember { mutableStateOf<String?>(null) }
-    var selectedColId by remember { mutableStateOf("in_progress") }
+    var selectedColId by remember(profile.id) { mutableStateOf("in_progress") }
+    var autoPickedInitialCol by remember(profile.id) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var showCreate by remember { mutableStateOf(false) }
+    var reloadJob by remember { mutableStateOf<Job?>(null) }
 
     fun reload() {
+        reloadJob?.cancel()
         loading = true
         errorMsg = null
-        scope.launch {
+        reloadJob = scope.launch {
             runCatching {
                 coroutineScope {
                     val pDef = async { runCatching { repository.loadProjects(profile) }.getOrDefault(emptyList()) }
@@ -110,8 +114,20 @@ fun TasksScreen(
                     projects = loadedProjects
                     tasks = loadedTasks
                     snapshotCache?.saveTasks(profile.id, loadedTasks, loadedProjects)
+                    if (!autoPickedInitialCol && loadedTasks.isNotEmpty()) {
+                        autoPickedInitialCol = true
+                        val curCol = KANBAN_COLUMNS.firstOrNull { it.id == selectedColId }
+                        if (curCol == null || loadedTasks.none { it.status in curCol.statuses }) {
+                            val preferred = listOf("waiting_human", "in_progress", "todo", "done")
+                            val firstNonEmpty = preferred.firstOrNull { colId ->
+                                val col = KANBAN_COLUMNS.firstOrNull { it.id == colId }
+                                col != null && loadedTasks.any { it.status in col.statuses }
+                            }
+                            if (firstNonEmpty != null) selectedColId = firstNonEmpty
+                        }
+                    }
                 }
-            }.onFailure { errorMsg = it.message ?: "加载任务失败" }
+            }.onFailure { errorMsg = it.message ?: "加载任务失败（显示本地缓存）" }
             loading = false
         }
     }
@@ -259,8 +275,8 @@ fun TasksScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
                                 runCatching { repository.updateTask(profile, task.taskId, status = nextStatus) }
-                                    .onFailure { errorMsg = it.message }
-                                reload()
+                                    .onSuccess { reload() }
+                                    .onFailure { errorMsg = it.message ?: "更新任务状态失败" }
                             }
                         },
                     )
@@ -301,8 +317,8 @@ fun TasksScreen(
                             projectId = selectedProjectId?.takeIf { it != "__none__" },
                             notes = notes,
                         )
-                    }.onFailure { errorMsg = it.message }
-                    reload()
+                    }.onSuccess { reload() }
+                        .onFailure { errorMsg = it.message ?: "创建任务失败" }
                 }
             },
         )

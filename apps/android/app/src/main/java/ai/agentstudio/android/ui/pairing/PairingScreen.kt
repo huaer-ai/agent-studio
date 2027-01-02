@@ -17,11 +17,14 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -30,6 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -123,6 +127,8 @@ fun PairingScreen(
         }
     }
 
+    var pendingRemove by remember { mutableStateOf<ai.agentstudio.android.data.ConsoleProfile?>(null) }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -146,7 +152,7 @@ fun PairingScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                text = "瘦客户端直连模式（参考 T3 Code）：本地不运行沙箱或存储上游真密钥，所有凭据经 Android Keystore 硬件加密保存。",
+                text = "原生瘦客户端：本地不运行沙箱或存储上游真密钥，所有凭据经 Android Keystore 硬件加密保存。配对码入口：桌面端「工作台 → 通知/审批 → 显示配对二维码」。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -286,45 +292,76 @@ fun PairingScreen(
                             onConnected()
                         },
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(item.name, fontWeight = FontWeight.SemiBold)
+                        Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(item.name, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            text = if (item.isCleartext) "HTTP 直连" else "HTTPS",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (item.isCleartext) StudioColors.Warn else StudioColors.Ok,
+                                        )
+                                    }
                                     Text(
-                                        text = if (item.isCleartext) "HTTP 直连" else "HTTPS",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (item.isCleartext) StudioColors.Warn else StudioColors.Ok,
+                                        item.origin,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                if (isActive) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = "当前", tint = StudioColors.Ok)
+                                }
+                                IconButton(onClick = { pendingRemove = item }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "移除")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
                                 Text(
-                                    item.origin,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    "生物识别审批门禁",
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                            }
-                            if (isActive) {
-                                Icon(Icons.Default.CheckCircle, contentDescription = "当前", tint = StudioColors.Ok)
-                            }
-                            IconButton(
-                                onClick = {
-                                    consoleStore.removeConsole(item.id)
-                                    channelStore.removeConsole(item.id)
-                                    repository.rpc.cookieJar.clearHost(item.origin)
-                                    runCatching { CookieManager.getInstance().removeAllCookies(null) }
-                                    onConsoleRemoved(item.id)
-                                },
-                            ) {
-                                Icon(Icons.Default.Delete, contentDescription = "移除")
+                                Switch(
+                                    checked = item.requireBiometricForApprovals,
+                                    onCheckedChange = { enabled -> consoleStore.setBiometricRequired(item.id, enabled) },
+                                )
                             }
                         }
                     }
                 }
+                storeState.activeProfile?.let { active ->
+                    HorizontalDivider()
+                    AppUpdateCard(profile = active, rpc = repository.rpc)
+                }
             }
         }
+    }
+
+    val toDelete = pendingRemove
+    if (toDelete != null) {
+        AlertDialog(
+            onDismissRequest = { pendingRemove = null },
+            title = { Text("确认移除控制台？") },
+            text = { Text("将清除本地加密保存的「${toDelete.name}」凭据、备用通道与缓存快照，操作不可撤销。") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Danger),
+                    onClick = {
+                        pendingRemove = null
+                        consoleStore.removeConsole(toDelete.id)
+                        channelStore.removeConsole(toDelete.id)
+                        repository.rpc.cookieJar.clearHost(toDelete.origin)
+                        runCatching { CookieManager.getInstance().removeAllCookies(null) }
+                        onConsoleRemoved(toDelete.id)
+                    },
+                ) { Text("确认移除") }
+            },
+            dismissButton = { TextButton(onClick = { pendingRemove = null }) { Text("取消") } },
+        )
     }
 }

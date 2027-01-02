@@ -11,7 +11,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -34,10 +37,16 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         consumeIntent(intent)
-        requestNotificationPermissionIfNeeded()
 
         val app = application as StudioApp
         setContent {
+            val storeState by app.consoleStore.state.collectAsState()
+            LaunchedEffect(storeState.activeProfile?.id) {
+                // Defer POST_NOTIFICATIONS permission prompt until after a console is paired (P1-9).
+                if (storeState.activeProfile != null) {
+                    requestNotificationPermissionIfNeeded()
+                }
+            }
             val darkTheme = isSystemInDarkTheme()
             SideEffect {
                 enableEdgeToEdge(

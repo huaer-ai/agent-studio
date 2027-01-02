@@ -2,6 +2,11 @@ package ai.agentstudio.android.util
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRpcClient
@@ -32,9 +37,16 @@ data class ServerApkRelease(
     val downloadPath: String = "/agent-studio/android.apk",
 )
 
+enum class InstallLaunchOutcome {
+    LAUNCHED,
+    NEEDS_UNKNOWN_SOURCES_PERMISSION,
+}
+
 /**
- * Self-hosted Android APK update checker & SHA-256 verified downloader (Wave T).
- * Downloads exclusively from the user's own authenticated control plane (zero third-party relays).
+ * Self-hosted Android APK update checker & cryptographically verified downloader (Wave T + Wave U1).
+ * - Disables redirects & SSL downgrade redirects so MITM/proxy redirects cannot hijack downloads.
+ * - Verifies ZIP magic, SHA-256 checksum, identical `packageName`, and matching signing certificate
+ *   digest against the currently installed app BEFORE launching Android PackageInstaller (SEC-P0-1).
  */
 object AppUpdater {
     private val json = Json { ignoreUnknownKeys = true }
@@ -64,19 +76,25 @@ object AppUpdater {
         )
     }
 
+    private fun buildOtaClient(rpc: StudioRpcClient, readTimeoutSec: Long) =
+        MobileWireOps.sharedHttpBase.newBuilder()
+            .cookieJar(rpc.cookieJar)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+
     suspend fun checkRelease(rpc: StudioRpcClient, profile: ConsoleProfile): ServerApkRelease = withContext(Dispatchers.IO) {
         if (!rpc.cookieJar.hasCookiesFor(profile.origin)) {
             rpc.authenticate(profile)
         }
-        val client = MobileWireOps.sharedHttpBase.newBuilder()
-            .cookieJar(rpc.cookieJar)
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build()
+        val client = buildOtaClient(rpc, 15)
 
-        suspend fun fetchOnce(): Pair<Int, String> {
+        fun fetchOnce(): Pair<Int, String> {
             val req = Request.Builder()
                 .url("${profile.origin}/agent-studio/android-release.json")
+                .header("Origin", profile.origin)
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
@@ -115,23 +133,20 @@ object AppUpdater {
         if (!rpc.cookieJar.hasCookiesFor(profile.origin)) {
             rpc.authenticate(profile)
         }
-        val client = MobileWireOps.sharedHttpBase.newBuilder()
-            .cookieJar(rpc.cookieJar)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .build()
-
+        val client = buildOtaClient(rpc, 120)
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
         val tmpFile = File(updatesDir, "agent-studio-update.apk.tmp")
         val finalFile = File(updatesDir, "agent-studio-update.apk")
-        tmpFile.delete()
 
-        val req = Request.Builder()
-            .url("${profile.origin}${release.downloadPath}")
-            .get()
-            .build()
-        try {
+        fun executeDownloadAttempt(): Int {
+            tmpFile.delete()
+            val req = Request.Builder()
+                .url("${profile.origin}${release.downloadPath}")
+                .header("Origin", profile.origin)
+                .get()
+                .build()
             client.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) return resp.code
                 if (!resp.isSuccessful) {
                     throw StudioRpcException("http-${resp.code}", "下载 APK 失败 (HTTP ${resp.code})", resp.code)
                 }
@@ -168,7 +183,21 @@ object AppUpdater {
                 require(isZip) { "下载文件不是有效的 Android APK 包" }
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                 require(actualSha == release.sha256) { "APK SHA-256 校验不匹配，已中止安装" }
+                return 200
             }
+        }
+
+        try {
+            var code = executeDownloadAttempt()
+            if (code == 401 || code == 403) {
+                rpc.cookieJar.clearHost(profile.origin)
+                rpc.authenticate(profile)
+                code = executeDownloadAttempt()
+            }
+            if (code != 200) {
+                throw StudioRpcException("http-$code", "下载 APK 认证失败 (HTTP $code)", code)
+            }
+            verifyArchiveMatchesInstalledApp(context, tmpFile)
             if (finalFile.exists()) finalFile.delete()
             check(tmpFile.renameTo(finalFile)) { "保存 APK 更新包失败" }
             onProgress(100)
@@ -179,12 +208,64 @@ object AppUpdater {
         }
     }
 
-    fun launchInstaller(context: Context, apkFile: File) {
+    @Suppress("DEPRECATION")
+    private fun extractCertDigests(info: PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = info.signingInfo ?: return emptySet()
+            if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+        } else {
+            info.signatures
+        } ?: return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig -> md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) } }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun verifyArchiveMatchesInstalledApp(context: Context, apkFile: File) {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            ?: throw SecurityException("无法解析 APK 清单或签名信息，已中止安装")
+        require(archiveInfo.packageName == context.packageName) {
+            "APK 包名不匹配（预期 ${context.packageName}，实际 ${archiveInfo.packageName}），已阻止潜在替换攻击"
+        }
+        val installedInfo = pm.getPackageInfo(context.packageName, flags)
+        val installedDigests = extractCertDigests(installedInfo)
+        val archiveDigests = extractCertDigests(archiveInfo)
+        require(installedDigests.isNotEmpty() && archiveDigests.isNotEmpty() && installedDigests.any { it in archiveDigests }) {
+            "APK 签名证书与当前已安装版本不一致（无法直接覆盖升级，请在 CI 配置固定 Release Keystore 或手动卸载后安装）"
+        }
+    }
+
+    fun canInstallPackages(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+
+    fun openUnknownSourcesSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        }
+    }
+
+    fun launchInstaller(context: Context, apkFile: File): InstallLaunchOutcome {
+        if (!canInstallPackages(context)) {
+            return InstallLaunchOutcome.NEEDS_UNKNOWN_SOURCES_PERMISSION
+        }
+        verifyArchiveMatchesInstalledApp(context, apkFile)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
+        return InstallLaunchOutcome.LAUNCHED
     }
 }

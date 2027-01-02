@@ -215,6 +215,7 @@ func (s *Server) startExecAsync(
 			<-dataPlaneSem
 			wg.Done()
 		}()
+		defer recoverAsyncRPC(id, "exec.start", sendResp)
 		pid, unsub, runErr := s.execManager().RunReservedContext(ctx, r, emitForHandle)
 		if runErr != nil {
 			if handle != nil && subs != nil {

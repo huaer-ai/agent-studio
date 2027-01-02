@@ -196,6 +196,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 					<-agentSem
 					wg.Done()
 				}()
+				defer recoverAsyncRPC(id, "agent.start", sendResp)
 				out, runErr := s.Supervisor.RunReserved(r)
 				if runErr != nil {
 					sendResp(id, nil, internalErr(runErr))

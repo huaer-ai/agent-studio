@@ -41,6 +41,7 @@ fun DiffViewerScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     workspace: WorkspaceDto,
+    initialFilePath: String? = null,
     onOpenPr: (() -> Unit)? = null,
     onOpenChat: ((sessionId: String, title: String) -> Unit)? = null,
     onBack: () -> Unit,
@@ -64,6 +65,7 @@ fun DiffViewerScreen(
     var showGuideDialog by remember { mutableStateOf(false) }
     var showCommitsHistory by remember { mutableStateOf(false) }
     var showAnnotateDialog by remember { mutableStateOf(false) }
+    var showPushConfirm by remember { mutableStateOf(false) }
     var revertHunkIndex by remember { mutableStateOf<Int?>(null) }
 
     val parsedHunks = remember(rawDiff) { DiffHunkParser.parse(rawDiff) }
@@ -105,14 +107,17 @@ fun DiffViewerScreen(
                     files = st.allFiles
                     val prev = selectedFile
                     val next = st.allFiles.firstOrNull { it.path == prev?.path && it.staged == prev?.staged }
+                        ?: initialFilePath?.let { want -> st.allFiles.firstOrNull { it.path == want } }
                         ?: st.allFiles.firstOrNull()
-                    if (next != null) loadFileDiff(next) else {
+                    if (next != null) {
+                        loadFileDiff(next)
+                    } else {
                         selectedFile = null
                         rawDiff = ""
+                        loading = false
                     }
                 }
-                .onFailure { errorMsg = it.message ?: "读取 Git 状态失败" }
-            loading = false
+                .onFailure { errorMsg = it.message ?: "读取 Git 状态失败"; loading = false }
         }
     }
 
@@ -133,7 +138,7 @@ fun DiffViewerScreen(
         }
     }
 
-    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId) { reloadStatus() }
+    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId, initialFilePath) { reloadStatus() }
     LaunchedEffect(statusNotice) {
         if (statusNotice != null) {
             delay(3500L)
@@ -222,14 +227,7 @@ fun DiffViewerScreen(
                 Button(enabled = !loading && stagedFiles.isNotEmpty(), onClick = { showCommitDialog = true }) {
                     Text("提交 (${stagedFiles.size})")
                 }
-                OutlinedButton(
-                    enabled = !loading,
-                    onClick = {
-                        runGitAction("已推送分支 $branch") {
-                            MobileGitOps.push(repository.rpc, profile, workspace.workspaceId, setUpstream = true)
-                        }
-                    },
-                ) { Text("推送") }
+                OutlinedButton(enabled = !loading, onClick = { showPushConfirm = true }) { Text("推送") }
                 OutlinedButton(
                     enabled = !loading,
                     onClick = {
@@ -428,6 +426,19 @@ fun DiffViewerScreen(
                 showAnnotateDialog = false
                 selectedLineKeys = emptySet()
                 if (onOpenChat != null && sid.isNotBlank()) onOpenChat(sid, title) else statusNotice = "代码批注已发送至会话"
+            },
+        )
+    }
+    if (showPushConfirm) {
+        PushConfirmDialog(
+            workspaceName = workspace.name,
+            branch = branch,
+            onDismiss = { showPushConfirm = false },
+            onConfirm = {
+                showPushConfirm = false
+                runGitAction("已推送到远端") {
+                    MobileGitOps.push(repository.rpc, profile, workspace.workspaceId, setUpstream = true)
+                }
             },
         )
     }

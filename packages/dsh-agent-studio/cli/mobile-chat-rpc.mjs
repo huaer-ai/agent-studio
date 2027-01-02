@@ -118,6 +118,15 @@ function getSessionController(ctx) {
   return typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
 }
 
+function matchesImageMagic(mediaType, b64) {
+  const head = Buffer.from(b64.slice(0, 24), 'base64');
+  if (mediaType === 'image/png') return head.length >= 8 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+  if (mediaType === 'image/jpeg') return head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+  if (mediaType === 'image/gif') return head.length >= 4 && head.subarray(0, 4).toString('ascii') === 'GIF8';
+  if (mediaType === 'image/webp') return head.length >= 12 && head.subarray(0, 4).toString('ascii') === 'RIFF' && head.subarray(8, 12).toString('ascii') === 'WEBP';
+  return false;
+}
+
 function validatePromptImages(rawImages) {
   if (rawImages === undefined || rawImages === null) return [];
   requireThat(Array.isArray(rawImages), 'invalid-input', 'images must be an array');
@@ -131,6 +140,7 @@ function validatePromptImages(rawImages) {
     const data = String(item.data_base64 ?? item.data ?? '').replace(/\s+/g, '');
     requireThat(data.length > 0 && data.length <= MAX_IMAGE_B64_CHARS, 'invalid-input', `images[${i}] payload size out of bounds`);
     requireThat(data.length % 4 === 0 && BASE64_RE.test(data), 'invalid-input', `images[${i}] must be valid base64`);
+    requireThat(matchesImageMagic(mediaType, data), 'invalid-input', `images[${i}] payload does not match declared ${mediaType} header`);
     const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 120) : `mobile-image-${i + 1}`;
     parts.push({ type: 'image', mediaType, data, name });
   }
@@ -145,6 +155,7 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
   };
 
   if (method === 'session.chat.history') {
+    requireOwner('session.chat.history');
     fields(input ?? {}, ['session_id', 'before_seq', 'max_messages'], ['session_id']);
     const sessionId = text(input.session_id, 'session_id', 160);
     const beforeSeq = input.before_seq === undefined || input.before_seq === null ? undefined : Number(input.before_seq);
@@ -294,7 +305,10 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
       loginOrigin: parsedLogin.origin,
       currentOrigin: targetOrigin,
     });
-    const candidateAlts = input?.include_alt === false ? [] : pickAltOrigins(channels, targetOrigin);
+    const rawAlts = input?.include_alt === false ? [] : pickAltOrigins(channels, targetOrigin);
+    // Never bundle cleartext http:// alt origins inside an https:// pairing QR (prevents LAN downgrade/token leak).
+    const isHttpsPrimary = targetOrigin.toLowerCase().startsWith('https://');
+    const candidateAlts = isHttpsPrimary ? rawAlts.filter(u => u.toLowerCase().startsWith('https://')) : rawAlts;
     const hostLabel = new URL(targetOrigin).hostname || 'Agent Studio';
     const label = input?.label ? text(input.label, 'label', 48) : hostLabel;
     const loginUrl = `${targetOrigin}/?token=${encodeURIComponent(token)}`;

@@ -8,6 +8,8 @@ export const TERMINAL_WS_PATH = '/agent-studio-terminal/ws';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const WS_KEY_RE = /^[A-Za-z0-9+/]{22}==$/;
 const MAX_FRAME_BYTES = 64 * 1024;
+const MAX_CONTROL_BYTES = 125;
+const MAX_PENDING_MSGS = 64;
 const MAX_SOCKET_BACKLOG = 512 * 1024;
 const HEARTBEAT_MS = 20_000;
 
@@ -60,7 +62,7 @@ function httpReason(status) {
 export function handleTerminalUpgrade(req, socket, head, { admit, manager = sharedTerminalManager } = {}) {
   const wsKey = String(req?.headers?.['sec-websocket-key'] ?? '').trim();
   const wsVer = String(req?.headers?.['sec-websocket-version'] ?? '').trim();
-  if (String(req?.headers?.upgrade ?? '').trim().toLowerCase() !== 'websocket' || !WS_KEY_RE.test(wsKey) || (wsVer && wsVer !== '13')) {
+  if (String(req?.headers?.upgrade ?? '').trim().toLowerCase() !== 'websocket' || !WS_KEY_RE.test(wsKey) || wsVer !== '13') {
     rejectUpgrade(socket, 400, 'Bad Request');
     return;
   }
@@ -116,23 +118,40 @@ export function handleTerminalUpgrade(req, socket, head, { admit, manager = shar
 
   detach = attached.detach;
   peerSignal = attached.peerSignal;
+  // Attach error/close handlers & keepalive BEFORE writing 101 so an immediate peer RST never crashes the process.
+  socket.on('error', cleanup);
+  socket.on('close', cleanup);
+  socket.on('end', cleanup);
+  socket.setKeepAlive?.(true, 30_000);
+  peerSignal?.addEventListener?.('abort', onPeerAbort, { once: true });
+
   const accept = createHash('sha1').update(`${wsKey}${WS_GUID}`).digest('base64');
-  socket.write(
-    `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-  );
+  try {
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+  } catch {
+    cleanup();
+    return;
+  }
 
   let rxBuf = Buffer.alloc(0);
   let fragChunks = [];
   let fragBytes = 0;
   let fragOpcode = 0;
   let msgChain = Promise.resolve();
+  let pendingMsgs = 0;
+  let awaitingPong = false;
 
   const dispatchClientMsg = text => {
     let msg;
     try { msg = JSON.parse(text); } catch { sendJson({ type: 'error', code: 'invalid-json', message: 'malformed JSON frame' }); return; }
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'ping') { sendJson({ type: 'pong' }); return; }
+    if (pendingMsgs >= MAX_PENDING_MSGS) { closeWs(1008, 'input queue overflow'); return; }
+    pendingMsgs += 1;
     msgChain = msgChain.then(async () => {
+      pendingMsgs = Math.max(0, pendingMsgs - 1);
       if (closed) return;
       try {
         if (msg.type === 'input' && typeof msg.data === 'string' && msg.data.length > 0) {
@@ -169,6 +188,7 @@ export function handleTerminalUpgrade(req, socket, head, { admit, manager = shar
         len = Number(big);
         off = 10;
       }
+      if (opcode >= 0x8 && (len > MAX_CONTROL_BYTES || !fin)) { closeWs(1002, 'invalid control frame'); return; }
       if (len > MAX_FRAME_BYTES) { closeWs(1009, 'frame too large'); return; }
       if (rxBuf.length < off + 4 + len) return;
       const mask = rxBuf.subarray(off, off + 4);
@@ -176,12 +196,14 @@ export function handleTerminalUpgrade(req, socket, head, { admit, manager = shar
       rxBuf = rxBuf.subarray(off + 4 + len);
       const payload = Buffer.allocUnsafe(len);
       for (let i = 0; i < len; i += 1) payload[i] = raw[i] ^ mask[i & 3];
+      awaitingPong = false;
 
       if (opcode === 0x8) { closeWs(1000, 'bye'); return; }
       if (opcode === 0x9) { sendRaw(encodeWsFrame(0xa, payload)); continue; }
       if (opcode === 0xa) continue;
 
       if (opcode === 0x1 || opcode === 0x2) {
+        if (fragOpcode !== 0) { closeWs(1002, 'interleaved data frame'); return; }
         if (fin) {
           if (opcode === 0x1) dispatchClientMsg(payload.toString('utf8'));
         } else {
@@ -208,19 +230,19 @@ export function handleTerminalUpgrade(req, socket, head, { admit, manager = shar
   const onData = chunk => {
     if (closed) return;
     rxBuf = rxBuf.length > 0 ? Buffer.concat([rxBuf, chunk]) : Buffer.from(chunk);
-    if (rxBuf.length > MAX_FRAME_BYTES * 2) { closeWs(1009, 'buffer overflow'); return; }
     processBuffer();
+    if (!closed && rxBuf.length > MAX_FRAME_BYTES * 2) { closeWs(1009, 'buffer overflow'); }
   };
 
   socket.on('data', onData);
-  socket.on('close', cleanup);
-  socket.on('end', cleanup);
-  socket.on('error', cleanup);
-  peerSignal?.addEventListener?.('abort', onPeerAbort, { once: true });
 
   sendJson({ type: 'init', terminal: attached.terminal, chunks: attached.chunks });
   if (!attached.running) { closeWs(1000, 'exited'); return; }
-  hb = setInterval(() => { sendRaw(encodeWsFrame(0x9, Buffer.alloc(0))); }, HEARTBEAT_MS);
+  hb = setInterval(() => {
+    if (awaitingPong) { closeWs(1001, 'ping timeout'); return; }
+    awaitingPong = true;
+    sendRaw(encodeWsFrame(0x9, Buffer.alloc(0)));
+  }, HEARTBEAT_MS);
   hb.unref?.();
   if (head && head.length > 0) onData(head);
 }

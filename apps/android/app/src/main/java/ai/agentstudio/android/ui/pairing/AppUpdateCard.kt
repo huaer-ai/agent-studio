@@ -5,6 +5,7 @@ import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRpcClient
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.AppUpdater
+import ai.agentstudio.android.util.InstallLaunchOutcome
 import ai.agentstudio.android.util.ServerApkRelease
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -17,6 +18,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import java.io.File
 
 @Composable
 fun AppUpdateCard(
@@ -29,8 +31,28 @@ fun AppUpdateCard(
     var downloading by remember { mutableStateOf(false) }
     var progress by remember { mutableIntStateOf(0) }
     var release by remember(profile.id, profile.origin) { mutableStateOf<ServerApkRelease?>(null) }
+    var verifiedApkFile by remember(profile.id, profile.origin) { mutableStateOf<File?>(null) }
+    var needsInstallPerm by remember { mutableStateOf(false) }
     var statusText by remember(profile.id, profile.origin) { mutableStateOf<String?>(null) }
     var errorText by remember(profile.id, profile.origin) { mutableStateOf<String?>(null) }
+
+    fun triggerInstall(apkFile: File) {
+        errorText = null
+        runCatching { AppUpdater.launchInstaller(context, apkFile) }
+            .onSuccess { outcome ->
+                when (outcome) {
+                    InstallLaunchOutcome.LAUNCHED -> {
+                        needsInstallPerm = false
+                        statusText = "SHA-256 与签名证书校验通过，已拉起系统安装器"
+                    }
+                    InstallLaunchOutcome.NEEDS_UNKNOWN_SOURCES_PERMISSION -> {
+                        needsInstallPerm = true
+                        statusText = "安装包已就绪，请先在系统设置允许“安装未知应用”，返回后点击直接安装"
+                    }
+                }
+            }
+            .onFailure { errorText = it.message ?: "无法拉起系统安装器" }
+    }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -104,35 +126,45 @@ fun AppUpdateCard(
             }
 
             val avail = release
+            val cachedApk = verifiedApkFile?.takeIf { it.exists() }
             if (avail != null && avail.available) {
                 val isNewer = AppUpdater.isNewerRelease(BuildConfig.VERSION_CODE, avail)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        enabled = !downloading,
-                        onClick = {
-                            downloading = true
-                            progress = 0
-                            errorText = null
-                            scope.launch {
-                                runCatching {
-                                    val file = AppUpdater.downloadVerifiedApk(context, rpc, profile, avail) { pct ->
-                                        progress = pct
+                    if (needsInstallPerm) {
+                        OutlinedButton(onClick = { AppUpdater.openUnknownSourcesSettings(context) }) {
+                            Text("前往开启安装权限")
+                        }
+                    }
+                    if (cachedApk != null && !downloading) {
+                        Button(onClick = { triggerInstall(cachedApk) }) {
+                            Text("安装已校验包")
+                        }
+                    } else {
+                        Button(
+                            enabled = !downloading,
+                            onClick = {
+                                downloading = true
+                                progress = 0
+                                errorText = null
+                                scope.launch {
+                                    runCatching {
+                                        AppUpdater.downloadVerifiedApk(context, rpc, profile, avail) { pct -> progress = pct }
+                                    }.onSuccess { file ->
+                                        verifiedApkFile = file
+                                        triggerInstall(file)
+                                    }.onFailure {
+                                        errorText = it.message ?: "下载或签名校验失败"
                                     }
-                                    AppUpdater.launchInstaller(context, file)
-                                }.onSuccess {
-                                    statusText = "SHA-256 校验通过，已拉起系统安装器"
-                                }.onFailure {
-                                    errorText = it.message ?: "下载或安装失败"
+                                    downloading = false
                                 }
-                                downloading = false
-                            }
-                        },
-                    ) {
-                        Text(
-                            if (downloading) "下载校验中 $progress%"
-                            else if (isNewer) "下载并更新（SHA-256 校验）"
-                            else "重新下载当前托管版",
-                        )
+                            },
+                        ) {
+                            Text(
+                                if (downloading) "下载校验中 $progress%"
+                                else if (isNewer) "下载并更新（SHA-256 + 证书校验）"
+                                else "重新下载当前托管版",
+                            )
+                        }
                     }
                 }
             }

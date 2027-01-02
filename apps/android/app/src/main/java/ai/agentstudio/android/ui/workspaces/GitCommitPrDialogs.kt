@@ -183,3 +183,19 @@ fun CreatePrDialog(
         },
     )
 }
+
+@Composable
+fun PushConfirmDialog(
+    workspaceName: String,
+    branch: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("确认推送到远端？") },
+        text = { Text("将把「$workspaceName」当前分支 ${branch.ifBlank { "(HEAD)" }} 的本地提交推送至远端仓库。") },
+        confirmButton = { Button(onClick = onConfirm) { Text("确认推送") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}

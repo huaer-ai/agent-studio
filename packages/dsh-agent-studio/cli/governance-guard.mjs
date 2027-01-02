@@ -6,21 +6,28 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'profile.apply', 'profile.create', 'profile.update', 'profile.remove', 'profile.import',
   'profile.quick_setup', 'profile.test_provider',
   'credential.set', 'credential.unset',
-  'host.register', 'host.profile', 'host.bootstrap_token', 'host.daemon.upgrade',
+  'host.register', 'host.remove', 'host.profile', 'host.bootstrap_token', 'host.daemon.upgrade',
+  'host.mkdir', 'host.git.clone', 'host.docker.pull', 'host.sandbox.prewarm', 'host.sandbox.prewarm_policy',
   'project.create', 'project.update', 'project.archive', 'project.bind_workspace', 'project.unbind_workspace',
   'playbook.register', 'playbook.import', 'playbook.remove', 'workflow.resume',
   'checkpoint.resume', 'memory.confirm', 'memory.remove', 'task.remove',
   'triage.config.set', 'triage.ingest', 'triage.promote', 'triage.digest.push',
   'assistant.home.bind', 'assistant.digest_schedule.set', 'assistant.patrol.set',
   'assistant.schedule.create', 'assistant.schedule.update', 'assistant.schedule.delete',
-  'session.chat.send', 'session.chat.cancel', 'session.fork', 'mobile.pair.info',
+  'session.chat.history', 'session.chat.send', 'session.chat.cancel', 'session.fork', 'mobile.pair.info',
   'mobile.channels.list', 'mobile.channels.save',
+  'terminal.open', 'terminal.write', 'terminal.resize', 'terminal.signal', 'terminal.close',
+  'dsh.models.upsert', 'agent_auth.login_start', 'agent_auth.login_submit', 'agent_auth.logout',
+  'agent_auth.adopt_cluster', 'agent_auth.pool.add', 'agent_auth.pool.remove', 'agent_auth.pool.update',
+  'skills.save', 'skills.remove', 'skills.sync_workspace', 'queue.mutate',
+  'mission.steer', 'mission.abort',
   'notify.channel.create', 'notify.channel.update', 'notify.channel.remove',
   'notify.channel.pause', 'notify.channel.resume',
   'notify.push.subscribe', 'notify.push.unsubscribe',
   'autopilot.create', 'autopilot.update', 'autopilot.remove', 'autopilot.pause', 'autopilot.resume',
-  'session.policy.set', 'workspace.sandbox.rebuild',
-  'workspace.scripts.run', 'workspace.scripts.save', 'workspace.scripts.remove', 'workspace.autocheck.set',
+  'session.policy.set', 'workspace.sandbox.rebuild', 'workspace.sandbox.restart',
+  'workspace.scripts.run', 'workspace.scripts.stop', 'workspace.scripts.save', 'workspace.scripts.remove',
+  'workspace.autocheck.set', 'workspace.autocheck.run',
   'workspace.worktree.settle', 'pr.create', 'pr.merge', 'usage.budget.set',
   'pr.trigger_fix', 'pr.reset_budget', 'pr.resume', 'pr.unbind',
   'pr.thread.reply', 'pr.thread.resolve',
@@ -34,6 +41,7 @@ const PR_OWNER_ONLY_COMMANDS = new Set(['trigger_fix', 'reset_budget', 'resume',
 
 export function isOwnerOnlyGovernanceMethod(method, via) {
   if (OWNER_ONLY_GOVERNANCE_METHODS.has(method)) return true;
+  if (typeof method === 'string' && method.startsWith('diag.')) return true;
   if (via === 'orchestrator' && method === 'host.remove') return true;
   return false;
 }
@@ -67,6 +75,22 @@ export function assertOwnerGovernanceAllowed(method, via, { store, principal, in
       method,
       'owner-only-governance',
       `bypass_budget=true on agent.dispatch is owner-only and cannot be invoked via ${via} (Q16)`,
+      { store, principal },
+    );
+  }
+  if (method === 'agent.control' && args.command === 'approve' && String(args.decision ?? '').trim().toLowerCase() !== 'deny') {
+    rejectGovernance(
+      method,
+      'owner-only-governance',
+      `agent.control approve requires direct human owner confirmation and cannot be invoked via ${via} (#162/I5)`,
+      { store, principal },
+    );
+  }
+  if (method === 'host.refresh' && (args.profile_id !== undefined || args.executables !== undefined || args.install_root !== undefined || args.node !== undefined)) {
+    rejectGovernance(
+      method,
+      'owner-only-governance',
+      `host.refresh configuration mutation is owner-only and cannot be invoked via ${via} (I5/K6)`,
       { store, principal },
     );
   }

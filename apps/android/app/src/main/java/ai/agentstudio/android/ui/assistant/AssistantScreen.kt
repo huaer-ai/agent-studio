@@ -54,20 +54,22 @@ fun AssistantScreen(
     var noticeText by remember { mutableStateOf<String?>(null) }
     var errText by remember { mutableStateOf<String?>(null) }
     var modal by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteSched by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingDeleteMem by remember { mutableStateOf<Pair<String, String>?>(null) }
     var refreshJob by remember { mutableStateOf<Job?>(null) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
 
-    fun refresh() {
+    fun refresh(clearError: Boolean = true) {
         refreshJob?.cancel()
         loading = true
-        errText = null
+        if (clearError) errText = null
         refreshJob = scope.launch {
             runCatching { MobileWireOps.loadAssistantLive(repository.rpc, profile) }
                 .onSuccess {
                     snapshot = it
                     snapshotCache?.saveAssistant(profile.id, it)
                 }
-                .onFailure { errText = it.message ?: "助手数据加载失败" }
+                .onFailure { errText = it.message ?: "助手数据加载失败（显示本地缓存）" }
             loading = false
         }
     }
@@ -89,14 +91,17 @@ fun AssistantScreen(
 
     LaunchedEffect(profile.id, profile.origin, refreshSignal) { refresh() }
 
+    // UX-P0-2: Canonical backend/desktop keys use underscores (`assistant_name`, `assistant_soul`); read legacy dot keys as fallback.
     val displayName = remember(snapshot.memories) {
-        snapshot.memories.firstOrNull { it.key == "assistant.name" }?.value?.ifBlank { null } ?: "Studio 助手"
+        snapshot.memories.firstOrNull { it.key == "assistant_name" || it.key == "assistant.name" }?.value?.ifBlank { null } ?: "Studio 助手"
     }
     val soulBody = remember(snapshot.memories) {
-        snapshot.memories.firstOrNull { it.key == "assistant.soul" }?.value.orEmpty()
+        snapshot.memories.firstOrNull { it.key == "assistant_soul" || it.key == "assistant.soul" }?.value.orEmpty()
     }
     val notes = remember(snapshot.memories) {
-        snapshot.memories.filterNot { it.key == "assistant.name" || it.key == "assistant.soul" }
+        snapshot.memories.filterNot {
+            it.key == "assistant_name" || it.key == "assistant_soul" || it.key == "assistant.name" || it.key == "assistant.soul"
+        }
     }
     val visibleSessions = searchResults ?: snapshot.recentSessions
 
@@ -186,7 +191,8 @@ fun AssistantScreen(
                                         onCheckedChange = { on ->
                                             scope.launch {
                                                 runCatching { repository.togglePatrol(profile, on, snapshot.patrol?.intervalMinutes ?: 15) }
-                                                refresh()
+                                                    .onSuccess { refresh() }
+                                                    .onFailure { errText = it.message ?: "切换巡检失败" }
                                             }
                                         },
                                     )
@@ -262,21 +268,12 @@ fun AssistantScreen(
                                     onCheckedChange = { on ->
                                         scope.launch {
                                             runCatching { MobileWireOps.toggleScheduleLive(repository.rpc, profile, sc.id, on) }
+                                                .onSuccess { refresh() }
                                                 .onFailure { errText = it.message ?: "切换定时状态失败" }
-                                            refresh()
                                         }
                                     },
                                 )
-                                IconButton(
-                                    onClick = {
-                                        scope.launch {
-                                            runCatching { MobileMoatOps.deleteSchedule(repository.rpc, profile, sc.id) }
-                                                .onSuccess { noticeText = "已删除定时任务「${sc.title}」" }
-                                                .onFailure { errText = it.message ?: "删除定时任务失败" }
-                                            refresh()
-                                        }
-                                    },
-                                ) {
+                                IconButton(onClick = { pendingDeleteSched = sc.id to sc.title }) {
                                     Icon(Icons.Default.Delete, contentDescription = "删除定时任务", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -325,16 +322,7 @@ fun AssistantScreen(
                                     Text("${m.category} · ${m.key}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
                                     Text(m.value, style = MaterialTheme.typography.bodySmall)
                                 }
-                                IconButton(
-                                    onClick = {
-                                        scope.launch {
-                                            runCatching { MobileMoatOps.removeMemory(repository.rpc, profile, m.memoryId) }
-                                                .onSuccess { noticeText = "已移除记忆「${m.key}」" }
-                                                .onFailure { errText = it.message ?: "删除记忆失败" }
-                                            refresh()
-                                        }
-                                    },
-                                ) {
+                                IconButton(onClick = { pendingDeleteMem = m.memoryId to m.key }) {
                                     Icon(Icons.Default.Delete, contentDescription = "删除记忆", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -347,84 +335,86 @@ fun AssistantScreen(
     }
 
     if (modal == "schedule") {
-        var title by remember { mutableStateOf("") }
-        var prompt by remember { mutableStateOf("") }
-        var mins by remember { mutableStateOf("60") }
-        AlertDialog(
-            onDismissRequest = { modal = null },
-            title = { Text("新建定时任务") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("名称") }, singleLine = true)
-                    OutlinedTextField(value = prompt, onValueChange = { prompt = it }, label = { Text("执行指令") }, minLines = 2)
-                    OutlinedTextField(value = mins, onValueChange = { mins = it.filter(Char::isDigit) }, label = { Text("间隔（分钟）") }, singleLine = true)
+        AssistantScheduleDialog(
+            onDismiss = { modal = null },
+            onCreate = { title, prompt, interval ->
+                modal = null
+                scope.launch {
+                    runCatching { MobileWireOps.createScheduleLive(repository.rpc, profile, title, prompt, interval) }
+                        .onSuccess { refresh() }
+                        .onFailure { errText = it.message ?: "创建定时任务失败" }
                 }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        modal = null
-                        val interval = mins.toIntOrNull()?.coerceIn(5, 10080) ?: 60
-                        scope.launch {
-                            runCatching { MobileWireOps.createScheduleLive(repository.rpc, profile, title.trim(), prompt.trim(), interval) }
-                                .onFailure { errText = it.message ?: "创建定时任务失败" }
-                            refresh()
-                        }
-                    },
-                    enabled = title.isNotBlank() && prompt.isNotBlank(),
-                ) { Text("创建") }
-            },
-            dismissButton = { TextButton(onClick = { modal = null }) { Text("取消") } },
         )
     }
 
     if (modal == "soul") {
-        var draft by remember(soulBody) { mutableStateOf(soulBody) }
-        AlertDialog(
-            onDismissRequest = { modal = null },
-            title = { Text("编辑 SOUL 人格准则") },
-            text = { OutlinedTextField(value = draft, onValueChange = { draft = it }, minLines = 4, modifier = Modifier.fillMaxWidth()) },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        modal = null
-                        scope.launch {
-                            runCatching { repository.saveSoulOrMemory(profile, "assistant.soul", draft.trim(), "preference") }.onFailure { errText = it.message }
-                            refresh()
+        AssistantSoulDialog(
+            displayName = displayName,
+            soulBody = soulBody,
+            onDismiss = { modal = null },
+            onSave = { newName, newSoul ->
+                modal = null
+                scope.launch {
+                    runCatching {
+                        if (newName.isNotEmpty() && newName != displayName) {
+                            repository.saveSoulOrMemory(profile, "assistant_name", newName, "preference")
                         }
-                    },
-                    enabled = draft.trim().isNotEmpty(),
-                ) { Text("保存") }
+                        repository.saveSoulOrMemory(profile, "assistant_soul", newSoul, "preference")
+                    }.onSuccess {
+                        noticeText = "已同步助手身份与 SOUL"
+                        refresh()
+                    }.onFailure { errText = it.message ?: "保存 SOUL 失败" }
+                }
             },
-            dismissButton = { TextButton(onClick = { modal = null }) { Text("取消") } },
         )
     }
 
     if (modal == "memory") {
-        var k by remember { mutableStateOf("") }
-        var v by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { modal = null },
-            title = { Text("新增长期记忆") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = k, onValueChange = { k = it }, label = { Text("键名") }, singleLine = true)
-                    OutlinedTextField(value = v, onValueChange = { v = it }, label = { Text("内容（禁填明文密钥）") }, minLines = 2)
+        AssistantMemoryDialog(
+            onDismiss = { modal = null },
+            onSave = { k, v ->
+                modal = null
+                scope.launch {
+                    runCatching { repository.saveSoulOrMemory(profile, k, v, "fact") }
+                        .onSuccess { refresh() }
+                        .onFailure { errText = it.message ?: "保存记忆失败" }
                 }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        modal = null
-                        scope.launch {
-                            runCatching { repository.saveSoulOrMemory(profile, k.trim(), v.trim(), "fact") }.onFailure { errText = it.message }
-                            refresh()
-                        }
-                    },
-                    enabled = k.isNotBlank() && v.isNotBlank(),
-                ) { Text("保存") }
+        )
+    }
+
+    pendingDeleteSched?.let { delSched ->
+        AssistantDestructiveConfirmDialog(
+            title = "确认删除定时任务？",
+            message = "将永久删除定时任务「${delSched.second}」。",
+            confirmLabel = "删除",
+            onDismiss = { pendingDeleteSched = null },
+            onConfirm = {
+                pendingDeleteSched = null
+                scope.launch {
+                    runCatching { MobileMoatOps.deleteSchedule(repository.rpc, profile, delSched.first) }
+                        .onSuccess { noticeText = "已删除定时任务「${delSched.second}」"; refresh() }
+                        .onFailure { errText = it.message ?: "删除定时任务失败" }
+                }
             },
-            dismissButton = { TextButton(onClick = { modal = null }) { Text("取消") } },
+        )
+    }
+
+    pendingDeleteMem?.let { delMem ->
+        AssistantDestructiveConfirmDialog(
+            title = "确认移除长期记忆？",
+            message = "将移除记忆条目「${delMem.second}」。",
+            confirmLabel = "移除",
+            onDismiss = { pendingDeleteMem = null },
+            onConfirm = {
+                pendingDeleteMem = null
+                scope.launch {
+                    runCatching { MobileMoatOps.removeMemory(repository.rpc, profile, delMem.first) }
+                        .onSuccess { noticeText = "已移除记忆「${delMem.second}」"; refresh() }
+                        .onFailure { errText = it.message ?: "删除记忆失败" }
+                }
+            },
         )
     }
 }

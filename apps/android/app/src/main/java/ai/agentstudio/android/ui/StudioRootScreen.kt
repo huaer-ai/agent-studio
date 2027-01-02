@@ -8,6 +8,8 @@ import ai.agentstudio.android.service.StudioEventsService
 import ai.agentstudio.android.ui.assistant.AssistantScreen
 import ai.agentstudio.android.ui.assistant.SessionChatScreen
 import ai.agentstudio.android.ui.inbox.InboxScreen
+import ai.agentstudio.android.ui.pairing.ChannelWarningBanner
+import ai.agentstudio.android.ui.pairing.ConsoleHeaderPill
 import ai.agentstudio.android.ui.pairing.PairingScreen
 import ai.agentstudio.android.ui.pairing.QrScannerScreen
 import ai.agentstudio.android.ui.pairing.ServerChannelSwitcherSheet
@@ -24,23 +26,15 @@ import ai.agentstudio.android.ui.workspaces.WorkspacesScreen
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.collectLatest
 
 private sealed interface OverlayRoute {
@@ -49,11 +43,11 @@ private sealed interface OverlayRoute {
     data object QrScanner : OverlayRoute
     data class TaskDetail(val task: WorkTaskDto) : OverlayRoute
     data class Chat(val sessionId: String, val title: String) : OverlayRoute
-    data class Diff(val workspace: WorkspaceDto) : OverlayRoute
+    data class Diff(val workspace: WorkspaceDto, val initialFilePath: String? = null) : OverlayRoute
     data class PrCenter(val workspace: WorkspaceDto) : OverlayRoute
     data class RaceVerify(val workspace: WorkspaceDto) : OverlayRoute
     data class Terminal(val workspace: WorkspaceDto) : OverlayRoute
-    data class Preview(val workspace: WorkspaceDto) : OverlayRoute
+    data class Preview(val workspace: WorkspaceDto, val initialPort: Int? = null) : OverlayRoute
 
     fun transitionKey(): String = when (this) {
         None -> "none"
@@ -61,11 +55,11 @@ private sealed interface OverlayRoute {
         QrScanner -> "qr"
         is TaskDetail -> "task:${task.taskId}"
         is Chat -> "chat:$sessionId"
-        is Diff -> "diff:${workspace.workspaceId}"
+        is Diff -> "diff:${workspace.workspaceId}:${initialFilePath.orEmpty()}"
         is PrCenter -> "pr:${workspace.workspaceId}"
         is RaceVerify -> "race:${workspace.workspaceId}"
         is Terminal -> "term:${workspace.workspaceId}"
-        is Preview -> "preview:${workspace.workspaceId}"
+        is Preview -> "preview:${workspace.workspaceId}:${initialPort ?: 0}"
     }
 }
 
@@ -95,17 +89,37 @@ fun StudioRootScreen(
     var currentTab by remember {
         mutableStateOf(MainTab.entries.firstOrNull { it.id == initialTargetTab } ?: MainTab.INBOX)
     }
-    var overlay by remember { mutableStateOf<OverlayRoute>(OverlayRoute.None) }
+    // P1-5: Real overlay navigation back stack so nested flows (TaskDetail->Chat, Terminal->Preview, PrCenter->Diff) pop back cleanly.
+    val overlayStack = remember { mutableStateListOf<OverlayRoute>() }
     var showBudgetDialog by remember { mutableStateOf(false) }
     var showSwitcherSheet by remember { mutableStateOf(false) }
     var refreshSignal by remember { mutableIntStateOf(0) }
     var inboxBadge by remember { mutableIntStateOf(0) }
 
+    fun pushOverlay(route: OverlayRoute) {
+        if (overlayStack.lastOrNull() == route) return
+        if (overlayStack.size >= 12) overlayStack.removeAt(0)
+        overlayStack.add(route)
+    }
+
+    fun popOverlay() {
+        if (overlayStack.isNotEmpty()) {
+            val popped = overlayStack.removeAt(overlayStack.lastIndex)
+            if (popped is OverlayRoute.TaskDetail) refreshSignal += 1
+        }
+    }
+
+    fun clearOverlays() {
+        overlayStack.clear()
+    }
+
+    val topOverlay = overlayStack.lastOrNull() ?: OverlayRoute.None
+
     LaunchedEffect(initialTargetTab) {
         if (!initialTargetTab.isNullOrBlank()) {
             MainTab.entries.firstOrNull { it.id == initialTargetTab }?.let {
                 currentTab = it
-                overlay = OverlayRoute.None
+                clearOverlays()
             }
             onTargetTabConsumed()
         }
@@ -113,14 +127,15 @@ fun StudioRootScreen(
 
     LaunchedEffect(activeProfile?.id) {
         // Never leave stale workspace/chat overlays open when switching consoles.
-        if (overlay !is OverlayRoute.Pairing && overlay !is OverlayRoute.QrScanner) {
-            overlay = OverlayRoute.None
+        if (topOverlay !is OverlayRoute.Pairing && topOverlay !is OverlayRoute.QrScanner) {
+            clearOverlays()
         }
     }
 
     LaunchedEffect(initialDeepLink) {
         if (!initialDeepLink.isNullOrBlank()) {
-            overlay = OverlayRoute.Pairing(prefillUrl = initialDeepLink)
+            clearOverlays()
+            pushOverlay(OverlayRoute.Pairing(prefillUrl = initialDeepLink))
             onDeepLinkConsumed()
         }
     }
@@ -141,13 +156,13 @@ fun StudioRootScreen(
         app.eventTicks.collectLatest { refreshSignal += 1 }
     }
 
-    val effectiveOverlay = if (activeProfile == null && overlay == OverlayRoute.None) {
+    val effectiveOverlay = if (activeProfile == null && topOverlay == OverlayRoute.None) {
         OverlayRoute.Pairing()
     } else {
-        overlay
+        topOverlay
     }
 
-    // Native Android system Back gesture: pop overlays cleanly, return to Inbox before exiting app.
+    // Native Android system Back gesture: pop overlay stack cleanly, return to Inbox before exiting app.
     val canHandleBack = when {
         effectiveOverlay is OverlayRoute.QrScanner -> true
         effectiveOverlay is OverlayRoute.Pairing -> activeProfile != null
@@ -155,14 +170,10 @@ fun StudioRootScreen(
         else -> currentTab != MainTab.INBOX
     }
     BackHandler(enabled = canHandleBack) {
-        when (effectiveOverlay) {
-            is OverlayRoute.QrScanner -> overlay = OverlayRoute.Pairing()
-            is OverlayRoute.TaskDetail -> {
-                overlay = OverlayRoute.None
-                refreshSignal += 1
-            }
-            OverlayRoute.None -> currentTab = MainTab.INBOX
-            else -> overlay = OverlayRoute.None
+        if (effectiveOverlay == OverlayRoute.None) {
+            currentTab = MainTab.INBOX
+        } else {
+            popOverlay()
         }
     }
 
@@ -182,8 +193,15 @@ fun StudioRootScreen(
     ) { route ->
         when (route) {
             is OverlayRoute.QrScanner -> QrScannerScreen(
-                onScanned = { raw -> overlay = OverlayRoute.Pairing(prefillUrl = raw) },
-                onClose = { overlay = OverlayRoute.Pairing() },
+                onScanned = { raw ->
+                    popOverlay()
+                    if (overlayStack.lastOrNull() is OverlayRoute.Pairing) {
+                        overlayStack[overlayStack.lastIndex] = OverlayRoute.Pairing(prefillUrl = raw)
+                    } else {
+                        pushOverlay(OverlayRoute.Pairing(prefillUrl = raw))
+                    }
+                },
+                onClose = { popOverlay() },
             )
             is OverlayRoute.Pairing -> PairingScreen(
                 consoleStore = app.consoleStore,
@@ -191,12 +209,12 @@ fun StudioRootScreen(
                 repository = app.repository,
                 prefillPairingUrl = route.prefillUrl,
                 canGoBack = activeProfile != null,
-                onOpenScanner = { overlay = OverlayRoute.QrScanner },
+                onOpenScanner = { pushOverlay(OverlayRoute.QrScanner) },
                 onConnected = {
-                    overlay = OverlayRoute.None
+                    clearOverlays()
                     refreshSignal += 1
                 },
-                onBack = { overlay = OverlayRoute.None },
+                onBack = { popOverlay() },
                 onBackgroundToggle = { enabled ->
                     if (enabled && app.consoleStore.state.value.activeProfile != null) {
                         StudioEventsService.start(context)
@@ -209,46 +227,51 @@ fun StudioRootScreen(
             is OverlayRoute.TaskDetail -> activeProfile?.let { profile ->
                 TaskDetailScreen(
                     profile, app.repository, route.task,
-                    onOpenSession = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
-                    onDeleted = { overlay = OverlayRoute.None; refreshSignal += 1 },
-                    onBack = { overlay = OverlayRoute.None; refreshSignal += 1 },
+                    onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
+                    onDeleted = { popOverlay() },
+                    onBack = { popOverlay() },
                 )
             }
             is OverlayRoute.Chat -> activeProfile?.let { profile ->
                 SessionChatScreen(
                     profile, app.repository, route.sessionId, route.title,
                     snapshotCache = app.snapshotCache,
-                    onBack = { overlay = OverlayRoute.None },
-                    onOpenSession = { nextSid, nextTitle -> overlay = OverlayRoute.Chat(nextSid, nextTitle) },
+                    onBack = { popOverlay() },
+                    onOpenSession = { nextSid, nextTitle -> pushOverlay(OverlayRoute.Chat(nextSid, nextTitle)) },
                 )
             }
             is OverlayRoute.Diff -> activeProfile?.let { profile ->
                 DiffViewerScreen(
                     profile, app.repository, route.workspace,
-                    onOpenPr = { overlay = OverlayRoute.PrCenter(route.workspace) },
-                    onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
-                    onBack = { overlay = OverlayRoute.None },
+                    initialFilePath = route.initialFilePath,
+                    onOpenPr = { pushOverlay(OverlayRoute.PrCenter(route.workspace)) },
+                    onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
+                    onBack = { popOverlay() },
                 )
             }
             is OverlayRoute.PrCenter -> activeProfile?.let { profile ->
                 PrCenterScreen(
                     profile, app.repository, route.workspace,
-                    onOpenDiff = { overlay = OverlayRoute.Diff(route.workspace) },
-                    onBack = { overlay = OverlayRoute.None },
+                    onOpenDiff = { path -> pushOverlay(OverlayRoute.Diff(route.workspace, path)) },
+                    onBack = { popOverlay() },
                 )
             }
             is OverlayRoute.RaceVerify -> activeProfile?.let { profile ->
-                RaceAndVerifyScreen(profile, app.repository, route.workspace, onBack = { overlay = OverlayRoute.None })
+                RaceAndVerifyScreen(profile, app.repository, route.workspace, onBack = { popOverlay() })
             }
             is OverlayRoute.Terminal -> activeProfile?.let { profile ->
                 TerminalScreen(
                     profile, app.repository, route.workspace,
-                    onOpenPreview = { overlay = OverlayRoute.Preview(route.workspace) },
-                    onBack = { overlay = OverlayRoute.None },
+                    onOpenPreview = { port -> pushOverlay(OverlayRoute.Preview(route.workspace, port)) },
+                    onBack = { popOverlay() },
                 )
             }
             is OverlayRoute.Preview -> activeProfile?.let { profile ->
-                PreviewWebScreen(profile, app.repository, route.workspace, onBack = { overlay = OverlayRoute.None })
+                PreviewWebScreen(
+                    profile, app.repository, route.workspace,
+                    initialPort = route.initialPort,
+                    onBack = { popOverlay() },
+                )
             }
             OverlayRoute.None -> {
                 val profile = activeProfile ?: return@AnimatedContent
@@ -263,70 +286,28 @@ fun StudioRootScreen(
                     topBar = {
                         TopAppBar(
                             title = {
-                                Surface(
+                                val (dotColor, statusText) = when (sseState) {
+                                    SseConnectionState.LIVE -> StudioColors.Ok to "在线"
+                                    SseConnectionState.CONNECTING -> StudioColors.Warn to "连接中"
+                                    SseConnectionState.RECONNECTING -> StudioColors.Warn to "重连中"
+                                    SseConnectionState.UNAUTHORIZED -> StudioColors.Danger to "需重新配对"
+                                    SseConnectionState.IDLE -> MaterialTheme.colorScheme.outline to "按需刷新"
+                                }
+                                ConsoleHeaderPill(
+                                    profile = profile,
+                                    profileCount = storeState.profiles.size,
+                                    activeChannelLabel = activeChannelLabel,
+                                    statusDotColor = dotColor,
+                                    statusLabel = statusText,
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         showSwitcherSheet = true
                                     },
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        val dotColor = when (sseState) {
-                                            SseConnectionState.LIVE -> StudioColors.Ok
-                                            SseConnectionState.UNAUTHORIZED -> StudioColors.Danger
-                                            SseConnectionState.CONNECTING, SseConnectionState.RECONNECTING -> StudioColors.Warn
-                                            SseConnectionState.IDLE -> MaterialTheme.colorScheme.outline
-                                        }
-                                        Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-                                        Column {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                            ) {
-                                                Text(
-                                                    profile.name,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                )
-                                                Icon(
-                                                    Icons.Default.KeyboardArrowDown,
-                                                    contentDescription = "切换服务或通道",
-                                                    modifier = Modifier.size(17.dp),
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                            Text(
-                                                buildString {
-                                                    append(activeChannelLabel)
-                                                    if (storeState.profiles.size > 1) append(" · ${storeState.profiles.size}服务")
-                                                    append(" · ")
-                                                    append(
-                                                        when (sseState) {
-                                                            SseConnectionState.LIVE -> "在线"
-                                                            SseConnectionState.CONNECTING -> "连接中"
-                                                            SseConnectionState.RECONNECTING -> "重连中"
-                                                            SseConnectionState.UNAUTHORIZED -> "需重新配对"
-                                                            SseConnectionState.IDLE -> "按需刷新"
-                                                        },
-                                                    )
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                    }
-                                }
+                                )
                             },
                             actions = {
                                 TextButton(onClick = { showBudgetDialog = true }) { Text("费用") }
-                                IconButton(onClick = { overlay = OverlayRoute.Pairing() }) {
+                                IconButton(onClick = { pushOverlay(OverlayRoute.Pairing()) }) {
                                     Icon(Icons.Default.Settings, contentDescription = "控制台与连接设置")
                                 }
                             },
@@ -366,19 +347,7 @@ fun StudioRootScreen(
                 ) { innerPadding ->
                     Column(Modifier.fillMaxSize().padding(innerPadding)) {
                         if (sseState == SseConnectionState.RECONNECTING && channelCount > 1) {
-                            Surface(
-                                color = StudioColors.Warn.copy(alpha = 0.14f),
-                                modifier = Modifier.fillMaxWidth().clickable { showSwitcherSheet = true },
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text("当前通道连接波动（共 $channelCount 条通道）", style = MaterialTheme.typography.labelSmall, color = StudioColors.Warn)
-                                    Text("切换通道 →", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = StudioColors.Warn)
-                                }
-                            }
+                            ChannelWarningBanner(channelCount = channelCount, onSwitchClick = { showSwitcherSheet = true })
                         }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             Crossfade(targetState = currentTab, animationSpec = tween(150), label = "main-tab") { tab ->
@@ -389,33 +358,34 @@ fun StudioRootScreen(
                                         refreshSignal = refreshSignal,
                                         snapshotCache = app.snapshotCache,
                                         onBadgeCountChanged = { inboxBadge = it },
+                                        onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.TASKS -> TasksScreen(
                                         profile = profile,
                                         repository = app.repository,
                                         refreshSignal = refreshSignal,
                                         snapshotCache = app.snapshotCache,
-                                        onOpenTask = { task -> overlay = OverlayRoute.TaskDetail(task) },
-                                        onOpenSession = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                                        onOpenTask = { task -> pushOverlay(OverlayRoute.TaskDetail(task)) },
+                                        onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.ASSISTANT -> AssistantScreen(
                                         profile = profile,
                                         repository = app.repository,
                                         refreshSignal = refreshSignal,
                                         snapshotCache = app.snapshotCache,
-                                        onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                                        onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.WORKSPACES -> WorkspacesScreen(
                                         profile = profile,
                                         repository = app.repository,
                                         refreshSignal = refreshSignal,
                                         snapshotCache = app.snapshotCache,
-                                        onOpenDiff = { ws -> overlay = OverlayRoute.Diff(ws) },
-                                        onOpenPr = { ws -> overlay = OverlayRoute.PrCenter(ws) },
-                                        onOpenRaceVerify = { ws -> overlay = OverlayRoute.RaceVerify(ws) },
-                                        onOpenTerminal = { ws -> overlay = OverlayRoute.Terminal(ws) },
-                                        onOpenPreview = { ws -> overlay = OverlayRoute.Preview(ws) },
-                                        onOpenChat = { sid, title -> overlay = OverlayRoute.Chat(sid, title) },
+                                        onOpenDiff = { ws -> pushOverlay(OverlayRoute.Diff(ws)) },
+                                        onOpenPr = { ws -> pushOverlay(OverlayRoute.PrCenter(ws)) },
+                                        onOpenRaceVerify = { ws -> pushOverlay(OverlayRoute.RaceVerify(ws)) },
+                                        onOpenTerminal = { ws -> pushOverlay(OverlayRoute.Terminal(ws)) },
+                                        onOpenPreview = { ws -> pushOverlay(OverlayRoute.Preview(ws)) },
+                                        onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                 }
                             }
@@ -433,7 +403,7 @@ fun StudioRootScreen(
             rpc = app.rpcClient,
             onAddServer = {
                 showSwitcherSheet = false
-                overlay = OverlayRoute.Pairing()
+                pushOverlay(OverlayRoute.Pairing())
             },
             onSwitched = {
                 showSwitcherSheet = false

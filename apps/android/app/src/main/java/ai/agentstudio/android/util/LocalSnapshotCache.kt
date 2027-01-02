@@ -100,8 +100,16 @@ class LocalSnapshotCache(context: Context) {
 
     fun saveTasks(consoleId: String, tasks: List<WorkTaskDto>, projects: List<ProjectDto>) {
         val payload = CachedTasksPayload(
-            tasks = tasks.take(120),
-            projects = projects.take(60),
+            tasks = tasks.take(120).map { t ->
+                t.copy(
+                    title = MobileWireOps.redactSecrets(t.title, 200),
+                    progressNote = t.progressNote?.let { MobileWireOps.redactSecrets(it, 600) },
+                    nextStep = t.nextStep?.let { MobileWireOps.redactSecrets(it, 300) },
+                )
+            },
+            projects = projects.take(60).map { p ->
+                p.copy(description = p.description?.let { MobileWireOps.redactSecrets(it, 240) })
+            },
             savedAtMs = System.currentTimeMillis(),
         )
         writeQuietly(key(consoleId, "tasks")) { json.encodeToString(CachedTasksPayload.serializer(), payload) }
@@ -129,7 +137,9 @@ class LocalSnapshotCache(context: Context) {
                 sc.copy(prompt = MobileWireOps.redactSecrets(sc.prompt, 400))
             },
             patrol = snapshot.patrol,
-            recentSessions = snapshot.recentSessions.take(40),
+            recentSessions = snapshot.recentSessions.take(40).map { s ->
+                s.copy(title = MobileWireOps.redactSecrets(s.title, 160))
+            },
             savedAtMs = System.currentTimeMillis(),
         )
         writeQuietly(key(consoleId, "assistant")) { json.encodeToString(CachedAssistantPayload.serializer(), payload) }
@@ -162,7 +172,7 @@ class LocalSnapshotCache(context: Context) {
 
     fun saveDraft(consoleId: String, sessionId: String, draft: String) {
         val k = draftKey(consoleId, sessionId)
-        val trimmed = draft.take(4000)
+        val trimmed = MobileWireOps.redactSecrets(draft, 4000)
         if (trimmed.isBlank()) {
             removeEntry(k)
         } else {

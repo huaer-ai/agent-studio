@@ -125,9 +125,7 @@ object MobileWireOps {
     }
 
     suspend fun loadInboxLive(rpc: StudioRpcClient, profile: ConsoleProfile): InboxSnapshot = coroutineScope {
-        val runsDef = async {
-            runCatching { parseAgentRuns(rpc, rpc.callRaw(profile, "agent.list")) }.getOrDefault(emptyList())
-        }
+        val runsDef = async { runCatching { parseAgentRuns(rpc, rpc.callRaw(profile, "agent.list")) } }
         val triageDef = async {
             runCatching {
                 rpc.call(
@@ -136,7 +134,7 @@ object MobileWireOps {
                     buildJsonObject { put("state", "open"); put("limit", 30) },
                     TriageListResponse.serializer(),
                 ).items
-            }.getOrDefault(emptyList())
+            }
         }
         val cpDef = async {
             runCatching {
@@ -146,10 +144,17 @@ object MobileWireOps {
                     buildJsonObject { put("state", "sleeping_awaiting_human"); put("limit", 20) },
                     CheckpointListResponse.serializer(),
                 ).checkpoints
-            }.getOrDefault(emptyList())
+            }
         }
-        val approvals = runsDef.await().filter { !it.pendingApprovalId.isNullOrBlank() && it.state == "running" }
-        InboxSnapshot(approvals, triageDef.await(), cpDef.await())
+        val runsRes = runsDef.await()
+        val triageRes = triageDef.await()
+        val cpRes = cpDef.await()
+        // UX-P0-1: Fail closed when ALL core RPCs fail (offline / 401) so screens never overwrite cache with empty lists.
+        if (runsRes.isFailure && triageRes.isFailure && cpRes.isFailure) {
+            throw runsRes.exceptionOrNull() ?: triageRes.exceptionOrNull() ?: cpRes.exceptionOrNull()!!
+        }
+        val approvals = runsRes.getOrDefault(emptyList()).filter { !it.pendingApprovalId.isNullOrBlank() && it.state == "running" }
+        InboxSnapshot(approvals, triageRes.getOrDefault(emptyList()), cpRes.getOrDefault(emptyList()))
     }
 
     suspend fun decideApprovalLive(
@@ -207,27 +212,25 @@ object MobileWireOps {
     }
 
     suspend fun loadAssistantLive(rpc: StudioRpcClient, profile: ConsoleProfile): AssistantSnapshot = coroutineScope {
-        val homeDef = async {
-            runCatching { rpc.call(profile, "assistant.home.open", deserializer = AssistantHomeResponse.serializer()) }.getOrNull()
-        }
-        val schedDef = async {
-            runCatching { parseSchedules(rpc.callRaw(profile, "assistant.schedule.list")) }.getOrDefault(emptyList())
-        }
-        val memDef = async {
-            runCatching { parseMemories(rpc, rpc.callRaw(profile, "memory.list", buildJsonObject { put("limit", 40) })) }.getOrDefault(emptyList())
-        }
-        val patrolDef = async {
-            runCatching { rpc.call(profile, "assistant.patrol.status", deserializer = PatrolStatusResponse.serializer()).patrol }.getOrNull()
-        }
-        val sessDef = async {
-            runCatching { rpc.call(profile, "session.search", buildJsonObject { put("limit", 25) }, SessionSearchResponse.serializer()).sessions }.getOrDefault(emptyList())
+        val homeDef = async { runCatching { rpc.call(profile, "assistant.home.open", deserializer = AssistantHomeResponse.serializer()) } }
+        val schedDef = async { runCatching { parseSchedules(rpc.callRaw(profile, "assistant.schedule.list")) } }
+        val memDef = async { runCatching { parseMemories(rpc, rpc.callRaw(profile, "memory.list", buildJsonObject { put("limit", 40) })) } }
+        val patrolDef = async { runCatching { rpc.call(profile, "assistant.patrol.status", deserializer = PatrolStatusResponse.serializer()).patrol } }
+        val sessDef = async { runCatching { rpc.call(profile, "session.search", buildJsonObject { put("limit", 25) }, SessionSearchResponse.serializer()).sessions } }
+        val homeRes = homeDef.await()
+        val schedRes = schedDef.await()
+        val memRes = memDef.await()
+        val patrolRes = patrolDef.await()
+        val sessRes = sessDef.await()
+        if (homeRes.isFailure && schedRes.isFailure && memRes.isFailure && sessRes.isFailure) {
+            throw homeRes.exceptionOrNull() ?: memRes.exceptionOrNull() ?: schedRes.exceptionOrNull() ?: sessRes.exceptionOrNull()!!
         }
         AssistantSnapshot(
-            homeSessionId = homeDef.await()?.sessionId,
-            schedules = schedDef.await(),
-            memories = memDef.await(),
-            patrol = patrolDef.await(),
-            recentSessions = sessDef.await(),
+            homeSessionId = homeRes.getOrNull()?.sessionId,
+            schedules = schedRes.getOrDefault(emptyList()),
+            memories = memRes.getOrDefault(emptyList()),
+            patrol = patrolRes.getOrNull(),
+            recentSessions = sessRes.getOrDefault(emptyList()),
         )
     }
 

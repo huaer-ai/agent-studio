@@ -160,3 +160,23 @@ fun CandidateDiffPreviewDialog(
         },
     )
 }
+
+@Composable
+fun ConfirmRaceCleanupDialog(
+    racePrompt: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("确认清理临时工作树？") },
+        text = { Text("将移除本次竞速「${racePrompt.take(48)}」创建的临时 Git Worktree，未采纳的候选改动将被清理。") },
+        confirmButton = {
+            Button(
+                colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Danger),
+                onClick = onConfirm,
+            ) { Text("清理") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}

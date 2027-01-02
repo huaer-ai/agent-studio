@@ -181,73 +181,21 @@ class ConsoleChannelStore(context: Context) {
         rpc: StudioRpcClient,
         profile: ConsoleProfile,
         channel: ConsoleChannel,
-        allowCleartextDowngrade: Boolean = true,
+        allowCleartextDowngrade: Boolean = false,
     ): ChannelProbeResult = withContext(Dispatchers.IO) {
-        if (!allowCleartextDowngrade && !isSafeFailoverTarget(profile.origin, channel.origin)) {
-            return@withContext ChannelProbeResult(
-                origin = channel.origin,
-                label = channel.label,
-                reachable = false,
-                latencyMs = null,
-                error = "拒绝从 HTTPS 自动降级至明文 HTTP",
-            )
-        }
-        val startNs = System.nanoTime()
-        val probeClient = MobileWireOps.sharedHttpBase.newBuilder()
-            .cookieJar(rpc.cookieJar)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .writeTimeout(4, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
-        val encodedToken = URLEncoder.encode(profile.token, StandardCharsets.UTF_8.name())
-        val authReq = Request.Builder()
-            .url("${channel.origin}/?token=$encodedToken")
-            .get()
-            .build()
-        val result = runCatching {
-            probeClient.newCall(authReq).execute().use { authResp ->
-                if (authResp.code !in 200..399) {
-                    return@use ChannelProbeResult(channel.origin, channel.label, false, null, "HTTP ${authResp.code}")
-                }
-                // Verify authentic Agent Studio RPC envelope so captive portals / rogue LAN HTTP 200 never spoof a channel.
-                val rpcEnv = RpcRequestEnvelope(
-                    rpcId = "probe-${UUID.randomUUID()}",
-                    method = "host.list",
-                    payload = buildJsonObject {},
-                )
-                val rpcBody = rpc.json.encodeToString(RpcRequestEnvelope.serializer(), rpcEnv)
-                val verifyReq = Request.Builder()
-                    .url("${channel.origin}/agent-studio-rpc/host.list")
-                    .post(rpcBody.toRequestBody(jsonMediaType))
-                    .build()
-                probeClient.newCall(verifyReq).execute().use { rpcResp ->
-                    val rttMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                    if (!rpcResp.isSuccessful) {
-                        ChannelProbeResult(channel.origin, channel.label, false, null, "校验失败 HTTP ${rpcResp.code}")
-                    } else {
-                        val raw = rpcResp.body?.string().orEmpty()
-                        val parsed = runCatching { rpc.json.decodeFromString(RpcResponseEnvelope.serializer(), raw) }.getOrNull()
-                        if (parsed?.result?.ok == true) {
-                            ChannelProbeResult(channel.origin, channel.label, reachable = true, latencyMs = rttMs)
-                        } else {
-                            ChannelProbeResult(channel.origin, channel.label, false, null, parsed?.result?.error?.code ?: "非目标控制台")
-                        }
-                    }
-                }
-            }
-        }.getOrElse { err ->
-            ChannelProbeResult(channel.origin, channel.label, reachable = false, latencyMs = null, error = err.message ?: "不可达")
-        }
+        val result = probeOriginUnauthenticated(rpc, profile.origin, channel, allowCleartextDowngrade)
         updateLatency(profile.id, channel.origin, result.latencyMs)
         result
     }
 
-    suspend fun probeAllChannels(rpc: StudioRpcClient, profile: ConsoleProfile): List<ChannelProbeResult> =
+    suspend fun probeAllChannels(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        allowCleartextDowngrade: Boolean = false,
+    ): List<ChannelProbeResult> =
         coroutineScope {
             channelsFor(profile).map { ch ->
-                async { probeChannel(rpc, profile, ch, allowCleartextDowngrade = true) }
+                async { probeChannel(rpc, profile, ch, allowCleartextDowngrade = allowCleartextDowngrade) }
             }.awaitAll()
         }
 
@@ -310,6 +258,59 @@ class ConsoleChannelStore(context: Context) {
             val activeHttps = activeOrigin.trim().startsWith("https://", ignoreCase = true)
             val candHttps = candidateOrigin.trim().startsWith("https://", ignoreCase = true)
             return !activeHttps || candHttps
+        }
+
+        /**
+         * SEC-P0-2: Reachability probe strictly hits unauthenticated /readyz (fallback /healthz)
+         * with redirects disabled — NEVER broadcasts the owner master token (`/?token=...`).
+         */
+        fun probeOriginUnauthenticated(
+            rpc: StudioRpcClient,
+            activeOrigin: String,
+            channel: ConsoleChannel,
+            allowCleartextDowngrade: Boolean = false,
+        ): ChannelProbeResult {
+            if (!allowCleartextDowngrade && !isSafeFailoverTarget(activeOrigin, channel.origin)) {
+                return ChannelProbeResult(
+                    origin = channel.origin,
+                    label = channel.label,
+                    reachable = false,
+                    latencyMs = null,
+                    error = "拒绝从 HTTPS 降级探测明文 HTTP",
+                )
+            }
+            val startNs = System.nanoTime()
+            val probeClient = MobileWireOps.sharedHttpBase.newBuilder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .writeTimeout(4, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            return runCatching {
+                var lastErr = "不可达"
+                for (path in listOf("/readyz", "/healthz")) {
+                    val req = Request.Builder().url("${channel.origin}$path").get().build()
+                    probeClient.newCall(req).execute().use { resp ->
+                        val rttMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                        if (resp.isSuccessful) {
+                            val raw = resp.body?.string().orEmpty()
+                            val obj = runCatching { rpc.json.decodeFromString(kotlinx.serialization.json.JsonObject.serializer(), raw) }.getOrNull()
+                            val ok = obj?.get("ok")?.let { runCatching { it.toString() == "true" }.getOrDefault(false) } == true
+                            val status = obj?.get("status")?.toString()?.trim('"').orEmpty()
+                            if (ok && (status == "ready" || status == "alive")) {
+                                return@runCatching ChannelProbeResult(channel.origin, channel.label, reachable = true, latencyMs = rttMs)
+                            }
+                            lastErr = "非目标控制台"
+                        } else {
+                            lastErr = "HTTP ${resp.code}"
+                        }
+                    }
+                }
+                ChannelProbeResult(channel.origin, channel.label, reachable = false, latencyMs = null, error = lastErr)
+            }.getOrElse { err ->
+                ChannelProbeResult(channel.origin, channel.label, reachable = false, latencyMs = null, error = err.message ?: "不可达")
+            }
         }
 
         fun filterAutoFailoverCandidates(
