@@ -1,33 +1,11 @@
 package ai.agentstudio.android.ui.inbox
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -36,16 +14,12 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import ai.agentstudio.android.data.AgentRunDto
-import ai.agentstudio.android.data.CheckpointDto
-import ai.agentstudio.android.data.ConsoleProfile
-import ai.agentstudio.android.data.InboxSnapshot
-import ai.agentstudio.android.data.StudioRepository
-import ai.agentstudio.android.data.StudioRpcException
-import ai.agentstudio.android.data.TriageItemDto
+import ai.agentstudio.android.data.*
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.ApprovalAuditEventDto
 import ai.agentstudio.android.util.BiometricGate
 import ai.agentstudio.android.util.LocalSnapshotCache
+import ai.agentstudio.android.util.MobileTaskAutonomyOps
 import ai.agentstudio.android.util.MobileWireOps
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -81,6 +55,32 @@ fun InboxScreen(
     var driftConfirmCp by remember { mutableStateOf<Pair<CheckpointDto, String>?>(null) }
     var cancelConfirmCp by remember { mutableStateOf<CheckpointDto?>(null) }
     var reloadJob by remember { mutableStateOf<Job?>(null) }
+    var activeTab by remember(profile.id) { mutableStateOf("pending") }
+    var historyEvents by remember(profile.id) { mutableStateOf<List<ApprovalAuditEventDto>>(emptyList()) }
+    var historyHasMore by remember(profile.id) { mutableStateOf(false) }
+    var historyCursor by remember(profile.id) { mutableStateOf<String?>(null) }
+    var historyLoading by remember(profile.id) { mutableStateOf(false) }
+    var historyError by remember(profile.id) { mutableStateOf<String?>(null) }
+    var historyFilter by remember(profile.id) { mutableStateOf("all") }
+
+    fun loadHistory(append: Boolean = false) {
+        if (historyLoading) return
+        historyLoading = true; historyError = null
+        scope.launch {
+            runCatching { MobileTaskAutonomyOps.loadApprovalHistory(repository.rpc, profile, limit = 40, beforeCreatedAt = if (append) historyCursor else null) }
+                .onSuccess { page ->
+                    historyEvents = if (append) historyEvents + page.events else page.events
+                    historyHasMore = page.hasMore
+                    historyCursor = page.nextBeforeCreatedAt
+                }
+                .onFailure { historyError = it.message ?: "加载审批历史失败" }
+            historyLoading = false
+        }
+    }
+
+    LaunchedEffect(profile.id, activeTab) {
+        if (activeTab == "history" && historyEvents.isEmpty()) loadHistory(append = false)
+    }
 
     LaunchedEffect(profile.id, cachedPair) {
         cachedPair?.first?.let { cached ->
@@ -156,36 +156,47 @@ fun InboxScreen(
     }
 
     PullToRefreshBox(
-        isRefreshing = loading,
-        onRefresh = { reload() },
+        isRefreshing = if (activeTab == "history") historyLoading else loading,
+        onRefresh = { if (activeTab == "history") loadHistory(append = false) else reload() },
         modifier = Modifier.fillMaxSize(),
     ) {
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 14.dp),
+            modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column {
                         Text("收件箱与审批", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         val freshness = LocalSnapshotCache.formatFreshness(syncedAtMs)
-                        if (freshness.isNotBlank()) {
-                            Text(freshness, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                        if (freshness.isNotBlank()) Text(freshness, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
+                    TextButton(onClick = { if (activeTab == "history") loadHistory(false) else reload() }, enabled = !(if (activeTab == "history") historyLoading else loading)) { Text("刷新") }
+                }
+                val pendingTotal = snapshot.pendingApprovalRuns.size + snapshot.checkpoints.size + snapshot.triageItems.size
+                Row(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = activeTab == "pending", onClick = { activeTab = "pending" }, label = { Text("待处理 ($pendingTotal)") })
+                    FilterChip(selected = activeTab == "history", onClick = { activeTab = "history" }, label = { Text("审批历史") })
                 }
                 noticeMsg?.let { Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall) }
                 errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
+
+            if (activeTab == "history") {
+                approvalHistoryItems(
+                    events = historyEvents,
+                    filter = historyFilter,
+                    loading = historyLoading,
+                    hasMore = historyHasMore,
+                    error = historyError,
+                    onFilterChange = { historyFilter = it },
+                    onLoadMore = { loadHistory(append = true) },
+                )
+            } else {
 
             if (snapshot.pendingApprovalRuns.isNotEmpty()) {
                 item {
@@ -284,22 +295,14 @@ fun InboxScreen(
 
             if (!loading && errorMsg == null && snapshot.pendingApprovalRuns.isEmpty() && snapshot.checkpoints.isEmpty() && snapshot.triageItems.isEmpty()) {
                 item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
-                    ) {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp)) {
                         Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("收件箱已清空", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "当前没有待审批的命令、过夜检查点或未处理的分诊事件。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Text("当前没有待审批的命令、过夜检查点或未处理的分诊事件。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
+            }
             }
 
             item { Spacer(Modifier.height(20.dp)) }

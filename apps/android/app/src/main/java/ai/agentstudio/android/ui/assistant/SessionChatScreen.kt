@@ -52,30 +52,18 @@ fun SessionChatScreen(
 
     var title by remember(sessionId) { mutableStateOf(initialTitle) }
     var messages by remember(sessionId) { mutableStateOf<List<StreamChatMessage>>(emptyList()) }
-    var hasMore by remember(sessionId) { mutableStateOf(false) }
-    var nextBeforeSeq by remember(sessionId) { mutableStateOf<Int?>(null) }
-    var loadingOlder by remember(sessionId) { mutableStateOf(false) }
-    var running by remember(sessionId) { mutableStateOf(false) }
-    var streamingLive by remember(sessionId) { mutableStateOf(false) }
-    var liveText by remember(sessionId) { mutableStateOf("") }
-    var liveReasoning by remember(sessionId) { mutableStateOf("") }
-    var liveToolCalls by remember(sessionId) { mutableStateOf<List<String>>(emptyList()) }
-    var streamConnected by remember(sessionId) { mutableStateOf(false) }
-    var sendMode by remember { mutableStateOf("queue") }
-    var showModelDialog by remember { mutableStateOf(false) }
-    var showQueueDialog by remember { mutableStateOf(false) }
-    var showForkDialog by remember { mutableStateOf(false) }
-    var infoBanner by remember(sessionId) { mutableStateOf<String?>(null) }
-
-    var loading by remember { mutableStateOf(false) }
-    var sending by remember { mutableStateOf(false) }
-    var draftText by remember(profile.id, sessionId) {
-        mutableStateOf(snapshotCache?.loadDraft(profile.id, sessionId).orEmpty())
-    }
+    var hasMore by remember(sessionId) { mutableStateOf(false) }; var nextBeforeSeq by remember(sessionId) { mutableStateOf<Int?>(null) }
+    var loadingOlder by remember(sessionId) { mutableStateOf(false) }; var running by remember(sessionId) { mutableStateOf(false) }
+    var streamingLive by remember(sessionId) { mutableStateOf(false) }; var liveText by remember(sessionId) { mutableStateOf("") }
+    var liveReasoning by remember(sessionId) { mutableStateOf("") }; var liveToolCalls by remember(sessionId) { mutableStateOf<List<String>>(emptyList()) }
+    var streamConnected by remember(sessionId) { mutableStateOf(false) }; var sendMode by remember { mutableStateOf("queue") }
+    var showModelDialog by remember { mutableStateOf(false) }; var showQueueDialog by remember { mutableStateOf(false) }
+    var showForkDialog by remember { mutableStateOf(false) }; var infoBanner by remember(sessionId) { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }; var sending by remember { mutableStateOf(false) }
+    var draftText by remember(profile.id, sessionId) { mutableStateOf(snapshotCache?.loadDraft(profile.id, sessionId).orEmpty()) }
     var attachments by remember { mutableStateOf<List<ChatImageUpload>>(emptyList()) }
     var pendingMessages by remember(sessionId) { mutableStateOf<List<PendingChatMessage>>(emptyList()) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-    var cameraUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }; var cameraUriStr by rememberSaveable { mutableStateOf<String?>(null) }
     var forceFollowBottom by remember(sessionId) { mutableStateOf(true) }
 
     val hasLiveBubble = streamingLive && (liveText.isNotBlank() || liveReasoning.isNotBlank() || liveToolCalls.isNotEmpty())
@@ -370,8 +358,29 @@ fun SessionChatScreen(
     fun stopTurn() {
         scope.launch {
             runCatching { repository.cancelChatTurn(profile, sessionId) }
-            running = false
-            streamingLive = false
+            running = false; streamingLive = false
+        }
+    }
+
+    fun retryAllFailed() {
+        if (sending) return
+        val failed = pendingMessages.filter { it.failed }
+        if (failed.isEmpty()) return
+        sending = true; errorMsg = null
+        scope.launch {
+            for (item in failed) {
+                pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(failed = false, errorMessage = null) else it }
+                val res = runCatching { repository.sendChatPrompt(profile, sessionId, item.text, item.images, mode = item.mode) }
+                if (res.isSuccess) {
+                    pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(sent = true, failed = false) else it }
+                    running = true
+                } else {
+                    val msg = res.exceptionOrNull()?.message ?: "重发失败"; errorMsg = msg
+                    pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(failed = true, errorMessage = msg) else it }
+                    break
+                }
+            }
+            sending = false
         }
     }
 
@@ -388,6 +397,10 @@ fun SessionChatScreen(
             Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
         ) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            val failedCount = pendingMessages.count { it.failed }
+            if (streamConnected && failedCount > 0) {
+                OfflineReconnectRetryBanner(failedCount = failedCount, busy = sending, onRetryAll = { retryAllFailed() })
+            }
             infoBanner?.let {
                 Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
             }
@@ -414,7 +427,7 @@ fun SessionChatScreen(
                         }
                         items(messages, key = {
                             if (it.seq > 0) "s_${it.seq}_${it.role}" else "t_${it.role}_${it.timestampMs}_${it.text.hashCode()}"
-                        }) { msg -> RichMessageBubble(msg) }
+                        }) { msg -> RichMessageBubble(msg, profile = profile, rpc = repository.rpc, sessionId = sessionId) }
                         items(pendingMessages, key = { it.localId }) { pending ->
                             OptimisticUserBubble(
                                 pending = pending, retrying = sending, onRetry = { submitPending(pending) },

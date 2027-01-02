@@ -377,30 +377,18 @@ private fun TaskCard(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!task.workspaceName.isNullOrBlank()) {
-                    Text(task.workspaceName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (!task.livePrCi.isNullOrBlank()) {
-                    Text("PR · ${task.livePrCi}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
-                }
+                if (!task.assigneeLabel.isNullOrBlank()) Text("🤖 ${task.assigneeLabel}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
+                if (task.subtaskTotal > 0) Text("☑ ${task.subtaskDone}/${task.subtaskTotal}", style = MaterialTheme.typography.labelSmall, color = if (task.subtaskDone == task.subtaskTotal) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant)
+                if (task.commentCount > 0) Text("💬 ${task.commentCount}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!task.workspaceName.isNullOrBlank()) Text(task.workspaceName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!task.livePrCi.isNullOrBlank()) Text("PR · ${task.livePrCi}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
                 val boundSid = task.sessionId?.takeIf { it.isNotBlank() }
                 if (boundSid != null) {
-                    TextButton(onClick = { onOpenSession(boundSid) }) {
-                        Text("进入对话", color = StudioColors.Ok)
-                    }
+                    TextButton(onClick = { onOpenSession(boundSid) }) { Text("进入对话", color = StudioColors.Ok) }
                 }
                 Spacer(Modifier.weight(1f))
-                val nextStatus = when (task.status) {
-                    "todo" -> "in_progress"
-                    "in_progress" -> "done"
-                    "waiting_human", "blocked" -> "in_progress"
-                    else -> "todo"
-                }
-                val nextLabel = when (nextStatus) {
-                    "in_progress" -> "开始"
-                    "done" -> "完成"
-                    else -> "重开"
-                }
+                val nextStatus = when (task.status) { "todo" -> "in_progress"; "in_progress" -> "done"; "waiting_human", "blocked" -> "in_progress"; else -> "todo" }
+                val nextLabel = when (nextStatus) { "in_progress" -> "开始"; "done" -> "完成"; else -> "重开" }
                 TextButton(onClick = { onQuickMove(nextStatus) }, enabled = !busy) { Text(if (busy) "…" else nextLabel) }
             }
         }

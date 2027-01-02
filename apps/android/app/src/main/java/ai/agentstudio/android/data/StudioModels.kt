@@ -138,6 +138,10 @@ data class WorkTaskDto(
     @SerialName("due_at") val dueAt: String? = null,
     @SerialName("due_date") val legacyDueDate: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("assignee_label") val assigneeLabel: String? = null,
+    @SerialName("subtask_total") val subtaskTotal: Int = 0,
+    @SerialName("subtask_done") val subtaskDone: Int = 0,
+    @SerialName("comment_count") val commentCount: Int = 0,
 ) {
     val dueDate: String? get() = dueAt ?: legacyDueDate
 }
@@ -257,8 +261,10 @@ data class SessionSearchResponse(
 
 @Serializable
 data class ChatImageMetaDto(
+    val index: Int = -1,
     val name: String = "image",
     @SerialName("media_type") val mediaType: String = "image/png",
+    @SerialName("attachment_id") val attachmentId: String? = null,
 )
 
 @Serializable

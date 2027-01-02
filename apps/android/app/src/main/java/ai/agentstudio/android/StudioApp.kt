@@ -7,6 +7,7 @@ import android.os.Build
 import ai.agentstudio.android.data.ConsoleStore
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.StudioRpcClient
+import ai.agentstudio.android.service.ApprovalWatchdogWorker
 import ai.agentstudio.android.util.ConsoleChannelStore
 import ai.agentstudio.android.util.LocalSnapshotCache
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -53,6 +54,10 @@ class StudioApp : Application() {
         rpcClient = StudioRpcClient()
         repository = StudioRepository(rpcClient)
         ensureNotificationChannels()
+        val storeState = consoleStore.state.value
+        if (storeState.backgroundMonitorEnabled && storeState.activeProfile != null) {
+            ApprovalWatchdogWorker.schedule(this)
+        }
     }
 
     fun updateSseState(next: SseConnectionState) {

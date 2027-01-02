@@ -4,7 +4,9 @@ import ai.agentstudio.android.SseConnectionState
 import ai.agentstudio.android.StudioApp
 import ai.agentstudio.android.data.WorkTaskDto
 import ai.agentstudio.android.data.WorkspaceDto
+import ai.agentstudio.android.service.ApprovalWatchdogWorker
 import ai.agentstudio.android.service.StudioEventsService
+import ai.agentstudio.android.util.ChatImageLoader
 import ai.agentstudio.android.ui.assistant.AssistantScreen
 import ai.agentstudio.android.ui.assistant.SessionChatScreen
 import ai.agentstudio.android.ui.inbox.InboxScreen
@@ -148,8 +150,10 @@ fun StudioRootScreen(
     LaunchedEffect(activeProfile?.id, activeProfile?.origin, storeState.backgroundMonitorEnabled) {
         if (activeProfile != null && storeState.backgroundMonitorEnabled) {
             StudioEventsService.start(context)
+            ApprovalWatchdogWorker.schedule(context)
         } else {
             StudioEventsService.stop(context)
+            ApprovalWatchdogWorker.cancel(context)
         }
         if (activeProfile != null) {
             refreshSignal += 1
@@ -223,11 +227,16 @@ fun StudioRootScreen(
                 onBackgroundToggle = { enabled ->
                     if (enabled && app.consoleStore.state.value.activeProfile != null) {
                         StudioEventsService.start(context)
+                        ApprovalWatchdogWorker.schedule(context)
                     } else {
                         StudioEventsService.stop(context)
+                        ApprovalWatchdogWorker.cancel(context)
                     }
                 },
-                onConsoleRemoved = { removedId -> app.snapshotCache.clearConsole(removedId) },
+                onConsoleRemoved = { removedId ->
+                    app.snapshotCache.clearConsole(removedId)
+                    ChatImageLoader.clearConsole(removedId)
+                },
             )
             is OverlayRoute.TaskDetail -> activeProfile?.let { profile ->
                 TaskDetailScreen(

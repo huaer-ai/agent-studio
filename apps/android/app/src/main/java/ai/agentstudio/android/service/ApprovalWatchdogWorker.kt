@@ -1,0 +1,114 @@
+package ai.agentstudio.android.service
+
+import ai.agentstudio.android.SseConnectionState
+import ai.agentstudio.android.StudioApp
+import ai.agentstudio.android.data.StudioRpcException
+import android.content.Context
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import java.util.concurrent.TimeUnit
+
+/**
+ * 24/7 zero-GMS WorkManager approval watchdog (N1 / I23 / I24).
+ * Complements `StudioEventsService` foreground SSE by periodically recovering missed
+ * pending approvals & sleeping checkpoints after Android 15 6h dataSync FGS timeout
+ * or OEM aggressive background process kills.
+ */
+class ApprovalWatchdogWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val app = applicationContext as? StudioApp ?: return Result.success()
+        val state = app.consoleStore.state.value
+        val profile = state.activeProfile
+        if (!state.backgroundMonitorEnabled || profile == null) {
+            return Result.success()
+        }
+        // When live SSE foreground service is actively connected, skip redundant polling to preserve battery.
+        if (app.sseState.value == SseConnectionState.LIVE) {
+            return Result.success()
+        }
+
+        val inboxRes = runCatching { app.repository.loadInbox(profile) }
+        val err = inboxRes.exceptionOrNull()
+        if (err != null) {
+            val status = (err as? StudioRpcException)?.httpStatus
+            if (status == 401 || status == 403) {
+                app.rpcClient.cookieJar.clearHost(profile.origin)
+                app.updateSseState(SseConnectionState.UNAUTHORIZED)
+                return Result.success()
+            }
+            return Result.retry()
+        }
+
+        val snap = inboxRes.getOrNull() ?: return Result.success()
+        val badgeCount = snap.pendingApprovalRuns.size + snap.checkpoints.size + snap.triageItems.count { it.priority == "urgent" }
+        app.updateLiveInboxBadge(badgeCount)
+
+        for (run in snap.pendingApprovalRuns) {
+            val apId = run.pendingApprovalId?.takeIf { it.isNotBlank() } ?: continue
+            val tool = run.pendingApproval?.tool?.ifBlank { null } ?: run.backend.ifBlank { "高危操作审批" }
+            val summary = run.pendingApproval?.command?.ifBlank { null }
+                ?: run.pendingApproval?.summary?.ifBlank { null }
+                ?: run.label?.ifBlank { null }
+                ?: "点击打开 Agent Studio 复核"
+            StudioEventsService.postRedactedApprovalNotification(
+                context = applicationContext,
+                profile = profile,
+                runId = run.runId,
+                approvalId = apId,
+                rawTitle = tool,
+                rawSummary = summary,
+            )
+        }
+
+        if (snap.pendingApprovalRuns.size > 1) {
+            StudioEventsService.postApprovalSummaryNotification(applicationContext, profile.name, snap.pendingApprovalRuns.size)
+        }
+
+        if (snap.checkpoints.isNotEmpty()) {
+            val firstTitle = snap.checkpoints.first().title
+            StudioEventsService.postCheckpointReminderNotification(
+                context = applicationContext,
+                consoleName = profile.name,
+                count = snap.checkpoints.size,
+                sampleTitle = firstTitle,
+            )
+        }
+
+        return Result.success()
+    }
+
+    companion object {
+        private const val UNIQUE_WORK_NAME = "agent_studio_approval_watchdog_v1"
+
+        fun schedule(context: Context) {
+            runCatching {
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+                val req = PeriodicWorkRequestBuilder<ApprovalWatchdogWorker>(15, TimeUnit.MINUTES)
+                    .setConstraints(constraints)
+                    .build()
+                WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
+                    UNIQUE_WORK_NAME,
+                    ExistingPeriodicWorkPolicy.KEEP,
+                    req,
+                )
+            }
+        }
+
+        fun cancel(context: Context) {
+            runCatching {
+                WorkManager.getInstance(context.applicationContext).cancelUniqueWork(UNIQUE_WORK_NAME)
+            }
+        }
+    }
+}

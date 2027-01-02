@@ -15,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -23,6 +24,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -31,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +45,12 @@ import androidx.compose.ui.unit.dp
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkTaskDto
+import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.MobileTaskAutonomyOps
+import ai.agentstudio.android.util.TaskDetailBundleDto
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -57,10 +65,35 @@ fun TaskDetailScreen(
 ) {
     val scope = rememberCoroutineScope()
     var task by remember(initialTask.taskId) { mutableStateOf(initialTask) }
+    var detail by remember(initialTask.taskId) { mutableStateOf<TaskDetailBundleDto?>(null) }
+    var workspaces by remember(profile.id) { mutableStateOf<List<WorkspaceDto>>(emptyList()) }
+    var loadingDetail by remember(initialTask.taskId) { mutableStateOf(false) }
     var progressDraft by remember(initialTask.taskId) { mutableStateOf("") }
     var busy by remember(initialTask.taskId) { mutableStateOf(false) }
     var confirmDelete by remember(initialTask.taskId) { mutableStateOf(false) }
     var statusMsg by remember(initialTask.taskId) { mutableStateOf<String?>(null) }
+
+    fun reloadDetail() {
+        loadingDetail = true
+        scope.launch {
+            runCatching {
+                coroutineScope {
+                    val dDef = async { runCatching { MobileTaskAutonomyOps.loadTaskDetail(repository.rpc, profile, task.taskId) }.getOrNull() }
+                    val wDef = async { runCatching { repository.loadWorkspaces(profile).workspaces }.getOrDefault(emptyList()) }
+                    val loadedDetail = dDef.await()
+                    val loadedWs = wDef.await()
+                    if (loadedDetail != null) {
+                        detail = loadedDetail
+                        if (loadedDetail.task.taskId.isNotBlank()) task = loadedDetail.task
+                    }
+                    if (loadedWs.isNotEmpty()) workspaces = loadedWs
+                }
+            }
+            loadingDetail = false
+        }
+    }
+
+    LaunchedEffect(profile.id, task.taskId) { reloadDetail() }
 
     fun updateField(status: String? = null, priority: String? = null, note: String? = null) {
         if (busy) return
@@ -98,6 +131,9 @@ fun TaskDetailScreen(
                     }
                 },
                 actions = {
+                    IconButton(enabled = !loadingDetail && !busy, onClick = { reloadDetail() }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新任务详情")
+                    }
                     if (!confirmDelete) {
                         TextButton(
                             enabled = !busy,
@@ -132,6 +168,7 @@ fun TaskDetailScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (loadingDetail) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             Text(task.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
 
             if (!task.notes.isNullOrBlank()) {
@@ -224,6 +261,82 @@ fun TaskDetailScreen(
                         color = if (isErr) MaterialTheme.colorScheme.error else StudioColors.Accent,
                     )
                 }
+            }
+
+            TaskAutonomyDispatchCard(
+                assignee = detail?.assignee,
+                autoReviewGate = detail?.autoReviewGate ?: true,
+                workspaces = workspaces,
+                busy = busy,
+                onDispatch = { wsId, backend, prompt, autoGate ->
+                    if (busy) return@TaskAutonomyDispatchCard
+                    busy = true; statusMsg = null
+                    scope.launch {
+                        runCatching {
+                            MobileTaskAutonomyOps.dispatchTaskAgent(repository.rpc, profile, task.taskId, wsId, backend, extraPrompt = prompt, autoReviewGate = autoGate)
+                        }.onSuccess { res ->
+                            if (res.task.taskId.isNotBlank()) task = res.task
+                            statusMsg = "已派发 ${res.assignee?.label ?: backend} 自动执行"
+                            reloadDetail()
+                        }.onFailure { statusMsg = it.message ?: "派发 Agent 失败" }
+                        busy = false
+                    }
+                },
+            )
+
+            TaskSubtasksCard(
+                subtasks = detail?.subtasks ?: emptyList(),
+                busy = busy,
+                onAdd = { title ->
+                    busy = true
+                    scope.launch {
+                        runCatching { MobileTaskAutonomyOps.mutateSubtask(repository.rpc, profile, task.taskId, "add", title = title) }
+                            .onSuccess { list -> detail = (detail ?: TaskDetailBundleDto(task = task)).copy(subtasks = list) }
+                            .onFailure { statusMsg = it.message ?: "添加子任务失败" }
+                        busy = false
+                    }
+                },
+                onToggle = { st ->
+                    busy = true
+                    scope.launch {
+                        runCatching { MobileTaskAutonomyOps.mutateSubtask(repository.rpc, profile, task.taskId, "toggle", subtaskId = st.id, done = !st.done) }
+                            .onSuccess { list -> detail = (detail ?: TaskDetailBundleDto(task = task)).copy(subtasks = list) }
+                            .onFailure { statusMsg = it.message ?: "更新子任务失败" }
+                        busy = false
+                    }
+                },
+                onRemove = { st ->
+                    busy = true
+                    scope.launch {
+                        runCatching { MobileTaskAutonomyOps.mutateSubtask(repository.rpc, profile, task.taskId, "remove", subtaskId = st.id) }
+                            .onSuccess { list -> detail = (detail ?: TaskDetailBundleDto(task = task)).copy(subtasks = list) }
+                            .onFailure { statusMsg = it.message ?: "删除子任务失败" }
+                        busy = false
+                    }
+                },
+            )
+
+            TaskCommentsCard(
+                comments = detail?.comments ?: emptyList(),
+                busy = busy,
+                onAddComment = { body ->
+                    busy = true
+                    scope.launch {
+                        runCatching { MobileTaskAutonomyOps.addTaskComment(repository.rpc, profile, task.taskId, body) }
+                            .onSuccess { list -> detail = (detail ?: TaskDetailBundleDto(task = task)).copy(comments = list) }
+                            .onFailure { statusMsg = it.message ?: "发表评论失败" }
+                        busy = false
+                    }
+                },
+            )
+
+            detail?.let { d ->
+                TaskRunsAndArtifactsCard(
+                    runs = d.runs,
+                    artifacts = d.artifacts,
+                    totalCostUsd = d.totalCostUsd,
+                    onOpenSession = onOpenSession,
+                )
             }
 
             Spacer(Modifier.height(16.dp))

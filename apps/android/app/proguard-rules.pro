@@ -27,6 +27,11 @@
     @kotlinx.serialization.SerialName <fields>;
 }
 
+# Preserve WorkManager CoroutineWorker constructor under R8 minification.
+-keep class ai.agentstudio.android.service.ApprovalWatchdogWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+
 # OkHttp / Okio & Tink compile-only annotations not packaged at Android runtime
 -dontwarn okhttp3.internal.platform.**
 -dontwarn org.conscrypt.**
