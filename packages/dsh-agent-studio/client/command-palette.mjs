@@ -2,6 +2,19 @@
 // Inlined into workspaces-tab.mjs via assets.mjs; top-level identifiers use PALETTE_ prefix.
 
 const PALETTE_LISTENERS = new Set();
+const PALETTE_MRU_KEY = 'as.pal.mru.v1';
+
+function paletteLoadMru() {
+  try {
+    const arr = JSON.parse(globalThis.localStorage?.getItem?.(PALETTE_MRU_KEY) || '[]');
+    return Array.isArray(arr) ? arr.filter(x => typeof x === 'string').slice(0, 8) : [];
+  } catch { return []; }
+}
+function paletteRecordMru(id) {
+  if (!id || id.startsWith('inline-')) return;
+  try { globalThis.localStorage?.setItem?.(PALETTE_MRU_KEY, JSON.stringify([id, ...paletteLoadMru().filter(x => x !== id)].slice(0, 8))); }
+  catch { /* ignore */ }
+}
 
 export function triggerCommandPalette(snapshot = null) {
   for (const fn of PALETTE_LISTENERS) {
@@ -19,34 +32,26 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
 
   if (handlers.startSuperAgent) {
     items.push({
-      id: 'act-super-agent',
-      group: tr('快捷操作', 'Quick Actions'),
+      id: 'act-super-agent', group: tr('快捷操作', 'Quick Actions'), tone: 'ok',
       title: tr('打开常驻个人助手（Super Agent）', 'Open Resident Personal Assistant (Super Agent)'),
       subtitle: tr('复用单例常驻会话（自动注入长期记忆、定时巡检、受控跨会话推进与多机编排）', 'Reopen singleton resident assistant (live memory, schedules, controlled followup & fleet orchestration)'),
-      keywords: 'super agent assistant orchestrator fleet 常驻 助手 总控 超级 编排',
-      tone: 'ok',
-      run: () => handlers.startSuperAgent(),
+      keywords: 'super agent assistant orchestrator fleet 常驻 助手 总控 超级 编排', run: () => handlers.startSuperAgent(),
     });
   }
   if (handlers.newSuperAgentThread) {
     items.push({
-      id: 'act-super-agent-new',
-      group: tr('快捷操作', 'Quick Actions'),
+      id: 'act-super-agent-new', group: tr('快捷操作', 'Quick Actions'),
       title: tr('新建独立 Super Agent 会话线程', 'New Independent Super Agent Thread'),
       subtitle: tr('在常驻助手工作区中开启一个全新的并行编排线程', 'Start a fresh parallel orchestration thread in the assistant workspace'),
-      keywords: 'new super agent thread fresh 新建 独立 总控 线程',
-      run: () => handlers.newSuperAgentThread(),
+      keywords: 'new super agent thread fresh 新建 独立 总控 线程', run: () => handlers.newSuperAgentThread(),
     });
   }
   if (handlers.openInbox) {
     items.push({
-      id: 'act-fleet-inbox',
-      group: tr('快捷操作', 'Quick Actions'),
+      id: 'act-fleet-inbox', group: tr('快捷操作', 'Quick Actions'), tone: 'ok',
       title: tr('多机注意力收件箱（待审批 / 失败 PR / 未阅收尾）', 'Fleet Attention Inbox (Approvals / PRs / Unread)'),
       subtitle: tr('在右侧工作台集中分诊并一键跳转会话或收尾已阅任务', 'Triage approvals, failing PRs & unread runs in right sidebar'),
-      keywords: 'inbox triage attention unread approvals pr settle 收件箱 待审批 待阅 收尾 通知',
-      tone: 'ok',
-      run: () => handlers.openInbox(),
+      keywords: 'inbox triage attention unread approvals pr settle 收件箱 待审批 待阅 收尾 通知', run: () => handlers.openInbox(),
     });
   }
   if (handlers.openWorkbenchSection) {
@@ -190,6 +195,33 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
     });
   }
 
+  const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+  for (const tk of tasks.filter(x => x && x.status !== 'cancelled').slice(0, 20)) {
+    items.push({
+      id: `task:${tk.task_id}`, group: tr('任务', 'Tasks'), title: tk.title || tk.task_id,
+      subtitle: `[${tk.live_pr_ci ? `PR · ${tk.live_pr_ci}` : tk.status}]${tk.assignee_label ? ` · ${tk.assignee_label}` : ''}${tk.workspace_name ? ` · ${tk.workspace_name}` : ''}`,
+      keywords: `task issue kanban 任务 看板 ${tk.task_id} ${tk.title ?? ''} ${tk.status ?? ''} ${tk.assignee_label ?? ''} ${tk.workspace_name ?? ''}`,
+      tone: tk.status === 'waiting_human' || tk.status === 'blocked' ? 'warn' : (tk.status === 'done' ? 'ok' : undefined),
+      run: () => (handlers.openTask ? handlers.openTask(tk) : handlers.openTab?.('work', { taskId: tk.task_id })),
+    });
+  }
+  for (const pr of (Array.isArray(data.projects) ? data.projects : []).filter(p => p && p.state !== 'archived').slice(0, 12)) {
+    items.push({
+      id: `proj:${pr.project_id}`, group: tr('项目', 'Projects'), title: pr.name || pr.project_id,
+      subtitle: `${(pr.workspace_ids ?? []).length} ${tr('个工作区', 'workspaces')}`,
+      keywords: `project 项目 ${pr.project_id} ${pr.name ?? ''}`,
+      run: () => (handlers.openProject ? handlers.openProject(pr) : handlers.openTab?.('work', { workProjectId: pr.project_id })),
+    });
+  }
+  for (const pb of (Array.isArray(data.playbooks) ? data.playbooks : []).slice(0, 10)) {
+    items.push({
+      id: `pb:${pb.playbook_id}`, group: tr('编排模板', 'Playbooks'), title: pb.name || pb.playbook_id,
+      subtitle: pb.description || pb.playbook_id,
+      keywords: `playbook workflow 编排 模板 ${pb.playbook_id} ${pb.name ?? ''}`,
+      run: () => (handlers.openPlaybook ? handlers.openPlaybook(pb) : handlers.openTab?.('workflows')),
+    });
+  }
+
   for (const host of hosts.slice(0, 15)) {
     items.push({
       id: `host:${host.host_id}`,
@@ -308,7 +340,10 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
         wrap(call('agent.list', {}, opts).then(r => r?.runs ?? [])),
         wrap(call('session.search', { limit: 25 }, opts).then(r => r?.sessions ?? [])),
         wrap(call('agent.history', { limit: 20 }, opts).then(r => r?.runs ?? [])),
-      ]).then(([hostsRes, wsRes, runsRes, sessRes, histRes]) => {
+        wrap(call('task.list', { include_closed: false, limit: 30 }, opts).then(r => r?.tasks ?? [])),
+        wrap(call('project.list', {}, opts).then(r => r?.projects ?? [])),
+        wrap(call('playbook.list', {}, opts).then(r => r?.playbooks ?? [])),
+      ]).then(([hostsRes, wsRes, runsRes, sessRes, histRes, taskRes, projRes, pbRes]) => {
         if (cancelled) return;
         setFetchedData(prev => ({
           hosts: hostsRes.ok ? hostsRes.value : (prev?.hosts ?? []),
@@ -316,6 +351,9 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
           runs: runsRes.ok ? runsRes.value : (prev?.runs ?? []),
           sessions: sessRes.ok ? sessRes.value : (prev?.sessions ?? []),
           historyRuns: histRes.ok ? histRes.value : (prev?.historyRuns ?? []),
+          tasks: taskRes.ok ? taskRes.value : (prev?.tasks ?? []),
+          projects: projRes.ok ? projRes.value : (prev?.projects ?? []),
+          playbooks: pbRes.ok ? pbRes.value : (prev?.playbooks ?? []),
         }));
         setFetchError(!hostsRes.ok && !wsRes.ok && !runsRes.ok);
         setLoading(false);
@@ -333,11 +371,28 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
     const zh = typeof isZh === 'function' ? isZh() : Boolean(isZh);
     const activeData = liveData ?? fetchedData ?? {};
     const allItems = buildPaletteCommands({ data: activeData, isZh: zh, handlers });
-    const filtered = filterPaletteCommands(allItems, query);
+    const inlineTaskMatch = /^>\s*(?:task|t|任务)\s+(.+)$/i.exec(query.trim());
+    const inlineItems = inlineTaskMatch && typeof call === 'function' ? [{
+      id: 'inline-create-task', group: zh ? '即时创建' : 'Instant Action',
+      title: zh ? `立即创建任务：${inlineTaskMatch[1].trim()}` : `Create task: ${inlineTaskMatch[1].trim()}`,
+      subtitle: zh ? '创建后自动打开任务详情（可一键指派 Agent）' : 'Creates a todo task and opens detail',
+      tone: 'ok',
+      run: () => {
+        void call('task.create', { title: inlineTaskMatch[1].trim(), status: 'todo', priority: 'normal' })
+          .then(res => { if (res?.task) (handlers.openTask ? handlers.openTask(res.task) : handlers.openTab?.('work', { taskId: res.task.task_id })); })
+          .catch(err => console.warn('palette inline task.create failed:', err?.message ?? err));
+      },
+    }] : [];
+    const baseFiltered = inlineItems.length > 0 ? inlineItems : filterPaletteCommands(allItems, query);
+    const mru = !query.trim() ? paletteLoadMru() : [];
+    const filtered = mru.length > 0
+      ? [...baseFiltered].sort((a, b) => ((mru.indexOf(a.id) + 1 || 99) - (mru.indexOf(b.id) + 1 || 99)))
+      : baseFiltered;
     const clampedIdx = filtered.length > 0 ? Math.min(selectedIdx, filtered.length - 1) : 0;
     const activeOptionId = filtered[clampedIdx] ? `as-pal-opt-${clampedIdx}` : undefined;
 
     const executeItem = item => {
+      if (item?.id) paletteRecordMru(item.id);
       closePalette({ restoreFocus: false });
       if (item && typeof item.run === 'function') item.run();
     };

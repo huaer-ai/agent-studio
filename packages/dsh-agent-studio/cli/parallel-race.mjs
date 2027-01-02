@@ -136,7 +136,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         ...(ws.kind === 'sandbox' && ws.image ? { image: ws.image } : {}),
         worktree: { branch, ...(cleanBase ? { base_ref: cleanBase } : {}), parent_workspace_id: ws.workspace_id },
       });
-      await hydrateWorktreeSharedCache(principal, wt, { store, workspaces, router });
+      await hydrateWorktreeSharedCache(principal, wt, { store, workspaces, router, daemons });
       const setupRuns = triggerWorktreeSetupHooks(principal, wt, {
         store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
       });

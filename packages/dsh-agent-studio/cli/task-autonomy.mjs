@@ -1,6 +1,6 @@
-// Wave X1-B: Multica-Grade Task Collaboration (Subtasks, Comments) & Autonomous Agent Dispatch Loop.
+// Wave X1-B / Y1-1: Multica-Grade Task Collaboration (Subtasks, Comments) & Autonomous Agent Dispatch Loop.
 // Dispatches an assigned Code Agent run from any task and automatically transitions `in_progress` -> `waiting_human`
-// (In Review) with a redacted completion summary comment when the run finishes, enforcing the human review gate (Q16/Q21).
+// (In Review) with a redacted completion summary comment via real `coordinator.subscribeAll` events (Q16/Q21).
 import { ChannelState, EnvironmentState, StudioError, fields, id, requireThat, text } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
@@ -8,6 +8,16 @@ import { resolveBareHostBackendEnv } from './code-agents-auth.mjs';
 import { assertSandboxBackendInstalled } from './sandbox-tools-probe.mjs';
 import { resolveDispatchHarness } from '../profiles/harness-presets.mjs';
 import { handleCreateManagedSession } from './session-managed-rpc.mjs';
+import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
+import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
+import { saveRunPromptDigest } from './collab-rpc.mjs';
+import {
+  MAX_COMMENT_CHARS, MAX_SUBTASKS, MAX_SUBTASK_CHARS, TERMINAL_RUN_STATES,
+  appendComment, collectTaskRunsAndArtifacts, deleteTaskCollab, loadTaskCollab,
+  lookupEnrichedRunRecord, reconcilePrEventForTask, saveTaskCollab, scrubCollabText,
+} from './task-autonomy-helpers.mjs';
+
+export { deleteTaskCollab, loadTaskCollab, reconcilePrEventForTask, saveTaskCollab, scrubCollabText };
 
 export const TASK_AUTONOMY_RPC_METHODS = Object.freeze([
   'task.detail.get',
@@ -16,116 +26,23 @@ export const TASK_AUTONOMY_RPC_METHODS = Object.freeze([
   'task.dispatch',
 ]);
 
-const COLLAB_KV_PREFIX = 'task_collab:';
-const MAX_SUBTASKS = 40;
-const MAX_COMMENTS = 80;
-const MAX_COMMENT_CHARS = 2000;
-const MAX_SUBTASK_CHARS = 240;
-const TERMINAL_RUN_STATES = new Set(['completed', 'exited', 'failed', 'error', 'interrupted', 'cancelled']);
-const SECRET_SCRUB_RE = /(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|rk)[-_][A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|https?:\/\/[^/\s:@]+:[^/\s@]+@)/gi;
-
-function collabKvKey(principal, taskId) {
-  return `${COLLAB_KV_PREFIX}${principal}:${taskId}`;
-}
-
-export function scrubCollabText(raw, maxLen = MAX_COMMENT_CHARS) {
-  const clean = String(raw ?? '').trim().replace(SECRET_SCRUB_RE, '[REDACTED]');
-  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
-}
-
-function emptyCollab() {
-  return {
-    assignee: null,
-    auto_review_gate: true,
-    last_reconciled_run_id: null,
-    subtasks: [],
-    comments: [],
-  };
-}
-
-export function loadTaskCollab(store, principal, taskId) {
-  if (!store?.db || !principal || !taskId) return emptyCollab();
-  try {
-    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(collabKvKey(principal, taskId));
-    if (!row?.value) return emptyCollab();
-    const parsed = JSON.parse(row.value);
-    if (!parsed || typeof parsed !== 'object') return emptyCollab();
-    return {
-      assignee: parsed.assignee && typeof parsed.assignee === 'object' ? parsed.assignee : null,
-      auto_review_gate: parsed.auto_review_gate !== false,
-      last_reconciled_run_id: typeof parsed.last_reconciled_run_id === 'string' ? parsed.last_reconciled_run_id : null,
-      subtasks: Array.isArray(parsed.subtasks) ? parsed.subtasks.slice(0, MAX_SUBTASKS) : [],
-      comments: Array.isArray(parsed.comments) ? parsed.comments.slice(-MAX_COMMENTS) : [],
-    };
-  } catch (err) {
-    console.warn('agent-studio: loadTaskCollab skipped:', err?.message ?? err);
-    return emptyCollab();
-  }
-}
-
-export function saveTaskCollab(store, principal, taskId, next) {
-  requireThat(Boolean(store?.db), 'store-unavailable', 'store database unavailable');
-  const bounded = {
-    assignee: next.assignee ?? null,
-    auto_review_gate: next.auto_review_gate !== false,
-    last_reconciled_run_id: next.last_reconciled_run_id ?? null,
-    subtasks: (Array.isArray(next.subtasks) ? next.subtasks : []).slice(0, MAX_SUBTASKS),
-    comments: (Array.isArray(next.comments) ? next.comments : []).slice(-MAX_COMMENTS),
-  };
-  store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-    .run(collabKvKey(principal, taskId), JSON.stringify(bounded));
-  return bounded;
-}
-
-export function deleteTaskCollab(store, principal, taskId) {
-  if (!store?.db || !principal || !taskId) return;
-  try {
-    store.db.prepare('DELETE FROM deployment WHERE key=?').run(collabKvKey(principal, taskId));
-  } catch (err) {
-    console.warn('agent-studio: deleteTaskCollab skipped:', err?.message ?? err);
-  }
-}
-
-function appendComment(collab, { author_kind = 'owner', author_label = 'Owner', body, run_id = null }) {
-  const cleanBody = scrubCollabText(body, MAX_COMMENT_CHARS);
-  requireThat(cleanBody.length > 0, 'invalid-input', 'comment body cannot be empty');
-  const comment = {
-    id: id('cmt'),
-    author_kind,
-    author_label: String(author_label || author_kind).slice(0, 64),
-    body: cleanBody,
-    ...(run_id ? { run_id } : {}),
-    created_at: new Date().toISOString(),
-  };
-  collab.comments = [...collab.comments, comment].slice(-MAX_COMMENTS);
-  return comment;
-}
-
-function lookupRunRecord(principal, runId, { coordinator, runLineage } = {}) {
-  if (!runId) return null;
-  const live = coordinator?.list?.(principal)?.find(r => r?.run_id === runId) ?? null;
-  if (live) return live;
-  try {
-    return runLineage?.journal?.getRun?.(principal, runId) ?? null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Reconcile an autonomously dispatched task once its bound run reaches a terminal state:
- * transitions `in_progress` -> `waiting_human` (human review gate) and appends a redacted summary comment idempotently.
+ * - When `auto_review_gate` is enabled: moves `in_progress` -> `waiting_human` and appends redacted review summary.
+ * - When `auto_review_gate` is disabled: appends completion dynamic comment without changing task status.
  */
 export function reconcileTaskAutonomy(principal, task, deps = {}) {
   const { store, assistantTasks, coordinator, runLineage } = deps;
-  if (!task?.task_id || !task.run_id || !store?.db) return { task, collab: loadTaskCollab(store, principal, task?.task_id), transitioned: false };
-  const collab = loadTaskCollab(store, principal, task.task_id);
-  if (!collab.auto_review_gate || collab.last_reconciled_run_id === task.run_id) {
-    return { task, collab, transitioned: false };
+  if (!task?.task_id || !task.run_id || !store?.db) {
+    return { task, collab: loadTaskCollab(store, principal, task?.task_id), transitioned: false, reconciled: false };
   }
-  const run = lookupRunRecord(principal, task.run_id, { coordinator, runLineage });
+  const collab = loadTaskCollab(store, principal, task.task_id);
+  if (collab.last_reconciled_run_id === task.run_id) {
+    return { task, collab, transitioned: false, reconciled: false };
+  }
+  const run = lookupEnrichedRunRecord(principal, task.run_id, { coordinator, runLineage });
   if (!run || !TERMINAL_RUN_STATES.has(String(run.state || '').toLowerCase())) {
-    return { task, collab, transitioned: false };
+    return { task, collab, transitioned: false, reconciled: false };
   }
 
   const state = String(run.state || 'completed').toLowerCase();
@@ -138,7 +55,7 @@ export function reconcileTaskAutonomy(principal, task, deps = {}) {
 
   let updatedTask = task;
   let transitioned = false;
-  if (task.status === 'in_progress' && assistantTasks?.update) {
+  if (collab.auto_review_gate && task.status === 'in_progress' && assistantTasks?.update) {
     try {
       updatedTask = assistantTasks.update(principal, task.task_id, {
         status: 'waiting_human',
@@ -146,14 +63,20 @@ export function reconcileTaskAutonomy(principal, task, deps = {}) {
       }, { actor: 'assistant_action', triageMode: false });
       transitioned = true;
     } catch (err) {
+      // Do not mark reconciled when transition fails so next read/tick can retry cleanly.
       console.warn('agent-studio: task autonomy transition skipped:', err?.message ?? err);
+      return { task, collab, transitioned: false, reconciled: false };
     }
   }
+
+  const headline = transitioned
+    ? (okState ? '已完成执行并转入「待你审阅」' : `执行结束（${state}）并转入「待你审阅」`)
+    : (okState ? '已完成执行（未自动切换状态）' : `执行结束（${state}）`);
   appendComment(collab, {
     author_kind: 'agent',
     author_label: label,
     run_id: task.run_id,
-    body: `${okState ? '已完成执行并转入「待你审阅」' : `执行结束（${state}）并转入「待你审阅」`}${costStr}\n${summarySnippet}`,
+    body: `${headline}${costStr}\n${summarySnippet}`,
   });
   collab.last_reconciled_run_id = task.run_id;
   const savedCollab = saveTaskCollab(store, principal, task.task_id, collab);
@@ -161,94 +84,45 @@ export function reconcileTaskAutonomy(principal, task, deps = {}) {
     run_id: task.run_id,
     run_state: state,
     cost_usd: costVal,
+    auto_review_gate: collab.auto_review_gate,
   });
-  return { task: updatedTask, collab: savedCollab, transitioned };
+  return { task: updatedTask, collab: savedCollab, transitioned, reconciled: true };
 }
 
-/** Subscribe to coordinator run-completion events so dispatched tasks auto-move to `waiting_human` in real time. */
+/** Subscribe to coordinator run-completion events (`subscribeAll`) so dispatched tasks auto-move in real time. */
 export function installTaskAutonomyRunWatcher({ coordinator, assistantTasks, store, runLineage, principal, getHub } = {}) {
-  if (typeof coordinator?.onEvent !== 'function' || !assistantTasks || !store?.db) return () => {};
-  return coordinator.onEvent(ev => {
-    const runId = ev?.run_id ?? ev?.run?.run_id;
-    const state = String(ev?.state ?? ev?.run?.state ?? '').toLowerCase();
+  if (!assistantTasks || !store?.db) return () => {};
+  const handleRunUpdate = (ev, view) => {
+    const runObj = view ?? ev?.run ?? ev;
+    const runId = runObj?.run_id ?? ev?.run_id;
+    const state = String(runObj?.state ?? ev?.data?.state ?? ev?.state ?? '').toLowerCase();
     if (!runId || !TERMINAL_RUN_STATES.has(state)) return;
     try {
       const openTasks = assistantTasks.list(principal, { include_closed: false, limit: 200 }) ?? [];
       for (const t of openTasks) {
         if (t?.run_id === runId) {
           const res = reconcileTaskAutonomy(principal, t, { store, assistantTasks, coordinator, runLineage });
-          if (res.transitioned) {
-            getHub?.()?.publish?.('assistant', { kind: 'task.review_ready', task_id: t.task_id, run_id: runId });
+          if (res.transitioned || res.reconciled) {
+            getHub?.()?.publish?.({
+              topic: 'assistant',
+              action: res.transitioned ? 'task.review_ready' : 'task.run_finished',
+              resource_id: t.task_id,
+              detail: { run_id: runId, state },
+            });
           }
         }
       }
     } catch (err) {
       console.warn('agent-studio: task autonomy watcher skipped:', err?.message ?? err);
     }
-  });
-}
-
-function collectTaskRunsAndArtifacts(principal, task, { coordinator, runLineage, workflowEngine } = {}) {
-  const byId = new Map();
-  const wf = task.workflow_run_id && typeof workflowEngine?.getRun === 'function'
-    ? (() => { try { return workflowEngine.getRun(principal, task.workflow_run_id); } catch { return null; } })()
-    : null;
-  const wfSessionId = task.workflow_run_id ? `wf-${task.workflow_run_id}` : '';
-  const wfRunIds = new Set(
-    (Array.isArray(wf?.stages) ? wf.stages : []).map(s => s?.run_id).filter(Boolean),
-  );
-  const addRun = r => {
-    if (!r?.run_id) return;
-    const prev = byId.get(r.run_id) ?? {};
-    byId.set(r.run_id, { ...prev, ...r });
   };
-  if (typeof runLineage?.journal?.listRuns === 'function') {
-    if (task.session_id) for (const r of runLineage.journal.listRuns(principal, { session_id: task.session_id, limit: 20 }) ?? []) addRun(r);
-    if (wfSessionId) for (const r of runLineage.journal.listRuns(principal, { session_id: wfSessionId, limit: 20 }) ?? []) addRun(r);
+  if (typeof coordinator?.subscribeAll === 'function') {
+    return coordinator.subscribeAll((ev, view) => handleRunUpdate(ev, view));
   }
-  if (task.run_id && typeof runLineage?.journal?.getRun === 'function') {
-    const one = runLineage.journal.getRun(principal, task.run_id);
-    if (one) addRun(one);
+  if (typeof coordinator?.onEvent === 'function') {
+    return coordinator.onEvent(ev => handleRunUpdate(ev, ev?.run));
   }
-  for (const r of coordinator?.list?.(principal) ?? []) {
-    if (!r?.run_id) continue;
-    if (r.run_id === task.run_id || (task.session_id && r.session_id === task.session_id) || (wfSessionId && r.session_id === wfSessionId) || wfRunIds.has(r.run_id)) {
-      addRun(r);
-    }
-  }
-  const runs = [...byId.values()]
-    .sort((a, b) => String(b.started_at || b.created_at || '').localeCompare(String(a.started_at || a.created_at || '')))
-    .slice(0, 25)
-    .map(r => ({
-      run_id: r.run_id,
-      session_id: r.session_id ?? null,
-      environment_id: r.environment_id ?? null,
-      backend: r.backend ?? '',
-      model: r.model ?? '',
-      state: r.state ?? '',
-      label: r.label ?? null,
-      started_at: r.started_at ?? null,
-      finished_at: r.finished_at ?? null,
-      cost_usd: Number(r.usage_summary?.cost_usd ?? r.cost_usd ?? 0) || 0,
-      error: r.error ? scrubCollabText(r.error, 240) : null,
-      last_text: r.last_text ? scrubCollabText(r.last_text, 400) : null,
-    }));
-
-  const artifacts = [];
-  if (wf?.artifacts && typeof wf.artifacts === 'object') {
-    for (const [k, v] of Object.entries(wf.artifacts)) {
-      if (k.startsWith('_') || v === null || v === undefined || String(v).trim() === '') continue;
-      artifacts.push({ id: `art:${k}`, label: k, text: scrubCollabText(typeof v === 'string' ? v : JSON.stringify(v, null, 2), 2000) });
-    }
-  }
-  for (const st of Array.isArray(wf?.stages) ? wf.stages : []) {
-    if (st?.output_summary) {
-      artifacts.push({ id: `st:${st.stage_id}`, label: `${st.stage_id}.summary`, text: scrubCollabText(st.output_summary, 2000) });
-    }
-  }
-  const runsCost = runs.reduce((sum, r) => sum + (Number(r.cost_usd) || 0), 0);
-  const wfSpend = Number(wf?.artifacts?._spent_usd || 0) || 0;
-  return { runs, artifacts, total_cost_usd: Math.max(runsCost, wfSpend) };
+  return () => {};
 }
 
 function buildDispatchPrompt(task, collab, extraPrompt) {
@@ -256,13 +130,11 @@ function buildDispatchPrompt(task, collab, extraPrompt) {
   if (task.notes) sections.push(`## Specification\n${task.notes}`);
   if (task.next_step) sections.push(`## Next Step\n${task.next_step}`);
   if (collab.subtasks.length > 0) {
-    const lines = collab.subtasks.map(st => `- [${st.done ? 'x' : ' '}] ${st.title}`);
-    sections.push(`## Subtasks\n${lines.join('\n')}`);
+    sections.push(`## Subtasks\n${collab.subtasks.map(st => `- [${st.done ? 'x' : ' '}] ${st.title}`).join('\n')}`);
   }
   const recentComments = collab.comments.slice(-5);
   if (recentComments.length > 0) {
-    const lines = recentComments.map(c => `- ${c.author_label}: ${c.body.slice(0, 300)}`);
-    sections.push(`## Recent Context\n${lines.join('\n')}`);
+    sections.push(`## Recent Context\n${recentComments.map(c => `- ${c.author_label}: ${c.body.slice(0, 300)}`).join('\n')}`);
   }
   if (extraPrompt) sections.push(`## Owner Instruction\n${extraPrompt}`);
   sections.push('When finished, summarize what changed, verification results, and any decisions needed for human review.');
@@ -271,7 +143,7 @@ function buildDispatchPrompt(task, collab, extraPrompt) {
 
 export async function dispatchTaskAutonomyRpc(method, input, signal, principal, deps = {}) {
   const {
-    store, assistantTasks, workspaces, hosts, profiles, daemons, codeAgents,
+    store, assistantTasks, workspaces, hosts, profiles, daemons, codeAgents, projects, dshModelSync,
     coordinator, runLineage, workflowEngine, budgetLedger, ensureFreshSubscription,
     requireOwnerActor, resolveConsistentProjectId, enrichTasksWithLiveState, enrichDeps,
   } = deps;
@@ -345,15 +217,27 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
     const tid = text(input.task_id, 'task_id', 128);
     const wsId = text(input.workspace_id, 'workspace_id', 128);
     const backend = text(input.backend, 'backend', 64);
-    const model = input.model ? text(input.model, 'model', 160) : '';
+    let requestedModel = input.model ? text(input.model, 'model', 160) : '';
     const reasoningEffort = input.reasoning_effort ? text(input.reasoning_effort, 'reasoning_effort', 32) : '';
     const extraPrompt = input.extra_prompt ? text(input.extra_prompt, 'extra_prompt', 4000).trim() : '';
     const autoReviewGate = input.auto_review_gate !== false;
 
     const existing = assistantTasks.get(principal, tid);
+    // Validate task state transition & active-run overlap BEFORE dispatching any remote run (Q21).
+    requireThat(existing.status !== 'cancelled', 'invalid-state', 'reopen a cancelled task to todo before dispatching an agent');
+    if (existing.status === 'done') {
+      const counts = assistantTasks.getActiveCounts?.(principal);
+      requireThat(!counts || counts.open_tasks < 200, 'task-limit-reached', 'open task limit reached; close an active task before reopening and dispatching');
+    }
+    if (existing.run_id) {
+      const activeRun = coordinator?.list?.(principal)?.find(r => r?.run_id === existing.run_id && r?.state === 'running');
+      requireThat(!activeRun, 'run-already-running', `task already has an active run (${existing.run_id}); wait or interrupt it before dispatching again`);
+    }
+
     const ws = workspaces.get(principal, wsId);
     requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected,
       'environment-unavailable', 'workspace must be connected before dispatching an agent');
+    projects?.assertWorkspaceHostAllowed?.(principal, wsId, { workspaces, hosts });
     const projectId = resolveConsistentProjectId(principal, { project_id: existing.project_id, environment_id: wsId });
     requireThat(Boolean(coordinator && typeof coordinator.dispatchAgentRun === 'function'),
       'coordinator-unavailable', 'agent run coordinator is unavailable');
@@ -361,6 +245,18 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
     if (ws.kind === 'sandbox' && ws.container_id && daemons) {
       const daemonClient = daemons.getClient?.(ws.host_id);
       await assertSandboxBackendInstalled({ daemonClient, containerId: ws.container_id, image: ws.image || ws.name, backend });
+    }
+
+    const harness = resolveDispatchHarness(principal, { backend, environment_id: wsId }, { workspaces, profiles, daemons });
+    if (!requestedModel && !harness && (profiles?.assignedForExecution || dshModelSync)) {
+      try {
+        const baseProf = ws?.host_id ? profiles?.assignedForExecution?.(principal, ws.host_id)?.content : null;
+        if (dshModelSync && dshModelSync.lastRefreshedAt === 0 && typeof dshModelSync.refresh === 'function') {
+          await dshModelSync.refresh().catch(err => console.warn('task.dispatch dshModelSync refresh skipped:', err?.message ?? err));
+        }
+        const prof = mergeDshModelsIntoProfile(baseProf, dshModelSync) ?? baseProf;
+        requestedModel = resolveDefaultBackendModel(prof, backend) || '';
+      } catch { /* fallback to backend default */ }
     }
 
     const hostRow = hosts?.get ? hosts.get(principal, ws.host_id) : null;
@@ -378,13 +274,14 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
 
     const collab = loadTaskCollab(store, principal, tid);
     const prompt = buildDispatchPrompt(existing, collab, extraPrompt);
-    const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(model, backend, envTarget);
-    const harness = resolveDispatchHarness(principal, { backend, environment_id: wsId }, { workspaces, profiles, daemons });
-    const subBinding = (!harness && isSubscription && typeof ensureFreshSubscription === 'function')
+    const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(requestedModel, backend, envTarget);
+    const usesSubRoute = isSubscription || (['agy', 'claude-code', 'codex'].includes(backend) && (!effectiveModel || !String(effectiveModel).includes('/')));
+    const subBinding = (!harness && usesSubRoute && typeof ensureFreshSubscription === 'function')
       ? await ensureFreshSubscription(ws.host_id, backend)
       : null;
 
-    let sessionId = existing.session_id || null;
+    // Never reuse an existing session anchored to a DIFFERENT workspace.
+    let sessionId = (existing.session_id && (!existing.environment_id || existing.environment_id === wsId)) ? existing.session_id : null;
     if (!sessionId) {
       try {
         const createdSess = await handleCreateManagedSession(principal, { environment_id: wsId, title: existing.title.slice(0, 80) }, signal, deps);
@@ -400,7 +297,7 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
       : null;
     let holdAttached = false;
     const label = `${backend}${effectiveModel ? ` · ${effectiveModel.split('/').pop()}` : ''}`;
-    const meta = { label: `Task: ${existing.title.slice(0, 48)}` };
+    const meta = { label: `Task: ${existing.title.slice(0, 48)}`, ...(projectId ? { project_id: projectId } : {}) };
     const onRunRegistered = runId => {
       if (hold?.attachRun) { hold.attachRun(runId); holdAttached = true; }
       subBinding?.recordRun?.(runId);
@@ -412,10 +309,7 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
     let run;
     try {
       const dispatch = () => coordinator.dispatchAgentRun(principal, {
-        op_id: opId,
-        environment_id: wsId,
-        session_id: sessionId,
-        backend,
+        op_id: opId, environment_id: wsId, session_id: sessionId, backend,
         ...(harness ? { harness } : {}),
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
@@ -431,7 +325,10 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
 
     const runId = run?.run_id ?? run?.id ?? null;
     if (runId && !holdAttached && hold?.attachRun) { hold.attachRun(runId); holdAttached = true; }
-    if (runId) subBinding?.recordRun?.(runId);
+    if (runId) {
+      subBinding?.recordRun?.(runId);
+      saveRunPromptDigest(store ?? runLineage?.store, principal, runId, prompt);
+    }
     runLineage?.recordDispatched?.(principal, run, meta);
 
     const updatedTask = assistantTasks.update(principal, tid, {
@@ -443,7 +340,7 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
       progress_note: scrubCollabText(`已指派给 ${label}（${ws.name}）执行中…`, 400),
     }, { actor: 'owner', triageMode: false });
 
-    collab.assignee = { workspace_id: wsId, workspace_name: ws.name, backend, model: effectiveModel || model || '', label };
+    collab.assignee = { workspace_id: wsId, workspace_name: ws.name, backend, model: effectiveModel || requestedModel || '', label };
     collab.auto_review_gate = autoReviewGate;
     collab.last_reconciled_run_id = null;
     const comment = appendComment(collab, {
@@ -456,13 +353,8 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
     store?.audit?.(principal, 'task.dispatch', tid, 'dispatched', { workspace_id: wsId, backend, model: effectiveModel, run_id: runId, auto_review_gate: autoReviewGate });
     const [enriched] = enrichTasksWithLiveState(principal, [updatedTask], enrichDeps);
     return {
-      task: enriched,
-      run_id: runId,
-      session_id: sessionId,
-      assignee: savedCollab.assignee,
-      comment,
-      comments: savedCollab.comments,
-      subtasks: savedCollab.subtasks,
+      task: enriched, run_id: runId, session_id: sessionId,
+      assignee: savedCollab.assignee, comment, comments: savedCollab.comments, subtasks: savedCollab.subtasks,
     };
   }
 

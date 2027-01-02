@@ -1,4 +1,4 @@
-// Wave X1-A: Orca-Grade Worktree & Race Shared Dependency Cache Configuration Panel.
+// Wave X1-A / Y1: Orca-Grade Worktree & Race Shared Dependency Cache Configuration Panel.
 // Inlined into workspaces-tab.mjs via assets.mjs; top-level identifiers use `wc` / `WC_` prefix.
 
 export function createWorktreeCachePanel({ React, call, Button, Problem }) {
@@ -16,33 +16,29 @@ export function createWorktreeCachePanel({ React, call, Button, Problem }) {
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState(null);
     const [notice, setNotice] = useState(null);
-    const aliveRef = useRef(true);
-
-    const loadCache = async () => {
-      if (!workspace?.workspace_id) return;
-      setLoading(true); setError(null);
-      try {
-        const res = await call('workspace.cache.get', { workspace_id: workspace.workspace_id });
-        if (!aliveRef.current) return;
-        setPaths(Array.isArray(res?.paths) ? res.paths : []);
-        setStrategy(res?.strategy === 'symlink' ? 'symlink' : 'reflink');
-        setPresets(Array.isArray(res?.presets) ? res.presets : []);
-        setInherited(Boolean(res?.inherited));
-      } catch (err) {
-        if (aliveRef.current) setError(err);
-      } finally {
-        if (aliveRef.current) setLoading(false);
-      }
-    };
+    const reqSeqRef = useRef(0);
 
     useEffect(() => {
-      aliveRef.current = true;
-      void loadCache();
-      return () => { aliveRef.current = false; };
+      if (!workspace?.workspace_id) return undefined;
+      const seq = ++reqSeqRef.current;
+      let cancelled = false;
+      setLoading(true); setError(null); setNotice(null);
+      call('workspace.cache.get', { workspace_id: workspace.workspace_id })
+        .then(res => {
+          if (cancelled || seq !== reqSeqRef.current) return;
+          setPaths(Array.isArray(res?.paths) ? res.paths : []);
+          setStrategy(res?.strategy === 'symlink' ? 'symlink' : 'reflink');
+          setPresets(Array.isArray(res?.presets) ? res.presets : []);
+          setInherited(Boolean(res?.inherited));
+        })
+        .catch(err => { if (!cancelled && seq === reqSeqRef.current) setError(err); })
+        .finally(() => { if (!cancelled && seq === reqSeqRef.current) setLoading(false); });
+      return () => { cancelled = true; };
     }, [workspace?.workspace_id]);
 
     const persist = async (nextPaths, nextStrategy) => {
-      if (saving || !workspace?.workspace_id) return;
+      if (saving || loading || !workspace?.workspace_id) return;
+      const seq = ++reqSeqRef.current;
       setSaving(true); setError(null); setNotice(null);
       try {
         const res = await call('workspace.cache.set', {
@@ -50,20 +46,21 @@ export function createWorktreeCachePanel({ React, call, Button, Problem }) {
           paths: nextPaths,
           strategy: nextStrategy,
         });
-        if (!aliveRef.current) return;
+        if (seq !== reqSeqRef.current) return;
         setPaths(Array.isArray(res?.paths) ? res.paths : nextPaths);
         setStrategy(res?.strategy === 'symlink' ? 'symlink' : 'reflink');
         setInherited(false);
         setNotice(zh ? '已保存 Worktree 共享依赖缓存策略，新建 Worktree 与并行竞速时自动复用。' : 'Saved worktree shared cache policy for new worktrees & parallel races.');
       } catch (err) {
-        if (aliveRef.current) setError(err);
+        if (seq === reqSeqRef.current) setError(err);
       } finally {
-        if (aliveRef.current) setSaving(false);
+        if (seq === reqSeqRef.current) setSaving(false);
       }
     };
 
     const addDraft = ev => {
       ev?.preventDefault?.();
+      if (loading || saving) return;
       const clean = draftPath.trim().replace(/^\/+|\/+$/g, '');
       if (!clean || paths.includes(clean)) return;
       setDraftPath('');
@@ -71,10 +68,12 @@ export function createWorktreeCachePanel({ React, call, Button, Problem }) {
     };
 
     const applyPreset = presetPaths => {
+      if (loading || saving) return;
       const merged = [...new Set([...paths, ...presetPaths])];
       void persist(merged, strategy);
     };
 
+    const isSandbox = workspace?.kind === 'sandbox';
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'worktree-cache-panel' },
       h('div', { className: 'as-muted', style: { fontSize: '12px' } },
         zh
@@ -88,7 +87,7 @@ export function createWorktreeCachePanel({ React, call, Button, Problem }) {
         h('span', { style: { fontSize: '12px', fontWeight: 600 } }, zh ? '复用策略' : 'Strategy'),
         h('div', { className: 'as-seg' },
           h(Button, { label: zh ? 'CoW 写时复制 (推荐)' : 'CoW Reflink', small: true, pressed: strategy === 'reflink', disabled: saving || loading, onClick: () => void persist(paths, 'reflink'), testId: 'wc-strategy-reflink' }),
-          h(Button, { label: zh ? '软链共享 (极速)' : 'Symlink', small: true, pressed: strategy === 'symlink', disabled: saving || loading, onClick: () => void persist(paths, 'symlink'), testId: 'wc-strategy-symlink' }))),
+          h(Button, { label: isSandbox ? (zh ? '软链 (仅宿主机)' : 'Symlink (Host only)') : (zh ? '软链共享 (极速)' : 'Symlink'), small: true, pressed: strategy === 'symlink', disabled: saving || loading || isSandbox, onClick: () => void persist(paths, 'symlink'), testId: 'wc-strategy-symlink' }))),
 
       presets.length > 0 ? h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'wrap' } },
         ...presets.map(p => h(Button, {
@@ -105,14 +104,14 @@ export function createWorktreeCachePanel({ React, call, Button, Problem }) {
           onChange: e => setDraftPath(e.target.value),
           'data-testid': 'wc-path-input',
         }),
-        h(Button, { label: zh ? '添加' : 'Add', small: true, variant: 'primary', submit: true, disabled: saving || !draftPath.trim(), testId: 'wc-path-add' })),
+        h(Button, { label: zh ? '添加' : 'Add', small: true, variant: 'primary', submit: true, disabled: saving || loading || !draftPath.trim(), testId: 'wc-path-add' })),
 
       paths.length === 0 && !loading
         ? h('div', { className: 'as-muted', style: { fontSize: '12px' }, 'data-testid': 'wc-empty' }, zh ? '尚未配置共享依赖缓存目录，可点上方预设一键添加。' : 'No shared cache paths configured yet.')
         : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
             ...paths.map(p => h('div', { key: p, className: 'as-list-row', 'data-testid': `wc-row-${p}` },
               h('code', { className: 'as-mono as-grow', style: { fontSize: '12px' } }, p),
-              h('span', { className: 'as-chip', style: { fontSize: '10.5px', padding: '0 6px' } }, strategy),
-              h(Button, { label: '×', small: true, variant: 'ghost', danger: true, disabled: saving, onClick: () => void persist(paths.filter(x => x !== p), strategy), testId: `wc-rm-${p}` })))));
+              h('span', { className: 'as-chip', style: { fontSize: '10.5px', padding: '0 6px' } }, isSandbox ? 'reflink' : strategy),
+              h(Button, { label: '×', small: true, variant: 'ghost', danger: true, disabled: saving || loading, onClick: () => void persist(paths.filter(x => x !== p), strategy), testId: `wc-rm-${p}` })))));
   };
 }

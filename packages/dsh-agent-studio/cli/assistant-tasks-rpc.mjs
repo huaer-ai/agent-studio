@@ -130,7 +130,7 @@ export function enrichTasksWithLiveState(principal, tasks, {
 }
 
 function handleAssistantBriefingGet(principal, input, {
-  assistantTasks, assistantTriage, assistantMemory, workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions, via = null,
+  store, assistantTasks, assistantTriage, assistantMemory, workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions, via = null,
 } = {}) {
   fields(input ?? {}, ['project_id', 'task_limit', 'triage_limit']);
   const projectId = input?.project_id ? text(input.project_id, 'project_id', 128) : null;
@@ -138,7 +138,7 @@ function handleAssistantBriefingGet(principal, input, {
   const triageLimit = Math.max(1, Math.min(25, Number(input?.triage_limit) || 10));
 
   const rawTasks = assistantTasks ? assistantTasks.list(principal, { project_id: projectId, include_closed: false, limit: taskLimit }) : [];
-  const tasks = enrichTasksWithLiveState(principal, rawTasks, { workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions });
+  const tasks = enrichTasksWithLiveState(principal, rawTasks, { store, workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions });
   const triage = assistantTriage ? assistantTriage.listTriage(principal, { project_id: projectId, state: 'open', limit: triageLimit }) : [];
   const allMem = assistantMemory ? assistantMemory.list(principal, { project_id: projectId, include_archived: false, limit: 100 }) : [];
   const unconfirmed = allMem.filter(e => e && !e.confirmed && !e.archived);

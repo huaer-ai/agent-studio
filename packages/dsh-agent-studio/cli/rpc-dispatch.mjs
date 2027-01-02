@@ -12,7 +12,7 @@ import { dispatchPhaseBRpc, isPhaseBRpc } from './autopilot-rpc.mjs';
 import { dispatchV07Rpc, isV07Rpc } from './v07-rpc.mjs';
 import { dispatchThreeLayerRpc, isThreeLayerRpc } from './three-layer-runtime.mjs';
 import { triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
-import { hydrateWorktreeSharedCache } from './worktree-cache.mjs';
+import { deleteWorktreeCache, hydrateWorktreeSharedCache } from './worktree-cache.mjs';
 import { resolveSubagentSessionFolder } from './super-agent-cockpit.mjs';
 import { assertOwnerGovernanceAllowed } from './governance-guard.mjs';
 import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
@@ -287,7 +287,7 @@ export function createRpcDispatcher({
           ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
         });
         if (projectId && projects?.bindWorkspace) projects.bindWorkspace(principal, projectId, created.workspace_id);
-        const cacheHydrate = created?.worktree ? await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, signal }) : null;
+        const cacheHydrate = created?.worktree ? await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, daemons, signal }) : null;
         const setupRuns = created?.worktree ? triggerWorktreeSetupHooks(principal, created, { store, workspaces, router }) : [];
         return { ...created, ...(setupRuns.length > 0 ? { setup_runs: setupRuns } : {}), ...(cacheHydrate?.hydrated?.length > 0 ? { cache_hydrated: cacheHydrate.hydrated } : {}) };
       }
@@ -313,6 +313,7 @@ export function createRpcDispatcher({
         transfers.forget(anchor, wsId);
         coordinator?.pruneWorkspace?.(wsId);
         runLineage?.pruneWorkspace?.(wsId);
+        deleteWorktreeCache(store, wsId);
         projects?.unbindWorkspace?.(principal, wsId);
         return { workspace_id: wsId, removed: true };
       }

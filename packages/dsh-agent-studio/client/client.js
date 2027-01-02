@@ -239,7 +239,7 @@ function Panel({useWorkspaces}={}) {
       refreshTimer=setTimeout(()=>{refreshTimer=null;if(alive.current) load();},delay);
     };
     const onWs=next=>setUiWsState(next);
-    const onTabReq=(next,nextIntent)=>{const r=resolveTabTarget(next,nextIntent);if(TABS.includes(r.tab)) {setTab(r.tab);remembered.set(r.tab);if(r.intent) setIntent(r.intent);}};
+    const onTabReq=(next,nextIntent)=>{const r=resolveTabTarget(next,nextIntent);if(TABS.includes(r.tab)) {if(r.tab===`work`&&r.intent?.workProjectId) setWorkScope({view:`project`,projectId:r.intent.workProjectId});else if(r.tab===`work`&&r.intent?.taskId) setWorkScope({view:`all`,projectId:null});setTab(r.tab);remembered.set(r.tab);if(r.intent) setIntent(r.intent);}};
     let stopPref=null;
     const bindRuntime=()=>{
       stopPref?.();
@@ -344,7 +344,7 @@ function Panel({useWorkspaces}={}) {
         h(`div`,{className:`as-shell-main`},
           ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
             hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
-            tab===`work`?h(mods.WorkHubTab,{t,data,run,busy,go,view:workScope.view,projectId:workScope.projectId,projects:data.projects??[],onProjectsChanged:load,onDataMutated:load,openSession,openRunSession,onOpenAssistant:startSuperAgentSession,onSendPrompt:sendDshPrompt,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.run??0}:${eventsState.resyncSeq??0}`})
+            tab===`work`?h(mods.WorkHubTab,{t,data,run,busy,go,intent,consumeIntent,view:workScope.view,projectId:workScope.projectId,projects:data.projects??[],onProjectsChanged:load,onDataMutated:load,openSession,openRunSession,onOpenAssistant:startSuperAgentSession,onSendPrompt:sendDshPrompt,eventTick:`${eventsState.topicAt?.assistant??0}:${eventsState.topicAt?.workflow??0}:${eventsState.topicAt?.run??0}:${eventsState.resyncSeq??0}`})
             :tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
             :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,onQuickSetup:mods.openQuickModelSetup,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
             :tab===`agents`?h(mods.AgentsTab,{...common,onOpenQuickSetup:mods.openQuickModelSetup})

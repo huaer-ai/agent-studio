@@ -291,7 +291,7 @@ button.as-chip[data-tone=bad]{background:color-mix(in srgb,var(--as-danger) 14%,
 .as-wb-more-item{display:flex;align-items:center;gap:8px;width:100%;font:inherit;font-size:12px;text-align:left;border:0;background:transparent;color:inherit;padding:6px 9px;border-radius:6px;cursor:pointer;white-space:nowrap}
 .as-wb-more-item:hover,.as-wb-more-item:focus-visible{background:var(--as-hover);outline:none}
 .as-wb-more-item[data-active=true]{color:var(--as-accent);background:color-mix(in srgb,var(--as-accent) 12%,transparent);font-weight:600}
-.as-wb-body{flex:1 1 auto;min-height:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:8px}
+.as-wb-body{flex:1 1 auto;min-height:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:8px;container-type:inline-size}
 .as-wb-body>.as-note{margin-top:0!important;border:0;padding:0;background:transparent}
 .as-wb-body .as-scroll{max-height:none!important}
 .as-wb-body .as-preview-iframe{height:380px}
@@ -593,3 +593,19 @@ button.as-mc-artifact-row:hover,button.as-mc-log-row:hover{background:var(--as-h
 .as-wb-split-pane-head{display:flex;align-items:center;justify-content:space-between;padding:2px 6px 4px;border-bottom:1px solid var(--as-soft)}
 .as-wb-split-pane-body{flex:1 1 auto;min-height:0;overflow:auto}
 @container (min-width:720px){.as-wb-split-grid{flex-direction:row}.as-wb-split-resizer{cursor:col-resize;margin:0 4px}}
+/* Wave Y1: Race Compare Matrix, Colored Diff Arena & Kanban Quick Dispatch */
+.as-rc-wrap{display:flex;flex-direction:column;gap:8px;padding:8px;border-radius:10px;border:1px solid var(--as-soft);background:var(--as-surface-subtle)}
+.as-rc-table{width:100%;border-collapse:collapse;font-size:11.5px}
+.as-rc-table th,.as-rc-table td{padding:4px 7px;text-align:left;border-bottom:1px solid var(--as-soft);white-space:nowrap}
+.as-rc-table tr[data-rec=true]{background:color-mix(in srgb,var(--as-ok) 10%,transparent)}
+.as-rc-files{display:flex;flex-wrap:wrap;gap:4px}
+.as-rc-file-btn{font:11px/1.3 var(--dsw-font-mono,ui-monospace,monospace);padding:2px 7px;border-radius:6px;border:1px solid var(--as-soft);background:var(--as-surface-card);color:inherit;cursor:pointer}
+.as-rc-file-btn[data-active=true]{border-color:var(--as-accent);color:var(--as-accent);font-weight:600}
+.as-rc-diff-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px}
+.as-rc-diff-box{max-height:260px;overflow:auto;background:#0d1117;color:#e6edf3;border-radius:7px;padding:6px;font:11px/15px var(--dsw-font-mono,ui-monospace,monospace)}
+.as-rc-dl{white-space:pre;padding:0 4px;border-radius:2px}
+.as-rc-dl[data-k=add]{background:rgba(46,160,67,.18);color:#7ee787}
+.as-rc-dl[data-k=del]{background:rgba(248,81,73,.18);color:#ffa198}
+.as-rc-dl[data-k=hunk]{color:#79c0ff;font-weight:600}
+.as-rc-dl[data-k=meta]{color:#8b949e}
+.as-kb-qdisp{margin-top:6px;padding:7px;border-radius:8px;border:1px solid var(--as-border);background:var(--as-surface-card);display:flex;flex-direction:column;gap:5px}
