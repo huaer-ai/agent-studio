@@ -41,8 +41,8 @@ test('Z1-A: cdrFormatReviewPrompt formats ranges, file-level comments, severity 
     },
   ]);
   assert.ok(prompt.includes('### `src/app.js`'));
-  assert.ok(prompt.includes('**File comment** [REFACTOR] Split helper into separate module.'));
-  assert.ok(prompt.includes('**L10-L12** [BUG] Handle overflow here.'));
+  assert.ok(prompt.includes('**File comment**: [REFACTOR] Split helper into separate module.'));
+  assert.ok(prompt.includes('**L10-L12**: [BUG] Handle overflow here.'));
   assert.ok(prompt.includes('```'));
   assert.equal(cdrFormatLocBadge({ line: 10, endLine: 12, side: 'new' }), 'L10-L12');
   assert.equal(cdrFormatLocBadge({ line: null, side: 'file' }), 'File');

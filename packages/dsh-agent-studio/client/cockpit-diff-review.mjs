@@ -106,7 +106,7 @@ export function cdrFormatReviewPrompt(comments) {
         ? (item.endLine && item.endLine > item.line ? `L${item.line}-L${item.endLine}${sideTag}` : `L${item.line}${sideTag}`)
         : 'File comment';
       const tagPrefix = item.tag ? `[${String(item.tag).toUpperCase()}] ` : '';
-      lines.push(`- **${lineRef}** ${tagPrefix}${String(item.body).trim()}`);
+      lines.push(`- **${lineRef}**: ${tagPrefix}${String(item.body).trim()}`);
       const rawSnip = String(item.snippet ?? '').trim();
       if (rawSnip) {
         if (rawSnip.includes('\n')) {
