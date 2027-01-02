@@ -2,6 +2,7 @@
 // Quick Commit/Push & Undoable Turn Git Checkpoints Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
 import { cdhRenderDiffExpandBar, cdhRenderSplitDiff, createBranchPanel, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
+import { cdrgPickLineOrRange, cdrgRenderUnifiedDiff } from './cockpit-diff-range.mjs';
 import { cdrAnnotateUnifiedLines, cdrDeliverPrompt, cdrFormatReviewPrompt, cdrIsDiffPlumbingHeader, cdrLoadReviewDraft, cdrRenderInlineComments, cdrSaveReviewDraft, createDiffReviewBar, createInlineCommentBox } from './cockpit-diff-review.mjs';
 import { cghMergeFileList, cghRenderHunkControls, createCommitHistorySection } from './cockpit-git-history.mjs';
 
@@ -44,6 +45,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       return { wsId: workspaceId, comments: typeof next === 'function' ? next(cur) : next };
     });
     const [commentTarget, setCommentTarget] = useState(null);
+    const [editingCommentId, setEditingCommentId] = useState(null);
     const [sendingReview, setSendingReview] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
@@ -121,7 +123,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       setBusy(null); setSendingReview(false);
       setStatus(null); setSelectedPath(null); setFileDiff(null); setCheckpoints([]); setBranches([]);
       setBranchOpen(false); setCommitMsg(''); setCommitAmend(false); setConfirmDiscard(null); setConfirmHunkRevert(null);
-      setCommentTarget(null); setFeedback(null); setError(null);
+      setCommentTarget(null); setEditingCommentId(null); setFeedback(null); setError(null);
       setReviewState({ wsId: workspaceId, comments: cdrLoadReviewDraft(workspaceId) });
       void loadStatus(false); void loadCheckpoints();
       return () => { aliveRef.current = false; };
@@ -191,37 +193,53 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const annotatedLines = diffMode === 'unified' ? cdrAnnotateUnifiedLines(shownLines).filter(it => !(it.kind === 'meta' && cdrIsDiffPlumbingHeader(it.raw))) : [];
     const linesClipped = rawLines.length > diffLineLimit || fileDiff?.truncated === true;
 
-    const addReviewComment = entry => {
+    const saveReviewComment = entry => {
+      if (editingCommentId) {
+        setReviewComments(prev => prev.map(c => (c.id === editingCommentId ? { ...c, body: entry.body, tag: entry.tag || '' } : c)));
+        setEditingCommentId(null); setCommentTarget(null);
+        return;
+      }
       setReviewComments(prev => {
-        const maxExisting = prev.reduce((m, c) => {
-          const n = Number(/^rc-(\d+)$/.exec(String(c?.id ?? ''))?.[1] ?? 0);
-          return n > m ? n : m;
-        }, commentSeqRef.current);
-        commentSeqRef.current = maxExisting + 1;
+        const maxId = prev.reduce((m, c) => Math.max(m, Number(/^rc-(\d+)$/.exec(String(c?.id ?? ''))?.[1] ?? 0)), commentSeqRef.current);
+        commentSeqRef.current = maxId + 1;
         return [...prev, { id: `rc-${commentSeqRef.current}`, ...entry }];
       });
       setCommentTarget(null);
     };
-    const removeReviewComment = id => setReviewComments(prev => prev.filter(c => c.id !== id));
-    const sendReviewToAgent = async () => {
+    const startEditComment = c => {
+      setEditingCommentId(c.id);
+      setCommentTarget({ path: c.path, line: c.line ?? null, ...(c.endLine ? { endLine: c.endLine } : {}), side: c.side ?? 'new', snippet: c.snippet ?? '' });
+    };
+    const pickDiffLine = (clicked, shiftKey = false, src = null) => { setEditingCommentId(null); setCommentTarget(prev => cdrgPickLineOrRange(prev, clicked, shiftKey, src)); };
+    const removeReviewComment = id => { if (editingCommentId === id) { setEditingCommentId(null); setCommentTarget(null); } setReviewComments(prev => prev.filter(c => c.id !== id)); };
+    const sendReviewToAgent = async (mode = 'queue') => {
       const targetWs = workspaceId;
       if (sendingReview || reviewComments.length === 0) return;
       const prompt = cdrFormatReviewPrompt(reviewComments);
       if (!prompt) return;
       setSendingReview(true); setError(null); setFeedback(null);
       try {
-        const out = await cdrDeliverPrompt(onSendPrompt, prompt, t);
+        const out = await cdrDeliverPrompt(onSendPrompt, prompt, t, null, mode);
         if (!aliveRef.current || wsIdRef.current !== targetWs) return;
-        setReviewComments([]); setCommentTarget(null);
+        setReviewComments([]); setCommentTarget(null); setEditingCommentId(null);
         if (out?.message) setFeedback(out.message);
       } catch (err) { if (aliveRef.current && wsIdRef.current === targetWs) setError(err); }
       finally { if (aliveRef.current && wsIdRef.current === targetWs) setSendingReview(false); }
     };
-    const jumpToCommentFile = path => {
-      const match = files.find(it => it.path === path);
-      if (!match) return;
-      if (selectedPath !== match.path) toggleFile(match);
-    };
+    const jumpToCommentFile = path => { const match = files.find(it => it.path === path); if (match && selectedPath !== match.path) toggleFile(match); };
+    const editingItem = editingCommentId ? reviewComments.find(c => c.id === editingCommentId) : null;
+    const renderLineComments = list => cdrRenderInlineComments(h, Button, list, removeReviewComment, t, startEditComment);
+    const renderComposer = () => h(InlineCommentBox, {
+      t, target: commentTarget, initialBody: editingItem?.body ?? '', initialTag: editingItem?.tag ?? '',
+      isEditing: Boolean(editingItem), onSave: saveReviewComment,
+      onCancel: () => { setCommentTarget(null); setEditingCommentId(null); },
+    });
+    const makeHunkControls = f => hi => cghRenderHunkControls(h, Button, {
+      t, path: f.path, hunkIndex: hi, isStaged: diffScope === 'staged' || (f.staged && !f.unstaged),
+      isUntracked: f.untracked, busy, confirmRevertKey: confirmHunkRevert,
+      onConfirmRevert: setConfirmHunkRevert, onCancelRevert: () => setConfirmHunkRevert(null),
+      onApplyHunk: (p, idx2, act, conf) => { setConfirmHunkRevert(null); void runGitAction(`hunk:${act}:${idx2}`, () => call('git.hunk.apply', { workspace_id: workspaceId, path: p, hunk_index: idx2, action: act, ...(conf ? { confirm: true } : {}) }).then(r => r?.status ?? r)); },
+    });
 
     return h('div', { className: 'as-note as-diff-drawer', style: { marginTop: '6px' }, 'data-testid': 'cockpit-diff-drawer' },
       h('div', { className: 'as-head' },
@@ -268,9 +286,10 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       feedback ? h('div', { className: 'as-note as-row', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-diff-feedback' }, h('span', { className: 'as-grow' }, feedback), h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => setFeedback(null), testId: 'cockpit-diff-feedback-dismiss' })) : null,
       tab === 'changes' ? h(DiffReviewBar, {
         t, comments: reviewComments, sending: sendingReview,
-        onSend: () => void sendReviewToAgent(),
+        onSend: mode => void sendReviewToAgent(mode),
         onRemove: removeReviewComment,
-        onClear: () => { setReviewComments([]); setCommentTarget(null); },
+        onEdit: startEditComment,
+        onClear: () => { setReviewComments([]); setCommentTarget(null); setEditingCommentId(null); },
         onJumpFile: jumpToCommentFile,
       }) : null,
       branchOpen && isRepo ? h(BranchPanel, {
@@ -331,6 +350,15 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                           h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${f.additions ?? 0}`), ' ',
                           h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${f.deletions ?? 0}`)) : null,
                     h('div', { className: 'as-actions', style: { flex: 'none' }, onClick: e => e.stopPropagation() },
+                      h(Button, {
+                        label: '¶', small: true, variant: 'ghost', title: t.diffFileCommentBtn ?? 'Comment on file', disabled: Boolean(busy),
+                        onClick: () => {
+                          if (!expanded) toggleFile(f);
+                          setEditingCommentId(null);
+                          setCommentTarget({ path: f.path, line: null, side: 'file', snippet: '' });
+                        },
+                        testId: `cockpit-file-comment-${f.path}`,
+                      }),
                       (f.unstaged || f.untracked) ? h(Button, {
                         label: '+', small: true, variant: 'ghost', title: t.cockpitStageBtn ?? 'Stage', disabled: Boolean(busy),
                         onClick: () => runGitAction(`stage:${f.path}`, () => call('git.stage', { workspace_id: workspaceId, paths: [f.path] })),
@@ -363,52 +391,17 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                     diffLoading ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.loading ?? 'Loading…')
                       : shownLines.length === 0 ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.cockpitDiffEmpty ?? 'No text diff available.')
                       : h(React.Fragment, null,
-                          h('div', { className: 'as-muted', style: { fontSize: '11px', marginBottom: '4px' } }, t.diffReviewHint ?? 'Click any diff line to add an inline review comment.'),
+                          h('div', { className: 'as-muted', style: { fontSize: '11px', marginBottom: '4px' } }, t.diffReviewHint ?? 'Click any diff line to comment (Shift+click for multi-line range).'),
                           diffMode === 'split'
                             ? cdhRenderSplitDiff(h, shownLines, {
                                 clipped: linesClipped, truncatedLabel: t.cockpitDiffTruncated ?? '… (diff truncated)',
                                 filePath: f.path, comments: reviewComments, activeTarget: commentTarget,
-                                onPickLine: setCommentTarget,
-                                renderComments: list => cdrRenderInlineComments(h, Button, list, removeReviewComment, t),
-                                renderComposer: () => h(InlineCommentBox, { t, target: commentTarget, onSave: addReviewComment, onCancel: () => setCommentTarget(null) }),
-                                renderHunkControls: hi => cghRenderHunkControls(h, Button, {
-                                  t, path: f.path, hunkIndex: hi, isStaged: diffScope === 'staged' || (f.staged && !f.unstaged),
-                                  isUntracked: f.untracked, busy, confirmRevertKey: confirmHunkRevert,
-                                  onConfirmRevert: setConfirmHunkRevert, onCancelRevert: () => setConfirmHunkRevert(null),
-                                  onApplyHunk: (p, idx2, act, conf) => { setConfirmHunkRevert(null); void runGitAction(`hunk:${act}:${idx2}`, () => call('git.hunk.apply', { workspace_id: workspaceId, path: p, hunk_index: idx2, action: act, ...(conf ? { confirm: true } : {}) }).then(r => r?.status ?? r)); },
-                                }),
+                                onPickLine: pickDiffLine, renderComments: renderLineComments, renderComposer, renderHunkControls: makeHunkControls(f),
                               })
-                            : h('pre', { className: 'as-diff-view as-mono' },
-                                ...annotatedLines.flatMap(item => {
-                                  const lineComments = item.commentable
-                                    ? reviewComments.filter(c => c.path === f.path && c.line === item.lineNo && c.side === item.side)
-                                    : [];
-                                  const composerHere = Boolean(item.commentable && commentTarget && commentTarget.path === f.path && commentTarget.line === item.lineNo && commentTarget.side === item.side);
-                                  const nodes = [h('div', {
-                                    key: `l-${item.idx}`, className: 'as-diff-line', 'data-kind': item.kind,
-                                    'data-commentable': item.commentable ? 'true' : undefined,
-                                    'data-testid': item.commentable ? `diff-line-${item.side}-${item.lineNo}` : undefined,
-                                    onClick: item.commentable ? () => setCommentTarget({ path: f.path, line: item.lineNo, side: item.side, snippet: item.snippet }) : undefined,
-                                  },
-                                    item.commentable ? h('span', { className: 'as-diff-gutter' },
-                                      h('span', { className: 'as-diff-plus', 'aria-hidden': true }, '+'),
-                                      h('span', null, item.side === 'old' ? item.oldNo : item.newNo)) : null,
-                                    h('span', { className: 'as-diff-code' }, item.raw || ' '),
-                                    item.kind === 'hunk' ? cghRenderHunkControls(h, Button, {
-                                      t, path: f.path, hunkIndex: item.hunkIndex, isStaged: diffScope === 'staged' || (f.staged && !f.unstaged),
-                                      isUntracked: f.untracked, busy, confirmRevertKey: confirmHunkRevert,
-                                      onConfirmRevert: setConfirmHunkRevert, onCancelRevert: () => setConfirmHunkRevert(null),
-                                      onApplyHunk: (p, hi, act, conf) => { setConfirmHunkRevert(null); void runGitAction(`hunk:${act}:${hi}`, () => call('git.hunk.apply', { workspace_id: workspaceId, path: p, hunk_index: hi, action: act, ...(conf ? { confirm: true } : {}) }).then(r => r?.status ?? r)); },
-                                    }) : null)];
-                                  if (lineComments.length > 0) {
-                                    nodes.push(h('div', { key: `c-${item.idx}` }, cdrRenderInlineComments(h, Button, lineComments, removeReviewComment, t)));
-                                  }
-                                  if (composerHere) {
-                                    nodes.push(h(InlineCommentBox, { key: `f-${item.idx}`, t, target: commentTarget, onSave: addReviewComment, onCancel: () => setCommentTarget(null) }));
-                                  }
-                                  return nodes;
-                                }),
-                                linesClipped ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null),
+                            : cdrgRenderUnifiedDiff(h, Button, {
+                                t, filePath: f.path, annotatedLines, linesClipped, reviewComments, commentTarget,
+                                onPickLine: pickDiffLine, renderComments: renderLineComments, renderComposer, renderHunkControls: makeHunkControls(f),
+                              }),
                           cdhRenderDiffExpandBar(h, Button, {
                             shownCount: shownLines.length, totalCount: rawLines.length, serverTruncated: fileDiff?.truncated === true, t,
                             onMore: () => setDiffLineLimit(n => n + CD_MAX_DIFF_LINES),

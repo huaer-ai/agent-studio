@@ -365,9 +365,18 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
     const isHttpsPrimary = targetOrigin.toLowerCase().startsWith('https://');
     const candidateAlts = isHttpsPrimary ? rawAlts.filter(u => u.toLowerCase().startsWith('https://')) : rawAlts;
     const hostLabel = new URL(targetOrigin).hostname || 'Agent Studio';
-    const label = input?.label ? text(input.label, 'label', 48) : hostLabel;
+    let label = input?.label ? text(input.label, 'label', 48) : hostLabel;
     const loginUrl = `${targetOrigin}/?token=${encodeURIComponent(token)}`;
-    const baseDeepLink = `agentstudio://pair?url=${encodeURIComponent(loginUrl)}&name=${encodeURIComponent(label)}`;
+    const bareDeepLink = `agentstudio://pair?url=${encodeURIComponent(loginUrl)}`;
+    requireThat(Buffer.byteLength(bareDeepLink, 'utf8') <= 270, 'invalid-input', 'pairing URL exceeds QR code capacity; use a shorter public_origin');
+    let baseDeepLink = `${bareDeepLink}&name=${encodeURIComponent(label)}`;
+    if (Buffer.byteLength(baseDeepLink, 'utf8') > 268) {
+      // Trim multibyte/CJK labels cleanly so QR v10 Byte-mode encoding never throws HTTP 500.
+      while (label.length > 0 && Buffer.byteLength(`${bareDeepLink}&name=${encodeURIComponent(label)}`, 'utf8') > 268) {
+        label = [...label].slice(0, -1).join('');
+      }
+      baseDeepLink = label ? `${bareDeepLink}&name=${encodeURIComponent(label)}` : bareDeepLink;
+    }
     // Keep total QR payload strictly within ISO QR v10 Byte-mode ceiling (271 bytes); remaining channels sync via mobile.channels.list.
     const altOrigins = [];
     for (const alt of candidateAlts) {

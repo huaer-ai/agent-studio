@@ -98,15 +98,17 @@ export function listAuditEvents(principal, input, { store }) {
     event_id: row.event_id, action: row.action, resource_id: row.resource_id, outcome: row.outcome,
     details: parseDetailsJson(row.details_json), created_at: row.created_at,
   });
-  let events, hasMore;
+  let events, hasMore, nextBeforeCreatedAt = null;
   if (!query) {
     const rows = store.db.prepare(sql).all(...params, rawLimit + 1);
     hasMore = rows.length > rawLimit;
     events = (hasMore ? rows.slice(0, rawLimit) : rows).map(toEvent);
+    nextBeforeCreatedAt = hasMore && events.length > 0 ? events[events.length - 1].created_at : null;
   } else {
     // Filter post-redaction so `query` cannot act as a SQL oracle for redacted secret substrings.
     const needle = query.toLowerCase();
-    const rows = store.db.prepare(sql).all(...params, Math.min(5000, Math.max(rawLimit * 10, 500)));
+    const fetchLimit = Math.min(5000, Math.max(rawLimit * 10, 500));
+    const rows = store.db.prepare(sql).all(...params, fetchLimit);
     const matched = [];
     for (const row of rows) {
       const ev = toEvent(row);
@@ -116,8 +118,13 @@ export function listAuditEvents(principal, input, { store }) {
         if (matched.length > rawLimit) break;
       }
     }
-    hasMore = matched.length > rawLimit;
-    events = hasMore ? matched.slice(0, rawLimit) : matched;
+    const overflowMatches = matched.length > rawLimit;
+    const windowExhausted = !overflowMatches && rows.length === fetchLimit;
+    hasMore = overflowMatches || windowExhausted;
+    events = overflowMatches ? matched.slice(0, rawLimit) : matched;
+    nextBeforeCreatedAt = overflowMatches
+      ? events[events.length - 1].created_at
+      : (windowExhausted ? rows[rows.length - 1]?.created_at ?? null : null);
   }
 
   const totalCount = store.db.prepare('SELECT COUNT(*) AS n FROM audit_events WHERE principal_id = ?').get(principal)?.n ?? 0;
@@ -129,7 +136,7 @@ export function listAuditEvents(principal, input, { store }) {
   return {
     events,
     has_more: hasMore,
-    next_before_created_at: hasMore && events.length > 0 ? events[events.length - 1].created_at : null,
+    next_before_created_at: nextBeforeCreatedAt,
     total_count: totalCount,
     facets: { actions, outcomes },
   };

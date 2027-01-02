@@ -24,6 +24,12 @@ const ALLOWED_STRATEGIES = new Set(['reflink', 'symlink']);
 const MAX_CACHE_PATHS = 16;
 const MAX_PATH_LEN = 128;
 const SAFE_SEG_RE = /^[A-Za-z0-9._@+-]+$/;
+// P0-1 (I10): Block secret/credential paths from ever being hydrated from host repos into worktrees/sandboxes.
+const SENSITIVE_SEG_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.yarnrc(?:\.yml)?|\.netrc|\.pypirc|\.aws|\.ssh|\.gnupg|\.kube|\.docker|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx|jks|keystore)|.*(?:secret|credential|password|token).*)$/i;
+const MANIFEST_ALLOWED_DIRS = new Set([
+  'node_modules', '.pnpm-store', '.yarn', '.venv', 'venv', 'target', '.gradle', '.cache',
+  'vendor', '.cargo', '__pycache__', '.mypy_cache', '.pytest_cache', '.next', '.nuxt', '.turbo', 'build', 'dist',
+]);
 
 function cacheKvKey(workspaceId) { return `${CACHE_KV_PREFIX}${workspaceId}`; }
 
@@ -36,7 +42,7 @@ export function assertSafeCachePath(raw) {
   requireThat(segs.length <= 6, 'invalid-input', `cache path too deep: ${trimmed}`);
   for (const seg of segs) {
     requireThat(
-      Boolean(seg) && seg !== '.' && seg !== '..' && seg !== '.git' && SAFE_SEG_RE.test(seg),
+      Boolean(seg) && seg !== '.' && seg !== '..' && seg !== '.git' && SAFE_SEG_RE.test(seg) && !SENSITIVE_SEG_RE.test(seg),
       'invalid-input',
       `unsafe cache path segment "${seg}" in "${trimmed}"`,
     );
@@ -117,7 +123,13 @@ export function parseRepoCacheManifest(rawJson) {
     const strategy = parsed.cache_strategy ?? parsed.worktree_cache?.strategy ?? 'reflink';
     const valid = [];
     for (const p of rawPaths.slice(0, MAX_CACHE_PATHS)) {
-      try { valid.push(assertSafeCachePath(p)); } catch { /* skip unsafe manifest path */ }
+      try {
+        const clean = assertSafeCachePath(p);
+        const leaf = clean.split('/').pop();
+        if (MANIFEST_ALLOWED_DIRS.has(leaf)) valid.push(clean);
+      } catch (err) {
+        void err;
+      }
     }
     if (valid.length === 0) return null;
     return {
@@ -140,7 +152,7 @@ const HYDRATE_CACHE_SH = [
   '[ "$real_parent" != "$real_child" ] || exit 0',
   'for rel in "$@"; do',
   '  src="$real_parent/$rel"; dst="$real_child/$rel"',
-  '  [ -e "$src" ] && [ ! -L "$src" ] || continue',
+  '  [ -d "$src" ] && [ ! -L "$src" ] || continue',
   '  [ ! -e "$dst" ] && [ ! -L "$dst" ] || continue',
   '  real_src="$(readlink -f -- "$src" 2>/dev/null || true)"',
   '  case "$real_src" in "$real_parent"/*) ;; *) continue ;; esac',
@@ -175,17 +187,39 @@ const HYDRATE_CACHE_SH = [
   'done',
 ].join('\n');
 
-async function runHostDaemonShell(daemonClient, argv, cwd, timeoutMs) {
+async function runHostDaemonShell(daemonClient, argv, cwd, timeoutMs, signal = null) {
   if (!daemonClient || daemonClient.closed || typeof daemonClient.onNotification !== 'function') return null;
   if (typeof daemonClient.execStart !== 'function' && typeof daemonClient.call !== 'function') return null;
+  if (signal?.aborted) return null;
   const execId = `cache-hyd-${randomUUID().slice(0, 8)}`;
   let out = '';
   let exitCode = 0;
   let settled = false;
+  let started = false;
+  const killExec = () => {
+    if (!started) return;
+    if (typeof daemonClient.execKill === 'function') {
+      daemonClient.execKill(execId).catch(err => console.warn('agent-studio: cache execKill skipped:', err?.message ?? err));
+    } else if (typeof daemonClient.call === 'function') {
+      daemonClient.call('exec.kill', { id: execId }).catch(err => console.warn('agent-studio: cache exec.kill skipped:', err?.message ?? err));
+    }
+  };
   await new Promise(resolve => {
-    const done = () => { if (settled) return; settled = true; clearTimeout(timer); unsub?.(); resolve(); };
-    const timer = setTimeout(done, timeoutMs);
+    const done = ({ kill = false } = {}) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsub?.();
+      unsubClose?.();
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (kill) killExec();
+      resolve();
+    };
+    const onAbort = () => done({ kill: true });
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => done({ kill: true }), timeoutMs);
     timer.unref?.();
+    const unsubClose = typeof daemonClient.onClose === 'function' ? daemonClient.onClose(() => done()) : null;
     const unsub = daemonClient.onNotification('exec.event', ev => {
       if (!ev || (ev.id ?? ev.exec_id) !== execId) return;
       if (ev.kind === 'stdout') {
@@ -200,7 +234,7 @@ async function runHostDaemonShell(daemonClient, argv, cwd, timeoutMs) {
     const p = typeof daemonClient.execStart === 'function'
       ? daemonClient.execStart(params, { timeoutMs })
       : daemonClient.call('exec.start', params, { timeoutMs });
-    p.catch(() => done());
+    p.then(() => { started = true; if (settled) killExec(); }, () => done());
   });
   return { out, exitCode };
 }
@@ -254,7 +288,7 @@ export async function hydrateWorktreeSharedCache(principal, createdWs, { store, 
     let exitCode = 0;
     if (isSandbox) {
       const daemonClient = daemons?.getClient?.(createdWs.host_id) ?? null;
-      const hostRes = await runHostDaemonShell(daemonClient, argv, parentRoot, timeoutMs);
+      const hostRes = await runHostDaemonShell(daemonClient, argv, parentRoot, timeoutMs, signal);
       if (!hostRes) return { hydrated: [], skipped: true, strategy: effectiveStrategy };
       out = hostRes.out;
       exitCode = hostRes.exitCode;

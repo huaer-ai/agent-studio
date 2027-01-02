@@ -91,7 +91,12 @@ export function cdhParseSplitRows(lines) {
 
 export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath, comments = [], activeTarget = null, onPickLine, renderComposer, renderComments, renderHunkControls }) {
   const rows = cdhParseSplitRows(lines);
+  const inRange = (side, no) => Boolean(activeTarget && activeTarget.path === filePath && activeTarget.side === side && activeTarget.line && no >= activeTarget.line && no <= (activeTarget.endLine ?? activeTarget.line));
+  const fileComments = comments.filter(c => c.path === filePath && !c.line);
+  const fileComposerHere = Boolean(activeTarget && activeTarget.path === filePath && !activeTarget.line);
   return h('div', { className: 'as-split-diff as-mono', 'data-testid': 'cockpit-split-diff' },
+    fileComments.length > 0 && renderComments ? h('div', { key: 'fc-top' }, renderComments(fileComments)) : null,
+    fileComposerHere && renderComposer ? h('div', { key: 'ff-top' }, renderComposer()) : null,
     ...rows.flatMap((row, idx) => {
       if (row.type === 'hunk') {
         return [h('div', { key: `h-${idx}`, className: 'as-split-hunk', style: { display: 'flex', alignItems: 'center', gap: '6px' } },
@@ -102,25 +107,28 @@ export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath
       const rightOk = Boolean(onPickLine && filePath && row.rightNo && row.rightKind !== 'pad');
       const rowComments = comments.filter(c =>
         c.path === filePath
-        && ((c.side === 'old' && c.line === row.leftNo) || (c.side !== 'old' && c.line === row.rightNo)));
-      const composerHere = activeTarget && activeTarget.path === filePath
-        && ((activeTarget.side === 'old' && activeTarget.line === row.leftNo) || (activeTarget.side !== 'old' && activeTarget.line === row.rightNo));
+        && ((c.side === 'old' && (c.endLine ?? c.line) === row.leftNo) || (c.side !== 'old' && c.line && (c.endLine ?? c.line) === row.rightNo)));
+      const targetAnchor = activeTarget ? (activeTarget.endLine ?? activeTarget.line) : null;
+      const composerHere = activeTarget && activeTarget.path === filePath && targetAnchor
+        && ((activeTarget.side === 'old' && targetAnchor === row.leftNo) || (activeTarget.side !== 'old' && targetAnchor === row.rightNo));
       const nodes = [h('div', { key: `r-${idx}`, className: 'as-split-row' },
         h('span', { className: 'as-split-no', 'data-kind': row.leftKind }, row.leftNo),
         h('span', {
           className: 'as-split-cell', 'data-kind': row.leftKind, 'data-commentable': leftOk ? 'true' : undefined,
+          'data-in-range': leftOk && inRange('old', row.leftNo) ? 'true' : undefined,
           role: leftOk ? 'button' : undefined, tabIndex: leftOk ? 0 : undefined,
           'data-testid': leftOk ? `diff-split-old-${row.leftNo}` : undefined,
-          onClick: leftOk ? () => onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }) : undefined,
-          onKeyDown: leftOk ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }); } } : undefined,
+          onClick: leftOk ? ev => onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }, Boolean(ev?.shiftKey), rows) : undefined,
+          onKeyDown: leftOk ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }, Boolean(e.shiftKey), rows); } } : undefined,
         }, row.leftText || ' '),
         h('span', { className: 'as-split-no', 'data-kind': row.rightKind }, row.rightNo),
         h('span', {
           className: 'as-split-cell', 'data-kind': row.rightKind, 'data-commentable': rightOk ? 'true' : undefined,
+          'data-in-range': rightOk && inRange('new', row.rightNo) ? 'true' : undefined,
           role: rightOk ? 'button' : undefined, tabIndex: rightOk ? 0 : undefined,
           'data-testid': rightOk ? `diff-split-new-${row.rightNo}` : undefined,
-          onClick: rightOk ? () => onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }) : undefined,
-          onKeyDown: rightOk ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }); } } : undefined,
+          onClick: rightOk ? ev => onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }, Boolean(ev?.shiftKey), rows) : undefined,
+          onKeyDown: rightOk ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }, Boolean(e.shiftKey), rows); } } : undefined,
         }, row.rightText || ' '))];
       if (rowComments.length > 0 && renderComments) {
         nodes.push(h('div', { key: `c-${idx}` }, renderComments(rowComments)));

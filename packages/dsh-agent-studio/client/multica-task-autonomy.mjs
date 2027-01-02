@@ -35,19 +35,29 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
     const [busy, setBusy] = useState(false);
     const [err, setErr] = useState('');
     const reqSeqRef = useRef(0);
+    const opSeqRef = useRef(0);
+    const aliveRef = useRef(true);
+    useEffect(() => {
+      aliveRef.current = true;
+      return () => { aliveRef.current = false; };
+    }, []);
+    useEffect(() => {
+      opSeqRef.current += 1;
+      setBusy(false);
+    }, [task.task_id]);
 
     const loadDetail = async () => {
       if (!task?.task_id) return;
       const seq = ++reqSeqRef.current;
       try {
         const res = await call('task.detail.get', { task_id: task.task_id });
-        if (seq !== reqSeqRef.current) return;
+        if (!aliveRef.current || seq !== reqSeqRef.current) return;
         setDetail(res);
         if (res?.assignee?.workspace_id) setWsPick(pickConnected(res.assignee.workspace_id));
         if (res?.assignee?.backend) setBackendPick(res.assignee.backend);
         if (typeof res?.auto_review_gate === 'boolean') setAutoReviewGate(res.auto_review_gate);
       } catch (e) {
-        if (seq === reqSeqRef.current) setErr(e?.message || String(e));
+        if (aliveRef.current && seq === reqSeqRef.current) setErr(e?.message || String(e));
       }
     };
 
@@ -59,11 +69,11 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
 
     const run = async fn => {
       if (busy) return;
-      const seq = reqSeqRef.current;
+      const opSeq = ++opSeqRef.current;
       setBusy(true); setErr('');
       try { await fn(); }
-      catch (e) { if (seq === reqSeqRef.current) setErr(e?.message || String(e)); }
-      finally { if (seq === reqSeqRef.current) setBusy(false); }
+      catch (e) { if (aliveRef.current && opSeq === opSeqRef.current) setErr(e?.message || String(e)); }
+      finally { if (aliveRef.current && opSeq === opSeqRef.current) setBusy(false); }
     };
 
     const submitDispatch = ev => {
@@ -93,7 +103,7 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
     const triggerFixCi = () => {
       if (!task.pr_binding_id) return;
       void run(async () => {
-        await call('pr.trigger_fix', { binding_id: task.pr_binding_id, reason: `Task ${task.title}` });
+        await call('pr.trigger_fix', { binding_id: task.pr_binding_id });
         await loadDetail();
         await onRefresh?.();
         onNotice?.(zh ? '已触发 PR CI 自动修复运行。' : 'Triggered PR CI fix run.');

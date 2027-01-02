@@ -114,11 +114,13 @@ export function enrichTasksWithLiveState(principal, tasks, {
     const pr = t.pr_binding_id ? prById.get(t.pr_binding_id) : null;
     const connected = Boolean(ws && !ws.tombstone && ws.state === EnvironmentState.ready && !ws.error_code && ws.connection?.state === ChannelState.connected);
     const collab = depsStore ? loadTaskCollab(depsStore, principal, t.task_id) : null;
+    const prUrl = pr?.pr_url ?? (pr?.repo && pr?.pr_number ? `https://github.com/${pr.repo}/pull/${pr.pr_number}` : null);
     return {
       ...t, workspace_name: ws?.name ?? null, host_name: ws ? (hostNameById.get(ws.host_id) ?? null) : null,
       dsh_workspace_id: ws?.dsh_workspace_id ?? null, workspace_connected: ws ? connected : null,
       live_run_state: run?.state ?? null, live_pending_approval: Boolean(run?.state === 'running' && run?.pending_approval_id),
       live_workflow_status: wf?.status ?? wf?.workflow_status ?? null, live_pr_state: pr?.state ?? null, live_pr_ci: pr?.ci_state ?? null,
+      ...(prUrl ? { pr_url: prUrl } : {}),
       ...(collab?.assignee ? { assignee_label: collab.assignee.label ?? null } : {}),
       ...(collab ? {
         subtask_total: collab.subtasks.length,

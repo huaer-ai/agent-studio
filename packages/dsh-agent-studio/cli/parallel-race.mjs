@@ -11,7 +11,7 @@ import { resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 import { resolveBareHostBackendEnv } from './code-agents-auth.mjs';
 import { applyWorkspacePatch, captureWorkspacePatch } from './worktree-handoff.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
-import { hydrateWorktreeSharedCache } from './worktree-cache.mjs';
+import { deleteWorktreeCache, hydrateWorktreeSharedCache } from './worktree-cache.mjs';
 import { assertSandboxBackendInstalled } from './sandbox-tools-probe.mjs';
 import { resolveDispatchHarness } from '../profiles/harness-presets.mjs';
 
@@ -187,6 +187,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         await workspaces.remove(principal, wt.workspace_id, { force: true }).catch(cleanupErr => {
           console.warn(`[parallel-race] cleanup worktree ${wt.workspace_id} failed:`, cleanupErr?.message || cleanupErr);
         });
+        deleteWorktreeCache(store, wt.workspace_id);
       }
       return {
         id: cand.id, label: cand.label, backend: cand.backend, model: cand.model, reasoning_effort: cand.reasoning_effort,
@@ -357,7 +358,7 @@ export async function getRaceCandidateDiff(principal, input, { workspaces, git, 
   return { race_id: raceId, candidate_id: candId, branch: cand.branch, diff, truncated: diffRes.truncated === true, status_lines: statusLines };
 }
 
-async function removeCandidateWorktree(principal, c, raceId, opPrefix, { workspaces, git, transfers, coordinator, runLineage, srcWs, signal }) {
+async function removeCandidateWorktree(principal, c, raceId, opPrefix, { store, workspaces, git, transfers, coordinator, runLineage, srcWs, signal }) {
   if (c.run_id && coordinator?.controlAgentRun) {
     try { await coordinator.controlAgentRun(principal, { run_id: c.run_id, command: 'interrupt', op_id: `${opPrefix}:${raceId}:${c.id}` }); }
     catch (err) { console.warn('race interrupt skipped:', err?.message ?? err); }
@@ -369,6 +370,7 @@ async function removeCandidateWorktree(principal, c, raceId, opPrefix, { workspa
     if (anchor) { git?.forget?.(anchor); transfers?.forget?.(anchor, c.workspace_id); }
     coordinator?.pruneWorkspace?.(c.workspace_id);
     runLineage?.pruneWorkspace?.(c.workspace_id);
+    deleteWorktreeCache(store, c.workspace_id);
     await pruneRaceBranch(git, srcWs, c.branch, signal);
     c.removed = true;
     return true;
@@ -411,7 +413,7 @@ export async function adoptRaceCandidate(principal, input, { workspaces, router,
 
   const cleanedLosers = [];
   if (cleanupLosers) {
-    const cleanDeps = { workspaces, git, transfers, coordinator, runLineage, srcWs, signal };
+    const cleanDeps = { store, workspaces, git, transfers, coordinator, runLineage, srcWs, signal };
     for (const c of race.candidates ?? []) {
       if (c.id === candId || c.removed || !c.workspace_id) continue;
       if (await removeCandidateWorktree(principal, c, raceId, 'race-stop', cleanDeps)) cleanedLosers.push(c.id);
@@ -446,7 +448,7 @@ export async function cleanupParallelRace(principal, input, { workspaces, git, t
   const raceOwner = race.principal_id ?? (store?.principal ?? 'owner');
   requireThat(Boolean(srcWs) || raceOwner === principal, 'workspace-not-found', `workspace ${wsId} not found`);
   const removed = [];
-  const cleanDeps = { workspaces, git, transfers, coordinator, runLineage, srcWs, signal };
+  const cleanDeps = { store, workspaces, git, transfers, coordinator, runLineage, srcWs, signal };
   for (const c of race.candidates ?? []) {
     if (await removeCandidateWorktree(principal, c, raceId, 'race-clean', cleanDeps)) removed.push(c.id);
   }

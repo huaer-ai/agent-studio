@@ -146,7 +146,7 @@ function Panel({useWorkspaces}={}) {
   const [workspaceDraft,setWorkspaceDraft]=useState(null);
   const [hostDraft,setHostDraft]=useState(null);
   const [profileDrafts,setProfileDrafts]=useState({});
-  const [workScope,setWorkScope]=useState({view:`all`,projectId:null});
+  const [workScope,setWorkScope]=useState(()=>intent?.workProjectId?{view:`project`,projectId:intent.workProjectId}:{view:`all`,projectId:null});
   const alive=useRef(true);
   const loadSeq=useRef(0);
   const appliedSeq=useRef(0);

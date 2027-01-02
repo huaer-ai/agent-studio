@@ -118,12 +118,15 @@ export function createWorkbenchSplitBody({ React }) {
     const startDrag = ev => {
       ev.preventDefault();
       dragCleanRef.current?.();
+      const box = gridRef.current?.getBoundingClientRect?.();
+      if (!box || box.height <= 40 || box.width <= 160) return;
       const target = ev.currentTarget;
       const pid = ev.pointerId;
-      try { if (pid !== undefined) target?.setPointerCapture?.(pid); } catch { /* ignore */ }
-      const box = gridRef.current?.getBoundingClientRect?.();
-      if (!box || box.height <= 40) return;
-      const horizontal = box.width >= 720;
+      try { if (pid !== undefined) target?.setPointerCapture?.(pid); } catch (err) { void err; }
+      const cols = globalThis.getComputedStyle?.(gridRef.current)?.gridTemplateColumns || '';
+      const horizontal = cols
+        ? cols.trim().split(/\s+/).length >= 3
+        : ((gridRef.current?.closest?.('.as-wb-body')?.getBoundingClientRect?.()?.width ?? box.width) >= 720);
       let latest = Math.max(0.25, Math.min(0.75, ratio));
       const onMove = moveEv => {
         const next = horizontal
