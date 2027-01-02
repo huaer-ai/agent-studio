@@ -1,6 +1,8 @@
 package ai.agentstudio.android.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.encodeToString
@@ -25,6 +27,7 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class StudioRpcException(
     val code: String,
@@ -101,7 +104,30 @@ class StudioRpcClient {
         .retryOnConnectionFailure(true)
         .build()
 
-    suspend fun authenticate(profile: ConsoleProfile): Unit = withContext(Dispatchers.IO) {
+    private val authLocks = ConcurrentHashMap<String, Mutex>()
+    private val authEpochs = ConcurrentHashMap<String, AtomicLong>()
+
+    private fun originLockKey(origin: String): String {
+        val url = origin.toHttpUrlOrNull()
+        return if (url != null) {
+            "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
+        } else {
+            origin.trimEnd('/').lowercase()
+        }
+    }
+
+    private fun authMutexFor(origin: String): Mutex =
+        authLocks.computeIfAbsent(originLockKey(origin)) { Mutex() }
+
+    private fun authEpochFor(origin: String): AtomicLong =
+        authEpochs.computeIfAbsent(originLockKey(origin)) { AtomicLong(0L) }
+
+    suspend fun authenticate(profile: ConsoleProfile): Unit =
+        authMutexFor(profile.origin).withLock {
+            authenticateLocked(profile)
+        }
+
+    private suspend fun authenticateLocked(profile: ConsoleProfile): Unit = withContext(Dispatchers.IO) {
         val encodedToken = URLEncoder.encode(profile.token, StandardCharsets.UTF_8.name())
         val req = Request.Builder()
             .url("${profile.origin}/?token=$encodedToken")
@@ -114,6 +140,26 @@ class StudioRpcClient {
             val redirectedWithSession = resp.code in 301..308 && cookieJar.hasCookiesFor(profile.origin)
             if (!resp.isSuccessful && !redirectedWithSession) {
                 throw StudioRpcException("http-${resp.code}", "控制台握手失败 (HTTP ${resp.code})", resp.code)
+            }
+            authEpochFor(profile.origin).incrementAndGet()
+        }
+    }
+
+    private suspend fun ensureAuthenticated(profile: ConsoleProfile) {
+        if (cookieJar.hasCookiesFor(profile.origin)) return
+        authMutexFor(profile.origin).withLock {
+            if (!cookieJar.hasCookiesFor(profile.origin)) {
+                authenticateLocked(profile)
+            }
+        }
+    }
+
+    private suspend fun reauthenticateIfStale(profile: ConsoleProfile, failedEpoch: Long) {
+        authMutexFor(profile.origin).withLock {
+            val epoch = authEpochFor(profile.origin)
+            if (epoch.get() == failedEpoch || !cookieJar.hasCookiesFor(profile.origin)) {
+                cookieJar.clearHost(profile.origin)
+                authenticateLocked(profile)
             }
         }
     }
@@ -133,15 +179,13 @@ class StudioRpcClient {
         method: String,
         payload: JsonObject = JsonObject(emptyMap()),
     ): JsonElement = withContext(Dispatchers.IO) {
-        if (!cookieJar.hasCookiesFor(profile.origin)) {
-            authenticate(profile)
-        }
+        ensureAuthenticated(profile)
+        val epochBefore = authEpochFor(profile.origin).get()
         try {
             executeRpcOnce(profile, method, payload)
         } catch (err: StudioRpcException) {
             if (err.httpStatus == 401 || err.httpStatus == 403) {
-                cookieJar.clearHost(profile.origin)
-                authenticate(profile)
+                reauthenticateIfStale(profile, epochBefore)
                 executeRpcOnce(profile, method, payload)
             } else {
                 throw err
