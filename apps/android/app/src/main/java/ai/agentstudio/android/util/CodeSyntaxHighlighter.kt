@@ -13,8 +13,8 @@ data class SyntaxSpan(
 )
 
 /**
- * Lightweight, zero-dependency multi-language syntax highlighter for mobile chat code blocks.
- * Uses unrolled non-backtracking string regexes (zero StackOverflowError on multi-KB strings),
+ * Zero-dependency, single-pass O(N) iterative multi-language syntax highlighter for mobile code blocks.
+ * Never uses recursive regexes (guaranteed zero StackOverflowError on arbitrarily escaped strings),
  * skips plaintext blocks, supports JSONC comments, and caps highlighting at 12,000 chars for 60fps.
  */
 object CodeSyntaxHighlighter {
@@ -34,22 +34,7 @@ object CodeSyntaxHighlighter {
         "implements", "typeof", "instanceof", "void", "echo", "fi", "then", "done", "esac",
     )
 
-    // Unrolled string patterns prevent java.util.regex alternation recursion StackOverflowError.
-    private const val STR_PATTERN =
-        """"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|`[^`\\]*(?:\\.[^`\\]*)*`"""
-
-    private val GENERAL_TOKEN_RE = Regex(
-        """(//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/)|($STR_PATTERN)|(@[A-Za-z_][A-Za-z0-9_]*)|(\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)""",
-    )
-
-    private val HASH_TOKEN_RE = Regex(
-        """(#[^\n]*)|($STR_PATTERN)|(@[A-Za-z_][A-Za-z0-9_]*)|(\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)""",
-    )
-
-    private val JSON_TOKEN_RE = Regex(
-        """(//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/)|("[^"\\]*(?:\\.[^"\\]*)*")(\s*:)?|(\b(?:true|false|null)\b)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)""",
-    )
-
+    private val JSON_KEYWORDS = setOf("true", "false", "null")
     private val HASH_COMMENT_LANGS = setOf("py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "rb", "ruby", "dockerfile")
     private val PLAINTEXT_LANGS = setOf("text", "txt", "plain", "plaintext", "md", "markdown", "log", "output")
 
@@ -103,20 +88,97 @@ object CodeSyntaxHighlighter {
         return out
     }
 
+    private fun scanQuoted(text: String, start: Int, quote: Char): Int {
+        var i = start + 1
+        val n = text.length
+        while (i < n) {
+            val c = text[i]
+            if (c == '\\') {
+                i += 2
+            } else if (c == quote) {
+                return i + 1
+            } else {
+                i += 1
+            }
+        }
+        return n
+    }
+
+    private fun scanLineComment(text: String, start: Int): Int {
+        val nl = text.indexOf('\n', start)
+        return if (nl == -1) text.length else nl
+    }
+
+    private fun scanBlockComment(text: String, start: Int): Int {
+        val close = text.indexOf("*/", start + 2)
+        return if (close == -1) text.length else close + 2
+    }
+
+    private fun scanNumber(text: String, start: Int, allowExp: Boolean): Int {
+        var i = start
+        val n = text.length
+        if (i < n && text[i] == '-') i += 1
+        if (i + 1 < n && text[i] == '0' && (text[i + 1] == 'x' || text[i + 1] == 'X')) {
+            i += 2
+            while (i < n && (text[i].isDigit() || text[i] in 'a'..'f' || text[i] in 'A'..'F' || text[i] == '_')) i += 1
+            return i
+        }
+        while (i < n && text[i].isDigit()) i += 1
+        if (i + 1 < n && text[i] == '.' && text[i + 1].isDigit()) {
+            i += 2
+            while (i < n && text[i].isDigit()) i += 1
+        }
+        if (allowExp && i < n && (text[i] == 'e' || text[i] == 'E')) {
+            var j = i + 1
+            if (j < n && (text[j] == '+' || text[j] == '-')) j += 1
+            if (j < n && text[j].isDigit()) {
+                i = j + 1
+                while (i < n && text[i].isDigit()) i += 1
+            }
+        }
+        return i
+    }
+
+    private fun isIdentStart(c: Char): Boolean = c == '_' || c in 'a'..'z' || c in 'A'..'Z'
+    private fun isIdentPart(c: Char): Boolean = isIdentStart(c) || c in '0'..'9'
+
     private fun tokenizeJson(text: String): List<SyntaxSpan> {
         val out = ArrayList<SyntaxSpan>()
-        for (m in JSON_TOKEN_RE.findAll(text)) {
-            val commentGroup = m.groups[1]
-            val strGroup = m.groups[2]
-            val colonGroup = m.groups[3]
-            val boolGroup = m.groups[4]
-            val numGroup = m.groups[5]
+        val n = text.length
+        var i = 0
+        while (i < n) {
+            val c = text[i]
             when {
-                commentGroup != null -> out += SyntaxSpan(commentGroup.range.first, commentGroup.range.last + 1, "comment")
-                strGroup != null && colonGroup != null -> out += SyntaxSpan(strGroup.range.first, strGroup.range.last + 1, "key")
-                strGroup != null -> out += SyntaxSpan(strGroup.range.first, strGroup.range.last + 1, "string")
-                boolGroup != null -> out += SyntaxSpan(boolGroup.range.first, boolGroup.range.last + 1, "keyword")
-                numGroup != null -> out += SyntaxSpan(numGroup.range.first, numGroup.range.last + 1, "number")
+                c == '/' && i + 1 < n && text[i + 1] == '/' -> {
+                    val end = scanLineComment(text, i)
+                    out += SyntaxSpan(i, end, "comment")
+                    i = end
+                }
+                c == '/' && i + 1 < n && text[i + 1] == '*' -> {
+                    val end = scanBlockComment(text, i)
+                    out += SyntaxSpan(i, end, "comment")
+                    i = end
+                }
+                c == '"' -> {
+                    val end = scanQuoted(text, i, '"')
+                    var k = end
+                    while (k < n && text[k].isWhitespace()) k += 1
+                    val kind = if (k < n && text[k] == ':') "key" else "string"
+                    out += SyntaxSpan(i, end, kind)
+                    i = end
+                }
+                c.isDigit() || (c == '-' && i + 1 < n && text[i + 1].isDigit()) -> {
+                    val end = scanNumber(text, i, allowExp = true)
+                    out += SyntaxSpan(i, end, "number")
+                    i = end
+                }
+                isIdentStart(c) -> {
+                    var end = i + 1
+                    while (end < n && isIdentPart(text[end])) end += 1
+                    if (text.substring(i, end) in JSON_KEYWORDS) out += SyntaxSpan(i, end, "keyword")
+                    i = end
+                }
+                else -> i += 1
             }
         }
         return out
@@ -124,23 +186,54 @@ object CodeSyntaxHighlighter {
 
     private fun tokenizeGeneral(text: String, hashComments: Boolean): List<SyntaxSpan> {
         val out = ArrayList<SyntaxSpan>()
-        val re = if (hashComments) HASH_TOKEN_RE else GENERAL_TOKEN_RE
-        for (m in re.findAll(text)) {
-            val start = m.range.first
-            val end = m.range.last + 1
+        val n = text.length
+        var i = 0
+        while (i < n) {
+            val c = text[i]
             when {
-                m.groups[1] != null -> out += SyntaxSpan(start, end, "comment")
-                m.groups[2] != null -> out += SyntaxSpan(start, end, "string")
-                m.groups[3] != null -> out += SyntaxSpan(start, end, "annotation")
-                m.groups[4] != null -> out += SyntaxSpan(start, end, "number")
-                m.groups[5] != null -> {
-                    val word = m.value
-                    when {
-                        word in COMMON_KEYWORDS -> out += SyntaxSpan(start, end, "keyword")
-                        word.length >= 2 && word[0].isUpperCase() && word.any { it.isLowerCase() } ->
-                            out += SyntaxSpan(start, end, "type")
-                    }
+                hashComments && c == '#' -> {
+                    val end = scanLineComment(text, i)
+                    out += SyntaxSpan(i, end, "comment")
+                    i = end
                 }
+                !hashComments && c == '/' && i + 1 < n && text[i + 1] == '/' -> {
+                    val end = scanLineComment(text, i)
+                    out += SyntaxSpan(i, end, "comment")
+                    i = end
+                }
+                !hashComments && c == '/' && i + 1 < n && text[i + 1] == '*' -> {
+                    val end = scanBlockComment(text, i)
+                    out += SyntaxSpan(i, end, "comment")
+                    i = end
+                }
+                c == '"' || c == '\'' || c == '`' -> {
+                    val end = scanQuoted(text, i, c)
+                    out += SyntaxSpan(i, end, "string")
+                    i = end
+                }
+                c == '@' && i + 1 < n && isIdentStart(text[i + 1]) -> {
+                    var end = i + 2
+                    while (end < n && isIdentPart(text[end])) end += 1
+                    out += SyntaxSpan(i, end, "annotation")
+                    i = end
+                }
+                c.isDigit() -> {
+                    val end = scanNumber(text, i, allowExp = false)
+                    out += SyntaxSpan(i, end, "number")
+                    i = end
+                }
+                isIdentStart(c) -> {
+                    var end = i + 1
+                    while (end < n && isIdentPart(text[end])) end += 1
+                    val word = text.substring(i, end)
+                    when {
+                        word in COMMON_KEYWORDS -> out += SyntaxSpan(i, end, "keyword")
+                        word.length >= 2 && word[0].isUpperCase() && word.any { it.isLowerCase() } ->
+                            out += SyntaxSpan(i, end, "type")
+                    }
+                    i = end
+                }
+                else -> i += 1
             }
         }
         return out
