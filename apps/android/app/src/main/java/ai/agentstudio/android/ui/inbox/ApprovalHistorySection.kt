@@ -59,7 +59,7 @@ fun LazyListScope.approvalHistoryItems(
     val filtered = events.filter { ev ->
         when (filter) {
             "approved" -> MobileTaskAutonomyOps.formatAuditBadge(ev).second == "ok"
-            "denied" -> MobileTaskAutonomyOps.formatAuditBadge(ev).second == "danger"
+            "denied" -> MobileTaskAutonomyOps.formatAuditBadge(ev).second == "denied"
             "checkpoint" -> ev.action.startsWith("checkpoint.") || ev.action == "workflow.resume"
             else -> true
         }
@@ -104,7 +104,7 @@ private fun ApprovalHistoryCard(ev: ApprovalAuditEventDto) {
     val summary = MobileTaskAutonomyOps.formatAuditSummary(ev)
     val badgeColor = when (tone) {
         "ok" -> StudioColors.Ok
-        "danger" -> StudioColors.Danger
+        "denied", "failed", "danger" -> StudioColors.Danger
         "warn" -> StudioColors.Warn
         "accent" -> StudioColors.Accent
         else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -133,7 +133,7 @@ private fun ApprovalHistoryCard(ev: ApprovalAuditEventDto) {
                     )
                 }
                 Text(
-                    text = ev.createdAt.take(16).replace('T', ' '),
+                    text = MobileTaskAutonomyOps.formatLocalTimestamp(ev.createdAt),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

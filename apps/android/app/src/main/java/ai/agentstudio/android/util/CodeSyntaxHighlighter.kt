@@ -14,7 +14,8 @@ data class SyntaxSpan(
 
 /**
  * Lightweight, zero-dependency multi-language syntax highlighter for mobile chat code blocks.
- * Runs in O(N) with a hard 12,000-char highlight cap so long outputs stay smooth at 60fps.
+ * Uses unrolled non-backtracking string regexes (zero StackOverflowError on multi-KB strings),
+ * skips plaintext blocks, supports JSONC comments, and caps highlighting at 12,000 chars for 60fps.
  */
 object CodeSyntaxHighlighter {
     private const val MAX_HIGHLIGHT_CHARS = 12_000
@@ -33,27 +34,24 @@ object CodeSyntaxHighlighter {
         "implements", "typeof", "instanceof", "void", "echo", "fi", "then", "done", "esac",
     )
 
+    // Unrolled string patterns prevent java.util.regex alternation recursion StackOverflowError.
+    private const val STR_PATTERN =
+        """"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|`[^`\\]*(?:\\.[^`\\]*)*`"""
+
     private val GENERAL_TOKEN_RE = Regex(
-        """(//[^\n]*|/\*[\s\S]*?\*/)|(""" +
-            """\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|""" +
-            """(@[A-Za-z_][A-Za-z0-9_]*)|""" +
-            """(\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b)|""" +
-            """(\b[A-Za-z_][A-Za-z0-9_]*\b)""",
+        """(//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/)|($STR_PATTERN)|(@[A-Za-z_][A-Za-z0-9_]*)|(\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)""",
     )
 
     private val HASH_TOKEN_RE = Regex(
-        """(#[^\n]*)|""" +
-            """(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|""" +
-            """(@[A-Za-z_][A-Za-z0-9_]*)|""" +
-            """(\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b)|""" +
-            """(\b[A-Za-z_][A-Za-z0-9_]*\b)""",
+        """(#[^\n]*)|($STR_PATTERN)|(@[A-Za-z_][A-Za-z0-9_]*)|(\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)""",
     )
 
     private val JSON_TOKEN_RE = Regex(
-        """(\"(?:\\.|[^\"\\])*\")(\s*:)?|(\b(?:true|false|null)\b)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)""",
+        """(//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*\*/)|("[^"\\]*(?:\\.[^"\\]*)*")(\s*:)?|(\b(?:true|false|null)\b)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)""",
     )
 
     private val HASH_COMMENT_LANGS = setOf("py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "rb", "ruby", "dockerfile")
+    private val PLAINTEXT_LANGS = setOf("text", "txt", "plain", "plaintext", "md", "markdown", "log", "output")
 
     fun normalizeLang(language: String): String =
         language.trim().lowercase().substringBefore(' ').substringBefore(':').ifBlank { "text" }
@@ -61,6 +59,7 @@ object CodeSyntaxHighlighter {
     fun tokenize(code: String, language: String): List<SyntaxSpan> {
         if (code.isEmpty()) return emptyList()
         val lang = normalizeLang(language)
+        if (lang in PLAINTEXT_LANGS) return emptyList()
         val slice = if (code.length > MAX_HIGHLIGHT_CHARS) code.substring(0, MAX_HIGHLIGHT_CHARS) else code
         return when (lang) {
             "diff", "patch" -> tokenizeDiff(slice)
@@ -107,11 +106,13 @@ object CodeSyntaxHighlighter {
     private fun tokenizeJson(text: String): List<SyntaxSpan> {
         val out = ArrayList<SyntaxSpan>()
         for (m in JSON_TOKEN_RE.findAll(text)) {
-            val strGroup = m.groups[1]
-            val colonGroup = m.groups[2]
-            val boolGroup = m.groups[3]
-            val numGroup = m.groups[4]
+            val commentGroup = m.groups[1]
+            val strGroup = m.groups[2]
+            val colonGroup = m.groups[3]
+            val boolGroup = m.groups[4]
+            val numGroup = m.groups[5]
             when {
+                commentGroup != null -> out += SyntaxSpan(commentGroup.range.first, commentGroup.range.last + 1, "comment")
                 strGroup != null && colonGroup != null -> out += SyntaxSpan(strGroup.range.first, strGroup.range.last + 1, "key")
                 strGroup != null -> out += SyntaxSpan(strGroup.range.first, strGroup.range.last + 1, "string")
                 boolGroup != null -> out += SyntaxSpan(boolGroup.range.first, boolGroup.range.last + 1, "keyword")
@@ -125,9 +126,8 @@ object CodeSyntaxHighlighter {
         val out = ArrayList<SyntaxSpan>()
         val re = if (hashComments) HASH_TOKEN_RE else GENERAL_TOKEN_RE
         for (m in re.findAll(text)) {
-            val range = m.range
-            val start = range.first
-            val end = range.last + 1
+            val start = m.range.first
+            val end = m.range.last + 1
             when {
                 m.groups[1] != null -> out += SyntaxSpan(start, end, "comment")
                 m.groups[2] != null -> out += SyntaxSpan(start, end, "string")

@@ -2,16 +2,7 @@ package ai.agentstudio.android.ui.tasks
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -20,29 +11,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,11 +23,12 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import ai.agentstudio.android.data.ConsoleProfile
-import ai.agentstudio.android.data.ProjectDto
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkTaskDto
+import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
+import ai.agentstudio.android.util.MobileTaskAutonomyOps
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -77,13 +49,15 @@ val KANBAN_COLUMNS = listOf(
     TaskColumnMeta("done", "已完成", StudioColors.Ok, setOf("done", "cancelled")),
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TasksScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     refreshSignal: Int,
     snapshotCache: LocalSnapshotCache? = null,
+    autoOpenCreate: Boolean = false,
+    onAutoOpenCreateConsumed: () -> Unit = {},
     onOpenTask: (WorkTaskDto) -> Unit,
     onOpenSession: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
@@ -92,6 +66,7 @@ fun TasksScreen(
     val cached = remember(profile.id, snapshotCache) { snapshotCache?.loadTasks(profile.id) }
     var tasks by remember(profile.id) { mutableStateOf(cached?.tasks ?: emptyList()) }
     var projects by remember(profile.id) { mutableStateOf(cached?.projects ?: emptyList()) }
+    var workspaces by remember(profile.id) { mutableStateOf<List<WorkspaceDto>>(emptyList()) }
     var selectedProjectId by remember(profile.id) { mutableStateOf<String?>(null) }
     var selectedColId by remember(profile.id) { mutableStateOf("in_progress") }
     var autoPickedInitialCol by remember(profile.id) { mutableStateOf(false) }
@@ -100,8 +75,17 @@ fun TasksScreen(
     var busyTaskId by remember(profile.id) { mutableStateOf<String?>(null) }
     var creatingTask by remember(profile.id) { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var noticeMsg by remember { mutableStateOf<String?>(null) }
     var showCreate by remember { mutableStateOf(false) }
+    var dispatchTarget by remember(profile.id) { mutableStateOf<WorkTaskDto?>(null) }
     var reloadJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(autoOpenCreate) {
+        if (autoOpenCreate) {
+            showCreate = true
+            onAutoOpenCreateConsumed()
+        }
+    }
 
     fun reload() {
         reloadJob?.cancel()
@@ -112,10 +96,13 @@ fun TasksScreen(
                 coroutineScope {
                     val pDef = async { runCatching { repository.loadProjects(profile) }.getOrDefault(emptyList()) }
                     val tDef = async { repository.loadTasks(profile, includeClosed = true) }
+                    val wDef = async { runCatching { repository.loadWorkspaces(profile).workspaces }.getOrDefault(emptyList()) }
                     val loadedProjects = pDef.await()
                     val loadedTasks = tDef.await()
+                    val loadedWs = wDef.await()
                     projects = loadedProjects
                     tasks = loadedTasks
+                    if (loadedWs.isNotEmpty()) workspaces = loadedWs
                     snapshotCache?.saveTasks(profile.id, loadedTasks, loadedProjects)
                     if (!autoPickedInitialCol && loadedTasks.isNotEmpty()) {
                         autoPickedInitialCol = true
@@ -168,16 +155,10 @@ fun TasksScreen(
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     showCreate = true
                 },
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "新建任务")
-            }
+            ) { Icon(Icons.Default.Add, contentDescription = "新建任务") }
         },
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
             if (loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
             OutlinedTextField(
@@ -196,39 +177,19 @@ fun TasksScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             )
 
-            // Project filter bar
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilterChip(
-                    selected = selectedProjectId == null,
-                    onClick = { selectedProjectId = null },
-                    label = { Text("全部任务 (${tasks.size})") },
-                )
-                FilterChip(
-                    selected = selectedProjectId == "__none__",
-                    onClick = { selectedProjectId = "__none__" },
-                    label = { Text("无项目") },
-                )
+                FilterChip(selected = selectedProjectId == null, onClick = { selectedProjectId = null }, label = { Text("全部任务 (${tasks.size})") })
+                FilterChip(selected = selectedProjectId == "__none__", onClick = { selectedProjectId = "__none__" }, label = { Text("无项目") })
                 for (p in projects.filter { it.state != "archived" }) {
-                    FilterChip(
-                        selected = selectedProjectId == p.projectId,
-                        onClick = { selectedProjectId = p.projectId },
-                        label = { Text(p.name) },
-                    )
+                    FilterChip(selected = selectedProjectId == p.projectId, onClick = { selectedProjectId = p.projectId }, label = { Text(p.name) })
                 }
             }
 
-            // 4-column Kanban status switcher
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 for (col in KANBAN_COLUMNS) {
@@ -236,26 +197,17 @@ fun TasksScreen(
                     FilterChip(
                         selected = selectedColId == col.id,
                         onClick = { selectedColId = col.id },
-                        leadingIcon = {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(col.dotColor),
-                            )
-                        },
+                        leadingIcon = { Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(col.dotColor)) },
                         label = { Text("${col.label} $count") },
                     )
                 }
             }
 
-            if (errorMsg != null) {
-                Text(
-                    errorMsg!!,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                )
+            noticeMsg?.let {
+                Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp))
+            }
+            errorMsg?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
             }
 
             PullToRefreshBox(
@@ -264,50 +216,53 @@ fun TasksScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
                 LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                items(shownTasks, key = { it.taskId }) { task ->
-                    TaskCard(
-                        task = task,
-                        busy = busyTaskId == task.taskId,
-                        onClick = { onOpenTask(task) },
-                        onOpenSession = { sid ->
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onOpenSession(sid, task.title)
-                        },
-                        onQuickMove = { nextStatus ->
-                            if (busyTaskId != null) return@TaskCard
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            busyTaskId = task.taskId
-                            scope.launch {
-                                runCatching { repository.updateTask(profile, task.taskId, status = nextStatus) }
-                                    .onSuccess { reload() }
-                                    .onFailure { errorMsg = it.message ?: "更新任务状态失败" }
-                                busyTaskId = null
+                    items(shownTasks, key = { it.taskId }) { task ->
+                        TaskCard(
+                            task = task,
+                            busy = busyTaskId == task.taskId,
+                            canQuickDispatch = task.status in setOf("todo", "waiting_human", "blocked") && workspaces.any { it.connection?.state == "connected" },
+                            onClick = { onOpenTask(task) },
+                            onOpenSession = { sid ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenSession(sid, task.title)
+                            },
+                            onQuickDispatch = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                dispatchTarget = task
+                            },
+                            onQuickMove = { nextStatus ->
+                                if (busyTaskId != null) return@TaskCard
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                busyTaskId = task.taskId
+                                scope.launch {
+                                    runCatching { repository.updateTask(profile, task.taskId, status = nextStatus) }
+                                        .onSuccess { reload() }
+                                        .onFailure { errorMsg = it.message ?: "更新任务状态失败" }
+                                    busyTaskId = null
+                                }
+                            },
+                        )
+                    }
+                    if (!loading && shownTasks.isEmpty()) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    "「${activeCol.label}」暂无任务，点击右下角 + 新建。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(18.dp),
+                                )
                             }
-                        },
-                    )
-                }
-                if (!loading && shownTasks.isEmpty()) {
-                    item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                "「${activeCol.label}」暂无任务，点击右下角 + 新建。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(18.dp),
-                            )
                         }
                     }
+                    item { Spacer(Modifier.height(72.dp)) }
                 }
-                item { Spacer(Modifier.height(72.dp)) }
-            }
             }
         }
     }
@@ -337,14 +292,42 @@ fun TasksScreen(
             },
         )
     }
+
+    dispatchTarget?.let { target ->
+        AssignAgentDialog(
+            workspaces = workspaces,
+            initialWorkspaceId = target.environmentId,
+            initialBackend = null,
+            initialAutoReview = true,
+            onDismiss = { dispatchTarget = null },
+            onConfirm = { wsId, backend, prompt, autoGate ->
+                dispatchTarget = null
+                busyTaskId = target.taskId
+                noticeMsg = null; errorMsg = null
+                scope.launch {
+                    runCatching {
+                        MobileTaskAutonomyOps.dispatchTaskAgent(repository.rpc, profile, target.taskId, wsId, backend, extraPrompt = prompt, autoReviewGate = autoGate)
+                    }.onSuccess { res ->
+                        noticeMsg = "已派发 ${res.assignee?.label ?: backend} 执行「${target.title.take(18)}」"
+                        selectedColId = "in_progress"
+                        reload()
+                    }.onFailure { errorMsg = it.message ?: "派发 Agent 失败" }
+                    busyTaskId = null
+                }
+            },
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TaskCard(
     task: WorkTaskDto,
     busy: Boolean = false,
+    canQuickDispatch: Boolean = false,
     onClick: () -> Unit,
     onOpenSession: (String) -> Unit,
+    onQuickDispatch: () -> Unit,
     onQuickMove: (String) -> Unit,
 ) {
     Card(
@@ -358,13 +341,14 @@ private fun TaskCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "T-${task.taskId.take(6).uppercase()}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (task.priority == "high") {
-                    Text("高优先", style = MaterialTheme.typography.labelSmall, color = StudioColors.Warn, fontWeight = FontWeight.SemiBold)
+                Text("T-${task.taskId.take(6).uppercase()}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (task.liveRunState == "running") {
+                        Text("● 运行中", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (task.priority == "high") {
+                        Text("高优先", style = MaterialTheme.typography.labelSmall, color = StudioColors.Warn, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
             Text(task.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -376,20 +360,38 @@ private fun TaskCard(
                     maxLines = 2,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!task.assigneeLabel.isNullOrBlank()) Text("🤖 ${task.assigneeLabel}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
-                if (task.subtaskTotal > 0) Text("☑ ${task.subtaskDone}/${task.subtaskTotal}", style = MaterialTheme.typography.labelSmall, color = if (task.subtaskDone == task.subtaskTotal) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant)
-                if (task.commentCount > 0) Text("💬 ${task.commentCount}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (!task.workspaceName.isNullOrBlank()) Text(task.workspaceName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (!task.livePrCi.isNullOrBlank()) Text("PR · ${task.livePrCi}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
+            val hasTags = !task.assigneeLabel.isNullOrBlank() || task.subtaskTotal > 0 || task.commentCount > 0 ||
+                !task.workspaceName.isNullOrBlank() || !task.livePrCi.isNullOrBlank()
+            if (hasTags) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (!task.assigneeLabel.isNullOrBlank()) Text("🤖 ${task.assigneeLabel}", style = MaterialTheme.typography.labelSmall, color = StudioColors.Accent)
+                    if (task.subtaskTotal > 0) Text("☑ ${task.subtaskDone}/${task.subtaskTotal}", style = MaterialTheme.typography.labelSmall, color = if (task.subtaskDone == task.subtaskTotal) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (task.commentCount > 0) Text("💬 ${task.commentCount}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (!task.workspaceName.isNullOrBlank()) Text(task.workspaceName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (!task.livePrCi.isNullOrBlank()) {
+                        val ciColor = when (task.livePrCi) { "passed", "success" -> StudioColors.Ok; "failed", "failing" -> StudioColors.Danger; else -> StudioColors.Accent }
+                        Text("PR · ${task.livePrCi}", style = MaterialTheme.typography.labelSmall, color = ciColor)
+                    }
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 val boundSid = task.sessionId?.takeIf { it.isNotBlank() }
                 if (boundSid != null) {
-                    TextButton(onClick = { onOpenSession(boundSid) }) { Text("进入对话", color = StudioColors.Ok) }
+                    TextButton(onClick = { onOpenSession(boundSid) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                        Text("进入对话", color = StudioColors.Ok)
+                    }
+                }
+                if (canQuickDispatch) {
+                    TextButton(onClick = onQuickDispatch, enabled = !busy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                        Text("派发 Agent", color = StudioColors.Accent)
+                    }
                 }
                 Spacer(Modifier.weight(1f))
                 val nextStatus = when (task.status) { "todo" -> "in_progress"; "in_progress" -> "done"; "waiting_human", "blocked" -> "in_progress"; else -> "todo" }
                 val nextLabel = when (nextStatus) { "in_progress" -> "开始"; "done" -> "完成"; else -> "重开" }
-                TextButton(onClick = { onQuickMove(nextStatus) }, enabled = !busy) { Text(if (busy) "…" else nextLabel) }
+                TextButton(onClick = { onQuickMove(nextStatus) }, enabled = !busy, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                    Text(if (busy) "…" else nextLabel)
+                }
             }
         }
     }
@@ -409,30 +411,13 @@ private fun CreateTaskDialog(
         title = { Text("新建任务") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("任务标题") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = notes,
-                    onValueChange = { notes = it },
-                    label = { Text("说明 / 目标（可选）") },
-                    minLines = 2,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("任务标题") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("说明 / 目标（可选）") }, minLines = 2, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
-            Button(
-                onClick = { onCreate(title.trim(), notes.trim(), initialStatus) },
-                enabled = !busy && title.trim().isNotEmpty(),
-            ) { Text("创建") }
+            Button(onClick = { onCreate(title.trim(), notes.trim(), initialStatus) }, enabled = !busy && title.trim().isNotEmpty()) { Text("创建") }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
 }

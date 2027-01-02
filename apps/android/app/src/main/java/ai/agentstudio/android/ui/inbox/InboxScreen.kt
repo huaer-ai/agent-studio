@@ -62,24 +62,29 @@ fun InboxScreen(
     var historyLoading by remember(profile.id) { mutableStateOf(false) }
     var historyError by remember(profile.id) { mutableStateOf<String?>(null) }
     var historyFilter by remember(profile.id) { mutableStateOf("all") }
+    var historyDirty by remember(profile.id) { mutableStateOf(false) }
+    var historyJob by remember(profile.id) { mutableStateOf<Job?>(null) }
 
     fun loadHistory(append: Boolean = false) {
-        if (historyLoading) return
+        if (append && historyLoading) return
+        historyJob?.cancel()
         historyLoading = true; historyError = null
-        scope.launch {
+        historyJob = scope.launch {
             runCatching { MobileTaskAutonomyOps.loadApprovalHistory(repository.rpc, profile, limit = 40, beforeCreatedAt = if (append) historyCursor else null) }
                 .onSuccess { page ->
-                    historyEvents = if (append) historyEvents + page.events else page.events
-                    historyHasMore = page.hasMore
-                    historyCursor = page.nextBeforeCreatedAt
+                    historyEvents = if (append) {
+                        val seen = historyEvents.map { it.eventId }.toHashSet()
+                        historyEvents + page.events.filter { it.eventId.isBlank() || it.eventId !in seen }
+                    } else page.events
+                    historyHasMore = page.hasMore; historyCursor = page.nextBeforeCreatedAt; historyDirty = false
                 }
-                .onFailure { historyError = it.message ?: "加载审批历史失败" }
+                .onFailure { if (it is CancellationException) throw it; historyError = it.message ?: "加载审批历史失败" }
             historyLoading = false
         }
     }
 
-    LaunchedEffect(profile.id, activeTab) {
-        if (activeTab == "history" && historyEvents.isEmpty()) loadHistory(append = false)
+    LaunchedEffect(profile.id, activeTab, historyDirty) {
+        if (activeTab == "history" && (historyEvents.isEmpty() || historyDirty)) loadHistory(append = false)
     }
 
     LaunchedEffect(profile.id, cachedPair) {
@@ -119,7 +124,7 @@ fun InboxScreen(
             errorMsg = null
             scope.launch {
                 runCatching { repository.decideApproval(profile, run.runId, approvalId, normalized) }
-                    .onSuccess { reload() }
+                    .onSuccess { historyDirty = true; reload() }
                     .onFailure { errorMsg = it.message ?: "审批提交失败" }
                 busyKey = null
             }
@@ -142,7 +147,7 @@ fun InboxScreen(
         errorMsg = null
         scope.launch {
             runCatching { repository.actCheckpoint(profile, cp.checkpointId, resume = true, allowHeadDrift = allowDrift) }
-                .onSuccess { reload() }
+                .onSuccess { historyDirty = true; reload() }
                 .onFailure { err ->
                     val code = (err as? StudioRpcException)?.code
                     if (!allowDrift && code in DRIFT_ERROR_CODES) {

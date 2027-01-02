@@ -52,35 +52,42 @@ class ApprovalWatchdogWorker(
         val badgeCount = snap.pendingApprovalRuns.size + snap.checkpoints.size + snap.triageItems.count { it.priority == "urgent" }
         app.updateLiveInboxBadge(badgeCount)
 
+        val activeIds = HashSet<String>()
         for (run in snap.pendingApprovalRuns) {
             val apId = run.pendingApprovalId?.takeIf { it.isNotBlank() } ?: continue
-            val tool = run.pendingApproval?.tool?.ifBlank { null } ?: run.backend.ifBlank { "高危操作审批" }
-            val summary = run.pendingApproval?.command?.ifBlank { null }
-                ?: run.pendingApproval?.summary?.ifBlank { null }
-                ?: run.label?.ifBlank { null }
-                ?: "点击打开 Agent Studio 复核"
-            StudioEventsService.postRedactedApprovalNotification(
-                context = applicationContext,
-                profile = profile,
-                runId = run.runId,
-                approvalId = apId,
-                rawTitle = tool,
-                rawSummary = summary,
-            )
+            activeIds.add(apId)
+            if (StudioEventsService.notifiedApprovalIds.add(apId)) {
+                val tool = run.pendingApproval?.tool?.ifBlank { null } ?: run.backend.ifBlank { "高危操作审批" }
+                val summary = run.pendingApproval?.command?.ifBlank { null }
+                    ?: run.pendingApproval?.summary?.ifBlank { null }
+                    ?: run.label?.ifBlank { null }
+                    ?: "点击打开 Agent Studio 复核"
+                StudioEventsService.postRedactedApprovalNotification(
+                    context = applicationContext,
+                    profile = profile,
+                    runId = run.runId,
+                    approvalId = apId,
+                    rawTitle = tool,
+                    rawSummary = summary,
+                )
+            }
         }
+        StudioEventsService.reconcileApprovalNotifications(applicationContext, profile.name, activeIds)
 
-        if (snap.pendingApprovalRuns.size > 1) {
-            StudioEventsService.postApprovalSummaryNotification(applicationContext, profile.name, snap.pendingApprovalRuns.size)
-        }
-
-        if (snap.checkpoints.isNotEmpty()) {
-            val firstTitle = snap.checkpoints.first().title
-            StudioEventsService.postCheckpointReminderNotification(
-                context = applicationContext,
-                consoleName = profile.name,
-                count = snap.checkpoints.size,
-                sampleTitle = firstTitle,
-            )
+        if (snap.checkpoints.isEmpty()) {
+            StudioEventsService.clearCheckpointReminder(applicationContext)
+        } else {
+            val cpIds = snap.checkpoints.map { it.checkpointId }.toSet()
+            val hasNewCp = cpIds.any { StudioEventsService.notifiedCheckpointIds.add(it) }
+            StudioEventsService.notifiedCheckpointIds.retainAll(cpIds)
+            if (hasNewCp) {
+                StudioEventsService.postCheckpointReminderNotification(
+                    context = applicationContext,
+                    consoleName = profile.name,
+                    count = snap.checkpoints.size,
+                    sampleTitle = snap.checkpoints.first().title,
+                )
+            }
         }
 
         return Result.success()

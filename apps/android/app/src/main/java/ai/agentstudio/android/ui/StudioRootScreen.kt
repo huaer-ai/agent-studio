@@ -2,13 +2,16 @@ package ai.agentstudio.android.ui
 
 import ai.agentstudio.android.SseConnectionState
 import ai.agentstudio.android.StudioApp
+import ai.agentstudio.android.data.AssistantHomeResponse
 import ai.agentstudio.android.data.WorkTaskDto
 import ai.agentstudio.android.data.WorkspaceDto
+import ai.agentstudio.android.service.AppShortcutsHelper
 import ai.agentstudio.android.service.ApprovalWatchdogWorker
 import ai.agentstudio.android.service.StudioEventsService
-import ai.agentstudio.android.util.ChatImageLoader
 import ai.agentstudio.android.ui.assistant.AssistantScreen
+import ai.agentstudio.android.ui.assistant.QuickJumpSheet
 import ai.agentstudio.android.ui.assistant.SessionChatScreen
+import ai.agentstudio.android.ui.assistant.ShareIntakeSheet
 import ai.agentstudio.android.ui.inbox.InboxScreen
 import ai.agentstudio.android.ui.pairing.ChannelWarningBanner
 import ai.agentstudio.android.ui.pairing.ConsoleHeaderPill
@@ -20,11 +23,14 @@ import ai.agentstudio.android.ui.tasks.TasksScreen
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.ui.workspaces.BudgetAnalyticsDialog
 import ai.agentstudio.android.ui.workspaces.DiffViewerScreen
+import ai.agentstudio.android.ui.workspaces.LiveFleetStrip
 import ai.agentstudio.android.ui.workspaces.PrCenterScreen
 import ai.agentstudio.android.ui.workspaces.PreviewWebScreen
 import ai.agentstudio.android.ui.workspaces.RaceAndVerifyScreen
 import ai.agentstudio.android.ui.workspaces.TerminalScreen
 import ai.agentstudio.android.ui.workspaces.WorkspacesScreen
+import ai.agentstudio.android.util.ChatImageLoader
+import ai.agentstudio.android.util.SharedIntakePayload
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
@@ -39,6 +45,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 private sealed interface OverlayRoute {
     data object None : OverlayRoute
@@ -79,24 +86,32 @@ fun StudioRootScreen(
     app: StudioApp,
     initialDeepLink: String?,
     initialTargetTab: String?,
+    initialShare: SharedIntakePayload? = null,
+    initialShortcutAction: String? = null,
     onDeepLinkConsumed: () -> Unit,
     onTargetTabConsumed: () -> Unit = {},
+    onShareConsumed: () -> Unit = {},
+    onShortcutActionConsumed: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     val storeState by app.consoleStore.state.collectAsState()
     val channelConfigs by app.channelStore.configs.collectAsState()
     val sseState by app.sseState.collectAsState()
     val liveInboxBadge by app.liveInboxBadge.collectAsState()
+    val liveActiveRuns by app.liveActiveRuns.collectAsState()
     val activeProfile = storeState.activeProfile
 
     var currentTab by rememberSaveable {
         mutableStateOf(MainTab.entries.firstOrNull { it.id == initialTargetTab } ?: MainTab.INBOX)
     }
-    // P1-5: Real overlay navigation back stack so nested flows (TaskDetail->Chat, Terminal->Preview, PrCenter->Diff) pop back cleanly.
     val overlayStack = remember { mutableStateListOf<OverlayRoute>() }
     var showBudgetDialog by remember { mutableStateOf(false) }
     var showSwitcherSheet by remember { mutableStateOf(false) }
+    var showQuickJump by remember { mutableStateOf(false) }
+    var autoCreateTask by remember { mutableStateOf(false) }
+    var activeSharePayload by remember { mutableStateOf<SharedIntakePayload?>(null) }
     var refreshSignal by remember { mutableIntStateOf(0) }
     var inboxBadge by remember { mutableIntStateOf(0) }
     val effectiveInboxBadge = if (sseState == SseConnectionState.LIVE) liveInboxBadge else maxOf(inboxBadge, liveInboxBadge)
@@ -106,39 +121,54 @@ fun StudioRootScreen(
         if (overlayStack.size >= 12) overlayStack.removeAt(0)
         overlayStack.add(route)
     }
-
     fun popOverlay() {
         if (overlayStack.isNotEmpty()) {
             val popped = overlayStack.removeAt(overlayStack.lastIndex)
             if (popped is OverlayRoute.TaskDetail) refreshSignal += 1
         }
     }
-
-    fun clearOverlays() {
-        overlayStack.clear()
+    fun clearOverlays() { overlayStack.clear() }
+    fun openMuseHomeChat() {
+        val profile = activeProfile ?: return
+        scope.launch {
+            val sid = runCatching {
+                app.rpcClient.call(profile, "assistant.home.open", deserializer = AssistantHomeResponse.serializer()).sessionId
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+            if (sid != null) pushOverlay(OverlayRoute.Chat(sid, "Muse 个人助手"))
+            else { currentTab = MainTab.ASSISTANT; clearOverlays() }
+        }
     }
 
     val topOverlay = overlayStack.lastOrNull() ?: OverlayRoute.None
 
     LaunchedEffect(initialTargetTab) {
         if (!initialTargetTab.isNullOrBlank()) {
-            MainTab.entries.firstOrNull { it.id == initialTargetTab }?.let {
-                currentTab = it
-                clearOverlays()
-            }
+            MainTab.entries.firstOrNull { it.id == initialTargetTab }?.let { currentTab = it; clearOverlays() }
             onTargetTabConsumed()
         }
     }
-
+    LaunchedEffect(initialShare) {
+        if (initialShare != null) {
+            activeSharePayload = initialShare
+            onShareConsumed()
+        }
+    }
+    LaunchedEffect(initialShortcutAction, activeProfile?.id) {
+        if (!initialShortcutAction.isNullOrBlank() && activeProfile != null) {
+            when (initialShortcutAction) {
+                AppShortcutsHelper.SHORTCUT_ASK_MUSE -> openMuseHomeChat()
+                AppShortcutsHelper.SHORTCUT_NEW_TASK -> { clearOverlays(); currentTab = MainTab.TASKS; autoCreateTask = true }
+                AppShortcutsHelper.SHORTCUT_QUICK_JUMP -> showQuickJump = true
+            }
+            onShortcutActionConsumed()
+        }
+    }
     LaunchedEffect(activeProfile?.id) {
         inboxBadge = 0
         app.updateLiveInboxBadge(0)
-        // Never leave stale workspace/chat overlays open when switching consoles.
-        if (topOverlay !is OverlayRoute.Pairing && topOverlay !is OverlayRoute.QrScanner) {
-            clearOverlays()
-        }
+        app.updateLiveActiveRuns(emptyList())
+        if (topOverlay !is OverlayRoute.Pairing && topOverlay !is OverlayRoute.QrScanner) clearOverlays()
     }
-
     LaunchedEffect(initialDeepLink) {
         if (!initialDeepLink.isNullOrBlank()) {
             clearOverlays()
@@ -146,7 +176,6 @@ fun StudioRootScreen(
             onDeepLinkConsumed()
         }
     }
-
     LaunchedEffect(activeProfile?.id, activeProfile?.origin, storeState.backgroundMonitorEnabled) {
         if (activeProfile != null && storeState.backgroundMonitorEnabled) {
             StudioEventsService.start(context)
@@ -160,18 +189,9 @@ fun StudioRootScreen(
             runCatching { app.channelStore.syncFromServer(app.rpcClient, activeProfile) }
         }
     }
+    LaunchedEffect(app) { app.eventTicks.collectLatest { refreshSignal += 1 } }
 
-    LaunchedEffect(app) {
-        app.eventTicks.collectLatest { refreshSignal += 1 }
-    }
-
-    val effectiveOverlay = if (activeProfile == null && topOverlay == OverlayRoute.None) {
-        OverlayRoute.Pairing()
-    } else {
-        topOverlay
-    }
-
-    // Native Android system Back gesture: pop overlay stack cleanly, return to Inbox before exiting app.
+    val effectiveOverlay = if (activeProfile == null && topOverlay == OverlayRoute.None) OverlayRoute.Pairing() else topOverlay
     val canHandleBack = when {
         effectiveOverlay is OverlayRoute.QrScanner -> true
         effectiveOverlay is OverlayRoute.Pairing -> activeProfile != null
@@ -179,11 +199,7 @@ fun StudioRootScreen(
         else -> currentTab != MainTab.INBOX
     }
     BackHandler(enabled = canHandleBack) {
-        if (effectiveOverlay == OverlayRoute.None) {
-            currentTab = MainTab.INBOX
-        } else {
-            popOverlay()
-        }
+        if (effectiveOverlay == OverlayRoute.None) currentTab = MainTab.INBOX else popOverlay()
     }
 
     AnimatedContent(
@@ -204,98 +220,68 @@ fun StudioRootScreen(
             is OverlayRoute.QrScanner -> QrScannerScreen(
                 onScanned = { raw ->
                     popOverlay()
-                    if (overlayStack.lastOrNull() is OverlayRoute.Pairing) {
-                        overlayStack[overlayStack.lastIndex] = OverlayRoute.Pairing(prefillUrl = raw)
-                    } else {
-                        pushOverlay(OverlayRoute.Pairing(prefillUrl = raw))
-                    }
+                    if (overlayStack.lastOrNull() is OverlayRoute.Pairing) overlayStack[overlayStack.lastIndex] = OverlayRoute.Pairing(prefillUrl = raw)
+                    else pushOverlay(OverlayRoute.Pairing(prefillUrl = raw))
                 },
                 onClose = { popOverlay() },
             )
             is OverlayRoute.Pairing -> PairingScreen(
-                consoleStore = app.consoleStore,
-                channelStore = app.channelStore,
-                repository = app.repository,
-                prefillPairingUrl = route.prefillUrl,
-                canGoBack = activeProfile != null,
+                consoleStore = app.consoleStore, channelStore = app.channelStore, repository = app.repository,
+                prefillPairingUrl = route.prefillUrl, canGoBack = activeProfile != null,
                 onOpenScanner = { pushOverlay(OverlayRoute.QrScanner) },
-                onConnected = {
-                    clearOverlays()
-                    refreshSignal += 1
-                },
+                onConnected = { clearOverlays(); refreshSignal += 1 },
                 onBack = { popOverlay() },
                 onBackgroundToggle = { enabled ->
                     if (enabled && app.consoleStore.state.value.activeProfile != null) {
-                        StudioEventsService.start(context)
-                        ApprovalWatchdogWorker.schedule(context)
+                        StudioEventsService.start(context); ApprovalWatchdogWorker.schedule(context)
                     } else {
-                        StudioEventsService.stop(context)
-                        ApprovalWatchdogWorker.cancel(context)
+                        StudioEventsService.stop(context); ApprovalWatchdogWorker.cancel(context)
                     }
                 },
-                onConsoleRemoved = { removedId ->
-                    app.snapshotCache.clearConsole(removedId)
-                    ChatImageLoader.clearConsole(removedId)
-                },
+                onConsoleRemoved = { removedId -> app.snapshotCache.clearConsole(removedId); ChatImageLoader.clearConsole(removedId) },
             )
             is OverlayRoute.TaskDetail -> activeProfile?.let { profile ->
                 TaskDetailScreen(
-                    profile, app.repository, route.task,
+                    profile = profile, repository = app.repository, initialTask = route.task, refreshSignal = refreshSignal,
                     onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
-                    onDeleted = { popOverlay() },
-                    onBack = { popOverlay() },
+                    onOpenDiff = { ws -> pushOverlay(OverlayRoute.Diff(ws)) },
+                    onOpenPr = { ws -> pushOverlay(OverlayRoute.PrCenter(ws)) },
+                    onDeleted = { popOverlay() }, onBack = { popOverlay() },
                 )
             }
             is OverlayRoute.Chat -> activeProfile?.let { profile ->
                 SessionChatScreen(
-                    profile, app.repository, route.sessionId, route.title,
-                    snapshotCache = app.snapshotCache,
-                    onBack = { popOverlay() },
-                    onOpenSession = { nextSid, nextTitle -> pushOverlay(OverlayRoute.Chat(nextSid, nextTitle)) },
+                    profile, app.repository, route.sessionId, route.title, snapshotCache = app.snapshotCache,
+                    onBack = { popOverlay() }, onOpenSession = { nextSid, nextTitle -> pushOverlay(OverlayRoute.Chat(nextSid, nextTitle)) },
                 )
             }
             is OverlayRoute.Diff -> activeProfile?.let { profile ->
                 DiffViewerScreen(
-                    profile, app.repository, route.workspace,
-                    initialFilePath = route.initialFilePath,
+                    profile, app.repository, route.workspace, initialFilePath = route.initialFilePath,
                     onOpenPr = { pushOverlay(OverlayRoute.PrCenter(route.workspace)) },
-                    onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
-                    onBack = { popOverlay() },
+                    onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) }, onBack = { popOverlay() },
                 )
             }
             is OverlayRoute.PrCenter -> activeProfile?.let { profile ->
-                PrCenterScreen(
-                    profile, app.repository, route.workspace,
-                    onOpenDiff = { path -> pushOverlay(OverlayRoute.Diff(route.workspace, path)) },
-                    onBack = { popOverlay() },
-                )
+                PrCenterScreen(profile, app.repository, route.workspace, onOpenDiff = { path -> pushOverlay(OverlayRoute.Diff(route.workspace, path)) }, onBack = { popOverlay() })
             }
             is OverlayRoute.RaceVerify -> activeProfile?.let { profile ->
-                RaceAndVerifyScreen(profile, app.repository, route.workspace, onBack = { popOverlay() })
+                RaceAndVerifyScreen(profile, app.repository, route.workspace, refreshSignal = refreshSignal, onBack = { popOverlay() })
             }
             is OverlayRoute.Terminal -> activeProfile?.let { profile ->
                 TerminalScreen(
                     profile, app.repository, route.workspace,
                     onOpenPreview = { port -> pushOverlay(OverlayRoute.Preview(route.workspace, port)) },
-                    onBack = { popOverlay() },
+                    onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) }, onBack = { popOverlay() },
                 )
             }
             is OverlayRoute.Preview -> activeProfile?.let { profile ->
-                PreviewWebScreen(
-                    profile, app.repository, route.workspace,
-                    initialPort = route.initialPort,
-                    onBack = { popOverlay() },
-                )
+                PreviewWebScreen(profile, app.repository, route.workspace, initialPort = route.initialPort, onBack = { popOverlay() })
             }
             OverlayRoute.None -> {
                 val profile = activeProfile ?: return@AnimatedContent
-                val activeChannelLabel = remember(profile, channelConfigs) {
-                    app.channelStore.labelForActiveOrigin(profile)
-                }
-                val channelCount = remember(profile, channelConfigs) {
-                    app.channelStore.channelsFor(profile).size
-                }
-
+                val activeChannelLabel = remember(profile, channelConfigs) { app.channelStore.labelForActiveOrigin(profile) }
+                val channelCount = remember(profile, channelConfigs) { app.channelStore.channelsFor(profile).size }
                 Scaffold(
                     topBar = {
                         TopAppBar(
@@ -308,18 +294,15 @@ fun StudioRootScreen(
                                     SseConnectionState.IDLE -> MaterialTheme.colorScheme.outline to "按需刷新"
                                 }
                                 ConsoleHeaderPill(
-                                    profile = profile,
-                                    profileCount = storeState.profiles.size,
-                                    activeChannelLabel = activeChannelLabel,
-                                    statusDotColor = dotColor,
-                                    statusLabel = statusText,
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        showSwitcherSheet = true
-                                    },
+                                    profile = profile, profileCount = storeState.profiles.size, activeChannelLabel = activeChannelLabel,
+                                    statusDotColor = dotColor, statusLabel = statusText,
+                                    onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); showSwitcherSheet = true },
                                 )
                             },
                             actions = {
+                                IconButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); showQuickJump = true }) {
+                                    Icon(Icons.Default.Search, contentDescription = "全局快速跳转")
+                                }
                                 TextButton(onClick = { showBudgetDialog = true }) { Text("费用") }
                                 IconButton(onClick = { pushOverlay(OverlayRoute.Pairing()) }) {
                                     Icon(Icons.Default.Settings, contentDescription = "控制台与连接设置")
@@ -328,33 +311,41 @@ fun StudioRootScreen(
                         )
                     },
                     bottomBar = {
-                        NavigationBar {
-                            MainTab.entries.forEach { tab ->
-                                NavigationBarItem(
-                                    selected = currentTab == tab,
-                                    onClick = {
-                                        if (currentTab != tab) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            currentTab = tab
-                                        }
-                                    },
-                                    label = { Text(tab.label) },
-                                    icon = {
-                                        val iconVec = when (tab) {
-                                            MainTab.INBOX -> Icons.Default.Inbox
-                                            MainTab.TASKS -> Icons.Default.CheckBox
-                                            MainTab.ASSISTANT -> Icons.Default.AutoAwesome
-                                            MainTab.WORKSPACES -> Icons.Default.Computer
-                                        }
-                                        if (tab == MainTab.INBOX && effectiveInboxBadge > 0) {
-                                            BadgedBox(badge = { Badge { Text(if (effectiveInboxBadge > 9) "9+" else "$effectiveInboxBadge") } }) {
+                        Column {
+                            LiveFleetStrip(
+                                activeRuns = liveActiveRuns,
+                                onOpenInbox = { currentTab = MainTab.INBOX; clearOverlays() },
+                                onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
+                                onOpenWorkspaces = { currentTab = MainTab.WORKSPACES; clearOverlays() },
+                            )
+                            NavigationBar {
+                                MainTab.entries.forEach { tab ->
+                                    NavigationBarItem(
+                                        selected = currentTab == tab,
+                                        onClick = {
+                                            if (currentTab != tab) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                currentTab = tab
+                                            }
+                                        },
+                                        label = { Text(tab.label) },
+                                        icon = {
+                                            val iconVec = when (tab) {
+                                                MainTab.INBOX -> Icons.Default.Inbox
+                                                MainTab.TASKS -> Icons.Default.CheckBox
+                                                MainTab.ASSISTANT -> Icons.Default.AutoAwesome
+                                                MainTab.WORKSPACES -> Icons.Default.Computer
+                                            }
+                                            if (tab == MainTab.INBOX && effectiveInboxBadge > 0) {
+                                                BadgedBox(badge = { Badge { Text(if (effectiveInboxBadge > 9) "9+" else "$effectiveInboxBadge") } }) {
+                                                    Icon(iconVec, contentDescription = tab.label)
+                                                }
+                                            } else {
                                                 Icon(iconVec, contentDescription = tab.label)
                                             }
-                                        } else {
-                                            Icon(iconVec, contentDescription = tab.label)
-                                        }
-                                    },
-                                )
+                                        },
+                                    )
+                                }
                             }
                         }
                     },
@@ -367,36 +358,22 @@ fun StudioRootScreen(
                             Crossfade(targetState = currentTab, animationSpec = tween(150), label = "main-tab") { tab ->
                                 when (tab) {
                                     MainTab.INBOX -> InboxScreen(
-                                        profile = profile,
-                                        repository = app.repository,
-                                        refreshSignal = refreshSignal,
-                                        snapshotCache = app.snapshotCache,
-                                        onBadgeCountChanged = {
-                                            inboxBadge = it
-                                            app.updateLiveInboxBadge(it)
-                                        },
+                                        profile = profile, repository = app.repository, refreshSignal = refreshSignal, snapshotCache = app.snapshotCache,
+                                        onBadgeCountChanged = { inboxBadge = it; app.updateLiveInboxBadge(it) },
                                         onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.TASKS -> TasksScreen(
-                                        profile = profile,
-                                        repository = app.repository,
-                                        refreshSignal = refreshSignal,
-                                        snapshotCache = app.snapshotCache,
+                                        profile = profile, repository = app.repository, refreshSignal = refreshSignal, snapshotCache = app.snapshotCache,
+                                        autoOpenCreate = autoCreateTask, onAutoOpenCreateConsumed = { autoCreateTask = false },
                                         onOpenTask = { task -> pushOverlay(OverlayRoute.TaskDetail(task)) },
                                         onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.ASSISTANT -> AssistantScreen(
-                                        profile = profile,
-                                        repository = app.repository,
-                                        refreshSignal = refreshSignal,
-                                        snapshotCache = app.snapshotCache,
+                                        profile = profile, repository = app.repository, refreshSignal = refreshSignal, snapshotCache = app.snapshotCache,
                                         onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.WORKSPACES -> WorkspacesScreen(
-                                        profile = profile,
-                                        repository = app.repository,
-                                        refreshSignal = refreshSignal,
-                                        snapshotCache = app.snapshotCache,
+                                        profile = profile, repository = app.repository, refreshSignal = refreshSignal, snapshotCache = app.snapshotCache,
                                         onOpenDiff = { ws -> pushOverlay(OverlayRoute.Diff(ws)) },
                                         onOpenPr = { ws -> pushOverlay(OverlayRoute.PrCenter(ws)) },
                                         onOpenRaceVerify = { ws -> pushOverlay(OverlayRoute.RaceVerify(ws)) },
@@ -415,26 +392,36 @@ fun StudioRootScreen(
 
     if (showSwitcherSheet) {
         ServerChannelSwitcherSheet(
-            consoleStore = app.consoleStore,
-            channelStore = app.channelStore,
-            rpc = app.rpcClient,
-            onAddServer = {
-                showSwitcherSheet = false
-                pushOverlay(OverlayRoute.Pairing())
-            },
-            onSwitched = {
-                showSwitcherSheet = false
-                refreshSignal += 1
-            },
+            consoleStore = app.consoleStore, channelStore = app.channelStore, rpc = app.rpcClient,
+            onAddServer = { showSwitcherSheet = false; pushOverlay(OverlayRoute.Pairing()) },
+            onSwitched = { showSwitcherSheet = false; refreshSignal += 1 },
             onDismiss = { showSwitcherSheet = false },
         )
     }
-
     if (showBudgetDialog && activeProfile != null) {
-        BudgetAnalyticsDialog(
-            rpc = app.repository.rpc,
-            profile = activeProfile,
-            onDismiss = { showBudgetDialog = false },
+        BudgetAnalyticsDialog(rpc = app.repository.rpc, profile = activeProfile, onDismiss = { showBudgetDialog = false })
+    }
+    if (showQuickJump && activeProfile != null) {
+        QuickJumpSheet(
+            profile = activeProfile, repository = app.repository, snapshotCache = app.snapshotCache, liveActiveRuns = liveActiveRuns,
+            onOpenTask = { t -> pushOverlay(OverlayRoute.TaskDetail(t)) },
+            onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
+            onOpenWorkspaceDiff = { ws -> pushOverlay(OverlayRoute.Diff(ws)) },
+            onOpenWorkspaceTerminal = { ws -> pushOverlay(OverlayRoute.Terminal(ws)) },
+            onOpenWorkspaceRace = { ws -> pushOverlay(OverlayRoute.RaceVerify(ws)) },
+            onOpenMuseHome = { openMuseHomeChat() },
+            onCreateTask = { clearOverlays(); currentTab = MainTab.TASKS; autoCreateTask = true },
+            onOpenInbox = { clearOverlays(); currentTab = MainTab.INBOX },
+            onDismiss = { showQuickJump = false },
+        )
+    }
+    val share = activeSharePayload
+    if (share != null && activeProfile != null) {
+        ShareIntakeSheet(
+            payload = share, profile = activeProfile, repository = app.repository,
+            onOpenSession = { sid, title -> activeSharePayload = null; pushOverlay(OverlayRoute.Chat(sid, title)) },
+            onTaskCreated = { activeSharePayload = null; clearOverlays(); currentTab = MainTab.TASKS; refreshSignal += 1 },
+            onDismiss = { activeSharePayload = null },
         )
     }
 }

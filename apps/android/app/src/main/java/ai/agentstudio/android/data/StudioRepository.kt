@@ -234,6 +234,7 @@ class StudioRepository(val rpc: StudioRpcClient) {
         text: String,
         images: List<ChatImageUpload> = emptyList(),
         mode: String = "queue",
+        requestId: String? = null,
     ) {
         val imgArray = JsonArray(images.map { img -> buildJsonObject { put("media_type", img.mediaType); put("data_base64", img.dataBase64); put("name", img.name) } })
         rpc.callRaw(
@@ -244,6 +245,7 @@ class StudioRepository(val rpc: StudioRpcClient) {
                 if (text.isNotBlank()) put("text", text)
                 if (images.isNotEmpty()) put("images", imgArray)
                 put("mode", mode)
+                if (!requestId.isNullOrBlank()) put("request_id", requestId)
                 put("client_time_zone", TimeZone.getDefault().id)
             },
         )

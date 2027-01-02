@@ -14,6 +14,7 @@ import androidx.core.app.ServiceCompat
 import ai.agentstudio.android.MainActivity
 import ai.agentstudio.android.SseConnectionState
 import ai.agentstudio.android.StudioApp
+import ai.agentstudio.android.util.LiveRunSummary
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRpcException
 import ai.agentstudio.android.util.MobileWireOps
@@ -51,7 +52,6 @@ class StudioEventsService : Service() {
     private var activeAttempt: Any? = null
     @Volatile
     private var backoffMs: Long = 1500L
-    private val notifiedApprovalIds = ConcurrentHashMap.newKeySet<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -219,6 +219,25 @@ class StudioEventsService : Service() {
             val sleepingCps = assistantObj?.get("sleeping_checkpoints")?.jsonPrimitive?.intOrNull ?: 0
             val urgentTriage = assistantObj?.get("urgent_triage")?.jsonPrimitive?.intOrNull ?: 0
             app.updateLiveInboxBadge(pendingApprovals + sleepingCps + urgentTriage)
+            if (sleepingCps <= 0) clearCheckpointReminder(this)
+        }
+        val activeRunsArr = obj["active_runs"]?.let { runCatching { it.jsonArray }.getOrNull() }
+        if (activeRunsArr != null) {
+            val parsedRuns = activeRunsArr.mapNotNull { item ->
+                val rObj = runCatching { item.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val rid = rObj["run_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (rid.isBlank()) return@mapNotNull null
+                LiveRunSummary(
+                    runId = rid,
+                    sessionId = rObj["session_id"]?.jsonPrimitive?.contentOrNull?.ifBlank { null },
+                    workspaceId = rObj["environment_id"]?.jsonPrimitive?.contentOrNull?.ifBlank { null },
+                    backend = rObj["backend"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    label = rObj["label"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    state = rObj["state"]?.jsonPrimitive?.contentOrNull ?: "running",
+                    pendingApprovalId = rObj["pending_approval_id"]?.jsonPrimitive?.contentOrNull?.ifBlank { null },
+                )
+            }
+            app.updateLiveActiveRuns(parsedRuns)
         }
         val approvals = obj["pending_approvals"]?.let { runCatching { it.jsonArray }.getOrNull() }
         if (approvals != null) {
@@ -243,18 +262,7 @@ class StudioEventsService : Service() {
                     postApprovalNotification(profile, runId, approvalId, tool, summary)
                 }
             }
-            // Cancel stale Android notifications already resolved on desktop or another device.
-            val nm = getSystemService(NotificationManager::class.java)
-            val stale = notifiedApprovalIds.filter { it !in activeIds }
-            for (goneId in stale) {
-                notifiedApprovalIds.remove(goneId)
-                nm?.cancel(approvalNotificationId(goneId))
-            }
-            if (activeIds.isEmpty()) {
-                nm?.cancel(NOTIF_ID_APPROVAL_SUMMARY)
-            } else if (activeIds.size > 1) {
-                postApprovalSummary(profile.name, activeIds.size)
-            }
+            reconcileApprovalNotifications(this, profile.name, activeIds)
         }
     }
 
@@ -303,8 +311,31 @@ class StudioEventsService : Service() {
         private const val NOTIF_ID_APPROVAL_SUMMARY = 1999
         private const val NOTIF_ID_CHECKPOINT_REMINDER = 1998
 
+        // Shared deduplication sets between live SSE service and 24/7 WorkManager watchdog (P1-12).
+        internal val notifiedApprovalIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        internal val notifiedCheckpointIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
         fun approvalNotificationId(approvalId: String): Int =
             2000 + (MobileWireOps.sha256Hex(approvalId).take(7).toInt(16) and 0x7FFFF)
+
+        internal fun reconcileApprovalNotifications(context: Context, consoleName: String, activeIds: Set<String>) {
+            val nm = context.getSystemService(NotificationManager::class.java)
+            val stale = notifiedApprovalIds.filter { it !in activeIds }
+            for (goneId in stale) {
+                notifiedApprovalIds.remove(goneId)
+                nm?.cancel(approvalNotificationId(goneId))
+            }
+            if (activeIds.size <= 1) {
+                nm?.cancel(NOTIF_ID_APPROVAL_SUMMARY)
+            } else {
+                postApprovalSummaryNotification(context, consoleName, activeIds.size)
+            }
+        }
+
+        internal fun clearCheckpointReminder(context: Context) {
+            notifiedCheckpointIds.clear()
+            context.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID_CHECKPOINT_REMINDER)
+        }
 
         internal fun postRedactedApprovalNotification(
             context: Context,

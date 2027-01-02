@@ -9,6 +9,7 @@ import ai.agentstudio.android.data.TerminalSessionDto
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.AnsiTextParser
+import ai.agentstudio.android.util.MobileScriptsOps
 import ai.agentstudio.android.util.TerminalTransportMode
 import ai.agentstudio.android.util.TerminalWsClient
 import ai.agentstudio.android.util.TerminalWsEvent
@@ -52,6 +53,7 @@ fun TerminalScreen(
     repository: StudioRepository,
     workspace: WorkspaceDto,
     onOpenPreview: (Int?) -> Unit = {},
+    onOpenChat: (sessionId: String, title: String) -> Unit = { _, _ -> },
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -73,6 +75,8 @@ fun TerminalScreen(
     var detectedPort by remember(workspace.workspaceId) { mutableStateOf<Int?>(null) }
     var wsRetryNonce by remember(workspace.workspaceId) { mutableIntStateOf(0) }
     var wsHandle by remember(workspace.workspaceId) { mutableStateOf<TerminalWsHandle?>(null) }
+    var showScriptsSheet by remember(workspace.workspaceId) { mutableStateOf(false) }
+    var sendingToAgent by remember(workspace.workspaceId) { mutableStateOf(false) }
     var lastCols by remember { mutableIntStateOf(96) }
     var lastRows by remember { mutableIntStateOf(28) }
 
@@ -315,27 +319,40 @@ fun TerminalScreen(
         ) {
             if (opening) LinearProgressIndicator(Modifier.fillMaxWidth())
 
-            // Multi-terminal tab strip + quick "+ 新终端"
-            if (terminals.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    terminals.forEachIndexed { idx, t ->
-                        FilterChip(
-                            selected = t.termId == termId,
-                            onClick = { if (t.termId != termId) selectTerminal(t.termId, t.detectedPort) },
-                            label = { Text(t.title.ifBlank { "Shell ${idx + 1}" }) },
-                        )
-                    }
-                    AssistChip(
-                        enabled = !opening && terminals.count { it.state == "running" } < 4,
-                        onClick = { openNewTerminal() },
-                        leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                        label = { Text("新终端") },
+            // Multi-terminal tab strip + quick "+ 新终端" / "脚本" / "发给 Agent"
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                terminals.forEachIndexed { idx, t ->
+                    FilterChip(
+                        selected = t.termId == termId,
+                        onClick = { if (t.termId != termId) selectTerminal(t.termId, t.detectedPort) },
+                        label = { Text(t.title.ifBlank { "Shell ${idx + 1}" }) },
                     )
                 }
+                AssistChip(
+                    enabled = !opening && terminals.count { it.state == "running" } < 4,
+                    onClick = { openNewTerminal() },
+                    leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                    label = { Text("新终端") },
+                )
+                AssistChip(onClick = { showScriptsSheet = true }, label = { Text("脚本") })
+                AssistChip(
+                    enabled = !sendingToAgent && styledOutput.text.isNotBlank(),
+                    onClick = {
+                        sendingToAgent = true
+                        errorMsg = null
+                        scope.launch {
+                            runCatching { MobileScriptsOps.sendTerminalTailToAgent(repository.rpc, profile, workspace, styledOutput.text) }
+                                .onSuccess { (sid, title) -> onOpenChat(sid, title) }
+                                .onFailure { errorMsg = it.message ?: "发送终端输出给 Agent 失败" }
+                            sendingToAgent = false
+                        }
+                    },
+                    label = { Text(if (sendingToAgent) "发送中…" else "问 Agent") },
+                )
             }
 
             if (detectedPort != null) {
@@ -419,5 +436,15 @@ fun TerminalScreen(
                 onClearOutput = { rawOutputBuf = "" },
             )
         }
+    }
+
+    if (showScriptsSheet) {
+        TerminalScriptsSheet(
+            rpc = repository.rpc,
+            profile = profile,
+            workspace = workspace,
+            onOpenPreview = { port -> onOpenPreview(port) },
+            onDismiss = { showScriptsSheet = false },
+        )
     }
 }
