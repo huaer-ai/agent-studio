@@ -21,6 +21,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,8 +50,11 @@ import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.MobileTaskAutonomyOps
 import ai.agentstudio.android.util.TaskDetailBundleDto
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -59,7 +63,10 @@ fun TaskDetailScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     initialTask: WorkTaskDto,
+    refreshSignal: Int = 0,
     onOpenSession: (sessionId: String, title: String) -> Unit,
+    onOpenDiff: (WorkspaceDto) -> Unit = {},
+    onOpenPr: (WorkspaceDto) -> Unit = {},
     onDeleted: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -68,37 +75,62 @@ fun TaskDetailScreen(
     var detail by remember(initialTask.taskId) { mutableStateOf<TaskDetailBundleDto?>(null) }
     var workspaces by remember(profile.id) { mutableStateOf<List<WorkspaceDto>>(emptyList()) }
     var loadingDetail by remember(initialTask.taskId) { mutableStateOf(false) }
+    var detailError by remember(initialTask.taskId) { mutableStateOf<String?>(null) }
     var progressDraft by remember(initialTask.taskId) { mutableStateOf("") }
     var busy by remember(initialTask.taskId) { mutableStateOf(false) }
     var confirmDelete by remember(initialTask.taskId) { mutableStateOf(false) }
     var statusMsg by remember(initialTask.taskId) { mutableStateOf<String?>(null) }
+    var statusIsError by remember(initialTask.taskId) { mutableStateOf(false) }
+    var reloadJob by remember(initialTask.taskId) { mutableStateOf<Job?>(null) }
 
-    fun reloadDetail() {
-        loadingDetail = true
-        scope.launch {
+    fun setStatus(msg: String?, isErr: Boolean = false) {
+        statusMsg = msg
+        statusIsError = isErr
+    }
+
+    fun reloadDetail(silent: Boolean = false) {
+        reloadJob?.cancel()
+        if (!silent) {
+            loadingDetail = true
+            detailError = null
+        }
+        reloadJob = scope.launch {
             runCatching {
                 coroutineScope {
-                    val dDef = async { runCatching { MobileTaskAutonomyOps.loadTaskDetail(repository.rpc, profile, task.taskId) }.getOrNull() }
+                    val dDef = async { runCatching { MobileTaskAutonomyOps.loadTaskDetail(repository.rpc, profile, task.taskId) } }
                     val wDef = async { runCatching { repository.loadWorkspaces(profile).workspaces }.getOrDefault(emptyList()) }
-                    val loadedDetail = dDef.await()
+                    val dRes = dDef.await()
                     val loadedWs = wDef.await()
-                    if (loadedDetail != null) {
-                        detail = loadedDetail
-                        if (loadedDetail.task.taskId.isNotBlank()) task = loadedDetail.task
+                    dRes.onSuccess { loaded ->
+                        detail = loaded
+                        detailError = null
+                        if (loaded.task.taskId.isNotBlank()) task = loaded.task
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (!silent) detailError = err.message ?: "加载任务详情失败"
                     }
                     if (loadedWs.isNotEmpty()) workspaces = loadedWs
                 }
-            }
-            loadingDetail = false
+            }.onFailure { if (it is CancellationException) throw it }
+            if (!silent) loadingDetail = false
         }
     }
 
-    LaunchedEffect(profile.id, task.taskId) { reloadDetail() }
+    LaunchedEffect(profile.id, task.taskId, refreshSignal) { reloadDetail() }
+
+    val hasLiveRunning = task.liveRunState == "running" || detail?.runs?.any { it.state == "running" } == true
+    LaunchedEffect(profile.id, task.taskId, hasLiveRunning) {
+        if (!hasLiveRunning) return@LaunchedEffect
+        while (true) {
+            delay(4_000L)
+            reloadDetail(silent = true)
+        }
+    }
 
     fun updateField(status: String? = null, priority: String? = null, note: String? = null) {
         if (busy) return
         busy = true
-        statusMsg = null
+        setStatus(null)
         scope.launch {
             runCatching {
                 repository.updateTask(
@@ -115,10 +147,15 @@ fun TaskDetailScreen(
                     progressNote = note ?: task.progressNote,
                 )
                 if (note != null) progressDraft = ""
-                statusMsg = "已保存"
-            }.onFailure { statusMsg = it.message ?: "更新失败" }
+                setStatus("已保存", isErr = false)
+            }.onFailure { setStatus(it.message ?: "更新失败", isErr = true) }
             busy = false
         }
+    }
+
+    val boundWorkspace = remember(workspaces, task.environmentId, detail?.assignee?.workspaceId) {
+        val targetId = task.environmentId?.ifBlank { null } ?: detail?.assignee?.workspaceId?.ifBlank { null }
+        if (targetId != null) workspaces.firstOrNull { it.workspaceId == targetId } else null
     }
 
     Scaffold(
@@ -149,7 +186,7 @@ fun TaskDetailScreen(
                                 scope.launch {
                                     runCatching { repository.removeTask(profile, task.taskId) }
                                         .onSuccess { onDeleted() }
-                                        .onFailure { statusMsg = it.message; busy = false; confirmDelete = false }
+                                        .onFailure { setStatus(it.message ?: "移除失败", isErr = true); busy = false; confirmDelete = false }
                                 }
                             },
                             colors = ButtonDefaults.textButtonColors(contentColor = StudioColors.Danger),
@@ -169,6 +206,11 @@ fun TaskDetailScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (loadingDetail) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            if (detailError != null) {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer), modifier = Modifier.fillMaxWidth()) {
+                    Text(detailError!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(10.dp))
+                }
+            }
             Text(task.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
 
             if (!task.notes.isNullOrBlank()) {
@@ -184,8 +226,34 @@ fun TaskDetailScreen(
                 Button(
                     onClick = { onOpenSession(task.sessionId!!, task.title) },
                     modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("进入关联会话对话")
+                ) { Text("进入关联会话对话") }
+            }
+
+            val prBindingId = task.prBindingId?.takeIf { it.isNotBlank() }
+            val ciFailing = task.livePrCi in setOf("failed", "failing", "error")
+            if (boundWorkspace != null || prBindingId != null) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (boundWorkspace != null) {
+                        OutlinedButton(onClick = { onOpenDiff(boundWorkspace) }) { Text("查看 Diff") }
+                        OutlinedButton(onClick = { onOpenPr(boundWorkspace) }) {
+                            Text(if (!task.livePrCi.isNullOrBlank()) "PR · ${task.livePrCi}" else "PR 中心")
+                        }
+                    }
+                    if (prBindingId != null && ciFailing) {
+                        FilledTonalButton(
+                            enabled = !busy,
+                            onClick = {
+                                if (busy) return@FilledTonalButton
+                                busy = true; setStatus(null)
+                                scope.launch {
+                                    runCatching { MobileTaskAutonomyOps.triggerPrFix(repository.rpc, profile, prBindingId) }
+                                        .onSuccess { setStatus("已触发 CI 自动修复", isErr = false); reloadDetail(silent = true) }
+                                        .onFailure { setStatus(it.message ?: "触发 CI 修复失败", isErr = true) }
+                                    busy = false
+                                }
+                            },
+                        ) { Text("一键修 CI") }
+                    }
                 }
             }
 
@@ -254,11 +322,10 @@ fun TaskDetailScreen(
                     enabled = !busy && progressDraft.isNotBlank(),
                 ) { Text("保存进展") }
                 if (statusMsg != null) {
-                    val isErr = statusMsg!!.contains("失败") || statusMsg!!.contains("error", ignoreCase = true)
                     Text(
                         statusMsg!!,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (isErr) MaterialTheme.colorScheme.error else StudioColors.Accent,
+                        color = if (statusIsError) MaterialTheme.colorScheme.error else StudioColors.Accent,
                     )
                 }
             }
@@ -270,15 +337,15 @@ fun TaskDetailScreen(
                 busy = busy,
                 onDispatch = { wsId, backend, prompt, autoGate ->
                     if (busy) return@TaskAutonomyDispatchCard
-                    busy = true; statusMsg = null
+                    busy = true; setStatus(null)
                     scope.launch {
                         runCatching {
                             MobileTaskAutonomyOps.dispatchTaskAgent(repository.rpc, profile, task.taskId, wsId, backend, extraPrompt = prompt, autoReviewGate = autoGate)
                         }.onSuccess { res ->
                             if (res.task.taskId.isNotBlank()) task = res.task
-                            statusMsg = "已派发 ${res.assignee?.label ?: backend} 自动执行"
-                            reloadDetail()
-                        }.onFailure { statusMsg = it.message ?: "派发 Agent 失败" }
+                            setStatus("已派发 ${res.assignee?.label ?: backend} 自动执行", isErr = false)
+                            reloadDetail(silent = true)
+                        }.onFailure { setStatus(it.message ?: "派发 Agent 失败", isErr = true) }
                         busy = false
                     }
                 },
@@ -287,30 +354,36 @@ fun TaskDetailScreen(
             TaskSubtasksCard(
                 subtasks = detail?.subtasks ?: emptyList(),
                 busy = busy,
-                onAdd = { title ->
-                    busy = true
+                onAdd = { title, clearDraft ->
+                    if (busy) return@TaskSubtasksCard
+                    busy = true; setStatus(null)
                     scope.launch {
                         runCatching { MobileTaskAutonomyOps.mutateSubtask(repository.rpc, profile, task.taskId, "add", title = title) }
-                            .onSuccess { list -> detail = (detail ?: TaskDetailBundleDto(task = task)).copy(subtasks = list) }
-                            .onFailure { statusMsg = it.message ?: "添加子任务失败" }
+                            .onSuccess { list ->
+                                detail = (detail ?: TaskDetailBundleDto(task = task)).copy(subtasks = list)
+                                clearDraft()
+                            }
+                            .onFailure { setStatus(it.message ?: "添加子任务失败", isErr = true) }
                         busy = false
                     }
                 },
                 onToggle = { st ->
-                    busy = true
+                    if (busy) return@TaskSubtasksCard
+                    busy = true; setStatus(null)
                     scope.launch {
                         runCatching { MobileTaskAutonomyOps.mutateSubtask(repository.rpc, profile, task.taskId, "toggle", subtaskId = st.id, done = !st.done) }
                             .onSuccess { list -> detail = (detail ?: TaskDetailBundleDto(task = task)).copy(subtasks = list) }
-                            .onFailure { statusMsg = it.message ?: "更新子任务失败" }
+                            .onFailure { setStatus(it.message ?: "更新子任务失败", isErr = true) }
                         busy = false
                     }
                 },
                 onRemove = { st ->
-                    busy = true
+                    if (busy) return@TaskSubtasksCard
+                    busy = true; setStatus(null)
                     scope.launch {
                         runCatching { MobileTaskAutonomyOps.mutateSubtask(repository.rpc, profile, task.taskId, "remove", subtaskId = st.id) }
                             .onSuccess { list -> detail = (detail ?: TaskDetailBundleDto(task = task)).copy(subtasks = list) }
-                            .onFailure { statusMsg = it.message ?: "删除子任务失败" }
+                            .onFailure { setStatus(it.message ?: "删除子任务失败", isErr = true) }
                         busy = false
                     }
                 },
@@ -319,12 +392,16 @@ fun TaskDetailScreen(
             TaskCommentsCard(
                 comments = detail?.comments ?: emptyList(),
                 busy = busy,
-                onAddComment = { body ->
-                    busy = true
+                onAddComment = { body, clearDraft ->
+                    if (busy) return@TaskCommentsCard
+                    busy = true; setStatus(null)
                     scope.launch {
                         runCatching { MobileTaskAutonomyOps.addTaskComment(repository.rpc, profile, task.taskId, body) }
-                            .onSuccess { list -> detail = (detail ?: TaskDetailBundleDto(task = task)).copy(comments = list) }
-                            .onFailure { statusMsg = it.message ?: "发表评论失败" }
+                            .onSuccess { list ->
+                                detail = (detail ?: TaskDetailBundleDto(task = task)).copy(comments = list)
+                                clearDraft()
+                            }
+                            .onFailure { setStatus(it.message ?: "发表评论失败", isErr = true) }
                         busy = false
                     }
                 },

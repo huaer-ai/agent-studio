@@ -158,24 +158,30 @@ fun ImageLightboxDialog(
     onDismiss: () -> Unit,
 ) {
     var fullBitmap by remember(bytes) { mutableStateOf<ImageBitmap?>(null) }
+    var decodeFailed by remember(bytes) { mutableStateOf(false) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(bytes) {
-        fullBitmap = withContext(Dispatchers.Default) {
+        decodeFailed = false
+        val decoded = withContext(Dispatchers.Default) {
             ChatImageLoader.decodeBoundedBitmap(bytes, maxDimPx = 2048)?.asImageBitmap()
         }
+        fullBitmap = decoded
+        if (decoded == null) decodeFailed = true
     }
 
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.94f)),
         ) {
+            val maxPanX = (constraints.maxWidth * (scale - 1f) / 2f).coerceAtLeast(0f)
+            val maxPanY = (constraints.maxHeight * (scale - 1f) / 2f).coerceAtLeast(0f)
             val bmp = fullBitmap
             if (bmp != null) {
                 Image(
@@ -184,32 +190,49 @@ fun ImageLightboxDialog(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(Unit) {
+                        .pointerInput(bytes) {
                             detectTapGestures(
                                 onDoubleTap = {
                                     if (scale > 1.2f) {
-                                        scale = 1f
-                                        offset = Offset.Zero
+                                        scale = 1f; offset = Offset.Zero
                                     } else {
                                         scale = 2.5f
                                     }
                                 },
                             )
                         }
-                        .pointerInput(Unit) {
+                        .pointerInput(bytes) {
                             detectTransformGestures { _, pan, zoom, _ ->
                                 val nextScale = (scale * zoom).coerceIn(1f, 5f)
                                 scale = nextScale
-                                offset = if (nextScale <= 1.01f) Offset.Zero else offset + pan
+                                offset = if (nextScale <= 1.01f) {
+                                    Offset.Zero
+                                } else {
+                                    val bx = (constraints.maxWidth * (nextScale - 1f) / 2f).coerceAtLeast(0f)
+                                    val by = (constraints.maxHeight * (nextScale - 1f) / 2f).coerceAtLeast(0f)
+                                    Offset(
+                                        (offset.x + pan.x).coerceIn(-bx, bx),
+                                        (offset.y + pan.y).coerceIn(-by, by),
+                                    )
+                                }
                             }
                         }
                         .graphicsLayer(
                             scaleX = scale,
                             scaleY = scale,
-                            translationX = offset.x,
-                            translationY = offset.y,
+                            translationX = offset.x.coerceIn(-maxPanX, maxPanX),
+                            translationY = offset.y.coerceIn(-maxPanY, maxPanY),
                         ),
                 )
+            } else if (decodeFailed) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Default.BrokenImage, contentDescription = null, tint = Color.White, modifier = Modifier.size(36.dp))
+                    Text("无法解码该图片", color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                }
             } else {
                 CircularProgressIndicator(color = Color.White, modifier = Modifier.align(Alignment.Center))
             }

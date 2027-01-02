@@ -10,6 +10,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @Serializable
 data class TaskAssigneeDto(
@@ -192,6 +195,44 @@ object MobileTaskAutonomyOps {
         TaskDispatchResponse.serializer(),
     )
 
+    suspend fun createTaskReturningId(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        title: String,
+        status: String = "todo",
+        priority: String = "normal",
+        projectId: String? = null,
+        notes: String? = null,
+    ): String? {
+        val el = rpc.callRaw(
+            profile,
+            "task.create",
+            buildJsonObject {
+                put("title", title.trim())
+                put("status", status)
+                put("priority", priority)
+                if (!projectId.isNullOrBlank()) put("project_id", projectId)
+                if (!notes.isNullOrBlank()) put("notes", notes.trim())
+            },
+        )
+        val obj = el as? JsonObject ?: return null
+        val nested = obj["task"] as? JsonObject
+        return nested?.get("task_id")?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+            ?: obj["task_id"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+    }
+
+    suspend fun triggerPrFix(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        bindingId: String,
+    ) {
+        rpc.callRaw(
+            profile,
+            "pr.trigger_fix",
+            buildJsonObject { put("binding_id", bindingId) },
+        )
+    }
+
     suspend fun loadApprovalHistory(
         rpc: StudioRpcClient,
         profile: ConsoleProfile,
@@ -208,14 +249,23 @@ object MobileTaskAutonomyOps {
         ApprovalHistoryPageDto.serializer(),
     )
 
+    private val LOCAL_FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+
+    fun formatLocalTimestamp(iso: String?): String {
+        if (iso.isNullOrBlank()) return ""
+        return runCatching {
+            Instant.parse(iso.trim()).atZone(ZoneId.systemDefault()).format(LOCAL_FMT)
+        }.getOrElse { iso.take(16).replace('T', ' ') }
+    }
+
     fun formatAuditBadge(ev: ApprovalAuditEventDto): Pair<String, String> {
         val action = ev.action.lowercase()
         val outcome = ev.outcome.lowercase()
         val decision = ev.details["decision"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
         return when {
-            action == "im.callback.approved" || outcome == "approved" || decision == "allow" -> "已批准" to "ok"
-            action == "im.callback.denied" || outcome == "denied" || decision == "deny" -> "已拒绝" to "danger"
-            action == "im.callback.failed" || outcome == "error" || outcome == "failed" -> "失败" to "danger"
+            action == "im.callback.approved" || outcome == "approved" || outcome == "approve" || decision == "allow" -> "已批准" to "ok"
+            action == "im.callback.denied" || outcome == "denied" || decision == "deny" -> "已拒绝" to "denied"
+            action == "im.callback.failed" || outcome == "error" || outcome == "failed" -> "执行失败" to "failed"
             action == "checkpoint.resume" || action == "workflow.resume" -> "检查点已恢复" to "accent"
             action == "checkpoint.cancel" -> "检查点已取消" to "warn"
             action == "checkpoint.park" -> "已挂起待复核" to "warn"

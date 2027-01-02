@@ -18,9 +18,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import ai.agentstudio.android.service.AppShortcutsHelper
 import ai.agentstudio.android.service.StudioEventsService
 import ai.agentstudio.android.ui.StudioRootScreen
 import ai.agentstudio.android.ui.theme.StudioTheme
+import ai.agentstudio.android.util.SharedIntakePayload
 
 /**
  * Single-activity Compose host extending FragmentActivity for AndroidX BiometricPrompt support.
@@ -28,6 +30,8 @@ import ai.agentstudio.android.ui.theme.StudioTheme
 class MainActivity : FragmentActivity() {
     private val pendingDeepLink = mutableStateOf<String?>(null)
     private val pendingTargetTab = mutableStateOf<String?>(null)
+    private val pendingShare = mutableStateOf<SharedIntakePayload?>(null)
+    private val pendingShortcutAction = mutableStateOf<String?>(null)
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -65,8 +69,12 @@ class MainActivity : FragmentActivity() {
                     app = app,
                     initialDeepLink = pendingDeepLink.value,
                     initialTargetTab = pendingTargetTab.value,
+                    initialShare = pendingShare.value,
+                    initialShortcutAction = pendingShortcutAction.value,
                     onDeepLinkConsumed = { pendingDeepLink.value = null },
                     onTargetTabConsumed = { pendingTargetTab.value = null },
+                    onShareConsumed = { pendingShare.value = null },
+                    onShortcutActionConsumed = { pendingShortcutAction.value = null },
                 )
             }
         }
@@ -85,6 +93,14 @@ class MainActivity : FragmentActivity() {
         val tab = intent?.getStringExtra(StudioEventsService.EXTRA_TARGET_TAB)
         if (!tab.isNullOrBlank()) {
             pendingTargetTab.value = tab
+        }
+        val shortcut = intent?.getStringExtra(AppShortcutsHelper.EXTRA_SHORTCUT_ACTION)
+        if (!shortcut.isNullOrBlank()) {
+            pendingShortcutAction.value = shortcut
+        }
+        val shared = AppShortcutsHelper.extractSharedIntake(intent)
+        if (shared != null) {
+            pendingShare.value = shared
         }
     }
 

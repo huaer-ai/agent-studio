@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -34,6 +35,7 @@ fun RaceAndVerifyScreen(
     profile: ConsoleProfile,
     repository: StudioRepository,
     workspace: WorkspaceDto,
+    refreshSignal: Int = 0,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -47,6 +49,7 @@ fun RaceAndVerifyScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     var showStartRace by remember { mutableStateOf(false) }
+    var compareRaceId by remember { mutableStateOf<String?>(null) }
     var pendingCleanupRace by remember { mutableStateOf<ParallelRaceDto?>(null) }
     var previewRaceId by remember { mutableStateOf<String?>(null) }
     var previewCand by remember { mutableStateOf<RaceCandidateDto?>(null) }
@@ -59,14 +62,16 @@ fun RaceAndVerifyScreen(
     var verifierRunning by remember { mutableStateOf(false) }
     var verifierResult by remember { mutableStateOf<VerifierResultDto?>(null) }
 
-    fun reloadRaces() {
-        loading = true
-        errorMsg = null
+    fun reloadRaces(silent: Boolean = false) {
+        if (!silent) {
+            loading = true
+            errorMsg = null
+        }
         scope.launch {
             runCatching { MobileMoatOps.listRaces(repository.rpc, profile, workspace.workspaceId) }
                 .onSuccess { races = it }
-                .onFailure { errorMsg = it.message ?: "加载并行竞速列表失败" }
-            loading = false
+                .onFailure { if (!silent) errorMsg = it.message ?: "加载并行竞速列表失败" }
+            if (!silent) loading = false
         }
     }
 
@@ -113,7 +118,16 @@ fun RaceAndVerifyScreen(
         }
     }
 
-    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId) { reloadRaces() }
+    LaunchedEffect(profile.id, profile.origin, workspace.workspaceId, refreshSignal) { reloadRaces() }
+
+    val hasRunningRace = races.any { it.status == "running" }
+    LaunchedEffect(profile.id, workspace.workspaceId, hasRunningRace) {
+        if (!hasRunningRace) return@LaunchedEffect
+        while (true) {
+            delay(3_500L)
+            reloadRaces(silent = true)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -206,6 +220,7 @@ fun RaceAndVerifyScreen(
                             race = race,
                             isSandbox = workspace.kind == "sandbox",
                             busy = busyAction != null,
+                            onOpenCompare = { compareRaceId = race.raceId },
                             onInspectDiff = { cand -> openCandidateDiff(race.raceId, cand) },
                             onVerifyCandidate = { cand ->
                                 busyAction = "verify:${cand.id}"
@@ -391,6 +406,22 @@ fun RaceAndVerifyScreen(
             canAdopt = activeCand.wsReady && !activeCand.removed && busyAction == null,
             onAdopt = { adoptWinner(activeRaceId, activeCand) },
             onDismiss = { previewCand = null },
+        )
+    }
+
+    val compareRace = compareRaceId?.let { id -> races.firstOrNull { it.raceId == id } }
+    if (compareRace != null) {
+        RaceCompareSheet(
+            rpc = repository.rpc,
+            profile = profile,
+            workspaceId = workspace.workspaceId,
+            race = compareRace,
+            busy = busyAction != null,
+            onAdopt = { cand ->
+                compareRaceId = null
+                adoptWinner(compareRace.raceId, cand)
+            },
+            onDismiss = { compareRaceId = null },
         )
     }
 }

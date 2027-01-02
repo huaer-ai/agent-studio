@@ -2,6 +2,7 @@ package ai.agentstudio.android.ui.tasks
 
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.MobileTaskAutonomyOps
 import ai.agentstudio.android.util.MobileWireOps
 import ai.agentstudio.android.util.TaskArtifactDto
 import ai.agentstudio.android.util.TaskAssigneeDto
@@ -11,7 +12,9 @@ import ai.agentstudio.android.util.TaskSubtaskDto
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
@@ -30,7 +33,7 @@ private val AGENT_BACKENDS = listOf(
     "codex" to "Codex",
     "claude-code" to "Claude Code",
     "opencode" to "OpenCode",
-    "antigravity" to "Antigravity",
+    "agy" to "Antigravity",
 )
 
 @Composable
@@ -103,7 +106,7 @@ fun TaskAutonomyDispatchCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AssignAgentDialog(
+internal fun AssignAgentDialog(
     workspaces: List<WorkspaceDto>,
     initialWorkspaceId: String?,
     initialBackend: String?,
@@ -111,10 +114,10 @@ private fun AssignAgentDialog(
     onDismiss: () -> Unit,
     onConfirm: (workspaceId: String, backend: String, extraPrompt: String, autoReview: Boolean) -> Unit,
 ) {
+    val onlineWorkspaces = remember(workspaces) { workspaces.filter { it.connection?.state == "connected" } }
     val defaultWs = remember(workspaces, initialWorkspaceId) {
-        workspaces.firstOrNull { it.workspaceId == initialWorkspaceId }?.workspaceId
-            ?: workspaces.firstOrNull { it.connection?.state == "connected" }?.workspaceId
-            ?: workspaces.firstOrNull()?.workspaceId.orEmpty()
+        onlineWorkspaces.firstOrNull { it.workspaceId == initialWorkspaceId }?.workspaceId
+            ?: onlineWorkspaces.firstOrNull()?.workspaceId.orEmpty()
     }
     var selectedWsId by remember { mutableStateOf(defaultWs) }
     var selectedBackend by remember {
@@ -122,22 +125,30 @@ private fun AssignAgentDialog(
     }
     var extraPrompt by remember { mutableStateOf("") }
     var autoReview by remember { mutableStateOf(initialAutoReview) }
+    val selectedOnline = onlineWorkspaces.any { it.workspaceId == selectedWsId }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("指派 Agent 自动执行") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text("目标工作区", style = MaterialTheme.typography.labelMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (ws in workspaces.take(8)) {
+                    for (ws in workspaces) {
                         val online = ws.connection?.state == "connected"
                         FilterChip(
                             selected = selectedWsId == ws.workspaceId,
-                            onClick = { selectedWsId = ws.workspaceId },
+                            enabled = online,
+                            onClick = { if (online) selectedWsId = ws.workspaceId },
                             label = { Text(if (online) ws.name else "${ws.name} (离线)") },
                         )
                     }
+                }
+                if (onlineWorkspaces.isEmpty()) {
+                    Text("当前没有在线工作区，请先连接至少一个工作区。", style = MaterialTheme.typography.bodySmall, color = StudioColors.Warn)
                 }
                 Text("执行后端", style = MaterialTheme.typography.labelMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -168,7 +179,7 @@ private fun AssignAgentDialog(
         },
         confirmButton = {
             Button(
-                enabled = selectedWsId.isNotBlank(),
+                enabled = selectedOnline && selectedWsId.isNotBlank(),
                 onClick = { onConfirm(selectedWsId, selectedBackend, extraPrompt.trim(), autoReview) },
             ) { Text("立即派发") }
         },
@@ -180,7 +191,7 @@ private fun AssignAgentDialog(
 fun TaskSubtasksCard(
     subtasks: List<TaskSubtaskDto>,
     busy: Boolean,
-    onAdd: (String) -> Unit,
+    onAdd: (title: String, onSuccess: () -> Unit) -> Unit,
     onToggle: (TaskSubtaskDto) -> Unit,
     onRemove: (TaskSubtaskDto) -> Unit,
 ) {
@@ -240,11 +251,7 @@ fun TaskSubtasksCard(
                 )
                 IconButton(
                     enabled = !busy && draft.trim().isNotEmpty(),
-                    onClick = {
-                        val title = draft.trim()
-                        draft = ""
-                        onAdd(title)
-                    },
+                    onClick = { onAdd(draft.trim()) { draft = "" } },
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "添加子任务")
                 }
@@ -257,7 +264,7 @@ fun TaskSubtasksCard(
 fun TaskCommentsCard(
     comments: List<TaskCommentDto>,
     busy: Boolean,
-    onAddComment: (String) -> Unit,
+    onAddComment: (body: String, onSuccess: () -> Unit) -> Unit,
 ) {
     var draft by remember { mutableStateOf("") }
 
@@ -288,7 +295,7 @@ fun TaskCommentsCard(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(c.authorLabel.ifBlank { c.authorKind }, style = MaterialTheme.typography.labelSmall, color = badgeColor, fontWeight = FontWeight.SemiBold)
-                                Text(c.createdAt?.take(16)?.replace('T', ' ').orEmpty(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(MobileTaskAutonomyOps.formatLocalTimestamp(c.createdAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Text(MobileWireOps.redactSecrets(c.body, 800), style = MaterialTheme.typography.bodySmall)
                         }
@@ -305,11 +312,7 @@ fun TaskCommentsCard(
                 )
                 IconButton(
                     enabled = !busy && draft.trim().isNotEmpty(),
-                    onClick = {
-                        val body = draft.trim()
-                        draft = ""
-                        onAddComment(body)
-                    },
+                    onClick = { onAddComment(draft.trim()) { draft = "" } },
                 ) {
                     Icon(Icons.Default.Send, contentDescription = "发送评论")
                 }
@@ -376,7 +379,7 @@ fun TaskRunsAndArtifactsCard(
             for (run in runs.take(8)) {
                 val stateColor = when (run.state) {
                     "running" -> StudioColors.Accent
-                    "completed", "succeeded" -> StudioColors.Ok
+                    "completed", "succeeded", "exited" -> StudioColors.Ok
                     "failed", "error" -> StudioColors.Danger
                     else -> StudioColors.Warn
                 }

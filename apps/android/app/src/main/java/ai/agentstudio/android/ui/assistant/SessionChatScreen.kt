@@ -57,13 +57,15 @@ fun SessionChatScreen(
     var streamingLive by remember(sessionId) { mutableStateOf(false) }; var liveText by remember(sessionId) { mutableStateOf("") }
     var liveReasoning by remember(sessionId) { mutableStateOf("") }; var liveToolCalls by remember(sessionId) { mutableStateOf<List<String>>(emptyList()) }
     var streamConnected by remember(sessionId) { mutableStateOf(false) }; var sendMode by remember { mutableStateOf("queue") }
-    var showModelDialog by remember { mutableStateOf(false) }; var showQueueDialog by remember { mutableStateOf(false) }
-    var showForkDialog by remember { mutableStateOf(false) }; var infoBanner by remember(sessionId) { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(false) }; var sending by remember { mutableStateOf(false) }
+    var showModelDialog by remember(sessionId) { mutableStateOf(false) }; var showQueueDialog by remember(sessionId) { mutableStateOf(false) }
+    var showForkDialog by remember(sessionId) { mutableStateOf(false) }; var infoBanner by remember(sessionId) { mutableStateOf<String?>(null) }
+    var loading by remember(sessionId) { mutableStateOf(false) }; var sending by remember(sessionId) { mutableStateOf(false) }
+    var pollingMode by remember(sessionId) { mutableStateOf(false) }
     var draftText by remember(profile.id, sessionId) { mutableStateOf(snapshotCache?.loadDraft(profile.id, sessionId).orEmpty()) }
-    var attachments by remember { mutableStateOf<List<ChatImageUpload>>(emptyList()) }
+    var attachments by remember(sessionId) { mutableStateOf<List<ChatImageUpload>>(emptyList()) }
     var pendingMessages by remember(sessionId) { mutableStateOf<List<PendingChatMessage>>(emptyList()) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }; var cameraUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+    var errorMsg by remember(sessionId) { mutableStateOf<String?>(null) }; var cameraUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+    var cameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     var forceFollowBottom by remember(sessionId) { mutableStateOf(true) }
 
     val hasLiveBubble = streamingLive && (liveText.isNotBlank() || liveReasoning.isNotBlank() || liveToolCalls.isNotEmpty())
@@ -192,11 +194,11 @@ fun SessionChatScreen(
                         messages = if (idx >= 0) messages.toMutableList().apply { set(idx, incoming) } else messages + incoming
                         if (incoming.role == "user") {
                             val echoed = incoming.text.trim()
-                            pendingMessages = pendingMessages.filterNot { p ->
-                                p.sent ||
-                                    (echoed.isNotEmpty() && p.text == echoed) ||
+                            val hitIdx = pendingMessages.indexOfFirst { p ->
+                                (echoed.isNotEmpty() && p.text == echoed) ||
                                     (echoed.isEmpty() && incoming.images.isNotEmpty() && p.text.isEmpty() && p.images.isNotEmpty())
                             }
+                            pendingMessages = pendingMessages.filterIndexed { i, p -> !p.sent && i != hitIdx }
                         }
                         if (incoming.role == "assistant") {
                             pendingMessages = pendingMessages.filterNot { it.sent }
@@ -219,6 +221,7 @@ fun SessionChatScreen(
             backoffMs = (backoffMs * 2).coerceAtMost(12_000L)
         }
         if (usePollingFallback) {
+            pollingMode = true
             loadHistoryFallback(silent = messages.isNotEmpty())
             while (true) {
                 delay(if (running) 2200L else 6000L)
@@ -262,11 +265,16 @@ fun SessionChatScreen(
 
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val uri = cameraUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
-        if (!ok || uri == null) return@rememberLauncherForActivityResult
+        val tmpPath = cameraFilePath; cameraUriStr = null; cameraFilePath = null
+        if (!ok || uri == null) { tmpPath?.let { runCatching { File(it).delete() } }; return@rememberLauncherForActivityResult }
         scope.launch {
-            ImageEncoder.encodeUri(context, uri, "camera_${System.currentTimeMillis()}.jpg")
-                .onSuccess { img -> attachments = (attachments + img).take(4) }
-                .onFailure { errorMsg = it.message }
+            try {
+                ImageEncoder.encodeUri(context, uri, "camera_${System.currentTimeMillis()}.jpg")
+                    .onSuccess { img -> attachments = (attachments + img).take(4) }
+                    .onFailure { errorMsg = it.message }
+            } finally {
+                tmpPath?.let { runCatching { File(it).delete() } }
+            }
         }
     }
 
@@ -275,7 +283,7 @@ fun SessionChatScreen(
             val dir = File(context.cacheDir, "captures").apply { mkdirs() }
             val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            cameraUriStr = uri.toString()
+            cameraFilePath = file.absolutePath; cameraUriStr = uri.toString()
             cameraLauncher.launch(uri)
         }.onFailure { errorMsg = "无法启动相机：${it.message}" }
     }
@@ -301,38 +309,25 @@ fun SessionChatScreen(
             .onFailure { errorMsg = "当前设备未安装系统语音识别服务" }
     }
 
+    fun isEchoedInRecent(item: PendingChatMessage): Boolean = messages.takeLast(3).any { m ->
+        m.role == "user" && ((item.text.isNotEmpty() && m.text.trim() == item.text) ||
+            (item.text.isEmpty() && item.images.isNotEmpty() && m.text.trim().isEmpty() && m.images.isNotEmpty()))
+    }
+
     fun submitPending(item: PendingChatMessage) {
-        sending = true
-        errorMsg = null
-        forceFollowBottom = true
-        pendingMessages = pendingMessages.map {
-            if (it.localId == item.localId) it.copy(failed = false, errorMessage = null) else it
-        }
+        sending = true; errorMsg = null; forceFollowBottom = true
+        pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(failed = false, errorMessage = null) else it }
         scope.launch {
-            runCatching { repository.sendChatPrompt(profile, sessionId, item.text, item.images, mode = item.mode) }
+            runCatching { repository.sendChatPrompt(profile, sessionId, item.text, item.images, mode = item.mode, requestId = item.localId) }
                 .onSuccess {
-                    val alreadyEchoed = messages.takeLast(3).any { m ->
-                        m.role == "user" && (
-                            (item.text.isNotEmpty() && m.text.trim() == item.text) ||
-                                (item.text.isEmpty() && item.images.isNotEmpty() && m.text.trim().isEmpty() && m.images.isNotEmpty())
-                            )
-                    }
-                    pendingMessages = if (alreadyEchoed) {
-                        pendingMessages.filterNot { it.localId == item.localId }
-                    } else {
-                        pendingMessages.map {
-                            if (it.localId == item.localId) it.copy(sent = true, failed = false, errorMessage = null) else it
-                        }
-                    }
+                    pendingMessages = if (isEchoedInRecent(item)) pendingMessages.filterNot { it.localId == item.localId }
+                    else pendingMessages.map { if (it.localId == item.localId) it.copy(sent = true, failed = false, errorMessage = null) else it }
                     running = true
                     if (!streamConnected) loadHistoryFallback(silent = true)
                 }
                 .onFailure { err ->
-                    val msg = err.message ?: "发送失败"
-                    errorMsg = msg
-                    pendingMessages = pendingMessages.map {
-                        if (it.localId == item.localId) it.copy(failed = true, errorMessage = msg) else it
-                    }
+                    val msg = err.message ?: "发送失败"; errorMsg = msg
+                    pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(failed = true, errorMessage = msg) else it }
                 }
             sending = false
         }
@@ -370,9 +365,10 @@ fun SessionChatScreen(
         scope.launch {
             for (item in failed) {
                 pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(failed = false, errorMessage = null) else it }
-                val res = runCatching { repository.sendChatPrompt(profile, sessionId, item.text, item.images, mode = item.mode) }
+                val res = runCatching { repository.sendChatPrompt(profile, sessionId, item.text, item.images, mode = item.mode, requestId = item.localId) }
                 if (res.isSuccess) {
-                    pendingMessages = pendingMessages.map { if (it.localId == item.localId) it.copy(sent = true, failed = false) else it }
+                    pendingMessages = if (isEchoedInRecent(item)) pendingMessages.filterNot { it.localId == item.localId }
+                    else pendingMessages.map { if (it.localId == item.localId) it.copy(sent = true, failed = false) else it }
                     running = true
                 } else {
                     val msg = res.exceptionOrNull()?.message ?: "重发失败"; errorMsg = msg
@@ -398,7 +394,7 @@ fun SessionChatScreen(
         ) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             val failedCount = pendingMessages.count { it.failed }
-            if (streamConnected && failedCount > 0) {
+            if ((streamConnected || pollingMode) && failedCount > 0) {
                 OfflineReconnectRetryBanner(failedCount = failedCount, busy = sending, onRetryAll = { retryAllFailed() })
             }
             infoBanner?.let {

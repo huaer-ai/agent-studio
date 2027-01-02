@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.StudioRpcClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -83,7 +85,7 @@ object ChatImageLoader {
         val obj = el as? JsonObject ?: error("历史图片响应格式无效")
         val b64 = obj["data_base64"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         require(b64.isNotEmpty()) { "图片数据为空" }
-        val decoded = Base64.getDecoder().decode(b64)
+        val decoded = withContext(Dispatchers.Default) { Base64.getDecoder().decode(b64) }
         require(decoded.isNotEmpty() && decoded.size <= MAX_SINGLE_IMAGE_BYTES) { "图片大小超出限制" }
         putCached(key, decoded)
         decoded

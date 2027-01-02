@@ -188,6 +188,7 @@ internal fun RaceCard(
     race: ParallelRaceDto,
     isSandbox: Boolean,
     busy: Boolean,
+    onOpenCompare: () -> Unit = {},
     onInspectDiff: (RaceCandidateDto) -> Unit,
     onVerifyCandidate: (RaceCandidateDto) -> Unit,
     onVerifyAll: () -> Unit,
@@ -282,6 +283,9 @@ internal fun RaceCard(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (race.candidates.size >= 2) {
+                    FilledTonalButton(enabled = !busy, onClick = onOpenCompare) { Text("对比矩阵") }
+                }
                 if (hasReady && isSandbox) {
                     FilledTonalButton(enabled = !busy, onClick = onVerifyAll) { Text("全部 :ro 校验") }
                 }

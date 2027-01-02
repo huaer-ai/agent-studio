@@ -7,8 +7,10 @@ import android.os.Build
 import ai.agentstudio.android.data.ConsoleStore
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.StudioRpcClient
+import ai.agentstudio.android.service.AppShortcutsHelper
 import ai.agentstudio.android.service.ApprovalWatchdogWorker
 import ai.agentstudio.android.util.ConsoleChannelStore
+import ai.agentstudio.android.util.LiveRunSummary
 import ai.agentstudio.android.util.LocalSnapshotCache
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +48,9 @@ class StudioApp : Application() {
     private val _liveInboxBadge = MutableStateFlow(0)
     val liveInboxBadge: StateFlow<Int> = _liveInboxBadge.asStateFlow()
 
+    private val _liveActiveRuns = MutableStateFlow<List<LiveRunSummary>>(emptyList())
+    val liveActiveRuns: StateFlow<List<LiveRunSummary>> = _liveActiveRuns.asStateFlow()
+
     override fun onCreate() {
         super.onCreate()
         consoleStore = ConsoleStore(this)
@@ -54,6 +59,7 @@ class StudioApp : Application() {
         rpcClient = StudioRpcClient()
         repository = StudioRepository(rpcClient)
         ensureNotificationChannels()
+        AppShortcutsHelper.registerDynamicShortcuts(this)
         val storeState = consoleStore.state.value
         if (storeState.backgroundMonitorEnabled && storeState.activeProfile != null) {
             ApprovalWatchdogWorker.schedule(this)
@@ -70,6 +76,10 @@ class StudioApp : Application() {
 
     fun updateLiveInboxBadge(count: Int) {
         _liveInboxBadge.value = count.coerceAtLeast(0)
+    }
+
+    fun updateLiveActiveRuns(runs: List<LiveRunSummary>) {
+        _liveActiveRuns.value = runs
     }
 
     private fun ensureNotificationChannels() {
