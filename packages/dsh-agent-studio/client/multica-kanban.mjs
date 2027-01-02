@@ -33,7 +33,7 @@ const MK_BACKENDS = Object.freeze([
   { id: 'agy', label: 'Antigravity' },
 ]);
 
-export function createMulticaKanban({ React }) {
+export function createMulticaKanban({ React, call = null }) {
   const h = React.createElement;
   const { useState, useEffect = () => {} } = React;
 
@@ -50,7 +50,21 @@ export function createMulticaKanban({ React }) {
     const [dispatchTaskId, setDispatchTaskId] = useState(null);
     const [dispatchWsId, setDispatchWsId] = useState('');
     const [dispatchBackend, setDispatchBackend] = useState('codex');
+    const [backendOpts, setBackendOpts] = useState(MK_BACKENDS);
     const connectedWs = workspaces.filter(w => w && w.state === 'ready' && w.connection?.state === 'connected');
+
+    useEffect(() => {
+      if (typeof call !== 'function') return undefined;
+      let gone = false;
+      void call('harness.list', {}).then(res => {
+        if (gone) return;
+        const extra = (Array.isArray(res?.harnesses) ? res.harnesses : [])
+          .filter(x => x?.id)
+          .map(x => ({ id: x.id.startsWith('harness:') ? x.id : `harness:${x.id}`, label: x.name || x.id }));
+        if (extra.length > 0) setBackendOpts([...MK_BACKENDS, ...extra]);
+      }).catch(err => { console.debug?.('harness.list unavailable:', err?.message ?? err); });
+      return () => { gone = true; };
+    }, []);
 
     useEffect(() => { setPendingMoves({}); }, [tasks]);
 
@@ -238,7 +252,7 @@ export function createMulticaKanban({ React }) {
                         ...connectedWs.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, w.name))),
                       h('div', { className: 'as-row', style: { gap: '4px' } },
                         h('select', { className: 'as-input as-grow', style: { fontSize: '11.5px', padding: '3px 6px' }, value: dispatchBackend, onChange: e => setDispatchBackend(e.target.value), 'data-testid': `kb-dispatch-backend-${task.task_id}` },
-                          ...MK_BACKENDS.map(b => h('option', { key: b.id, value: b.id }, b.label))),
+                          ...backendOpts.map(b => h('option', { key: b.id, value: b.id }, b.label))),
                         h('button', { type: 'submit', className: 'as-btn as-btn-small as-btn-primary', disabled: busy, 'data-testid': `kb-dispatch-go-${task.task_id}` }, zh ? '派发' : 'Run'),
                         h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: () => setDispatchTaskId(null) }, '×'))) : null);
                 }),

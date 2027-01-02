@@ -34,10 +34,11 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'workspace.autocheck.set', 'workspace.autocheck.run',
   'workspace.worktree.settle', 'pr.create', 'pr.merge', 'usage.budget.set',
   'pr.trigger_fix', 'pr.reset_budget', 'pr.resume', 'pr.unbind',
-  'pr.thread.reply', 'pr.thread.resolve',
+  'pr.thread.reply', 'pr.thread.resolve', 'pr.review.submit',
   'race.start', 'race.adopt', 'race.cancel', 'race.cleanup', 'race.verify', 'race.decision_card',
   'fleet.broadcast.start', 'fleet.broadcast.cancel',
-  'git.hunk.apply', 'git.checkpoint.restore',
+  'git.hunk.apply', 'git.checkpoint.restore', 'git.stash.push', 'git.stash.pop', 'git.stash.apply', 'git.stash.drop',
+  'git.cherry_pick', 'git.revert', 'git.branch.delete',
   'state.backup.run', 'state.backup.verify', 'state.backup.remove', 'state.backup.schedule.set',
   'ops.backup', 'ops.restore',
 ]));

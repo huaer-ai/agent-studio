@@ -1,20 +1,8 @@
-// Global Cmd+K / Ctrl+K Command Palette for Agent Studio across the entire dsh shell.
+// Global Cmd+K / Ctrl+K Command Palette & Keyboard Shortcuts Suite for Agent Studio across the dsh shell.
 // Inlined into workspaces-tab.mjs via assets.mjs; top-level identifiers use PALETTE_ prefix.
+import { ksHandleGlobalKey, ksLoadMru, ksRecordMru, ksRenderHelpOverlay } from './keyboard-shortcuts.mjs';
 
 const PALETTE_LISTENERS = new Set();
-const PALETTE_MRU_KEY = 'as.pal.mru.v1';
-
-function paletteLoadMru() {
-  try {
-    const arr = JSON.parse(globalThis.localStorage?.getItem?.(PALETTE_MRU_KEY) || '[]');
-    return Array.isArray(arr) ? arr.filter(x => typeof x === 'string').slice(0, 8) : [];
-  } catch { return []; }
-}
-function paletteRecordMru(id) {
-  if (!id || id.startsWith('inline-')) return;
-  try { globalThis.localStorage?.setItem?.(PALETTE_MRU_KEY, JSON.stringify([id, ...paletteLoadMru().filter(x => x !== id)].slice(0, 8))); }
-  catch { /* ignore */ }
-}
 
 export function triggerCommandPalette(snapshot = null) {
   for (const fn of PALETTE_LISTENERS) {
@@ -272,10 +260,15 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
     const [fetchedData, setFetchedData] = useState(null);
     const [loading, setLoading] = useState(false);
     const [fetchError, setFetchError] = useState(false);
+    const [helpOpen, setHelpOpen] = useState(false);
     const inputRef = useRef(null);
     const listRef = useRef(null);
     const prevFocusRef = useRef(null);
     const openRef = useRef(false);
+    const helpOpenRef = useRef(false);
+    helpOpenRef.current = helpOpen;
+    const handlersRef = useRef(handlers);
+    handlersRef.current = handlers;
 
     const openPalette = snapshot => {
       prevFocusRef.current = globalThis.document?.activeElement ?? null;
@@ -312,9 +305,12 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
           if (target?.closest?.('.xterm, .as-term-screen')) return;
           ev.preventDefault();
           ev.stopPropagation();
+          setHelpOpen(false);
           if (openRef.current) closePalette();
           else openPalette(null);
+          return;
         }
+        ksHandleGlobalKey(ev, handlersRef.current, { paletteOpen: openRef.current, helpOpen: helpOpenRef.current, setHelpOpen });
       };
       // Capture phase ensures Cmd/Ctrl+K works even while the DSH chat composer textarea has focus.
       globalThis.window?.addEventListener?.('keydown', onKey, true);
@@ -367,8 +363,8 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
       if (typeof activeEl?.scrollIntoView === 'function') activeEl.scrollIntoView({ block: 'nearest' });
     }, [open, selectedIdx, query]);
 
-    if (!open) return null;
     const zh = typeof isZh === 'function' ? isZh() : Boolean(isZh);
+    if (!open) return helpOpen ? ksRenderHelpOverlay(h, { zh, onClose: () => setHelpOpen(false) }) : null;
     const activeData = liveData ?? fetchedData ?? {};
     const allItems = buildPaletteCommands({ data: activeData, isZh: zh, handlers });
     const inlineTaskMatch = /^>\s*(?:task|t|任务)\s+(.+)$/i.exec(query.trim());
@@ -384,7 +380,7 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
       },
     }] : [];
     const baseFiltered = inlineItems.length > 0 ? inlineItems : filterPaletteCommands(allItems, query);
-    const mru = !query.trim() ? paletteLoadMru() : [];
+    const mru = !query.trim() ? ksLoadMru() : [];
     const filtered = mru.length > 0
       ? [...baseFiltered].sort((a, b) => ((mru.indexOf(a.id) + 1 || 99) - (mru.indexOf(b.id) + 1 || 99)))
       : baseFiltered;
@@ -392,7 +388,7 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
     const activeOptionId = filtered[clampedIdx] ? `as-pal-opt-${clampedIdx}` : undefined;
 
     const executeItem = item => {
-      if (item?.id) paletteRecordMru(item.id);
+      if (item?.id) ksRecordMru(item.id);
       closePalette({ restoreFocus: false });
       if (item && typeof item.run === 'function') item.run();
     };
