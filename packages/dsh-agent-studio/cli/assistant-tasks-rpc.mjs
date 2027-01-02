@@ -5,6 +5,9 @@ import { SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
 import { isSuperAgentSession } from './super-agent-cockpit.mjs';
 import { wrapUntrustedTriageItems } from './extensions-port.mjs';
 import { handleCreateManagedSession } from './session-managed-rpc.mjs';
+import {
+  TASK_AUTONOMY_RPC_METHODS, deleteTaskCollab, dispatchTaskAutonomyRpc, loadTaskCollab, reconcileTaskAutonomy,
+} from './task-autonomy.mjs';
 
 const STUDIO_GOALS_CONTEXT_NAME = 'studio-assistant-goals';
 const STUDIO_GOALS_CONTEXT_ORDER = 235;
@@ -15,6 +18,7 @@ export const ASSISTANT_TASK_RPC_METHODS = Object.freeze([
   'task.create',
   'task.update',
   'task.remove',
+  ...TASK_AUTONOMY_RPC_METHODS,
   'assistant.briefing.get',
   'session.create_managed',
 ]);
@@ -47,7 +51,7 @@ export function attachTaskArtifact(principal, { taskId, field, value, environmen
 }
 
 export function enrichTasksWithLiveState(principal, tasks, {
-  workspaces = null, hosts = null, coordinator = null, runLineage = null, workflowEngine = null, prReactions = null,
+  store: depsStore = null, workspaces = null, hosts = null, coordinator = null, runLineage = null, workflowEngine = null, prReactions = null,
 } = {}) {
   const list = Array.isArray(tasks) ? tasks : [];
   if (list.length === 0) return [];
@@ -109,11 +113,18 @@ export function enrichTasksWithLiveState(principal, tasks, {
     }
     const pr = t.pr_binding_id ? prById.get(t.pr_binding_id) : null;
     const connected = Boolean(ws && !ws.tombstone && ws.state === EnvironmentState.ready && !ws.error_code && ws.connection?.state === ChannelState.connected);
+    const collab = depsStore ? loadTaskCollab(depsStore, principal, t.task_id) : null;
     return {
       ...t, workspace_name: ws?.name ?? null, host_name: ws ? (hostNameById.get(ws.host_id) ?? null) : null,
       dsh_workspace_id: ws?.dsh_workspace_id ?? null, workspace_connected: ws ? connected : null,
       live_run_state: run?.state ?? null, live_pending_approval: Boolean(run?.state === 'running' && run?.pending_approval_id),
       live_workflow_status: wf?.status ?? wf?.workflow_status ?? null, live_pr_state: pr?.state ?? null, live_pr_ci: pr?.ci_state ?? null,
+      ...(collab?.assignee ? { assignee_label: collab.assignee.label ?? null } : {}),
+      ...(collab ? {
+        subtask_total: collab.subtasks.length,
+        subtask_done: collab.subtasks.filter(s => s.done).length,
+        comment_count: collab.comments.length,
+      } : {}),
     };
   });
 }
@@ -152,10 +163,10 @@ function handleAssistantBriefingGet(principal, input, {
 
 export async function dispatchAssistantTaskRpc(method, input, signal, principal, deps = {}) {
   const {
-    assistantTasks, serverActor = 'owner', requireOwnerActor, resolveConsistentProjectId,
+    store, assistantTasks, serverActor = 'owner', requireOwnerActor, resolveConsistentProjectId,
     workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions,
   } = deps;
-  const enrichDeps = { workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions };
+  const enrichDeps = { store, workspaces, hosts, coordinator, runLineage, workflowEngine, prReactions };
   switch (method) {
     case 'task.list': {
       requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted');
@@ -167,13 +178,17 @@ export async function dispatchAssistantTaskRpc(method, input, signal, principal,
         include_closed: input?.include_closed === true,
         limit: input?.limit,
       });
-      return { tasks: enrichTasksWithLiveState(principal, rows, enrichDeps) };
+      const reconciled = rows.map(r => (r.status === 'in_progress' && r.run_id
+        ? reconcileTaskAutonomy(principal, r, { store, assistantTasks, coordinator, runLineage }).task
+        : r));
+      return { tasks: enrichTasksWithLiveState(principal, reconciled, enrichDeps) };
     }
     case 'task.get': {
       requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted');
       fields(input ?? {}, ['task_id'], ['task_id']);
       const row = assistantTasks.get(principal, text(input.task_id, 'task_id', 128));
-      const [enriched] = enrichTasksWithLiveState(principal, [row], enrichDeps);
+      const { task: synced } = reconcileTaskAutonomy(principal, row, { store, assistantTasks, coordinator, runLineage });
+      const [enriched] = enrichTasksWithLiveState(principal, [synced], enrichDeps);
       return { task: enriched };
     }
     case 'task.create': {
@@ -214,8 +229,20 @@ export async function dispatchAssistantTaskRpc(method, input, signal, principal,
       requireOwnerActor('task.remove');
       requireThat(Boolean(assistantTasks), 'assistant-tasks-unavailable', 'assistant tasks service is not mounted');
       fields(input ?? {}, ['task_id'], ['task_id']);
-      return assistantTasks.remove(principal, text(input.task_id, 'task_id', 128), { actor: 'owner', triageMode: false });
+      const tid = text(input.task_id, 'task_id', 128);
+      const removed = assistantTasks.remove(principal, tid, { actor: 'owner', triageMode: false });
+      deleteTaskCollab(store, principal, tid);
+      return removed;
     }
+    case 'task.detail.get':
+    case 'task.comment.add':
+    case 'task.subtask.mutate':
+    case 'task.dispatch':
+      return dispatchTaskAutonomyRpc(method, input, signal, principal, {
+        ...deps,
+        enrichTasksWithLiveState,
+        enrichDeps,
+      });
     case 'assistant.briefing.get':
       return handleAssistantBriefingGet(principal, input, deps);
     case 'session.create_managed':

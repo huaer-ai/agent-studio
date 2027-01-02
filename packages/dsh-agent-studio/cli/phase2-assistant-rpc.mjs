@@ -84,7 +84,7 @@ function resolveConsistentProjectId(principal, { project_id = null, environment_
 }
 
 export async function dispatchAssistantRpc(method, input, signal, principal, {
-  ctx, router, store, hosts, workspaces, profiles, daemons, git, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, workflowEngine, coordinator, runLineage, sessionDefaults, notify, prReactions, dshModelSync, ensureFreshSubscription, getTriageStatus, semanticRunner, getSessionPersistence, via = null,
+  ctx, router, store, hosts, workspaces, profiles, daemons, git, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, workflowEngine, coordinator, runLineage, sessionDefaults, notify, prReactions, dshModelSync, codeAgents, ensureFreshSubscription, getTriageStatus, semanticRunner, getSessionPersistence, via = null,
 } = {}) {
   const serverActor = (via === 'orchestrator' || via === 'mcp') ? 'assistant_action' : 'owner';
   const requireOwnerActor = opName => {
@@ -307,6 +307,10 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     case 'task.create':
     case 'task.update':
     case 'task.remove':
+    case 'task.detail.get':
+    case 'task.comment.add':
+    case 'task.subtask.mutate':
+    case 'task.dispatch':
     case 'assistant.briefing.get':
     case 'session.create_managed': {
       const callerSid = input?.caller_session_id ? text(input.caller_session_id, 'caller_session_id', 160) : null;
@@ -314,8 +318,8 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
         && via !== 'mcp'
         && isVerifiedResidentAssistantCaller({ ctx, store, principal, callerSessionId: callerSid });
       return dispatchAssistantTaskRpc(method, input, signal, principal, {
-        ctx, router, store, hosts, workspaces, profiles, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks,
-        workflowEngine, coordinator, runLineage, prReactions, sessionDefaults, dshModelSync, getSessionPersistence,
+        ctx, router, store, hosts, workspaces, profiles, daemons, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks,
+        workflowEngine, coordinator, runLineage, prReactions, sessionDefaults, dshModelSync, codeAgents, ensureFreshSubscription, getSessionPersistence,
         serverActor, requireOwnerActor, resolveConsistentProjectId: (p, inp) => resolveConsistentProjectId(p, inp, { projects, workspaces }),
         isResidentCaller: isResident, callerSessionId: callerSid, via,
       });
@@ -323,6 +327,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     case 'session.chat.history':
     case 'session.chat.send':
     case 'session.chat.cancel':
+    case 'session.chat.image':
     case 'session.fork':
     case 'session.models.available':
     case 'mobile.pair.info':

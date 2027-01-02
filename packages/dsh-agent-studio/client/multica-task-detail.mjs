@@ -1,9 +1,7 @@
 // Multica-style 2-Column Task Detail & Right Properties/Artifacts/Cost Inspector (Wave H/J).
 // Inlined into /agent-studio-assets/hosts-tab.mjs via multica-work-hub.mjs; top-level prefix `md` / `MD_`.
-import {
-  mdAppendProgressNote, mdCollectWorkflowRunIds, mdDateInputVal, mdFmtCost, mdFmtDuration, mdFmtShortDate,
-  mdFormatTraceLine, mdIsOverdue, mdRunCost, mdRunLabel, mdRunTone, mdShortKey,
-} from './multica-work-inbox.mjs';
+import { mdAppendProgressNote, mdCollectWorkflowRunIds, mdDateInputVal, mdFmtCost, mdFmtDuration, mdFmtShortDate, mdFormatTraceLine, mdIsOverdue, mdRunCost, mdRunLabel, mdRunTone, mdShortKey } from './multica-work-inbox.mjs';
+import { createMulticaTaskAutonomy } from './multica-task-autonomy.mjs';
 
 const MD_STATUSES = Object.freeze(['todo', 'in_progress', 'waiting_human', 'blocked', 'done', 'cancelled']);
 const MD_PRIORITIES = Object.freeze(['high', 'normal', 'low']);
@@ -26,6 +24,7 @@ function mdIsZh(t) {
 export function createMulticaTaskDetail({ React, call, Badge, Button }) {
   const h = React.createElement;
   const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
+  const MulticaTaskAutonomy = createMulticaTaskAutonomy({ React, call, Button });
 
   return function MulticaTaskDetail({
     t, task, projects = [], workspaces = [], runs = [], workflows = [], playbooks = [],
@@ -302,6 +301,8 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
               ...(playbooks.length > 0 ? playbooks : [{ playbook_id: 'default-general', name: 'Default General' }]).map(pb => h('option', { key: pb.playbook_id, value: pb.playbook_id }, pb.name || pb.playbook_id))),
             h(Button, { label: t.whHubStartWorkflow ?? '+ Start workflow', small: true, variant: 'primary', submit: true, disabled: isBusy, testId: 'mc-wf-submit' }),
             h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setWfFormOpen(false) }))) : null,
+
+        h(MulticaTaskAutonomy, { task, workspaces, zh, onRefresh, onNotice, onOpenSession }),
 
         // Activity Stream (Multica 动态)
         h('div', { className: 'as-mc-activity' },

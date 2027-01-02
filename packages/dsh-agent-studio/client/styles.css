@@ -574,3 +574,22 @@ button.as-mc-artifact-row:hover,button.as-mc-log-row:hover{background:var(--as-h
 .as-kb-move-btn:hover:not(:disabled){background:var(--as-hover);color:var(--as-ink)}
 @container (max-width:980px){.as-kb-board{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container (max-width:540px){.as-kb-board{grid-template-columns:minmax(0,1fr)}}
+/* Wave X1: Multica Task Autonomy & Orca Dual-Split Workbench */
+.as-ma-wrap{display:flex;flex-direction:column;gap:10px;margin:4px 0 8px}
+.as-ma-bar,.as-ma-section{display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:10px;border:1px solid var(--as-soft);background:var(--as-surface-subtle)}
+.as-ma-form{display:flex;flex-direction:column;gap:7px;padding-top:6px;border-top:1px solid var(--as-soft)}
+.as-ma-list,.as-ma-comments{display:flex;flex-direction:column;gap:5px}
+.as-ma-subrow{display:flex;align-items:center;gap:8px;font-size:12.5px;padding:3px 4px;border-radius:6px}
+.as-ma-subrow:hover{background:var(--as-hover)}
+.as-ma-comment{padding:7px 9px;border-radius:8px;background:var(--as-surface-card);border:1px solid var(--as-soft)}
+.as-ma-comment[data-kind=agent]{border-left:3px solid var(--as-accent)}
+.as-ma-comment[data-kind=system]{border-left:3px solid var(--as-ok);opacity:.92}
+.as-wb-split-grid{display:flex;flex-direction:column;height:100%;min-height:460px;gap:0}
+.as-wb-split-pane{display:flex;flex-direction:column;min-height:120px;min-width:0;overflow:auto}
+.as-wb-split-grid>.as-wb-split-pane:first-child{flex:0 0 var(--as-wb-split-a,52%)}
+.as-wb-split-grid>.as-wb-split-pane:last-child{flex:1 1 0%}
+.as-wb-split-resizer{flex:0 0 6px;cursor:row-resize;background:var(--as-soft);border-radius:3px;margin:4px 0;transition:background .12s}
+.as-wb-split-resizer:hover{background:var(--as-accent)}
+.as-wb-split-pane-head{display:flex;align-items:center;justify-content:space-between;padding:2px 6px 4px;border-bottom:1px solid var(--as-soft)}
+.as-wb-split-pane-body{flex:1 1 auto;min-height:0;overflow:auto}
+@container (min-width:720px){.as-wb-split-grid{flex-direction:row}.as-wb-split-resizer{cursor:col-resize;margin:0 4px}}

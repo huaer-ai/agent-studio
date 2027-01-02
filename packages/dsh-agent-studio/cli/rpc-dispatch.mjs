@@ -12,6 +12,7 @@ import { dispatchPhaseBRpc, isPhaseBRpc } from './autopilot-rpc.mjs';
 import { dispatchV07Rpc, isV07Rpc } from './v07-rpc.mjs';
 import { dispatchThreeLayerRpc, isThreeLayerRpc } from './three-layer-runtime.mjs';
 import { triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
+import { hydrateWorktreeSharedCache } from './worktree-cache.mjs';
 import { resolveSubagentSessionFolder } from './super-agent-cockpit.mjs';
 import { assertOwnerGovernanceAllowed } from './governance-guard.mjs';
 import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
@@ -65,7 +66,7 @@ export function createRpcDispatcher({
 
   return async function dispatch(method, input, signal, principal, via = null) {
     assertOwnerGovernanceAllowed(method, via, { store, principal, input, coordinator });
-    if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, profiles, daemons, git, coordinator, runLineage, sessionDefaults, notify, prReactions, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, playbooks, workflowEngine, dshModelSync, ensureFreshSubscription, getTriageStatus, semanticRunner, getSessionPersistence, via });
+    if (isThreeLayerRpc(method)) return dispatchThreeLayerRpc(method, input, signal, principal, { ctx, router, store, hosts, workspaces, profiles, daemons, git, coordinator, runLineage, sessionDefaults, notify, prReactions, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, playbooks, workflowEngine, dshModelSync, codeAgents, ensureFreshSubscription, getTriageStatus, semanticRunner, getSessionPersistence, via });
     if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, autopilot, assistantTriage, assistantTasks, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus, dshModelSync, codeAgents, ensureFreshSubscription, projects, budgetLedger, via });
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync, assistantTasks, projects, workspaces, git, via });
     switch (method) {
@@ -90,13 +91,10 @@ export function createRpcDispatcher({
         if (input.replace_host !== undefined) requireThat(typeof input.replace_host === 'boolean', 'invalid-input', 'replace_host must be a boolean');
         try {
           return await bootstrap.issueToken(principal, {
-            name: text(input.name, 'name', 63),
-            ...(input.alias !== undefined && input.alias !== '' ? { alias: text(input.alias, 'alias', 128) } : {}),
-            ...(input.tags !== undefined ? { tags: input.tags } : {}),
-            ...(input.profile_id !== undefined && input.profile_id !== null ? { profile_id: text(input.profile_id, 'profile_id') } : {}),
-            ...(input.origin !== undefined && input.origin !== '' ? { origin: text(input.origin, 'origin', 512) } : {}),
-            ...(input.allow_insecure === true ? { allow_insecure: true } : {}),
-            ...(input.replace_host === true ? { replace_host: true } : {}),
+            name: text(input.name, 'name', 63), ...(input.alias ? { alias: text(input.alias, 'alias', 128) } : {}),
+            ...(input.tags !== undefined ? { tags: input.tags } : {}), ...(input.profile_id != null ? { profile_id: text(input.profile_id, 'profile_id') } : {}),
+            ...(input.origin ? { origin: text(input.origin, 'origin', 512) } : {}),
+            ...(input.allow_insecure === true ? { allow_insecure: true } : {}), ...(input.replace_host === true ? { replace_host: true } : {}),
           });
         } catch (error) {
           if (error?.code !== 'insecure-origin') throw error;
@@ -289,8 +287,9 @@ export function createRpcDispatcher({
           ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
         });
         if (projectId && projects?.bindWorkspace) projects.bindWorkspace(principal, projectId, created.workspace_id);
+        const cacheHydrate = created?.worktree ? await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, signal }) : null;
         const setupRuns = created?.worktree ? triggerWorktreeSetupHooks(principal, created, { store, workspaces, router }) : [];
-        return setupRuns.length > 0 ? { ...created, setup_runs: setupRuns } : created;
+        return { ...created, ...(setupRuns.length > 0 ? { setup_runs: setupRuns } : {}), ...(cacheHydrate?.hydrated?.length > 0 ? { cache_hydrated: cacheHydrate.hydrated } : {}) };
       }
       case 'workspace.worktree.status':
       case 'workspace.worktree.settle':

@@ -12,6 +12,7 @@ import { createCockpitInboxDrawer } from './cockpit-inbox-drawer.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
+import { createWorkbenchSplitControls, createWorkbenchSplitBody, wbsLoadSplitPref, wbsSaveSplitPref } from './sidebar-workbench-split.mjs';
 import { createMuseAssistantDrawer } from './hosts-tab.mjs';
 
 export const WB_TAB_ID = 'agent-studio:workbench';
@@ -144,6 +145,8 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
   const { useState, useEffect, useRef } = React;
   const { WbButton, WbProblem } = wbCreateMiniPrimitives(React);
   const WorkbenchSectionView = createWorkbenchSectionView({ React, call, Button: WbButton, Problem: WbProblem });
+  const WorkbenchSplitToolbar = createWorkbenchSplitControls({ React, Button: WbButton });
+  const WorkbenchSplitBody = createWorkbenchSplitBody({ React });
 
   const GuideIcon = ({ size = 16 }) => h('svg', {
     width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.35,
@@ -175,22 +178,19 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const navRunId = tabInfo?.tab?.navigation?.params?.runId ?? null;
     const navRev = tabInfo?.tab?.navigation?.revision ?? 0;
     const [section, setSection] = useState(() => wbNormalizeSection(navSec ?? wbSectionBySession.get(sessionId), 'diff'));
-    const [focusRunId, setFocusRunId] = useState(navRunId);
-    const [pendingPort, setPendingPort] = useState(null);
-    const [inboxCounts, setInboxCounts] = useState(null);
-    const [moreOpen, setMoreOpen] = useState(false);
-    const [moreAlign, setMoreAlign] = useState('right');
-    const [refreshTick, setRefreshTick] = useState(0);
-    const [refreshing, setRefreshing] = useState(false);
-    const [rich, setRich] = useState(null);
-    const [loading, setLoading] = useState(true);
-    const [error, setError] = useState(null);
-    const aliveRef = useRef(true);
-    const statusSeqRef = useRef(0);
-    const inboxSeqRef = useRef(0);
-    const rootRef = useRef(null);
-    const moreWrapRef = useRef(null);
-    const moreBtnRef = useRef(null);
+    const [splitPref, setSplitPref] = useState(() => wbsLoadSplitPref());
+    const [focusRunId, setFocusRunId] = useState(navRunId); const [pendingPort, setPendingPort] = useState(null);
+    const [inboxCounts, setInboxCounts] = useState(null); const [moreOpen, setMoreOpen] = useState(false);
+    const [moreAlign, setMoreAlign] = useState('right'); const [refreshTick, setRefreshTick] = useState(0);
+    const [refreshing, setRefreshing] = useState(false); const [rich, setRich] = useState(null);
+    const [loading, setLoading] = useState(true); const [error, setError] = useState(null);
+    const aliveRef = useRef(true); const statusSeqRef = useRef(0); const inboxSeqRef = useRef(0);
+    const rootRef = useRef(null); const moreWrapRef = useRef(null); const moreBtnRef = useRef(null);
+    const updateSplit = (nextSec, nextRatio = splitPref.ratio) => {
+      const normalized = nextSec && WB_SECTIONS.includes(nextSec) ? nextSec : null;
+      wbsSaveSplitPref(normalized, nextRatio);
+      setSplitPref({ secondary: normalized, ratio: nextRatio });
+    };
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
     const rawWbTick = events.topicAt
       ? Math.max(events.topicAt.run ?? 0, events.topicAt.workspace ?? 0, events.topicAt.pr ?? 0, events.topicAt.preview ?? 0, events.topicAt.mission ?? 0, events.topicAt.autopilot ?? 0, events.topicAt.host ?? 0, events.topicAt.assistant ?? 0, events.topicAt.workflow ?? 0)
@@ -283,22 +283,17 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       return () => clearTimeout(timer);
     }, [sessionId, wbTopicTick, events.pendingApprovals?.length]);
 
-    const t = wbDictionary();
-    const ws = rich?.workspace ?? null;
+    const t = wbDictionary(); const ws = rich?.workspace ?? null;
     const isOrchOnly = Boolean(rich?.central_orchestrator && !ws);
     const diff = rich?.diff_summary ?? null;
     const diffCount = diff ? (diff.total_files ?? diff.files?.length ?? diff.changed_files ?? 0) : 0;
     const sessionRuns = Array.isArray(rich?.session_runs) ? rich.session_runs : [];
     const pendingRuns = sessionRuns.filter(r => Boolean(r?.pending_approval_id)).length;
-    const prBinding = rich?.pr_binding ?? null;
-    const previewsCount = Array.isArray(rich?.previews) ? rich.previews.length : 0;
+    const prBinding = rich?.pr_binding ?? null; const previewsCount = Array.isArray(rich?.previews) ? rich.previews.length : 0;
 
     const pickSection = next => { setMoreOpen(false); setSection(next); wbSetSection(sessionId, next); };
     const closeTab = () => { tabInfo?.tab?.actions?.close?.(); };
-    const handleChanged = async (refreshDiff = false) => {
-      await loadStatus(refreshDiff);
-      notifyCockpitChanged(sessionId, { refreshDiff, source: 'workbench' });
-    };
+    const handleChanged = async (refreshDiff = false) => { await loadStatus(refreshDiff); notifyCockpitChanged(sessionId, { refreshDiff, source: 'workbench' }); };
     const openRunSessionById = (sid, intent) => {
       if (intent?.section && WB_SECTIONS.includes(intent.section)) {
         if (sid && sid === sessionId) { if (intent.runId) setFocusRunId(intent.runId); pickSection(intent.section); return; }
@@ -310,9 +305,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const openSpawnedSession = (createdWs, intent) => {
       if (intent?.section && WB_SECTIONS.includes(intent.section)) {
         if (createdWs?.dsh_workspace_id && ws?.dsh_workspace_id && createdWs.dsh_workspace_id === ws.dsh_workspace_id) {
-          if (intent.runId) setFocusRunId(intent.runId);
-          pickSection(intent.section);
-          return;
+          if (intent.runId) setFocusRunId(intent.runId); pickSection(intent.section); return;
         }
         wbPendingJump = { fromSessionId: sessionId, section: intent.section, runId: intent.runId ?? null, at: Date.now() };
       }
@@ -322,11 +315,8 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const inspectRunInWb = runId => { if (runId) setFocusRunId(runId); pickSection('runs'); };
 
     const globalApprovals = Array.isArray(events.pendingApprovals) ? events.pendingApprovals.length : 0;
-    const inboxUrgent = inboxCounts
-      ? (typeof inboxCounts.urgent === 'number' ? inboxCounts.urgent : (inboxCounts.approvals ?? 0) + (inboxCounts.checkpoints ?? 0) + (inboxCounts.tasks ?? 0) + (inboxCounts.triage_urgent ?? 0) + (inboxCounts.prs ?? 0) + (inboxCounts.autopilot ?? 0))
-      : globalApprovals;
-    const inboxFailedUnread = inboxCounts?.failed_unread ?? 0;
-    const inboxTotalUnread = inboxCounts?.unread ?? 0;
+    const inboxUrgent = inboxCounts ? (typeof inboxCounts.urgent === 'number' ? inboxCounts.urgent : (inboxCounts.approvals ?? 0) + (inboxCounts.checkpoints ?? 0) + (inboxCounts.tasks ?? 0) + (inboxCounts.triage_urgent ?? 0) + (inboxCounts.prs ?? 0) + (inboxCounts.autopilot ?? 0)) : globalApprovals;
+    const inboxFailedUnread = inboxCounts?.failed_unread ?? 0; const inboxTotalUnread = inboxCounts?.unread ?? 0;
     const inboxBadgeNum = inboxUrgent > 0 ? inboxUrgent : inboxFailedUnread;
     const inboxUnreadOnly = inboxBadgeNum === 0 && inboxTotalUnread > 0;
     const inboxTipParts = [];
@@ -334,10 +324,8 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     if (inboxFailedUnread > 0) inboxTipParts.push(`${t.inboxFailedUnreadShort ?? 'Failed unread'}: ${inboxFailedUnread}`);
     if (inboxTotalUnread > inboxFailedUnread) inboxTipParts.push(`${t.inboxFilterUnread ?? 'Unread'}: ${inboxTotalUnread - inboxFailedUnread}`);
     const inboxTab = {
-      id: 'inbox',
-      label: `${t.wbTabInbox ?? 'Inbox'}${inboxBadgeNum > 0 ? ` (${inboxBadgeNum})` : (inboxUnreadOnly ? ` (${inboxTotalUnread})` : '')}`,
-      title: inboxTipParts.length > 0 ? inboxTipParts.join(' · ') : undefined,
-      warn: globalApprovals > 0 || inboxUrgent > 0 || inboxFailedUnread > 0,
+      id: 'inbox', label: `${t.wbTabInbox ?? 'Inbox'}${inboxBadgeNum > 0 ? ` (${inboxBadgeNum})` : (inboxUnreadOnly ? ` (${inboxTotalUnread})` : '')}`,
+      title: inboxTipParts.length > 0 ? inboxTipParts.join(' · ') : undefined, warn: globalApprovals > 0 || inboxUrgent > 0 || inboxFailedUnread > 0,
     };
     const assistantTab = { id: 'assistant', label: t.whWbTabAssistant ?? 'Assistant' };
     const terminalTab = { id: 'terminal', label: t.wbTabShell ?? 'Shell' };
@@ -429,6 +417,13 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
                 'data-testid': `wb-tab-${item.id}`, onClick: () => pickSection(item.id),
               }, h('span', { className: 'as-grow' }, item.label), active ? h('span', { 'aria-hidden': true }, '✓') : null);
             })) : null) : null),
+        h(WorkbenchSplitToolbar, {
+          t, ws, primarySection: effectiveSection,
+          splitSection: splitPref.secondary && splitPref.secondary !== effectiveSection ? splitPref.secondary : null,
+          onApplyPreset: (pri, sec) => { pickSection(pri); updateSplit(sec); },
+          onPickSecondary: sec => updateSplit(sec === effectiveSection ? null : sec),
+          onClearSplit: () => updateSplit(null),
+        }),
         h(WbButton, {
           label: refreshing ? '…' : '↻', small: true, variant: 'ghost', disabled: refreshing,
           title: t.refresh ?? 'Refresh', ariaLabel: t.refresh ?? 'Refresh',
@@ -439,19 +434,25 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         loading && !rich && effectiveSection !== 'inbox' && effectiveSection !== 'assistant' ? h('div', { className: 'as-muted', style: { padding: '12px' } }, t.loading ?? 'Loading…')
           : !ws && !isOrchOnly && effectiveSection !== 'inbox' && effectiveSection !== 'assistant' ? h('div', { className: 'as-muted', style: { padding: '12px' }, 'data-testid': 'wb-empty' },
               t.wbNoWorkspace ?? 'Open a registered Agent Studio workspace session to inspect Git, PR/CI, Preview, Runs & Worktrees here.')
-          : h(WorkbenchSectionView, {
-              section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
-              eventTick: wbTopicTick, refreshTick,
-              initialPreviewPort: pendingPort, initialRunId: focusRunId,
-              onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
-              onSendAssistantPrompt: isOrchOnly && typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
-              onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
-              onOpenPrTab: () => pickSection('pr'),
-              onInspectRun: inspectRunInWb,
-              onInboxCounts: setInboxCounts,
-              onChanged: handleChanged, onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById,
-              onOpenAssistant, onOpenAssistantPanel, onSpawnedSession: openSpawnedSession, onClose: closeTab,
-            })));
+          : (() => {
+              const secProps = sec => ({
+                section: sec, t, sessionId, ws, rich, sessionRuns, eventTick: wbTopicTick, refreshTick,
+                initialPreviewPort: pendingPort, initialRunId: focusRunId,
+                onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
+                onSendAssistantPrompt: isOrchOnly && typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
+                onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); }, onOpenPrTab: () => pickSection('pr'),
+                onInspectRun: inspectRunInWb, onInboxCounts: setInboxCounts, onChanged: handleChanged, onOpenRuns: openRunsPanel,
+                onOpenSession: openRunSessionById, onOpenAssistant, onOpenAssistantPanel, onSpawnedSession: openSpawnedSession, onClose: closeTab,
+              });
+              const activeSplit = ws && splitPref.secondary && splitPref.secondary !== effectiveSection ? splitPref.secondary : null;
+              const primary = h(WorkbenchSectionView, secProps(effectiveSection));
+              if (!activeSplit) return primary;
+              return h(WorkbenchSplitBody, {
+                primaryNode: primary, secondaryNode: h(WorkbenchSectionView, secProps(activeSplit)),
+                secondaryTitle: wbSectionTitle(t, activeSplit), ratio: splitPref.ratio,
+                onRatioChange: r => updateSplit(activeSplit, r), onCloseSecondary: () => updateSplit(null),
+              });
+            })()));
   }
 
   wbActiveSidebar = sidebarRight;

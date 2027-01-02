@@ -18,6 +18,7 @@ import {
 import { createPullRequest, draftPullRequest, fetchPrCiLogs, mergePullRequest } from './pr-delivery.mjs';
 import { STUDIO_UX_RPC_METHODS, dispatchStudioUxRpc, isStudioUxRpc } from './studio-ux-rpc.mjs';
 import { RACE_VERIFY_RPC_METHODS, dispatchRaceVerifyRpc } from './parallel-race-verify.mjs';
+import { WORKTREE_CACHE_RPC_METHODS, dispatchWorktreeCacheRpc } from './worktree-cache.mjs';
 import { buildSuperAgentResumeSummary, ensureSuperAgentWorkspace } from './super-agent-cockpit.mjs';
 
 export const V07_RPC_METHODS = new Set([
@@ -48,6 +49,7 @@ export const V07_RPC_METHODS = new Set([
   'super_agent.resume',
   'super_agent.ensure_workspace',
   ...RACE_VERIFY_RPC_METHODS,
+  ...WORKTREE_CACHE_RPC_METHODS,
   ...STUDIO_UX_RPC_METHODS,
 ]);
 
@@ -380,6 +382,9 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       if (rec?.workspace_id && workspaces?.get) workspaces.get(principal, rec.workspace_id);
       return runner.stop(runId);
     }
+    case 'workspace.cache.get':
+    case 'workspace.cache.set':
+      return dispatchWorktreeCacheRpc(method, input, principal, { workspaces, store });
     case 'pr.draft': {
       fields(input, ['workspace_id'], ['workspace_id']);
       const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
