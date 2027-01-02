@@ -320,3 +320,22 @@ export function createBranchPanel({ React, call, Button }) {
               }) : h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10px', padding: '0 6px' } }, t.cockpitCurrentBranch ?? 'Current')))));
   };
 }
+
+/** Wave V1: Progressive diff expansion bar replacing the hard 400-line ceiling. */
+export function cdhRenderDiffExpandBar(h, Button, { shownCount, totalCount, serverTruncated, t, onMore, onAll }) {
+  const remaining = Math.max(0, totalCount - shownCount);
+  if (remaining === 0 && !serverTruncated) return null;
+  const isZh = /[\u4e00-\u9fff]/.test(String(t?.cockpitChangesTab ?? ''));
+  return h('div', { className: 'as-row', style: { gap: '6px', padding: '6px 8px', alignItems: 'center', flexWrap: 'wrap' }, 'data-testid': 'cockpit-diff-expand-bar' },
+    remaining > 0 ? h('span', { className: 'as-muted', style: { fontSize: '11.5px' } },
+      isZh ? `已显示 ${shownCount}/${totalCount} 行（剩余 ${remaining} 行）` : `Showing ${shownCount}/${totalCount} lines (${remaining} remaining)`) : null,
+    remaining > 0 ? h(Button, {
+      label: isZh ? '+400 行' : '+400 lines', small: true, variant: 'ghost',
+      onClick: onMore, testId: 'cockpit-diff-show-more',
+    }) : null,
+    remaining > 0 ? h(Button, {
+      label: isZh ? `展开全部 (${totalCount} 行)` : `Show all (${totalCount})`, small: true, variant: 'ghost',
+      onClick: onAll, testId: 'cockpit-diff-show-all',
+    }) : null,
+    serverTruncated ? h('span', { className: 'as-muted', style: { fontSize: '11px' } }, t?.cockpitDiffTruncated ?? '… (512 KiB server cap reached)') : null);
+}

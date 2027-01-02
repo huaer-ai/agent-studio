@@ -16,6 +16,7 @@ import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MarkdownParser
 import ai.agentstudio.android.util.MdBlock
 import ai.agentstudio.android.util.MobileLiveOps
+import ai.agentstudio.android.util.MobileMoatOps
 import ai.agentstudio.android.util.MobileWireOps
 import ai.agentstudio.android.util.TerminalWsClient
 import ai.agentstudio.android.util.TerminalWsEvent
@@ -395,6 +396,40 @@ class WaveSWireContractTest {
                 assertEquals(1, replay.size)
                 assertFalse(replay[0].text.contains("secret_token_xyz999"))
             }
+        }
+    }
+
+    @Test
+    fun `Wave V1 parses race verifier verdicts, recommended winner, and calls race verify and decision card RPCs`() {
+        val captured = mutableMapOf<String, String>()
+        withMockServer(
+            handler = { path, body ->
+                captured[path] = body
+                when {
+                    path.endsWith("/race.list") -> """{"workspace_id":"ws-1","races":[{"race_id":"race-1","workspace_id":"ws-1","prompt":"Fix auth","status":"completed","recommended_candidate_id":"cand-2","candidates":[{"id":"cand-1","label":"Codex","backend":"codex","state":"completed","ws_ready":true,"verifier_result":{"verdict":"fail","summary":"2 tests failed","findings":["token leak"],"exit_code":1,"cost_usd":0.02,"backend":"codex"}},{"id":"cand-2","label":"Claude","backend":"claude-code","state":"completed","ws_ready":true,"verifier_result":{"verdict":"pass","summary":"All 42 tests passed","findings":[],"exit_code":0,"cost_usd":0.01,"backend":"codex"}}]}]}"""
+                    path.endsWith("/race.verify") -> """{"race_id":"race-1","workspace_id":"ws-1","recommended_candidate_id":"cand-2","results":[{"candidate_id":"cand-2","verdict":"pass"}]}"""
+                    path.endsWith("/race.decision_card") -> """{"race_id":"race-1","workspace_id":"ws-1","recommended_candidate_id":"cand-2","title":"竞速决策卡","summary":"推荐采纳：Claude"}"""
+                    else -> """{"ok":true}"""
+                }
+            },
+        ) { rpc, profile ->
+            val races = MobileMoatOps.listRaces(rpc, profile, "ws-1")
+            assertEquals(1, races.size)
+            assertEquals("cand-2", races[0].recommendedCandidateId)
+            assertEquals("fail", races[0].candidates[0].verifierResult?.verdict)
+            assertEquals("pass", races[0].candidates[1].verifierResult?.verdict)
+
+            val verified = MobileMoatOps.verifyRace(rpc, profile, "ws-1", "race-1", candidateId = "cand-2", backend = "codex")
+            assertEquals("cand-2", verified.recommendedCandidateId)
+            assertEquals(1, verified.results.size)
+            val verifyPayload = Json.parseToJsonElement(captured["/agent-studio-rpc/race.verify"]!!)
+                .jsonObject["payload"]!!.jsonObject
+            assertEquals("race-1", verifyPayload["race_id"]?.jsonPrimitive?.content)
+            assertEquals("cand-2", verifyPayload["candidate_id"]?.jsonPrimitive?.content)
+
+            val card = MobileMoatOps.emitRaceDecisionCard(rpc, profile, "ws-1", "race-1")
+            assertEquals("cand-2", card.recommendedCandidateId)
+            assertTrue(card.summary.contains("Claude"))
         }
     }
 }

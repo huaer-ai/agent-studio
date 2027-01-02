@@ -30,6 +30,17 @@ data class RaceDiffSummaryDto(
 )
 
 @Serializable
+data class RaceCandidateVerifierDto(
+    val verdict: String = "needs_human",
+    val summary: String = "",
+    val findings: List<String> = emptyList(),
+    @SerialName("exit_code") val exitCode: Int = 0,
+    @SerialName("cost_usd") val costUsd: Double = 0.0,
+    val backend: String = "",
+    @SerialName("verified_at") val verifiedAt: String = "",
+)
+
+@Serializable
 data class RaceCandidateDto(
     val id: String = "",
     val label: String = "",
@@ -44,6 +55,7 @@ data class RaceCandidateDto(
     val removed: Boolean = false,
     @SerialName("usage_summary") val usageSummary: RunUsageDto? = null,
     @SerialName("diff_summary") val diffSummary: RaceDiffSummaryDto? = null,
+    @SerialName("verifier_result") val verifierResult: RaceCandidateVerifierDto? = null,
 )
 
 @Serializable
@@ -54,8 +66,25 @@ data class ParallelRaceDto(
     val status: String = "running",
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("adopted_candidate_id") val adoptedCandidateId: String? = null,
+    @SerialName("recommended_candidate_id") val recommendedCandidateId: String? = null,
+    @SerialName("decision_card_triage_id") val decisionCardTriageId: String? = null,
     @SerialName("cleaned_at") val cleanedAt: String? = null,
     val candidates: List<RaceCandidateDto> = emptyList(),
+)
+
+@Serializable
+data class RaceVerifyResponseDto(
+    @SerialName("race_id") val raceId: String = "",
+    @SerialName("recommended_candidate_id") val recommendedCandidateId: String? = null,
+    val results: List<kotlinx.serialization.json.JsonObject> = emptyList(),
+)
+
+@Serializable
+data class RaceDecisionCardDto(
+    @SerialName("race_id") val raceId: String = "",
+    @SerialName("recommended_candidate_id") val recommendedCandidateId: String? = null,
+    val title: String = "",
+    val summary: String = "",
 )
 
 @Serializable
@@ -187,6 +216,47 @@ object MobileMoatOps {
         )
     }
 
+    /** Wave V1: Run :ro Verifier directly against one or all candidates in a Parallel Race & emit Morning Decision Card. */
+    suspend fun verifyRace(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        workspaceId: String,
+        raceId: String,
+        candidateId: String? = null,
+        backend: String = "codex",
+        prompt: String = "",
+        emitDecisionCard: Boolean = true,
+    ): RaceVerifyResponseDto = callLongRpc(
+        rpc = rpc,
+        profile = profile,
+        method = "race.verify",
+        payload = buildJsonObject {
+            put("workspace_id", workspaceId)
+            put("race_id", raceId)
+            if (!candidateId.isNullOrBlank()) put("candidate_id", candidateId)
+            if (backend.isNotBlank()) put("backend", backend)
+            if (prompt.isNotBlank()) put("prompt", prompt.trim())
+            put("emit_decision_card", emitDecisionCard)
+        },
+        deserializer = RaceVerifyResponseDto.serializer(),
+        readTimeoutSec = 240L,
+    )
+
+    suspend fun emitRaceDecisionCard(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        workspaceId: String,
+        raceId: String,
+    ): RaceDecisionCardDto = rpc.call(
+        profile,
+        "race.decision_card",
+        buildJsonObject {
+            put("workspace_id", workspaceId)
+            put("race_id", raceId)
+        },
+        RaceDecisionCardDto.serializer(),
+    )
+
     /**
      * Runs an ephemeral Linux VFS :ro + --network none Verifier container using a 180s read timeout
      * while reusing StudioRpcClient's origin-scoped cookie jar.
@@ -197,31 +267,46 @@ object MobileMoatOps {
         workspaceId: String,
         backend: String,
         prompt: String,
-    ): VerifierResultDto = withContext(Dispatchers.IO) {
+    ): VerifierResultDto = callLongRpc(
+        rpc = rpc,
+        profile = profile,
+        method = "verifier.run",
+        payload = buildJsonObject {
+            put("workspace_id", workspaceId)
+            put("backend", backend)
+            if (prompt.isNotBlank()) put("prompt", prompt.trim())
+        },
+        deserializer = VerifierResultDto.serializer(),
+        readTimeoutSec = 180L,
+    )
+
+    private suspend fun <T> callLongRpc(
+        rpc: StudioRpcClient,
+        profile: ConsoleProfile,
+        method: String,
+        payload: kotlinx.serialization.json.JsonObject,
+        deserializer: kotlinx.serialization.DeserializationStrategy<T>,
+        readTimeoutSec: Long,
+    ): T = withContext(Dispatchers.IO) {
         if (!rpc.cookieJar.hasCookiesFor(profile.origin)) {
             rpc.authenticate(profile)
         }
         val longClient = MobileWireOps.sharedHttpBase.newBuilder()
             .cookieJar(rpc.cookieJar)
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .build()
 
         suspend fun executeOnce(): Pair<Int, String> {
-            val payload = buildJsonObject {
-                put("workspace_id", workspaceId)
-                put("backend", backend)
-                if (prompt.isNotBlank()) put("prompt", prompt.trim())
-            }
             val env = RpcRequestEnvelope(
-                rpcId = "verify-${UUID.randomUUID()}",
-                method = "verifier.run",
+                rpcId = "long-${UUID.randomUUID()}",
+                method = method,
                 payload = payload,
             )
             val bodyStr = rpc.json.encodeToString(RpcRequestEnvelope.serializer(), env)
             val req = Request.Builder()
-                .url("${profile.origin}/agent-studio-rpc/verifier.run")
+                .url("${profile.origin}/agent-studio-rpc/$method")
                 .post(bodyStr.toRequestBody(jsonMediaType))
                 .build()
             return longClient.newCall(req).execute().use { resp ->
@@ -247,7 +332,7 @@ object MobileMoatOps {
             val errMsg = res?.error?.message ?: "只读容器校验失败"
             throw StudioRpcException(errCode, errMsg, code)
         }
-        rpc.json.decodeFromJsonElement(VerifierResultDto.serializer(), valueEl)
+        rpc.json.decodeFromJsonElement(deserializer, valueEl)
     }
 
     suspend fun searchSessions(rpc: StudioRpcClient, profile: ConsoleProfile, query: String): List<SessionSummaryDto> =

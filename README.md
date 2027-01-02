@@ -4,23 +4,23 @@
 
 ## 快速开始
 
-只在**中央机**装一次。准备 Linux、Bash、Git、Node.js `^24.22.3 || >=26.13.1`（含 npm）、Go 1.24+、Make、`sha256sum` 和 npm 网络访问。用普通用户在独立的源码目录安装，不需要全局 `dsh`、Docker 或 SSH 服务：
+只在**中央机**装一次。准备 Linux、Bash、Git、Node.js `^24.22.3 || >=26.13.1`（含 npm）、Go 1.24+、Make、`sha256sum` 和 npm 网络访问。用普通用户在独立的源码目录**一行命令完成安装并启动**：
 
 ```bash
 git clone https://github.com/huaer-ai/agent-studio.git
 cd agent-studio
-bash scripts/deploy/install-and-test.sh --install-only
+bash scripts/quickstart.sh
 ```
 
-本版本[锁定](scripts/ci/deps.lock.json) **DSH `0.4.0-rc.1`**，不跟随 npm 标签。旧环境请先读[升级与回滚](docs/12-upgrade-and-rollback.md)，不要在运行中覆盖 Profile。安装会生成 Web Profile 和 CLI，不启动服务，也不跑验收。**安装成功后**执行输出的 `Launch command`，不要换成全局 `dsh`。默认安装可在仓库根目录运行：
+只需安装但不启动服务时，可传 `--install-only`（等价于 `bash scripts/deploy/install-and-test.sh --install-only`）。本版本[锁定](scripts/ci/deps.lock.json) **DSH `0.4.0-rc.1`**，不跟随 npm 标签。旧环境请先读[升级与回滚](docs/12-upgrade-and-rollback.md)，不要在运行中覆盖 Profile。**启动成功后**不要换成全局 `dsh`；后续重启可随时运行 `bash scripts/quickstart.sh --skip-install` 或直接执行：
 
 ```bash
 DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile agent-studio --host 127.0.0.1 --port 3081 --no-open
 ```
 
-1. 保持进程运行，用浏览器打开终端打印的**完整登录链接**（保密）。点侧栏的双层服务器图标 **主机 / Hosts**。
-2. 选 **主机 → 注册主机 → 一键 Bash 命令接入**，填写名称和**执行主机可访问的中央地址**。同机试用可用 `http://127.0.0.1:3081`；跨机请先配置 [HTTPS 反代和 WebSocket](docs/13-getting-started.md)，不能直接用回环地址。把生成的命令仅粘贴到目标 Linux 主机运行。
-3. 等主机就绪并在线，在 **工作区 → 打开目录** 选择该主机上的项目绝对路径，填写名称，打开后点 **打开会话**。外部后端还需在 **档案** 设置模型和凭据并绑定主机。
+1. 保持进程运行，用浏览器打开 `~/.agent-studio/state/login.url` 中的**完整登录链接**（严格保密）。进入侧栏 **Agent Studio** 控制台。
+2. 选 **基础设施 / 主机 → 注册主机 → 一键 Bash 命令接入**，填写名称和**执行主机可访问的中央地址**。同机试用可用 `http://127.0.0.1:3081`；跨机请先配置 [HTTPS 反代和 WebSocket](docs/13-getting-started.md)，不能直接用回环地址。把生成的命令仅粘贴到目标 Linux 主机运行。
+3. 等主机就绪并在线，在 **工作区 → 打开目录** 选择该主机上的项目绝对路径（或拉起 Docker `--network none` 强隔离沙箱），打开后即可开启会话、多模型并行竞速 + `:ro` 只读校验或用原生 Android 瘦客户端扫码配对。
 
 另开中央机终端，按安装输出设置 CLI（以下为默认路径）：
 
@@ -30,19 +30,19 @@ export AGENT_STUDIO_ROOT="$HOME/.agent-studio/state"
 agent-studio status
 ```
 
-详见 [首次使用指南](docs/13-getting-started.md)：远程浏览器登录、可信私网的风险、接入检查、档案、CLI、重启与排错。请保留安装目录。
+详见 [首次使用指南](docs/13-getting-started.md)：远程浏览器登录、可信私网的风险、接入检查、档案、原生 Android 客户端、CLI、重启与排错。请保留安装目录。
 
-> **架构唯一真相源**：根系统地图 [kernel.yaml](kernel.yaml) / [KERNEL.md](KERNEL.md)（4 子系统无截断拆分：[daemon/KERNEL.md](daemon/KERNEL.md) · [packages/dsh-agent-studio/KERNEL.md](packages/dsh-agent-studio/KERNEL.md) · [packages/agent-studio-extensions/KERNEL.md](packages/agent-studio-extensions/KERNEL.md) · [packages/agent-studio-assistant/KERNEL.md](packages/agent-studio-assistant/KERNEL.md)）。
+> **架构唯一真相源**：根系统地图 [kernel.yaml](kernel.yaml) / [KERNEL.md](KERNEL.md)（5 子系统无截断拆分：[daemon/KERNEL.md](daemon/KERNEL.md) · [packages/dsh-agent-studio/KERNEL.md](packages/dsh-agent-studio/KERNEL.md) · [packages/agent-studio-extensions/KERNEL.md](packages/agent-studio-extensions/KERNEL.md) · [packages/agent-studio-assistant/KERNEL.md](packages/agent-studio-assistant/KERNEL.md) · [apps/android/KERNEL.md](apps/android/KERNEL.md)）。
 
-## 当前状态（v1.0 · 三层业务架构 Q13–Q19 + M1–M8）
+## 当前状态（v1.1 · 三层业务架构 Q13–Q22 + M1–M8 + 原生 Android 瘦客户端）
 
 | 模块 / 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| **四子系统内核与存储 v21** | 顶层系统地图 + `daemon` / `control_plane` / `extensions` / `assistant` 四子系统无环拆分（清零 `C18`/`C29` 告警，运行态维持单 SQLite / 单插件 / 单面板）；单 SQLite 原子事务演进至 Schema v21（[store.mjs](packages/dsh-agent-studio/store.mjs) + [schema.mjs](packages/agent-studio-extensions/schema.mjs) + [assistant/schema.mjs](packages/agent-studio-assistant/schema.mjs) 含 `run_history` / `run_events` 与 10 张 L1–L3 业务表含 `studio_assistant_tasks`、`hosts.transport IN ('ssh','daemon')`）；单版本 `Profile`（含 `harnesses`）、跨重启删除墓碑与 `K11` 自动留存裁剪 | **已完成并验证** |
-| **静态 Go `Host Daemon` & 容器外 `Egress Gateway`** | 零第三方依赖 Go 模块 [daemon/](daemon/)：`CGO_ENABLED=0` 双架构静态构建（`linux/amd64` + `linux/arm64`）、容器外 UDS `Egress Gateway`（默认拒绝 + 目标分流 + 外置 LLM/Git/MCP/Proxy/Forge 密文注入，密钥永不进容器）、Docker `--network none` 沙箱与机械 `:ro` Verifier 挂载、反向 `preview.sock` 隧道、5 后端 + **M8 声明式 ACP/NDJSON/Text CLI Harness** 进程保活与单调 `seq` 环形缓冲续播 | **已完成并验证**（Go `-race` + 双架构静态 ELF + Node↔Go 端到端） |
-| **Phase A（M1–M3 + D6-B + v0.8 UX）管理与审阅体验闭环** | M1 实时 SSE 事件流与多标签页 Web Locks 收件箱；M2 安全 `git worktree` / 沙箱克隆及 **批量安全清理已完成 Worktree**（`worktree prune`）；M3 电平触发 `agent.wait`、**D6-B 持久化 Run 日志与跨重启父子 Run 树/事件回放/工作区变更审阅卡**（`agent history/replay/diff`）；**多主机 4 列 Kanban 任务看板、全局 `Cmd+K` 命令面板与单次/舰队 Token·费用·时长汇总**（`agent usage`）；0 行修改 `dsh` 核心源码（`N4`） | **已完成并验证**（含 Chromium 真浏览器 E2E） |
-| **Phase B（M4–M6）自动化与交付闭环** | M4 GitHub + 自建 GitLab PR/CI 自动反应（防注入、受保护路径守卫、跨 `head_sha` 累计预算、禁自动合并）；M5 零打洞端口预览（Mode 5A 独立域 / Mode 5B 强 CSP、硬禁 `18080`、挂起瞬时 `410`）；M6 Cron/验签 Webhook Autopilot 与 Linux VFS `:ro` 物理只读 Verifier 编排 | **已完成并验证**（Node↔Go 集成 + 桌面 Tab + CLI/MCP） |
-| **Phase C（M7 + M7.2）随身审批与双向 IM 闭环** | 纯 Node 零第三方依赖 RFC 8291/8292 WebPush + 认证 Mobile PWA（`/agent-studio-mobile/`）；飞书 / Slack / Telegram 交互审批卡片（含 Telegram 免入站长轮询与 `answerCallbackQuery`）与钉钉 PWA 链接通知卡片（防 SSRF、零密文推送、单次 Nonce CAS、`#162` 高危回退 PWA）及 **M7.2 验签双向轻指令**（`/help` `/status` `/runs` `/dispatch` `/ask` `/cancel`，硬禁纯文本绕过 `#162` 审批） | **已完成并验证**（含 390×844 移动视口 Chromium E2E） |
+| **五子系统内核与存储 v22** | 顶层系统地图 + `daemon` / `control_plane` / `extensions` / `assistant` / `android` 五子系统无环拆分（清零 `C18`/`C29` 告警，运行态维持单 SQLite / 单插件 / 单面板）；单 SQLite 原子事务演进至 Schema v22（支持嵌套 `SAVEPOINT` 事务与 10 条热点复合二级索引，覆盖 `run_history` / `run_events` 与 10 张 L1–L3 业务表含 `studio_assistant_tasks`、`hosts.transport IN ('ssh','daemon')`）；单版本 `Profile`（含 `harnesses`）、跨重启删除墓碑与 `K11` 自动留存裁剪 | **已完成并验证** |
+| **静态 Go `Host Daemon` & 容器外 `Egress Gateway`** | 零第三方依赖 Go 模块 [daemon/](daemon/)：`CGO_ENABLED=0` 双架构静态构建（`linux/amd64` + `linux/arm64`）、容器外 UDS `Egress Gateway`（默认拒绝 + 目标分流 + 外置 LLM/Git/MCP/Proxy/Forge 密文注入，密钥永不进容器）、Docker `--network none` 沙箱与机械 `:ro` Verifier 挂载、反向 `preview.sock` 隧道、5 后端 + **M8 声明式 ACP/NDJSON/Text CLI Harness** 进程保活、O(1) 环形缓冲续播与异步 RPC panic 隔离 | **已完成并验证**（Go `-race` + 双架构静态 ELF + Node↔Go 端到端） |
+| **Phase A（M1–M3 + D6-B + 工程工作台）** | M1 实时 SSE 事件流与多标签页 Web Locks 收件箱；M2 安全 `git worktree` / 沙箱克隆及批量安全清理；M3 电平触发 `agent.wait`、**D6-B 持久化 Run 日志与跨重启父子 Run 树/事件回放/工作区变更审阅卡**；**多主机 4 列任务看板、渐进展开全量 Diff、并行竞速 → `:ro` 校验 → 晨间决策卡闭环、全局 `Cmd+K` 命令面板与单次/舰队 Token·费用汇总**；0 行修改 `dsh` 核心源码（`N4`） | **已完成并验证**（含 Chromium 真浏览器 E2E） |
+| **Phase B（M4–M6）自动化与交付闭环** | M4 GitHub + 自建 GitLab PR/CI 自动反应（防注入、受保护路径守卫、跨 `head_sha` 累计预算、禁自动合并）与可选只读语义 PR 导览；M5 零打洞端口预览（Mode 5A 独立域 / Mode 5B 强 CSP、硬禁 `18080`、挂起瞬时 `410`）；M6 Cron/验签 Webhook Autopilot 与 Linux VFS `:ro` 物理只读 Verifier 编排 | **已完成并验证**（Node↔Go 集成 + 桌面 Tab + CLI/MCP） |
+| **Phase C（M7 + M7.2 + Q22 原生 Android 瘦客户端）** | 纯原生 Kotlin + Jetpack Compose Android 瘦客户端 [apps/android/](apps/android/)（离线扫码配对、Keystore 加密仓、常驻前台 SSE 通知栏幂等审批 + 生物识别门禁、多通道切换、全双工 WebSocket PTY 终端、Diff Hunk、PR/CI、竞速与 `:ro` 校验、受控自托管 APK 签名校验更新，零本地引擎、零上游密文落盘）；同时保留纯 Node 零依赖 RFC 8291/8292 WebPush PWA 与飞书 / Slack / Telegram / 钉钉交互审批卡片及双向轻指令 | **已完成并验证**（Android CI 单测 + APK 构建 + Chromium 移动视口 E2E） |
 | **M8 声明式 ACP/CLI Harness & 三层业务架构（L1 助手 / L2 编排壳 / L3 执行底座）** | 内置 `grok-build` / `muse-code` / `cursor-cli` / `kimi-cli` / `pi-cli` 预设与 Profile 自定义 `harnesses`（零改代码复用 Go 原生 ACP/NDJSON 引擎与 `--network none` + 外置 `EgressGateway` 边界，并支持单会话 `studio:harness` 直驱）；**Layer 1 常驻个人助手**（`dsh-schedule` 管定时巡检、无工具 `dsh-auxiliary-model` 管外部事件只读分诊、长期记忆、注意力压缩与 Project 级 `BudgetLedger` + `llm/stream` 同步硬熔断）；**Layer 2 分离异步通用编排壳**（确定性 `op_id` 重启续跑、纯声明式零 `eval` 外部 Playbook 配置包与零活进程过夜检查点 `sleeping_awaiting_human`）；**DSH Super Agent** 接入带外 `studio-sandbox` 子代理与声明式 `studio_sandbox_batch`，严格机械无 shell / 无 workflow-vm / 无 web_fetch（`I3`）及 `#162` 禁自批/禁治理篡改门禁 | **已完成并验证**（Go `-race` + 真 `dsh 0.4.0-rc.1` 全链路实测 + 全面安全与并发审查修复） |
 | **多架构沙箱镜像与真机验收** | [Dockerfile](daemon/sandbox/Dockerfile) 与 [build-multiarch.sh](daemon/sandbox/build-multiarch.sh) 支持 `linux/amd64` + `linux/arm64`。已在 Linux arm64 跑通[双容器编程回归](daemon/sandbox/verify-coding-session.mjs)与[零 SSH 反向 WS 验收](daemon/sandbox/verify-zero-ssh.mjs) | **待跨主机、真实模型与外部 IM/Forge 真机实战** |
 

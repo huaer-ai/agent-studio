@@ -206,8 +206,51 @@ fun RaceAndVerifyScreen(
                     items(races, key = { it.raceId }) { race ->
                         RaceCard(
                             race = race,
+                            isSandbox = workspace.kind == "sandbox",
                             busy = busyAction != null,
                             onInspectDiff = { cand -> openCandidateDiff(race.raceId, cand) },
+                            onVerifyCandidate = { cand ->
+                                busyAction = "verify:${cand.id}"
+                                errorMsg = null
+                                notice = null
+                                scope.launch {
+                                    runCatching {
+                                        MobileMoatOps.verifyRace(repository.rpc, profile, workspace.workspaceId, race.raceId, candidateId = cand.id, backend = verifierBackend)
+                                    }.onSuccess {
+                                        notice = "已完成 ${cand.label.ifBlank { cand.backend }} 的 :ro 独立校验并更新决策卡"
+                                        reloadRaces()
+                                    }.onFailure { errorMsg = it.message ?: ":ro 校验失败" }
+                                    busyAction = null
+                                }
+                            },
+                            onVerifyAll = {
+                                busyAction = "verify-all:${race.raceId}"
+                                errorMsg = null
+                                notice = null
+                                scope.launch {
+                                    runCatching {
+                                        MobileMoatOps.verifyRace(repository.rpc, profile, workspace.workspaceId, race.raceId, candidateId = null, backend = verifierBackend)
+                                    }.onSuccess { res ->
+                                        notice = "已完成 ${res.results.size} 路候选 :ro 校验并推送晨间决策卡到收件箱"
+                                        reloadRaces()
+                                    }.onFailure { errorMsg = it.message ?: "批量 :ro 校验失败" }
+                                    busyAction = null
+                                }
+                            },
+                            onEmitDecisionCard = {
+                                busyAction = "card:${race.raceId}"
+                                errorMsg = null
+                                notice = null
+                                scope.launch {
+                                    runCatching {
+                                        MobileMoatOps.emitRaceDecisionCard(repository.rpc, profile, workspace.workspaceId, race.raceId)
+                                    }.onSuccess { card ->
+                                        notice = card.summary.ifBlank { "已生成晨间决策卡并送入收件箱" }
+                                        reloadRaces()
+                                    }.onFailure { errorMsg = it.message ?: "生成决策卡失败" }
+                                    busyAction = null
+                                }
+                            },
                             onAdopt = { cand -> adoptWinner(race.raceId, cand) },
                             onCleanup = { pendingCleanupRace = race },
                         )
@@ -351,113 +394,5 @@ fun RaceAndVerifyScreen(
             onAdopt = { adoptWinner(activeRaceId, activeCand) },
             onDismiss = { previewCand = null },
         )
-    }
-}
-
-@Composable
-private fun RaceCard(
-    race: ParallelRaceDto,
-    busy: Boolean,
-    onInspectDiff: (RaceCandidateDto) -> Unit,
-    onAdopt: (RaceCandidateDto) -> Unit,
-    onCleanup: () -> Unit,
-) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(race.prompt.take(72), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                Text(
-                    race.status,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = when (race.status) {
-                        "adopted" -> StudioColors.Ok
-                        "running" -> StudioColors.Accent
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-            }
-            for (c in race.candidates) {
-                val isWinner = race.adoptedCandidateId == c.id
-                Surface(
-                    color = if (isWinner) StudioColors.Ok.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(
-                                "${c.label.ifBlank { c.backend }}${if (isWinner) " [已采纳]" else ""}",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(c.state, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        val diffMeta = c.diffSummary?.let { "${it.changedFiles} 文件 (+${it.insertions}/-${it.deletions})" } ?: "等待变更"
-                        val costMeta = c.usageSummary?.costUsd?.takeIf { it > 0 }?.let { " · $${"%.3f".format(it)}" } ?: ""
-                        Text("$diffMeta$costMeta", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
-                        c.spawnError?.takeIf { it.isNotBlank() }?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        }
-                        if (c.wsReady && !c.removed) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(enabled = !busy, onClick = { onInspectDiff(c) }) { Text("查看 Diff") }
-                                if (race.adoptedCandidateId == null) {
-                                    FilledTonalButton(enabled = !busy, onClick = { onAdopt(c) }) { Text("采纳") }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (race.cleanedAt.isNullOrBlank()) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(enabled = !busy, onClick = onCleanup) { Text("清理临时 Worktree") }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun VerifierVerdictCard(vr: VerifierResultDto) {
-    val tone = when (vr.verdict) {
-        "pass" -> StudioColors.Ok
-        "fail" -> StudioColors.Danger
-        else -> StudioColors.Warn
-    }
-    Card(
-        colors = CardDefaults.cardColors(containerColor = tone.copy(alpha = 0.12f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("结论：${vr.verdict.uppercase()}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = tone)
-                Text(
-                    "exit=${vr.exitCode}${if (vr.costUsd > 0) " · $${"%.3f".format(vr.costUsd)}" else ""}",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-            Text(vr.summary, style = MaterialTheme.typography.bodySmall)
-            if (vr.findings.isNotEmpty()) {
-                Text("发现项 (${vr.findings.size})", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                for (f in vr.findings) {
-                    Text("• $f", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            if (vr.commandsRun.isNotEmpty()) {
-                Text("已执行命令", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                for (cmd in vr.commandsRun.take(8)) {
-                    Text("$ $cmd", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
-                }
-            }
-        }
     }
 }

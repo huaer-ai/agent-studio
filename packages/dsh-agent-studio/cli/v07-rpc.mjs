@@ -17,6 +17,7 @@ import {
 } from './workspace-scripts.mjs';
 import { createPullRequest, draftPullRequest, fetchPrCiLogs, mergePullRequest } from './pr-delivery.mjs';
 import { STUDIO_UX_RPC_METHODS, dispatchStudioUxRpc, isStudioUxRpc } from './studio-ux-rpc.mjs';
+import { RACE_VERIFY_RPC_METHODS, dispatchRaceVerifyRpc } from './parallel-race-verify.mjs';
 import { buildSuperAgentResumeSummary, ensureSuperAgentWorkspace } from './super-agent-cockpit.mjs';
 
 export const V07_RPC_METHODS = new Set([
@@ -46,6 +47,7 @@ export const V07_RPC_METHODS = new Set([
   'super_agent.status',
   'super_agent.resume',
   'super_agent.ensure_workspace',
+  ...RACE_VERIFY_RPC_METHODS,
   ...STUDIO_UX_RPC_METHODS,
 ]);
 
@@ -173,6 +175,7 @@ async function handleBatchRemoveWorktrees(principal, input, signal, { workspaces
 }
 
 export async function dispatchV07Rpc(method, input, signal, principal, deps) {
+  if (RACE_VERIFY_RPC_METHODS.includes(method)) return dispatchRaceVerifyRpc(method, input, signal, principal, deps);
   if (isStudioUxRpc(method)) return dispatchStudioUxRpc(method, input, signal, principal, deps);
   const { hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store } = deps;
   const journal = runLineage?.journal ?? null;

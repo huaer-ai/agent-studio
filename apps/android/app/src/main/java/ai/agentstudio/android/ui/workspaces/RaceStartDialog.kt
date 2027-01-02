@@ -1,8 +1,10 @@
 package ai.agentstudio.android.ui.workspaces
 
 import ai.agentstudio.android.ui.theme.StudioColors
+import ai.agentstudio.android.util.ParallelRaceDto
 import ai.agentstudio.android.util.RaceCandidateDto
 import ai.agentstudio.android.util.RaceDiffResultDto
+import ai.agentstudio.android.util.VerifierResultDto
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -12,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -179,4 +182,154 @@ fun ConfirmRaceCleanupDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
+}
+
+@Composable
+internal fun RaceCard(
+    race: ParallelRaceDto,
+    isSandbox: Boolean,
+    busy: Boolean,
+    onInspectDiff: (RaceCandidateDto) -> Unit,
+    onVerifyCandidate: (RaceCandidateDto) -> Unit,
+    onVerifyAll: () -> Unit,
+    onEmitDecisionCard: () -> Unit,
+    onAdopt: (RaceCandidateDto) -> Unit,
+    onCleanup: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(race.prompt.take(72), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text(
+                    race.status,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (race.status) {
+                        "adopted" -> StudioColors.Ok
+                        "running" -> StudioColors.Accent
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            for (c in race.candidates) {
+                val isWinner = race.adoptedCandidateId == c.id
+                val isRecommended = race.recommendedCandidateId == c.id && race.adoptedCandidateId == null
+                Surface(
+                    color = if (isWinner || isRecommended) StudioColors.Ok.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(
+                                buildString {
+                                    if (isRecommended) append("★ ")
+                                    append(c.label.ifBlank { c.backend })
+                                    if (isWinner) append(" [已采纳]") else if (isRecommended) append(" [推荐]")
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(c.state, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        val diffMeta = c.diffSummary?.let { "${it.changedFiles} 文件 (+${it.insertions}/-${it.deletions})" } ?: "等待变更"
+                        val costMeta = c.usageSummary?.costUsd?.takeIf { it > 0 }?.let { " · $${"%.3f".format(it)}" } ?: ""
+                        Text("$diffMeta$costMeta", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                        c.verifierResult?.let { vr ->
+                            val tone = when (vr.verdict) {
+                                "pass" -> StudioColors.Ok
+                                "fail" -> StudioColors.Danger
+                                else -> StudioColors.Warn
+                            }
+                            Text(
+                                ":ro ${vr.verdict.uppercase()} · ${vr.summary}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tone,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                            )
+                            for (f in vr.findings.take(2)) {
+                                Text("• $f", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                            }
+                        }
+                        c.spawnError?.takeIf { it.isNotBlank() }?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (c.wsReady && !c.removed) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(enabled = !busy, onClick = { onInspectDiff(c) }) { Text("查看 Diff") }
+                                if (isSandbox) {
+                                    OutlinedButton(enabled = !busy, onClick = { onVerifyCandidate(c) }) { Text(":ro 校验") }
+                                }
+                                if (race.adoptedCandidateId == null) {
+                                    FilledTonalButton(enabled = !busy, onClick = { onAdopt(c) }) { Text("采纳") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val hasReady = race.candidates.any { it.wsReady && !it.removed }
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (hasReady && isSandbox) {
+                    FilledTonalButton(enabled = !busy, onClick = onVerifyAll) { Text("全部 :ro 校验") }
+                }
+                if (hasReady) {
+                    OutlinedButton(enabled = !busy, onClick = onEmitDecisionCard) { Text("晨间决策卡") }
+                }
+                if (race.cleanedAt.isNullOrBlank()) {
+                    TextButton(enabled = !busy, onClick = onCleanup) { Text("清理临时 Worktree") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun VerifierVerdictCard(vr: VerifierResultDto) {
+    val tone = when (vr.verdict) {
+        "pass" -> StudioColors.Ok
+        "fail" -> StudioColors.Danger
+        else -> StudioColors.Warn
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = tone.copy(alpha = 0.12f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("结论：${vr.verdict.uppercase()}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = tone)
+                Text(
+                    "exit=${vr.exitCode}${if (vr.costUsd > 0) " · $${"%.3f".format(vr.costUsd)}" else ""}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            Text(vr.summary, style = MaterialTheme.typography.bodySmall)
+            if (vr.findings.isNotEmpty()) {
+                Text("发现项 (${vr.findings.size})", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                for (f in vr.findings) {
+                    Text("• $f", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (vr.commandsRun.isNotEmpty()) {
+                Text("已执行命令", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                for (cmd in vr.commandsRun.take(8)) {
+                    Text("$ $cmd", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                }
+            }
+        }
+    }
 }

@@ -33,7 +33,7 @@ export function loadWorkspaceRaces(store, workspaceId) {
   }
 }
 
-function saveWorkspaceRaces(store, workspaceId, races) {
+export function saveWorkspaceRaces(store, workspaceId, races) {
   requireThat(Boolean(store?.db), 'store-unavailable', 'store database unavailable');
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(raceKvKey(workspaceId), JSON.stringify(races.slice(0, MAX_RACES_PER_WS)));
