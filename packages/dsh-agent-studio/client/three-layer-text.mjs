@@ -131,7 +131,7 @@ export const THREE_LAYER_TEXT = {
     // Notify <-> Assistant switcher & Layer 1 Personal Assistant
     ntSubMobile: 'Mobile PWA & IM',
     ntSubAssistant: 'Assistant · Digest & Memory',
-    as1Title: 'Layer 1 Personal Assistant',
+    as1Title: 'Personal Assistant',
     as1Hint: 'Read-only external event triage (outside main chat history), zero-process overnight checkpoints, and long-term preferences.',
     as1DigestTitle: 'Morning & Attention Digest',
     as1DigestClear: 'All clear — no open triage items or sleeping overnight checkpoints.',
@@ -308,7 +308,7 @@ export const THREE_LAYER_TEXT = {
     },
     ntSubMobile: '移动 PWA 与 IM',
     ntSubAssistant: '个人助手 · 晨报与记忆',
-    as1Title: 'Layer 1 个人助手工作台',
+    as1Title: '个人助手工作台',
     as1Hint: '外部事件无工具只读分诊（不污染主对话历史）、零活进程过夜检查点，以及个人长期偏好记忆。',
     as1DigestTitle: '晨间摘要与注意力压缩',
     as1DigestClear: '一切平稳——暂无待处理分诊事件或过夜休眠检查点。',

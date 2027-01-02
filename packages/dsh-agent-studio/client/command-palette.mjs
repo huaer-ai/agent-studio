@@ -80,9 +80,9 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
   nav('nav-workspaces', tr('工作区与 Worktree', 'Workspaces & Worktrees'),
     tr('管理远程目录、隔离沙箱与 Worktree 清理', 'Manage remote folders, sandboxes & worktrees'),
     'workspaces sandbox worktree 工作区 沙箱', () => handlers.openTab?.('workspaces', { view: 'workspaces' }));
-  nav('nav-projects', tr('项目与全栈预算边界 (Layer 3)', 'Projects & Budget Boundaries (Layer 3)'),
+  nav('nav-projects', tr('项目与全栈预算边界', 'Projects & Budget Boundaries'),
     tr('创建项目、绑定工作区、配置单项目硬熔断与 Playbook 白名单', 'Group workspaces into Projects with USD caps & isolation'),
-    'projects budget boundary isolation 项目 预算 边界', () => handlers.openTab?.('workspaces', { view: 'projects' }));
+    'projects budget boundary isolation layer3 项目 预算 边界', () => handlers.openTab?.('workspaces', { view: 'projects' }));
   nav('nav-hosts', tr('执行主机池', 'Execution Hosts'),
     tr('查看在线主机、架构、Docker 与接入命令', 'Inspect connected hosts, arch & bootstrap'),
     'hosts daemon ssh ws 主机', () => handlers.openTab?.('hosts'));
@@ -95,15 +95,15 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
   nav('nav-autopilot', tr('Autopilot 与只读 Verifier', 'Autopilot & :ro Verifier'),
     tr('定时/Webhook 自动化规则与独立校验', 'Scheduled/Webhook rules & read-only verifier'),
     'autopilot verifier cron webhook 自动化 校验', () => handlers.openTab?.('autopilot', { view: 'rules' }));
-  nav('nav-workflows', tr('Playbook 与异步编排 (Layer 2)', 'Playbooks & Detached Workflows (Layer 2)'),
-    tr('导入零 eval 声明式 Playbook 配置包并启动可重启续跑的多阶段编排', 'Register declarative Playbooks and launch persistent WorkflowRuns'),
-    'playbook workflow orchestration dag pipeline 编排 工作流 模板', () => handlers.openTab?.('autopilot', { view: 'workflows' }));
-  nav('nav-notify', tr('移动端 PWA 与 IM 审批/指令', 'Mobile PWA & IM Commands'),
-    tr('WebPush、飞书 / Slack / Telegram / 钉钉渠道', 'WebPush & Feishu/Slack/Telegram/DingTalk'),
-    'notify mobile pwa im feishu slack telegram dingtalk 通知 审批 移动端', () => handlers.openTab?.('notify', { view: 'mobile' }));
-  nav('nav-assistant', tr('个人助手 · 晨报、检查点与长期记忆 (Layer 1)', 'Personal Assistant · Digest, Checkpoints & Memory (Layer 1)'),
-    tr('查看 I17 脱敏晨报、只读分诊队列、过夜检查点与长期偏好记忆', 'Morning digest, read-only triage queue, overnight checkpoints & memory'),
-    'assistant digest triage checkpoint memory overnight 助手 晨报 分诊 检查点 记忆 过夜', () => handlers.openTab?.('notify', { view: 'assistant' }));
+  nav('nav-workflows', tr('Playbook 与多阶段编排', 'Playbooks & Async Workflows'),
+    tr('导入声明式 Playbook 模板并启动可断点续跑的多阶段任务编排', 'Register declarative Playbooks and launch persistent WorkflowRuns'),
+    'playbook workflow orchestration dag pipeline layer2 编排 工作流 模板', () => handlers.openTab?.('autopilot', { view: 'workflows' }));
+  nav('nav-notify', tr('移动端与 IM 审批', 'Mobile & IM Approvals'),
+    tr('原生客户端、WebPush、飞书 / Slack / Telegram / 钉钉渠道', 'Native app, WebPush & Feishu/Slack/Telegram/DingTalk'),
+    'notify mobile pwa android im feishu slack telegram dingtalk 通知 审批 移动端', () => handlers.openTab?.('notify', { view: 'mobile' }));
+  nav('nav-assistant', tr('个人助手 · 晨报、检查点与记忆', 'Personal Assistant · Digest, Checkpoints & Memory'),
+    tr('查看脱敏晨报、只读分诊队列、过夜检查点与长期偏好记忆', 'Morning digest, read-only triage queue, overnight checkpoints & memory'),
+    'assistant digest triage checkpoint memory overnight layer1 助手 晨报 分诊 检查点 记忆 过夜', () => handlers.openTab?.('notify', { view: 'assistant' }));
 
   items.push({
     id: 'act-mobile-pwa',

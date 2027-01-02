@@ -9,7 +9,6 @@ import ai.agentstudio.android.data.TerminalSessionDto
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.AnsiTextParser
-import ai.agentstudio.android.util.MobileWireOps
 import ai.agentstudio.android.util.TerminalTransportMode
 import ai.agentstudio.android.util.TerminalWsClient
 import ai.agentstudio.android.util.TerminalWsEvent
@@ -199,7 +198,7 @@ fun TerminalScreen(
         }
         if (fellBackToPolling && transportMode == TerminalTransportMode.POLLING) {
             while (transportMode == TerminalTransportMode.POLLING && termId == id) {
-                runCatching { MobileWireOps.readTerminalLive(repository.rpc, profile, id, afterSeq = lastSeq) }
+                runCatching { repository.readTerminal(profile, id, afterSeq = lastSeq) }
                     .onSuccess { res ->
                         if (res.reset) {
                             if (isNearBottom) pendingAutoScroll = true
@@ -208,7 +207,7 @@ fun TerminalScreen(
                             if (isNearBottom) pendingAutoScroll = true
                             rawOutputBuf = (rawOutputBuf + res.content).takeLast(40_000)
                         }
-                        if (res.lastSeq > lastSeq) lastSeq = res.lastSeq
+                        if (res.seq > lastSeq) lastSeq = res.seq
                         if (res.closed) transportMode = TerminalTransportMode.EXITED
                     }
                     .onFailure { err -> errorMsg = err.message ?: "读取终端输出失败" }

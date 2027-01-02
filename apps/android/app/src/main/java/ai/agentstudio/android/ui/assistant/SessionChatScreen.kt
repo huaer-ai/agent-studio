@@ -10,23 +10,16 @@ import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import ai.agentstudio.android.data.ChatImageUpload
@@ -54,7 +47,6 @@ fun SessionChatScreen(
     onOpenSession: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
@@ -81,12 +73,13 @@ fun SessionChatScreen(
         mutableStateOf(snapshotCache?.loadDraft(profile.id, sessionId).orEmpty())
     }
     var attachments by remember { mutableStateOf<List<ChatImageUpload>>(emptyList()) }
+    var pendingMessages by remember(sessionId) { mutableStateOf<List<PendingChatMessage>>(emptyList()) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
     var forceFollowBottom by remember(sessionId) { mutableStateOf(true) }
 
     val hasLiveBubble = streamingLive && (liveText.isNotBlank() || liveReasoning.isNotBlank() || liveToolCalls.isNotEmpty())
-    val totalItems = messages.size + (if (hasLiveBubble) 1 else 0) + (if (hasMore) 1 else 0)
+    val totalItems = messages.size + pendingMessages.size + (if (hasLiveBubble) 1 else 0) + (if (hasMore) 1 else 0)
 
     val isNearBottom by remember {
         derivedStateOf {
@@ -127,6 +120,7 @@ fun SessionChatScreen(
                     hasMore = page.hasMore
                     nextBeforeSeq = page.nextBeforeSeq
                     messages = mapHistory(page.messages)
+                    pendingMessages = pendingMessages.filterNot { it.sent }
                     errorMsg = null
                 }
                 .onFailure { errorMsg = it.message ?: "读取对话历史失败" }
@@ -164,6 +158,7 @@ fun SessionChatScreen(
                     is ChatStreamEvent.Snapshot -> {
                         gotFrame = true; streamConnected = true; backoffMs = 1500L; errorMsg = null
                         messages = ev.data.messages
+                        pendingMessages = pendingMessages.filterNot { it.sent }
                         hasMore = ev.data.hasMore
                         nextBeforeSeq = ev.data.nextBeforeSeq ?: ev.data.messages.firstOrNull { it.seq > 0 }?.seq
                         running = ev.data.running
@@ -194,7 +189,12 @@ fun SessionChatScreen(
                         val incoming = ev.data
                         val idx = messages.indexOfFirst { it.seq == incoming.seq && incoming.seq > 0 }
                         messages = if (idx >= 0) messages.toMutableList().apply { set(idx, incoming) } else messages + incoming
+                        if (incoming.role == "user") {
+                            val echoed = incoming.text.trim()
+                            pendingMessages = pendingMessages.filterNot { it.sent || (echoed.isNotEmpty() && it.text == echoed) }
+                        }
                         if (incoming.role == "assistant") {
+                            pendingMessages = pendingMessages.filterNot { it.sent }
                             streamingLive = false; liveText = ""; liveReasoning = ""; liveToolCalls = emptyList()
                         }
                     }
@@ -296,24 +296,52 @@ fun SessionChatScreen(
             .onFailure { errorMsg = "当前设备未安装系统语音识别服务" }
     }
 
-    fun sendPromptText(promptText: String, imgs: List<ChatImageUpload>) {
-        val clean = promptText.trim()
-        if (clean.isEmpty() && imgs.isEmpty()) return
+    fun submitPending(item: PendingChatMessage) {
         sending = true
         errorMsg = null
         forceFollowBottom = true
+        pendingMessages = pendingMessages.map {
+            if (it.localId == item.localId) it.copy(failed = false, errorMessage = null) else it
+        }
         scope.launch {
-            runCatching { repository.sendChatPrompt(profile, sessionId, clean, imgs, mode = sendMode) }
+            runCatching { repository.sendChatPrompt(profile, sessionId, item.text, item.images, mode = item.mode) }
                 .onSuccess {
-                    draftText = ""
-                    snapshotCache?.saveDraft(profile.id, sessionId, "")
-                    attachments = emptyList()
+                    val alreadyEchoed = messages.takeLast(3).any { it.role == "user" && it.text.trim() == item.text && item.text.isNotEmpty() }
+                    pendingMessages = if (alreadyEchoed) {
+                        pendingMessages.filterNot { it.localId == item.localId }
+                    } else {
+                        pendingMessages.map {
+                            if (it.localId == item.localId) it.copy(sent = true, failed = false, errorMessage = null) else it
+                        }
+                    }
                     running = true
                     if (!streamConnected) loadHistoryFallback()
                 }
-                .onFailure { errorMsg = it.message ?: "发送失败" }
+                .onFailure { err ->
+                    val msg = err.message ?: "发送失败"
+                    errorMsg = msg
+                    pendingMessages = pendingMessages.map {
+                        if (it.localId == item.localId) it.copy(failed = true, errorMessage = msg) else it
+                    }
+                }
             sending = false
         }
+    }
+
+    fun sendPromptText(promptText: String, imgs: List<ChatImageUpload>) {
+        val clean = promptText.trim()
+        if (clean.isEmpty() && imgs.isEmpty()) return
+        val entry = PendingChatMessage(
+            localId = "opt-${System.currentTimeMillis()}-${pendingMessages.size}",
+            text = clean,
+            images = imgs,
+            mode = sendMode,
+        )
+        draftText = ""
+        snapshotCache?.saveDraft(profile.id, sessionId, "")
+        attachments = emptyList()
+        pendingMessages = pendingMessages + entry
+        submitPending(entry)
     }
 
     fun stopTurn() {
@@ -326,41 +354,16 @@ fun SessionChatScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(title.ifBlank { "对话 ${sessionId.take(8)}" }, maxLines = 1)
-                        val statusLabel = when {
-                            running && streamConnected -> "实时流式响应中"
-                            running -> "Agent 正在响应…"
-                            streamConnected -> "SSE 实时直连"
-                            else -> "已就绪"
-                        }
-                        Text(
-                            statusLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (running || streamConnected) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    TextButton(onClick = { showModelDialog = true }) { Text("模型") }
-                    TextButton(onClick = { showQueueDialog = true }) { Text("队列") }
-                    TextButton(onClick = { showForkDialog = true }) { Text("分叉") }
-                    if (running) {
-                        IconButton(onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            stopTurn()
-                        }) {
-                            Icon(Icons.Default.Stop, contentDescription = "停止", tint = StudioColors.Danger)
-                        }
-                    }
-                },
+            SessionChatTopBar(
+                title = title,
+                sessionId = sessionId,
+                running = running,
+                streamConnected = streamConnected,
+                onBack = onBack,
+                onOpenModels = { showModelDialog = true },
+                onOpenQueue = { showQueueDialog = true },
+                onOpenFork = { showForkDialog = true },
+                onStop = { stopTurn() },
             )
         },
     ) { padding ->
@@ -376,7 +379,7 @@ fun SessionChatScreen(
             }
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                if (messages.isEmpty() && !hasLiveBubble && !loading) {
+                if (messages.isEmpty() && pendingMessages.isEmpty() && !hasLiveBubble && !loading) {
                     EmptyChatStarterView(title = title, onPickPrompt = { starter -> sendPromptText(starter, emptyList()) })
                 } else {
                     LazyColumn(
@@ -397,6 +400,14 @@ fun SessionChatScreen(
                         itemsIndexed(messages, key = { idx, it -> "${it.seq}_${it.role}_$idx" }) { _, msg ->
                             RichMessageBubble(msg)
                         }
+                        items(pendingMessages, key = { it.localId }) { pending ->
+                            OptimisticUserBubble(
+                                pending = pending,
+                                retrying = sending,
+                                onRetry = { submitPending(pending) },
+                                onDiscard = { pendingMessages = pendingMessages.filterNot { it.localId == pending.localId } },
+                            )
+                        }
                         if (hasLiveBubble) {
                             item(key = "live-streaming-draft") {
                                 StreamingDraftBubble(text = liveText, reasoning = liveReasoning, toolCalls = liveToolCalls)
@@ -405,25 +416,11 @@ fun SessionChatScreen(
                     }
                 }
 
-                androidx.compose.animation.AnimatedVisibility(
+                ChatScrollToBottomPill(
                     visible = !isNearBottom && totalItems > 0,
-                    enter = fadeIn() + slideInVertically { it / 2 },
-                    exit = fadeOut() + slideOutVertically { it / 2 },
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
-                ) {
-                    ElevatedButton(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            scope.launch { if (totalItems > 0) runCatching { listState.animateScrollToItem(totalItems - 1) } }
-                        },
-                        shape = RoundedCornerShape(20.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    ) {
-                        Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.size(4.dp))
-                        Text(if (hasLiveBubble) "正在输出 · 回到底部" else "回到底部", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
+                    hasLiveBubble = hasLiveBubble,
+                    onClick = { scope.launch { if (totalItems > 0) runCatching { listState.animateScrollToItem(totalItems - 1) } } },
+                )
             }
 
             ChatComposerBar(
@@ -444,32 +441,17 @@ fun SessionChatScreen(
         }
     }
 
-    if (showModelDialog) {
-        ModelSwitcherDialog(
-            profile = profile, repository = repository, sessionId = sessionId,
-            onDismiss = { showModelDialog = false },
-            onSwitched = { msg -> showModelDialog = false; infoBanner = msg },
-            onForkToNewSession = { res ->
-                showModelDialog = false
-                if (res.sessionId.isNotBlank()) onOpenSession(res.sessionId, res.title)
-            },
-        )
-    }
-    if (showQueueDialog) {
-        PromptQueueDialog(
-            profile = profile, repository = repository, sessionId = sessionId,
-            onDismiss = { showQueueDialog = false },
-            onSteered = { running = true; infoBanner = "已插队发送排队指令" },
-        )
-    }
-    if (showForkDialog) {
-        SessionForkDialog(
-            profile = profile, repository = repository, sessionId = sessionId, currentTitle = title,
-            onDismiss = { showForkDialog = false },
-            onForked = { res ->
-                showForkDialog = false
-                if (res.sessionId.isNotBlank()) onOpenSession(res.sessionId, res.title)
-            },
-        )
-    }
+    SessionChatDialogsHost(
+        profile = profile,
+        repository = repository,
+        sessionId = sessionId,
+        title = title,
+        showModelDialog = showModelDialog,
+        showQueueDialog = showQueueDialog,
+        showForkDialog = showForkDialog,
+        onDismissAll = { showModelDialog = false; showQueueDialog = false; showForkDialog = false },
+        onModelSwitched = { msg -> infoBanner = msg },
+        onSteered = { running = true; infoBanner = "已插队发送排队指令" },
+        onOpenSession = onOpenSession,
+    )
 }

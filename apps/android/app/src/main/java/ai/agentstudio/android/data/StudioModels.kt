@@ -339,9 +339,25 @@ data class TerminalReadResponse(
     val text: String = "",
     val seq: Int = 0,
     val closed: Boolean = false,
+    val reset: Boolean = false,
 ) {
     val content: String get() = output.ifEmpty { text }
 }
+
+data class TriagePromoteResult(
+    val promoted: Boolean = false,
+    val mode: String = "assistant",
+    val sessionId: String? = null,
+    val workflowRunId: String? = null,
+    val needsAssistantSession: Boolean = false,
+    val message: String = "",
+)
+
+data class RunReplayEntry(
+    val seq: Int = 0,
+    val kind: String = "",
+    val text: String = "",
+)
 
 @Serializable
 data class PreviewSessionDto(

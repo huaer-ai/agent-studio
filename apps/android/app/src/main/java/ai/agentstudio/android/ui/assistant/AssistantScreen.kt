@@ -7,7 +7,6 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileMoatOps
-import ai.agentstudio.android.util.MobileWireOps
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -64,7 +63,7 @@ fun AssistantScreen(
         loading = true
         if (clearError) errText = null
         refreshJob = scope.launch {
-            runCatching { MobileWireOps.loadAssistantLive(repository.rpc, profile) }
+            runCatching { repository.loadAssistant(profile) }
                 .onSuccess {
                     snapshot = it
                     snapshotCache?.saveAssistant(profile.id, it)
@@ -267,7 +266,7 @@ fun AssistantScreen(
                                     checked = sc.enabled,
                                     onCheckedChange = { on ->
                                         scope.launch {
-                                            runCatching { MobileWireOps.toggleScheduleLive(repository.rpc, profile, sc.id, on) }
+                                            runCatching { repository.toggleSchedule(profile, sc.id, on) }
                                                 .onSuccess { refresh() }
                                                 .onFailure { errText = it.message ?: "切换定时状态失败" }
                                         }
@@ -340,7 +339,7 @@ fun AssistantScreen(
             onCreate = { title, prompt, interval ->
                 modal = null
                 scope.launch {
-                    runCatching { MobileWireOps.createScheduleLive(repository.rpc, profile, title, prompt, interval) }
+                    runCatching { repository.createSchedule(profile, title, prompt, interval) }
                         .onSuccess { refresh() }
                         .onFailure { errText = it.message ?: "创建定时任务失败" }
                 }

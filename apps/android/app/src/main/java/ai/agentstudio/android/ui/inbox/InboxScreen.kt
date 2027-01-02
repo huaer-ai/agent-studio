@@ -47,7 +47,6 @@ import ai.agentstudio.android.data.TriageItemDto
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.BiometricGate
 import ai.agentstudio.android.util.LocalSnapshotCache
-import ai.agentstudio.android.util.MobileLiveOps
 import ai.agentstudio.android.util.MobileWireOps
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -95,7 +94,7 @@ fun InboxScreen(
         loading = true
         if (clearError) errorMsg = null
         reloadJob = scope.launch {
-            runCatching { MobileWireOps.loadInboxLive(repository.rpc, profile) }
+            runCatching { repository.loadInbox(profile) }
                 .onSuccess {
                     snapshot = it
                     syncedAtMs = System.currentTimeMillis()
@@ -117,7 +116,7 @@ fun InboxScreen(
             busyKey = "$approvalId:$normalized"
             errorMsg = null
             scope.launch {
-                runCatching { MobileWireOps.decideApprovalLive(repository.rpc, profile, run.runId, approvalId, normalized) }
+                runCatching { repository.decideApproval(profile, run.runId, approvalId, normalized) }
                     .onSuccess { reload() }
                     .onFailure { errorMsg = it.message ?: "审批提交失败" }
                 busyKey = null
@@ -144,7 +143,7 @@ fun InboxScreen(
         busyKey = cp.checkpointId
         errorMsg = null
         scope.launch {
-            runCatching { MobileWireOps.actCheckpointLive(repository.rpc, profile, cp.checkpointId, resume = true, allowHeadDrift = allowDrift) }
+            runCatching { repository.actCheckpoint(profile, cp.checkpointId, resume = true, allowHeadDrift = allowDrift) }
                 .onSuccess { reload() }
                 .onFailure { err ->
                     val code = (err as? StudioRpcException)?.code
@@ -249,7 +248,7 @@ fun InboxScreen(
                         onDismiss = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch {
-                                runCatching { MobileWireOps.resolveTriageLive(repository.rpc, profile, item.triageId, "dismissed") }
+                                runCatching { repository.resolveTriage(profile, item.triageId, "dismissed") }
                                     .onSuccess { reload() }
                                     .onFailure { errorMsg = it.message ?: "忽略分诊失败" }
                             }
@@ -259,7 +258,7 @@ fun InboxScreen(
                             noticeMsg = null
                             errorMsg = null
                             scope.launch {
-                                runCatching { MobileLiveOps.promoteTriageLive(repository.rpc, profile, item.triageId, "assistant") }
+                                runCatching { repository.promoteTriage(profile, item.triageId, "assistant") }
                                     .onSuccess { res ->
                                         reload()
                                         when {
@@ -341,7 +340,7 @@ fun InboxScreen(
                         cancelConfirmCp = null
                         busyKey = cp.checkpointId
                         scope.launch {
-                            runCatching { MobileWireOps.actCheckpointLive(repository.rpc, profile, cp.checkpointId, resume = false) }
+                            runCatching { repository.actCheckpoint(profile, cp.checkpointId, resume = false) }
                                 .onSuccess { reload() }
                                 .onFailure { errorMsg = it.message ?: "取消检查点失败" }
                             busyKey = null

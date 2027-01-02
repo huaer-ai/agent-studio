@@ -51,7 +51,7 @@ class ApprovalActionReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 withTimeout(8_000L) {
-                    MobileWireOps.decideApprovalLive(app.rpcClient, profile, runId, approvalId, decision)
+                    app.repository.decideApproval(profile, runId, approvalId, decision)
                 }
                 if (notifId >= 0) {
                     context.getSystemService(NotificationManager::class.java)?.cancel(notifId)

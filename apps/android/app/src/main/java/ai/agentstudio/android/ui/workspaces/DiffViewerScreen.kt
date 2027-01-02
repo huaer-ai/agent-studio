@@ -81,8 +81,7 @@ fun DiffViewerScreen(
         errorMsg = null
         scope.launch {
             runCatching {
-                MobileWireOps.loadGitDiffLive(
-                    rpc = repository.rpc,
+                repository.loadGitDiff(
                     profile = profile,
                     workspaceId = workspace.workspaceId,
                     filePath = file.path,
@@ -101,7 +100,7 @@ fun DiffViewerScreen(
         errorMsg = null
         selectedLineKeys = emptySet()
         scope.launch {
-            runCatching { MobileWireOps.loadGitStatusLive(repository.rpc, profile, workspace.workspaceId) }
+            runCatching { repository.loadGitStatus(profile, workspace.workspaceId) }
                 .onSuccess { st ->
                     branch = st.branch
                     files = st.allFiles
