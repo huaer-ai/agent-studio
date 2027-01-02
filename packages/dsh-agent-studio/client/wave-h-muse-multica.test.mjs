@@ -5,6 +5,7 @@ import {
   createMuseAssistantDrawer, createMulticaSidebar, createWorkHubTab,
   mhBuildScheduledItems, mhExtractAssistantIdentity,
 } from './hosts-tab.mjs';
+import { mdAppendProgressNote } from './multica-work-inbox.mjs';
 import { createAssistantPanel } from './assistant-panel.mjs';
 import { installSidebarWorkbench } from './sidebar-workbench.mjs';
 import { TEXT } from './i18n.mjs';
@@ -412,4 +413,15 @@ test('Wave H3: Multica Kanban Board switches List/Board, groups 4 columns, suppo
   tree = h.render(h.React.createElement(WorkHub, props));
   await byId(tree, 'kb-quick-form-needs_you').props.onSubmit({ preventDefault() {} });
   assert.ok(calls.some(([m, p]) => m === 'task.create' && p.title === '确认线上发布窗口' && p.status === 'waiting_human' && p.project_id === 'prj-app'));
+});
+
+test('Wave V2: mdAppendProgressNote drops oldest whole entries on boundary without mid-word slicing', () => {
+  const first = mdAppendProgressNote('', 'first note', '09:00', 80);
+  assert.equal(first, '[09:00] first note');
+  const second = mdAppendProgressNote(first, 'second note', '09:05', 80);
+  assert.equal(second, '[09:00] first note · [09:05] second note');
+  const third = mdAppendProgressNote(second, 'third note that pushes over budget', '09:10', 60);
+  assert.ok(third.startsWith('[09:05] ') || third.startsWith('[09:10] '), `must drop whole oldest entry, got: ${third}`);
+  assert.ok(third.includes('[09:10] third note that pushes over budget'));
+  assert.ok(third.length <= 60);
 });

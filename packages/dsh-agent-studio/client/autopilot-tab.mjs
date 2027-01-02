@@ -196,7 +196,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
               ...backendChoices.map(b => h('option', { key: b, value: b }, b)))),
           h(Field, { label: t.autopilotCoderPrompt },
             h(TextInput, { value: form.coder_prompt, onChange: v => set('coder_prompt', v), placeholder: t.apCoderPromptPh ?? 'Run tests and fix regressions', testId: 'autopilot-coder-prompt' })),
-          h(Field, { label: t.apPlaybookId ?? 'Layer 2 Playbook (optional)', wide: true },
+          h(Field, { label: t.apPlaybookId ?? 'Playbook (optional)', wide: true },
             h('select', { className: 'as-input', value: form.playbook_id, 'data-testid': 'autopilot-playbook-id', onChange: e => set('playbook_id', e.target.value) },
               h('option', { value: '' }, t.apPlaybookDirectOpt ?? 'Direct Coder → Verifier (no playbook)'),
               ...(form.playbook_id && !playbooks.some(pb => pb.playbook_id === form.playbook_id)

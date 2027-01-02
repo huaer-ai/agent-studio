@@ -1,7 +1,7 @@
 // Multica-style 2-Column Task Detail & Right Properties/Artifacts/Cost Inspector (Wave H/J).
 // Inlined into /agent-studio-assets/hosts-tab.mjs via multica-work-hub.mjs; top-level prefix `md` / `MD_`.
 import {
-  mdCollectWorkflowRunIds, mdDateInputVal, mdFmtCost, mdFmtDuration, mdFmtShortDate,
+  mdAppendProgressNote, mdCollectWorkflowRunIds, mdDateInputVal, mdFmtCost, mdFmtDuration, mdFmtShortDate,
   mdFormatTraceLine, mdIsOverdue, mdRunCost, mdRunLabel, mdRunTone, mdShortKey,
 } from './multica-work-inbox.mjs';
 
@@ -152,9 +152,9 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
       const msg = replyText.trim();
       if (!msg) return undefined;
       const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const merged = task.progress_note ? `${task.progress_note} · [${stamp}] ${msg}` : `[${stamp}] ${msg}`;
+      const nextNote = mdAppendProgressNote(task.progress_note, msg, stamp, 7800);
       return runAction(async () => {
-        const res = await onUpdate(task.task_id, { progress_note: merged.slice(-1150) });
+        const res = await onUpdate(task.task_id, { progress_note: nextNote });
         if (res && res.ok === false) return res;
         setReplyText('');
         return res;

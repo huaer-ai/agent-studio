@@ -2,9 +2,11 @@ package ai.agentstudio.android
 
 import androidx.compose.ui.graphics.Color
 import ai.agentstudio.android.data.AgentRunDto
+import ai.agentstudio.android.data.ApprovalOpId
 import ai.agentstudio.android.data.ConsoleProfile
 import ai.agentstudio.android.data.InboxSnapshot
 import ai.agentstudio.android.data.PendingApprovalDto
+import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.StudioRpcClient
 import ai.agentstudio.android.util.AnsiTextParser
 import ai.agentstudio.android.util.AppUpdater
@@ -15,7 +17,6 @@ import ai.agentstudio.android.util.DiffLineKind
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MarkdownParser
 import ai.agentstudio.android.util.MdBlock
-import ai.agentstudio.android.util.MobileLiveOps
 import ai.agentstudio.android.util.MobileMoatOps
 import ai.agentstudio.android.util.MobileWireOps
 import ai.agentstudio.android.util.TerminalWsClient
@@ -92,28 +93,32 @@ class WaveSWireContractTest {
                 }
             },
         ) { rpc, profile ->
-            // 1. Inbox approval detail + allow normalization + SHA-256 op_id
-            val inbox = MobileWireOps.loadInboxLive(rpc, profile)
+            val repo = StudioRepository(rpc)
+            // 1. Inbox approval detail + allow normalization + unified canonical SHA-256 op_id (I24/Q23)
+            val inbox = repo.loadInbox(profile)
             assertEquals(1, inbox.pendingApprovalRuns.size)
             assertEquals("shell", inbox.pendingApprovalRuns[0].pendingApproval?.tool)
             assertEquals("npm test", inbox.pendingApprovalRuns[0].pendingApproval?.command)
 
-            MobileWireOps.decideApprovalLive(rpc, profile, "r1", "ap1", "approve")
+            repo.decideApproval(profile, "r1", "ap1", "approve")
             val approvePayload = Json.parseToJsonElement(capturedPayloads["/agent-studio-rpc/agent.control"]!!)
                 .jsonObject["payload"]!!.jsonObject
             assertEquals("allow", approvePayload["decision"]?.jsonPrimitive?.content)
-            assertTrue(approvePayload["op_id"]!!.jsonPrimitive.content.startsWith("android:"))
-            assertEquals(48, approvePayload["op_id"]!!.jsonPrimitive.content.length)
+            val expectedOpId = ApprovalOpId.forApproval("r1", "ap1", "allow")
+            assertEquals(expectedOpId, approvePayload["op_id"]?.jsonPrimitive?.content)
+            assertEquals(expectedOpId, MobileWireOps.deterministicApprovalOpId("r1", "ap1", "approve"))
+            assertTrue(expectedOpId.startsWith("android:"))
+            assertEquals(48, expectedOpId.length)
 
             // 2. Triage resolve sends `state`, not `resolution`
-            MobileWireOps.resolveTriageLive(rpc, profile, "t1", "archived")
+            repo.resolveTriage(profile, "t1", "archived")
             val triagePayload = Json.parseToJsonElement(capturedPayloads["/agent-studio-rpc/triage.resolve"]!!)
                 .jsonObject["payload"]!!.jsonObject
             assertEquals("dismissed", triagePayload["state"]?.jsonPrimitive?.content)
             assertFalse(triagePayload.containsKey("resolution"))
 
             // 3. Git status object branch + dual staged/unstaged split + untracked kind
-            val gitStatus = MobileWireOps.loadGitStatusLive(rpc, profile, "w1")
+            val gitStatus = repo.loadGitStatus(profile, "w1")
             assertEquals("feat/wave-s", gitStatus.branch)
             assertEquals(3, gitStatus.allFiles.size)
             assertTrue(gitStatus.allFiles.any { it.path == "src/a.kt" && it.staged })
@@ -121,22 +126,22 @@ class WaveSWireContractTest {
             assertTrue(gitStatus.allFiles.any { it.path == "new.txt" && it.untracked })
 
             // 4. Git diff parses `text` field
-            val diff = MobileWireOps.loadGitDiffLive(rpc, profile, "w1", "src/a.kt")
+            val diff = repo.loadGitDiff(profile, "w1", "src/a.kt")
             assertTrue(diff.unifiedDiff.contains("+++x"))
 
             // 5. Terminal read parses `chunks` array
-            val term = MobileWireOps.readTerminalLive(rpc, profile, "tm1", afterSeq = 3)
+            val term = repo.readTerminal(profile, "tm1", afterSeq = 3)
             assertEquals("hello world\n", term.content)
-            assertEquals(5, term.lastSeq)
+            assertEquals(5, term.seq)
             assertFalse(term.closed)
 
             // 6. Preview list parses top-level JSON array
-            val previews = MobileWireOps.listPreviewsLive(rpc, profile, "w1")
+            val previews = repo.listPreviews(profile, "w1")
             assertEquals(1, previews.size)
             assertEquals(3000, previews[0].targetPort)
 
             // 7. Assistant memories (`entries`) & schedules (`schedule_id`/`active`/`every`/`interval_minutes`)
-            val assistant = MobileWireOps.loadAssistantLive(rpc, profile)
+            val assistant = repo.loadAssistant(profile)
             assertEquals(1, assistant.memories.size)
             assertEquals("Concise", assistant.memories[0].value)
             assertEquals(2, assistant.schedules.size)
@@ -145,13 +150,13 @@ class WaveSWireContractTest {
             assertEquals("sc2", assistant.schedules[1].id)
             assertFalse(assistant.schedules[1].enabled)
 
-            MobileWireOps.createScheduleLive(rpc, profile, "Ping", "Check status", 30)
+            repo.createSchedule(profile, "Ping", "Check status", 30)
             val createSchedPayload = Json.parseToJsonElement(capturedPayloads["/agent-studio-rpc/assistant.schedule.create"]!!)
                 .jsonObject["payload"]!!.jsonObject
             assertEquals("every", createSchedPayload["kind"]?.jsonPrimitive?.content)
             assertEquals("30", createSchedPayload["interval_minutes"]?.jsonPrimitive?.content)
 
-            MobileWireOps.toggleScheduleLive(rpc, profile, "sc1", false)
+            repo.toggleSchedule(profile, "sc1", false)
             val toggleSchedPayload = Json.parseToJsonElement(capturedPayloads["/agent-studio-rpc/assistant.schedule.update"]!!)
                 .jsonObject["payload"]!!.jsonObject
             assertEquals("sc1", toggleSchedPayload["schedule_id"]?.jsonPrimitive?.content)
@@ -364,10 +369,10 @@ class WaveSWireContractTest {
             try {
                 val origin = errServer.url("/").toString().trimEnd('/')
                 val profile = ConsoleProfile(id = "c-err", name = "Err", origin = origin, token = "tok")
-                val rpc = StudioRpcClient()
-                assertTrue(runCatching { MobileWireOps.loadInboxLive(rpc, profile) }.isFailure)
-                assertTrue(runCatching { MobileLiveOps.loadWorkspacesLive(rpc, profile) }.isFailure)
-                assertTrue(runCatching { MobileWireOps.loadAssistantLive(rpc, profile) }.isFailure)
+                val repo = StudioRepository(StudioRpcClient())
+                assertTrue(runCatching { repo.loadInbox(profile) }.isFailure)
+                assertTrue(runCatching { repo.loadWorkspaces(profile) }.isFailure)
+                assertTrue(runCatching { repo.loadAssistant(profile) }.isFailure)
             } finally {
                 errServer.shutdown()
             }
@@ -384,7 +389,8 @@ class WaveSWireContractTest {
                     }
                 },
             ) { rpc, profile ->
-                val promoted = MobileLiveOps.promoteTriageLive(rpc, profile, "tri-1", "assistant")
+                val repo = StudioRepository(rpc)
+                val promoted = repo.promoteTriage(profile, "tri-1", "assistant")
                 assertTrue(promoted.promoted)
                 assertEquals("sess-promote-1", promoted.sessionId)
                 val reqPayload = Json.parseToJsonElement(captured["/agent-studio-rpc/triage.promote"]!!)
@@ -392,7 +398,7 @@ class WaveSWireContractTest {
                 assertEquals("tri-1", reqPayload["triage_id"]?.jsonPrimitive?.content)
                 assertEquals("assistant", reqPayload["mode"]?.jsonPrimitive?.content)
 
-                val replay = MobileLiveOps.loadRunReplayLive(rpc, profile, "run-1")
+                val replay = repo.loadRunReplay(profile, "run-1")
                 assertEquals(1, replay.size)
                 assertFalse(replay[0].text.contains("secret_token_xyz999"))
             }

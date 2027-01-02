@@ -86,7 +86,7 @@ fun PreviewWebScreen(
         scope.launch {
             runCatching {
                 repository.rpc.authenticate(profile)
-                MobileWireOps.listPreviewsLive(repository.rpc, profile, workspace.workspaceId)
+                repository.listPreviews(profile, workspace.workspaceId)
             }.onSuccess { list ->
                 previews = list
                 val picked = selectPort?.let { p -> list.lastOrNull { it.targetPort == p } }

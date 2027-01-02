@@ -2,15 +2,14 @@ package ai.agentstudio.android.ui.workspaces
 
 import ai.agentstudio.android.data.AgentRunDto
 import ai.agentstudio.android.data.ConsoleProfile
+import ai.agentstudio.android.data.RunReplayEntry
 import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.data.WorkspacesSnapshot
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileGitOps
-import ai.agentstudio.android.util.MobileLiveOps
 import ai.agentstudio.android.util.MobileWireOps
-import ai.agentstudio.android.util.RunReplayEntry
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -57,7 +56,7 @@ fun WorkspacesScreen(
         loading = true
         errorMsg = null
         scope.launch {
-            runCatching { MobileLiveOps.loadWorkspacesLive(repository.rpc, profile) }
+            runCatching { repository.loadWorkspaces(profile) }
                 .onSuccess {
                     snapshot = it
                     snapshotCache?.saveWorkspaces(profile.id, it)
@@ -163,7 +162,7 @@ fun WorkspacesScreen(
                                         errorMsg = null
                                         noticeMsg = null
                                         scope.launch {
-                                            runCatching { MobileLiveOps.reconnectWorkspaceLive(repository.rpc, profile, ws.workspaceId) }
+                                            runCatching { repository.reconnectWorkspace(profile, ws.workspaceId) }
                                                 .onSuccess {
                                                     noticeMsg = "已触发 ${ws.name} 重连"
                                                     reload()
@@ -333,7 +332,7 @@ private fun RunReplayDialog(
     LaunchedEffect(run.runId) {
         loading = true
         err = null
-        runCatching { MobileLiveOps.loadRunReplayLive(repository.rpc, profile, run.runId) }
+        runCatching { repository.loadRunReplay(profile, run.runId) }
             .onSuccess { entries = it }
             .onFailure { err = it.message ?: "读取运行日志失败" }
         loading = false

@@ -149,7 +149,7 @@ export class AssistantTaskService {
 
     const notes = cleanOptionalText(input.notes, 'notes', 2000, { preserveNewlines: true }) ?? '';
     const nextStep = cleanOptionalText(input.next_step, 'next_step', 400) ?? '';
-    const progressNote = cleanOptionalText(input.progress_note, 'progress_note', 1200) ?? '';
+    const progressNote = cleanOptionalText(input.progress_note, 'progress_note', 8000) ?? '';
     const projectId = cleanOptionalId(input.project_id, 'project_id', 128) ?? null;
     const envId = cleanOptionalId(input.environment_id, 'environment_id', 128) ?? null;
     const sessionId = cleanOptionalId(input.session_id, 'session_id', 160) ?? null;
@@ -242,7 +242,7 @@ export class AssistantTaskService {
 
     const nextNotes = patch.notes !== undefined ? cleanOptionalText(patch.notes, 'notes', 2000, { preserveNewlines: true }) : existing.notes;
     const nextStep = patch.next_step !== undefined ? cleanOptionalText(patch.next_step, 'next_step', 400) : existing.next_step;
-    const nextProgress = patch.progress_note !== undefined ? cleanOptionalText(patch.progress_note, 'progress_note', 1200) : existing.progress_note;
+    const nextProgress = patch.progress_note !== undefined ? cleanOptionalText(patch.progress_note, 'progress_note', 8000) : existing.progress_note;
     const nextProject = patch.project_id !== undefined ? cleanOptionalId(patch.project_id, 'project_id', 128) : existing.project_id;
     const nextEnv = patch.environment_id !== undefined ? cleanOptionalId(patch.environment_id, 'environment_id', 128) : existing.environment_id;
     const nextSession = patch.session_id !== undefined ? cleanOptionalId(patch.session_id, 'session_id', 160) : existing.session_id;

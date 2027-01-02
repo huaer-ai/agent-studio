@@ -385,22 +385,39 @@ private fun MarkdownBody(text: String) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
                 }
                 is MdBlock.Table -> {
+                    val colCount = maxOf(block.headers.size, block.rows.maxOfOrNull { it.size } ?: 0)
+                    val colWidths = remember(block.headers, block.rows) {
+                        List(colCount) { col ->
+                            val headerLen = block.headers.getOrNull(col)?.length ?: 0
+                            val maxRowLen = block.rows.maxOfOrNull { it.getOrNull(col)?.length ?: 0 } ?: 0
+                            (maxOf(headerLen, maxRowLen).coerceIn(4, 24) * 8 + 18).dp
+                        }
+                    }
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerLowest,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(Modifier.horizontalScroll(rememberScrollState()).padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                for (cell in block.headers) {
-                                    Text(cell, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                for (c in 0 until colCount) {
+                                    Text(
+                                        text = block.headers.getOrNull(c).orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.width(colWidths[c]),
+                                    )
                                 }
                             }
                             HorizontalDivider()
                             for (row in block.rows) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    for (cell in row) {
-                                        Text(cell, style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    for (c in 0 until colCount) {
+                                        Text(
+                                            text = row.getOrNull(c).orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.width(colWidths[c]),
+                                        )
                                     }
                                 }
                             }

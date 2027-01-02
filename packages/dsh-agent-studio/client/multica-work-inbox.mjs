@@ -63,6 +63,19 @@ export function mdCollectWorkflowRunIds(wf) {
   return ids;
 }
 
+export function mdAppendProgressNote(existing, message, stamp, maxLen = 7800) {
+  const cleanMsg = String(message ?? '').replace(/\s+/g, ' ').trim();
+  if (!cleanMsg) return String(existing ?? '').trim();
+  const entry = `[${stamp}] ${cleanMsg}`;
+  const parts = String(existing ?? '').split(/\s+·\s+/).map(s => s.trim()).filter(Boolean);
+  parts.push(entry);
+  while (parts.length > 1 && parts.join(' · ').length > maxLen) {
+    parts.shift();
+  }
+  const joined = parts.join(' · ');
+  return joined.length > maxLen ? joined.slice(0, maxLen) : joined;
+}
+
 export function createMulticaWorkInbox({ React, Badge, Button, Empty }) {
   const h = React.createElement;
 

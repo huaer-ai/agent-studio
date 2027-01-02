@@ -1,5 +1,7 @@
 package ai.agentstudio.android.ui.assistant
 
+import android.graphics.BitmapFactory
+import android.util.Base64
 import ai.agentstudio.android.data.ChatImageUpload
 import ai.agentstudio.android.ui.theme.StudioColors
 import androidx.compose.animation.AnimatedVisibility
@@ -7,6 +9,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -22,12 +27,31 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+
+private fun decodeAttachmentThumbnail(base64: String): ImageBitmap? = runCatching {
+    val bytes = Base64.decode(base64, Base64.DEFAULT)
+    if (bytes.isEmpty()) return@runCatching null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while ((bounds.outWidth / sample) > 200 || (bounds.outHeight / sample) > 200) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+}.getOrNull()
 
 private val QUICK_STARTER_PROMPTS = listOf(
     "总结当前仓库结构与最近提交" to "请先梳理当前工作区的仓库结构与最近 5 次提交的关键改动。",
@@ -133,17 +157,48 @@ fun ChatComposerBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 attachments.forEachIndexed { idx, img ->
-                    InputChip(
-                        selected = true,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onRemoveAttachment(idx)
-                        },
-                        label = { Text(img.name.take(18)) },
-                        trailingIcon = {
-                            Icon(Icons.Default.Close, contentDescription = "移除", modifier = Modifier.size(16.dp))
-                        },
-                    )
+                    val thumb = remember(img.dataBase64) { decodeAttachmentThumbnail(img.dataBase64) }
+                    if (thumb != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(RoundedCornerShape(10.dp)),
+                        ) {
+                            Image(
+                                bitmap = thumb,
+                                contentDescription = img.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(3.dp)
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.65f))
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onRemoveAttachment(idx)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "移除", tint = Color.White, modifier = Modifier.size(13.dp))
+                            }
+                        }
+                    } else {
+                        InputChip(
+                            selected = true,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onRemoveAttachment(idx)
+                            },
+                            label = { Text(img.name.take(18)) },
+                            trailingIcon = {
+                                Icon(Icons.Default.Close, contentDescription = "移除", modifier = Modifier.size(16.dp))
+                            },
+                        )
+                    }
                 }
             }
         }
