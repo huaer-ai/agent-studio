@@ -3,6 +3,7 @@
 // live-polls status/cost/+A -D stats, previews unified diffs, and adopts the winner onto the
 // source workspace with an automatic undoable Git Checkpoint + optional loser cleanup.
 // Inlined into workspaces-tab.mjs via assets.mjs (`prace` / `PRACE_` prefix).
+import { prvFormatDuration, prvFormatUsage, prvRenderCandidateVerifier, prvRenderRaceVerifyBar, prvStateLabel, prvStateTone } from './cockpit-race-verify.mjs';
 
 const PRACE_POLL_MS = 2500;
 const PRACE_MAX_CANDS = 4;
@@ -62,46 +63,6 @@ function praceBuildCandidatePool(rich, workspace = null) {
   return pool;
 }
 
-function praceFormatDuration(startedAt, finishedAt, state, isZh = false) {
-  if (!startedAt) return '';
-  const start = Date.parse(startedAt);
-  if (!Number.isFinite(start)) return '';
-  const active = !state || state === 'running' || state === 'queued';
-  if (!finishedAt && !active) return '';
-  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
-  const sec = Math.max(0, Math.round(((Number.isFinite(end) ? end : Date.now()) - start) / 1000));
-  const m = Math.floor(sec / 60), s = sec % 60;
-  if (isZh) return m > 0 ? `${m}分${s}秒` : `${sec}秒`;
-  return m > 0 ? `${m}m ${s}s` : `${sec}s`;
-}
-
-function praceFormatUsage(u) {
-  if (!u || typeof u !== 'object') return '';
-  const tok = ((u.input_tokens ?? 0) + (u.output_tokens ?? 0)) || (u.total_tokens ?? 0);
-  const parts = [];
-  if (tok > 0) parts.push(tok >= 1000 ? `${(tok / 1000).toFixed(1)}k` : `${tok}`);
-  if (typeof u.cost_usd === 'number' && u.cost_usd > 0) parts.push(`$${u.cost_usd.toFixed(u.cost_usd < 0.01 ? 4 : 3)}`);
-  return parts.join(' · ');
-}
-
-function praceStateTone(state, adopted) {
-  if (adopted) return 'ok';
-  if (state === 'completed') return 'ok';
-  if (state === 'failed') return 'bad';
-  if (state === 'running' || state === 'queued') return 'warn';
-  return undefined;
-}
-
-function praceStateLabel(t, state, adopted = false) {
-  if (adopted) return `${t?.raceStateAdopted ?? 'Adopted'}`;
-  if (state === 'running') return t?.raceStateRunning ?? 'Running';
-  if (state === 'queued') return t?.raceStateQueued ?? 'Queued';
-  if (state === 'completed') return t?.raceStateCompleted ?? 'Completed';
-  if (state === 'failed') return t?.raceStateFailed ?? 'Failed';
-  if (state === 'cancelled') return t?.raceStateCancelled ?? 'Cancelled';
-  return state || '';
-}
-
 export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
@@ -141,6 +102,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
     const [diffByKey, setDiffByKey] = useState({});
     const [openDiffKey, setOpenDiffKey] = useState('');
     const [compareRaceId, setCompareRaceId] = useState('');
+    const [verifyingKey, setVerifyingKey] = useState('');
     const alive = useRef(true);
     const loadSeqRef = useRef(0);
     const inFlightRef = useRef(false);
@@ -298,6 +260,29 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
       }
     };
 
+    const verifyRace = async (raceId, candId = null) => {
+      if (busy || verifyingKey) return;
+      const key = candId ? `${raceId}:${candId}` : `all:${raceId}`;
+      setVerifyingKey(key); setError(null); setNotice(null);
+      try {
+        const res = await call('race.verify', { workspace_id: workspace.workspace_id, race_id: raceId, ...(candId ? { candidate_id: candId } : {}), emit_decision_card: true });
+        if (!alive.current) return;
+        const count = Array.isArray(res?.results) ? res.results.length : 0;
+        setNotice(isZhUi ? `已完成 ${count} 路候选 :ro 只读校验并同步晨间决策卡` : `Verified ${count} candidate(s) in :ro sandbox & updated decision card.`);
+        await loadRaces(true);
+      } catch (err) { if (alive.current) setError(err); }
+      finally { if (alive.current) setVerifyingKey(''); }
+    };
+    const sendDecisionCard = async raceId => {
+      if (busy || verifyingKey) return;
+      setBusy(true); setError(null); setNotice(null);
+      try {
+        const res = await call('race.decision_card', { workspace_id: workspace.workspace_id, race_id: raceId });
+        if (alive.current) setNotice(res?.summary || (isZhUi ? '已生成晨间决策卡并送入收件箱' : 'Decision card added to Attention Inbox.'));
+      } catch (err) { if (alive.current) setError(err); }
+      finally { if (alive.current) setBusy(false); }
+    };
+
     const validSelectedCount = selectedKeys.filter(k => pool.some(c => c.key === k && !c.disabledReason)).length;
     const backendPickCounts = new Map();
 
@@ -363,13 +348,18 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                 t.raceCleanupLosers ?? 'Auto-remove losing worktrees on Adopt'),
               ...races.map(race => h('div', { key: race.race_id, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': `race-card-${race.race_id}` },
                 h('div', { className: 'as-head' },
-                  h('span', { className: 'as-chip', 'data-tone': praceStateTone(race.status, Boolean(race.adopted_candidate_id)) }, praceStateLabel(t, race.status, Boolean(race.adopted_candidate_id))),
+                  h('span', { className: 'as-chip', 'data-tone': prvStateTone(race.status, Boolean(race.adopted_candidate_id)) }, prvStateLabel(t, race.status, Boolean(race.adopted_candidate_id))),
                   h('span', { className: 'as-grow', style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: race.prompt }, race.prompt),
                   (race.candidates ?? []).filter(c => c.workspace_id && !c.removed).length >= 2 ? h(Button, {
                     label: compareRaceId === race.race_id ? (t.raceCompareHide ?? 'Hide compare') : `⇄ ${t.raceCompareBtn ?? 'Compare diffs'}`,
                     small: true, variant: compareRaceId === race.race_id ? 'primary' : 'ghost',
                     onClick: () => void toggleCompare(race), testId: `race-compare-${race.race_id}`,
                   }) : null,
+                  prvRenderRaceVerifyBar(h, Button, {
+                    race, isSandbox: (rich?.kind ?? workspace?.kind) === 'sandbox', verifyingKey, busy, isZh: isZhUi,
+                    onVerifyAll: rid => void verifyRace(rid, null),
+                    onEmitCard: rid => void sendDecisionCard(rid),
+                  }),
                   race.candidates?.some(c => c.workspace_id && !c.removed) ? (confirmCleanupId === race.race_id
                     ? h(React.Fragment, null,
                         h(Button, {
@@ -387,7 +377,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                 }, ...(race.candidates ?? []).filter(c => c.workspace_id && !c.removed).map(c => {
                   const st = diffByKey[`${race.race_id}:${c.id}`];
                   return h('div', { key: `cmp:${c.id}`, className: 'as-card', style: { padding: '6px', gap: '4px' } },
-                    h('strong', { style: { fontSize: '12px' } }, `${c.label} (${praceStateLabel(t, c.state, false)})`),
+                    h('strong', { style: { fontSize: '12px' } }, `${c.label} (${prvStateLabel(t, c.state, false)})`),
                     h('pre', { className: 'as-race-diff as-mono', style: { maxHeight: '220px', margin: 0, overflow: 'auto', fontSize: '11px' } },
                       st?.loading ? (t.loading ?? 'Loading…')
                         : st?.error ? st.error
@@ -402,21 +392,27 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                     const adds = ds ? (ds.additions ?? ds.insertions ?? 0) : 0;
                     const dels = ds ? (ds.deletions ?? 0) : 0;
                     const files = ds ? (ds.total_files ?? ds.changed_files ?? ds.files?.length ?? 0) : 0;
-                    const usage = praceFormatUsage(c.usage_summary);
-                    const dur = praceFormatDuration(c.started_at, c.finished_at, c.state, isZhUi);
+                    const usage = prvFormatUsage(c.usage_summary);
+                    const dur = prvFormatDuration(c.started_at, c.finished_at, c.state, isZhUi);
                     return h('div', { key: c.id, className: 'as-race-card', 'data-winner': isWinner ? 'true' : undefined, 'data-testid': `race-cand-${c.id}` },
                       h('div', { className: 'as-head' },
                         h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: c.label }, `${isWinner ? '★ ' : ''}${c.label}`),
                         c.pending_approval_id ? h('span', { className: 'as-chip', 'data-tone': 'bad', title: c.pending_approval?.summary || '', 'data-testid': `race-approval-badge-${c.id}` }, `! ${t.pendingApproval ?? 'Approval'}`) : null,
-                        h('span', { className: 'as-chip', 'data-tone': praceStateTone(c.state, isWinner) }, praceStateLabel(t, c.state, false))),
+                        h('span', { className: 'as-chip', 'data-tone': prvStateTone(c.state, isWinner) }, prvStateLabel(t, c.state, false))),
                       h('div', { className: 'as-chips as-mono', style: { fontSize: '11px' } },
                         dur ? h('span', { className: 'as-chip' }, `⏱ ${dur}`) : null,
                         usage ? h('span', { className: 'as-chip' }, `${usage}`) : null,
                         ds ? h('span', { className: 'as-chip' },
                           h('span', { style: { color: 'var(--as-ok, #2e9d57)' } }, `+${adds}`), ' ',
                           h('span', { style: { color: 'var(--as-danger, #d6453d)' } }, `-${dels}`), ` (${files})`) : null),
+                      prvRenderCandidateVerifier(h, c, race.recommended_candidate_id === c.id && !race.adopted_candidate_id, isZhUi),
                       c.spawn_error ? h('div', { className: 'as-muted', style: { color: 'var(--as-danger)', fontSize: '11.5px' } }, c.spawn_error) : null,
                       h('div', { className: 'as-actions' },
+                        c.workspace_id && !c.removed && (rich?.kind ?? workspace?.kind) === 'sandbox' ? h(Button, {
+                          label: verifyingKey === key ? (isZhUi ? '校验中…' : '…') : (isZhUi ? ':ro 校验' : ':ro Verify'),
+                          small: true, variant: 'ghost', disabled: busy || Boolean(verifyingKey),
+                          onClick: () => void verifyRace(race.race_id, c.id), testId: `race-verify-${c.id}`,
+                        }) : null,
                         c.pending_approval_id ? h(Button, {
                           label: `${t.inboxReviewBtn ?? 'Review'}`, small: true, variant: 'primary',
                           onClick: () => (c.run_id && onInspectRun ? onInspectRun(c.run_id) : onOpenRuns?.()),

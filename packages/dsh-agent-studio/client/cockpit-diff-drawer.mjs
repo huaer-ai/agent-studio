@@ -1,7 +1,7 @@
 // v1.5/v1.6 Interactive In-Session Diff Viewer (Unified + Split), Per-File Stage/Unstage/Discard,
 // Quick Commit/Push & Undoable Turn Git Checkpoints Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
-import { cdhRenderSplitDiff, createBranchPanel, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
+import { cdhRenderDiffExpandBar, cdhRenderSplitDiff, createBranchPanel, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
 import { cdrAnnotateUnifiedLines, cdrDeliverPrompt, cdrFormatReviewPrompt, cdrIsDiffPlumbingHeader, cdrLoadReviewDraft, cdrRenderInlineComments, cdrSaveReviewDraft, createDiffReviewBar, createInlineCommentBox } from './cockpit-diff-review.mjs';
 import { cghMergeFileList, cghRenderHunkControls, createCommitHistorySection } from './cockpit-git-history.mjs';
 
@@ -31,6 +31,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [diffMode, setDiffMode] = useState('unified');
     const [fileFilter, setFileFilter] = useState('');
     const [fileDiff, setFileDiff] = useState(null);
+    const [diffLineLimit, setDiffLineLimit] = useState(CD_MAX_DIFF_LINES);
     const [diffLoading, setDiffLoading] = useState(false);
     const [confirmDiscard, setConfirmDiscard] = useState(null);
     const [confirmHunkRevert, setConfirmHunkRevert] = useState(null);
@@ -142,7 +143,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const toggleFile = entry => {
       if (selectedPath === entry.path) { setSelectedPath(null); setFileDiff(null); return; }
       const nextScope = entry.unstaged || entry.untracked ? 'unstaged' : 'staged';
-      setSelectedPath(entry.path); setDiffScope(nextScope); setFileDiff(null);
+      setSelectedPath(entry.path); setDiffScope(nextScope); setFileDiff(null); setDiffLineLimit(CD_MAX_DIFF_LINES);
       void loadFileDiff(entry, nextScope);
     };
 
@@ -186,9 +187,9 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     };
 
     const rawLines = typeof fileDiff?.text === 'string' && fileDiff.text.length > 0 ? fileDiff.text.replace(/\n$/, '').split('\n') : [];
-    const shownLines = rawLines.slice(0, CD_MAX_DIFF_LINES);
+    const shownLines = rawLines.slice(0, diffLineLimit);
     const annotatedLines = diffMode === 'unified' ? cdrAnnotateUnifiedLines(shownLines).filter(it => !(it.kind === 'meta' && cdrIsDiffPlumbingHeader(it.raw))) : [];
-    const linesClipped = rawLines.length > CD_MAX_DIFF_LINES || fileDiff?.truncated === true;
+    const linesClipped = rawLines.length > diffLineLimit || fileDiff?.truncated === true;
 
     const addReviewComment = entry => {
       setReviewComments(prev => {
@@ -407,7 +408,12 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                                   }
                                   return nodes;
                                 }),
-                                linesClipped ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null))) : null);
+                                linesClipped ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null),
+                          cdhRenderDiffExpandBar(h, Button, {
+                            shownCount: shownLines.length, totalCount: rawLines.length, serverTruncated: fileDiff?.truncated === true, t,
+                            onMore: () => setDiffLineLimit(n => n + CD_MAX_DIFF_LINES),
+                            onAll: () => setDiffLineLimit(Math.max(rawLines.length, CD_MAX_DIFF_LINES)),
+                          }))) : null);
               }))),
 
       tab === 'changes' && isRepo ? h('form', {

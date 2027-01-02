@@ -8,7 +8,7 @@ const WF_EXAMPLE_PLAYBOOK = Object.freeze({
   schema_version: 1,
   playbook_id: 'custom-feature-review',
   name: 'Feature Implement + :ro Verify Loop + Sign-Off',
-  description: 'Declarative zero-eval playbook with structured outputs, bounded :ro revision loop, and overnight human gate.',
+  description: 'Declarative workflow template with structured outputs, bounded :ro verification loop, and overnight human gate.',
   roles: {
     coder: { backend: 'claude-code', prompt_prefix: 'Implement cleanly with unit tests.', read_only: false },
     reviewer: { backend: 'codex', prompt_prefix: 'Verify diff read-only and emit <verifier_verdict>.', read_only: true },
@@ -209,7 +209,7 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
     const canStart = Boolean(startForm.goal.trim()) && (!needsEnv || Boolean(startForm.environment_id));
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'workflows-panel' },
-      h(SectionHead, { title: t.wfTitle ?? 'Layer 2 Playbooks & Workflows' },
+      h(SectionHead, { title: t.wfTitle ?? 'Playbooks & Async Workflows' },
         h(Button, {
           label: t.wfReconcileBtn ?? 'Reconcile pending', small: true, variant: 'ghost', disabled: busy !== null,
           testId: 'wf-reconcile',

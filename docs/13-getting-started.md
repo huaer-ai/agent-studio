@@ -9,10 +9,10 @@
 ```bash
 git clone https://github.com/huaer-ai/agent-studio.git
 cd agent-studio
-bash scripts/deploy/install-and-test.sh --install-only
+bash scripts/quickstart.sh
 ```
 
-已有专用源码目录就从仓库根目录执行最后一行。安装会编译两种 Linux 架构的守护进程供下载，按[仓库锁文件](../scripts/ci/deps.lock.json)安装依赖，生成一个带 Studio 插件的 dsh Web Profile 和一个 CLI 链接。**不会**在中央机启动服务、注册主机、构建 Docker 镜像或运行验收。`--skip-ci` 不是只安装；`--remote` 用于在另一台测试机部署并验收，不是接入执行主机。
+若仅安装不立即启动，可运行 `bash scripts/quickstart.sh --install-only`（等价于 `bash scripts/deploy/install-and-test.sh --install-only`）。已有专用源码目录就从仓库根目录执行最后一行。安装会编译两种 Linux 架构的守护进程供下载，按[仓库锁文件](../scripts/ci/deps.lock.json)安装依赖，生成一个带 Studio 插件的 dsh Web Profile 和一个 CLI 链接。`--skip-ci` 不是只安装；`--remote` 用于在另一台测试机部署并验收，不是接入执行主机。
 
 - 保留这个仓库及其 `.deps/` 和 `daemon/dist/`；不要与别的版本共用依赖目录，也不要把安装目录移走。使用默认安装时不要设置 `AGENT_STUDIO_SDK`。若显式指定，必须是与本次锁文件同版、带独立依赖树的 SDK 包目录。
 - 默认 Web Profile 是 `~/.dsh/profiles/agent-studio/`。已有自管同名 Profile 时，另选名称，如 `DSH_PROFILE_NAME=studio-lab bash scripts/deploy/install-and-test.sh --install-only`。使用自定义 `DSH_HOME` 时请给绝对路径。以上情形都要用安装输出的实际命令，不要照抄下面的默认路径。
@@ -43,7 +43,7 @@ DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin
    ssh -N -L 127.0.0.1:3081:127.0.0.1:3081 user@central.example.com
    ```
 
-3. 点 dsh 侧栏的**双层服务器图标「主机 / Hosts」**，应看到「工作区」「主机」「档案」「代理与网关」。初次没有主机是正常的。若 dsh 提示选择本地目录，那是中央机上的本地工作区，不是要接入的远端项目。
+3. 点 dsh 侧栏的 **Agent Studio 控制台图标**，可进入「工作台 / 收件箱 / 任务 / 助手 / 基础设施（工作区·主机·档案·网关）」视图。初次没有主机是正常的。若 dsh 提示选择本地目录，那是中央机上的本地工作区，不是要接入的远端项目。
 
 ## 3. 接入第一台执行主机
 
@@ -129,9 +129,10 @@ agent-studio workspace list
 2. 在桌面面板切到 **「Autopilot」** 标签（或用 `agent-studio autopilot create`）：支持 `>=5 分钟` Cron 定时或验签 Webhook（GitHub / GitLab / Generic HMAC-SHA256，HTTPS 反代转发 `/agent-studio/webhooks/` 到中央机），`approval_on_timeout` 仅允许 `deny` 或 `interrupt`（禁止 `auto_allow`）。
 3. 选择 `coder_verifier` 模板或独立运行 `agent-studio verifier run` 时，Go Host Daemon 以 Linux VFS `:ro` 物理只读挂载源工作区，Verifer 无法篡改代码，运行结束自动销毁临时容器。
 
-### M7 · 移动端随身审批（WebPush PWA & IM 卡片）
-1. **认证 Mobile PWA（零原生 App）**：在 HTTPS 反代下用手机浏览器打开 `https://<你的中央域名>/agent-studio-mobile/`（先完成 dsh 登录），点击 **Enable Push** 即可注册纯 Node RFC 8291/8292 WebPush；iOS 需先「添加到主屏幕」再开启推送。推送内容仅含最小元数据，绝不含明文命令或密文。
-2. **IM 交互审批卡片（飞书 / Slack / Telegram / 钉钉）**：在桌面面板切到 **「通知 / 审批」** 标签（或 `agent-studio notify channel-create`）：
+### M7 · 移动端随身指挥台（原生 Android 瘦客户端 + WebPush PWA & IM 卡片）
+1. **纯原生 Android 瘦客户端（按 Q22 引入，零本地引擎、零上游密文落盘）**：在桌面端「档案 → 移动端配对二维码」生成离线扫码深链（支持多通道地址，HTTPS 主通道默认不含明文 HTTP 备选），用 Android 端扫码即可接入；支持常驻前台 SSE 通知栏幂等审批与生物识别门禁、Diff Hunk 审阅、PR/CI、多模型竞速 + `:ro` 只读校验、全双工 WebSocket PTY 终端与自托管签名校验 APK 更新（`/agent-studio/android.apk`）。
+2. **认证 Mobile PWA（免安装浏览器备选）**：在 HTTPS 反代下用手机浏览器打开 `https://<你的中央域名>/agent-studio-mobile/`（先完成 dsh 登录），点击 **Enable Push** 即可注册纯 Node RFC 8291/8292 WebPush；iOS 需先「添加到主屏幕」再开启推送。推送内容仅含最小元数据，绝不含明文命令或密文。
+3. **IM 交互审批卡片（飞书 / Slack / Telegram / 钉钉）**：在桌面面板切到 **「通知 / 审批」** 标签（或 `agent-studio notify channel-create`）：
    - `pwa_link_only`（7A）：发脱敏摘要卡片 + PWA 跳转链接，无需公网回调；
    - `interactive_callback`（7B）：需配置验签密钥与审批人白名单（`allowed_user_ids`），HTTPS 反代转发 `/agent-studio/im-callback/`（或为 Telegram 开启无需入站的 `telegram_polling`）；所有按钮绑定一次性 Nonce（防重放 `410`），高危或截断命令自动隐藏 Allow 按钮并引导回 PWA 审阅全文。
 

@@ -337,8 +337,13 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
   }
 
   if (method === 'pr.review_guide') {
-    fields(input ?? {}, ['workspace_id', 'environment_id', 'base'], []);
-    return generateWorkspaceReviewGuide(principal, input ?? {}, { workspaces: deps.workspaces, git: deps.git, signal });
+    fields(input ?? {}, ['workspace_id', 'environment_id', 'base', 'semantic'], []);
+    return generateWorkspaceReviewGuide(principal, input ?? {}, {
+      workspaces: deps.workspaces,
+      git: deps.git,
+      semanticRunner: deps.semanticRunner ?? null,
+      signal,
+    });
   }
 
   if (method === 'session.models.available') {

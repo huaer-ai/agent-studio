@@ -93,6 +93,7 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['workspace.scripts.save', 'workspace'], ['workspace.scripts.remove', 'workspace'], ['workspace.scripts.run', 'workspace'], ['workspace.scripts.stop', 'workspace'],
   ['git.checkpoint.create', 'workspace'], ['git.checkpoint.restore', 'workspace'], ['git.hunk.apply', 'workspace'],
   ['worktree.handoff', 'workspace'], ['race.start', 'workspace'], ['race.adopt', 'workspace'], ['race.cleanup', 'workspace'],
+  ['race.verify', 'workspace'], ['race.decision_card', 'workspace'],
   ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'], ['profile.quick_setup', 'profile'],
   ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.unset', 'profile'],
   ['dsh.models.sync_toggle', 'profile'], ['dsh.models.upsert', 'profile'],

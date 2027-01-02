@@ -167,7 +167,60 @@ async function runGit(gitSvc, args, { signal } = {}) {
   }
 }
 
-export async function generateWorkspaceReviewGuide(principal, input, { workspaces, git, signal } = {}) {
+export async function enrichGuideSemantically(guide, { semanticRunner = null, signal } = {}) {
+  if (typeof semanticRunner !== 'function' || !guide || !Array.isArray(guide.chapters) || guide.chapters.length === 0) {
+    return { ...guide, semantic_mode: 'deterministic' };
+  }
+  const compactContext = {
+    branch: guide.branch,
+    base: guide.base,
+    risk_level: guide.risk_level,
+    total_files: guide.total_files,
+    total_insertions: guide.total_insertions,
+    total_deletions: guide.total_deletions,
+    protected_paths: (guide.protected_paths ?? []).slice(0, 10),
+    commits: (guide.commits ?? []).slice(0, 8),
+    chapters: guide.chapters.map(ch => ({
+      id: ch.id,
+      title: ch.title,
+      risk: ch.risk,
+      file_count: ch.file_count,
+      files: (ch.files ?? []).slice(0, 12).map(f => `${f.path} (+${f.insertions}/-${f.deletions})`),
+    })),
+  };
+  const timeoutCtl = new AbortController();
+  const timer = setTimeout(() => timeoutCtl.abort(new Error('semantic-guide-timeout')), 12_000);
+  timer.unref?.();
+  const onOuterAbort = () => timeoutCtl.abort(signal?.reason ?? new Error('aborted'));
+  signal?.addEventListener?.('abort', onOuterAbort, { once: true });
+  try {
+    const out = await semanticRunner({
+      systemPrompt: 'You are a strictly read-only code review guide assistant with zero tools. Output concise JSON: {"overview":"...","questions":["..."]}. Never invent file paths.',
+      userPrompt: `Summarize this diff review tour in 2 concise sentences and list up to 3 high-signal review questions:\n${JSON.stringify(compactContext)}`,
+      signal: timeoutCtl.signal,
+    });
+    const overview = typeof out?.overview === 'string' ? out.overview.trim().slice(0, 480)
+      : (typeof out?.summary === 'string' ? out.summary.trim().slice(0, 480) : '');
+    const questions = Array.isArray(out?.questions)
+      ? out.questions.map(q => String(q ?? '').trim().slice(0, 200)).filter(Boolean).slice(0, 4)
+      : [];
+    if (!overview && questions.length === 0) return { ...guide, semantic_mode: 'deterministic' };
+    return {
+      ...guide,
+      semantic_mode: 'auxiliary',
+      ...(overview ? { semantic_overview: overview } : {}),
+      ...(questions.length > 0 ? { semantic_questions: questions } : {}),
+    };
+  } catch (err) {
+    console.warn('agent-studio: pr.review_guide semantic enrichment fell back to deterministic:', err?.message ?? err);
+    return { ...guide, semantic_mode: 'deterministic' };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener?.('abort', onOuterAbort);
+  }
+}
+
+export async function generateWorkspaceReviewGuide(principal, input, { workspaces, git, semanticRunner = null, signal } = {}) {
   const wsId = text(input?.workspace_id ?? input?.environment_id, 'workspace_id', 128);
   const ws = workspaces.get(principal, wsId);
   requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'workspace must be connected');
@@ -214,8 +267,12 @@ export async function generateWorkspaceReviewGuide(principal, input, { workspace
     }
   }
 
-  return {
+  const baseGuide = {
     workspace_id: ws.workspace_id,
     ...buildGuideFromEntries([...byPath.values()], { branch, base, commits, scope }),
   };
+  if (input?.semantic === true) {
+    return enrichGuideSemantically(baseGuide, { semanticRunner, signal });
+  }
+  return { ...baseGuide, semantic_mode: 'deterministic' };
 }
