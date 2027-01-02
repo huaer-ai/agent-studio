@@ -201,6 +201,15 @@ decision:
     deviates: "内核模块 android_data 仅锁定安全原语，业务 DTO 与仓库归入 branch 模块 android_api 随服务端契约同步演进"
     source: human
 
+  Q24:
+    question: "如何加固 Android 内核原语 ConsoleStore 的 Keystore 主密钥损坏自愈与并发 RMW 原子性，以及 StudioRpcClient 的并发 401 刷新风暴？"
+    options:
+      A: "① ConsoleStore 在 Keystore/EncryptedSharedPreferences 损坏自愈时同步清理损坏的 SharedPreferences 文件与 AndroidKeyStore 主密钥别名（_androidx_security_master_key_）后再重建，并用 synchronized(stateLock) 串行化全部状态读-改-写；② StudioRpcClient 为每个规范化 origin 维护独立 Mutex 与单调 authEpoch，将首次冷启动握手与并发 401/403 刷新收敛为单飞（single-flight）重握，杜绝重复 clearHost/authenticate 竞态；③ 补齐 ConsoleStoreTest 与 StudioRpcClientTest 并发单飞验收测试"
+      B: "保持仅删 prefs 不清 Keystore 别名、无锁状态写与无锁并发 401 重握"
+    chosen: A
+    why: "彻底消除系统备份还原后损坏主密钥导致的二次重建崩溃、并发写丢控制台档案以及并发 401 互清会话 Cookie 的认证风暴"
+    source: human
+
 log:
   - date: "2026-12-04"
     change: 确立中央 dsh 控制面 + 静态 Go Host Daemon + 外置 Egress Gateway 架构并锁定 Q1–Q12
@@ -249,6 +258,11 @@ log:
     change: "锁定 Q23：收窄 android_data 内核至 4 个纯安全原语并拆出 branch 模块 android_api，升级 ApprovalOpId 为 SHA-256 确定性 op_id、StudioRpcClient 禁重定向、ConsoleStore Keystore 损坏自愈，并校准 SseConnectionMachine 与 extensions 非目标文案"
     why: "消除 Post-Wave-T 审计暴露的 ARCH-P0-2 影子类分裂与 I24 op_id 漂移，加固重定向/Keystore 边界并对齐全部子系统内核定义"
     affected: [android, extensions]
+
+  - date: "2027-01-02"
+    change: "锁定 Q24：加固 android_data 内核原语——ConsoleStore 损坏自愈同步清理 AndroidKeyStore 主密钥别名并加 synchronized(stateLock) 串行化状态 RMW；StudioRpcClient 按 origin 加 Mutex+authEpoch 实现冷启动与 401 并发单飞重握并补齐并发验收测试"
+    why: "封堵备份还原主密钥残留崩溃环、并发写丢控制台配置与并发 401 刷新风暴互清 Cookie 竞态"
+    affected: [android]
 
 check:
   view: compact

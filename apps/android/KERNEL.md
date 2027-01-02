@@ -58,7 +58,7 @@ _（无）_
 
 | 模块 | 层 | 负责 | 路径 | 可以依赖（白名单） |
 | --- | --- | --- | --- | --- |
-| `android_data` | 内核 | 移动端核心安全原语：配对解析、SHA-256 确定性 op_id 与脱敏、Keystore 加密仓及禁重定向域隔离 HTTP/SSE 传输（Q23） | `app/src/main/java/ai/agentstudio/android/data/PairingParser.kt`, `app/src/main/java/ai/agentstudio/android/data/ConsoleStore.kt`, `app/src/main/java/ai/agentstudio/android/data/ApprovalOpId.kt`, `app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt` | （不依赖任何模块） |
+| `android_data` | 内核 | 移动端核心安全原语：配对解析、SHA-256 确定性 op_id 与脱敏、Keystore 主密钥自愈同步加密仓及禁重定向单飞重握域隔离 HTTP/SSE 传输（Q23/Q24） | `app/src/main/java/ai/agentstudio/android/data/PairingParser.kt`, `app/src/main/java/ai/agentstudio/android/data/ConsoleStore.kt`, `app/src/main/java/ai/agentstudio/android/data/ApprovalOpId.kt`, `app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt` | （不依赖任何模块） |
 | `android_api` | 树枝 | 随服务端演进的业务线 DTO 与仓库调用封装（Q23 由 android_data 下沉至 branch） | `app/src/main/java/ai/agentstudio/android/data/StudioModels.kt`, `app/src/main/java/ai/agentstudio/android/data/StudioRepository.kt` | android_data |
 | `android_util` | 树枝 | 生物识别门禁、多模态图片压缩编码、OTA 验签与 Material 3 主题令牌 | `app/src/main/java/ai/agentstudio/android/util/`, `app/src/main/java/ai/agentstudio/android/ui/theme/` | android_data, android_api |
 | `android_screens` | 树枝 | 配对/离线扫码、收件箱审批、看板任务、Muse 多模态聊天与工作区 Diff/终端/预览页面 | `app/src/main/java/ai/agentstudio/android/ui/pairing/`, `app/src/main/java/ai/agentstudio/android/ui/inbox/`, `app/src/main/java/ai/agentstudio/android/ui/tasks/`, `app/src/main/java/ai/agentstudio/android/ui/assistant/`, `app/src/main/java/ai/agentstudio/android/ui/workspaces/` | android_data, android_api, android_util |
@@ -100,8 +100,8 @@ _（无）_
 
 | 编号 | 类型 | 规则 | 约束 | 为什么 | 由什么强制 |
 | --- | --- | --- | --- | --- | --- |
-| I22 | 不变量 | 瘦客户端与域隔离：零本地执行引擎、零上游模型/Git/MCP 密文落盘；配对仅接受 http/https 且禁 userinfo；ScopedCookieJar 严格按 scheme+host+port 隔离会话 Cookie，401 自动重握单次重试 | ConsoleProfile.origin, MobileWorkspaceView.tab | 防止手机端泄露会话 Cookie 或成为高危密钥与执行面扩张点 | `app/src/main/java/ai/agentstudio/android/data/PairingParser.kt::PairingParser`, `app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::ScopedCookieJar`, `app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::StudioRpcClient` |
-| I23 | 不变量 | Keystore 加密凭据仓与通知零密文脱敏：访问令牌仅加密存于 Android Keystore AES256-GCM EncryptedSharedPreferences；URL 展示与前台 SSE 通知载荷强制脱敏，严禁泄露 Token/Bearer/API Key | ConsoleProfile.token | 守住与 I17 同等级的移动锁屏零密文底线与本地静态凭据保护 | `app/src/main/java/ai/agentstudio/android/data/ConsoleStore.kt::ConsoleStore`, `app/src/main/java/ai/agentstudio/android/data/ApprovalOpId.kt::ApprovalOpId`, `app/src/main/java/ai/agentstudio/android/service/StudioEventsService.kt::StudioEventsService` |
+| I22 | 不变量 | 瘦客户端与域隔离：零本地执行引擎、零上游模型/Git/MCP 密文落盘；配对仅接受 http/https 且禁 userinfo；ScopedCookieJar 严格按 scheme+host+port 隔离会话 Cookie，禁用 30x 自动重定向并按 origin 以 Mutex+authEpoch 单飞执行冷启动与 401 重握单次重试（Q23/Q24） | ConsoleProfile.origin, MobileWorkspaceView.tab | 防止手机端泄露会话 Cookie、发生并发 401 刷新风暴或成为高危密钥与执行面扩张点 | `app/src/main/java/ai/agentstudio/android/data/PairingParser.kt::PairingParser`, `app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::ScopedCookieJar`, `app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::StudioRpcClient` |
+| I23 | 不变量 | Keystore 加密凭据仓与通知零密文脱敏：访问令牌仅加密存于 Android Keystore AES256-GCM EncryptedSharedPreferences，损坏自愈同步清理 prefs 与 AndroidKeyStore 主密钥别名且状态 RMW 经 stateLock 串行化；URL 展示与前台 SSE 通知载荷强制脱敏，严禁泄露 Token/Bearer/API Key（Q23/Q24） | ConsoleProfile.token | 守住与 I17 同等级的移动锁屏零密文底线与本地静态凭据保护 | `app/src/main/java/ai/agentstudio/android/data/ConsoleStore.kt::ConsoleStore`, `app/src/main/java/ai/agentstudio/android/data/ApprovalOpId.kt::ApprovalOpId`, `app/src/main/java/ai/agentstudio/android/service/StudioEventsService.kt::StudioEventsService` |
 | I24 | 不变量 | 确定性幂等审批与生物识别门禁：通知栏与应用内审批均使用基于 run_id/approval_id/decision 的 SHA-256 确定性 op_id 防重放，应用内审批在硬件支持时强制经 BiometricPrompt 验证 | PendingApproval.op_id | 消除通知栏误触/重试双批风险并保护高危审批决策 | `app/src/main/java/ai/agentstudio/android/data/ApprovalOpId.kt::ApprovalOpId`, `app/src/main/java/ai/agentstudio/android/util/BiometricGate.kt::BiometricGate`, `app/src/main/java/ai/agentstudio/android/service/ApprovalActionReceiver.kt::ApprovalActionReceiver` |
 
 不变量由谁守住：改了它约束的数据的动作，都可能让它不成立。
@@ -164,7 +164,7 @@ _（无）_
 
 | 编号 | 指标 | 阈值 | 约束谁 | 怎么测 |
 | --- | --- | --- | --- | --- |
-| N1 | JUnit 单元测试与 Debug APK 构建结果 | gradle testDebugUnitTest 与 assembleDebug 100% 通过 | 整个系统 | `app/src/test/java/ai/agentstudio/android/StudioRpcClientTest.kt` |
+| N1 | JUnit 单元测试与 Debug APK 构建结果 | gradle testDebugUnitTest 与 assembleDebug 100% 通过 | 整个系统 | `app/src/test/java/ai/agentstudio/android/StudioRpcClientTest.kt`, `app/src/test/java/ai/agentstudio/android/ConsoleStoreTest.kt` |
 
 ## 5. 证据：怎么知道它是对的
 
@@ -174,7 +174,7 @@ _（无）_
 
 - **E39** [S1] 给定用户扫码或粘贴 login.url / agentstudio://pair 深链（或非法 javascript:/带 userinfo URL），当 `pairConsole`，则合法输入解析出 origin 与 token 并脱敏展示；非法协议/userinfo/缺 token 立拒（I22, I23）。（验证 I22, I23）
 - **E40** [S2] 给定同一待审批项多次点击允许/拒绝，且原始命令含 Bearer/sk-/token= 敏感串，当 `decideApproval`，则同一决策生成完全一致的确定性 op_id、不同决策隔离，通知文案抹除全部敏感串（I23, I24）。（验证 I23, I24）
-- **E41** [S3] 给定RPC 请求遇到 401 会话过期或同一主机存在不同端口/协议的两个控制台，当 `inspectWorkspace`，则ScopedCookieJar 严格按 scheme+host+port 隔离 Cookie，401 自动重新握手并单次重试映射领域错误（I22）。（验证 I22）
+- **E41** [S3] 给定并发 RPC 请求同时遇到 401 会话过期或冷启动未握手，或同一主机存在不同端口/协议的两个控制台，当 `inspectWorkspace`，则ScopedCookieJar 严格按 scheme+host+port 隔离 Cookie，按 origin 单飞执行一次重握避免刷新风暴并单次重试映射领域错误（I22）。（验证 I22）
 - **E42** [S2] 给定已配对控制台开启 /agent-studio-events 实时 SSE 快照流，当 `syncSseStream`，则附带配对 origin 会话 Cookie 建立 SSE 订阅并接收待审批快照，断线自动退避重连（I22, I23）。（结束于 SseConnectionMachine.LIVE · 验证 I22, I23）
 - **E43** [S3] 给定移动端在看板创建任务、推进状态并刷新列表，当 `manageWorkTask`，则通过已鉴权 /agent-studio-rpc/task.* 持久化并同步最新看板状态（I22）。（验证 I22）
 - **E44** [S3] 给定移动端向助手会话发送语音转写文本与压缩图片并拉取历史记录，当 `sendChatPrompt`，则经 owner-only /agent-studio-rpc/session.chat.* 发送多模态内容并渲染历史消息（I22）。（验证 I22）

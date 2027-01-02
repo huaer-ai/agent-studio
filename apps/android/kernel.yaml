@@ -101,7 +101,7 @@ link:
 
 module:
   android_data:
-    def: 移动端核心安全原语：配对解析、SHA-256 确定性 op_id 与脱敏、Keystore 加密仓及禁重定向域隔离 HTTP/SSE 传输（Q23）
+    def: 移动端核心安全原语：配对解析、SHA-256 确定性 op_id 与脱敏、Keystore 主密钥自愈同步加密仓及禁重定向单飞重握域隔离 HTTP/SSE 传输（Q23/Q24）
     kind: kernel
     paths:
       - app/src/main/java/ai/agentstudio/android/data/PairingParser.kt
@@ -259,17 +259,17 @@ action:
 
 rule:
   I22:
-    def: 瘦客户端与域隔离：零本地执行引擎、零上游模型/Git/MCP 密文落盘；配对仅接受 http/https 且禁 userinfo；ScopedCookieJar 严格按 scheme+host+port 隔离会话 Cookie，401 自动重握单次重试
+    def: 瘦客户端与域隔离：零本地执行引擎、零上游模型/Git/MCP 密文落盘；配对仅接受 http/https 且禁 userinfo；ScopedCookieJar 严格按 scheme+host+port 隔离会话 Cookie，禁用 30x 自动重定向并按 origin 以 Mutex+authEpoch 单飞执行冷启动与 401 重握单次重试（Q23/Q24）
     kind: invariant
     on: [ConsoleProfile.origin, MobileWorkspaceView.tab]
     enforced_by:
       - app/src/main/java/ai/agentstudio/android/data/PairingParser.kt::PairingParser
       - app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::ScopedCookieJar
       - app/src/main/java/ai/agentstudio/android/data/StudioRpcClient.kt::StudioRpcClient
-    why: 防止手机端泄露会话 Cookie 或成为高危密钥与执行面扩张点
+    why: 防止手机端泄露会话 Cookie、发生并发 401 刷新风暴或成为高危密钥与执行面扩张点
     source: human
   I23:
-    def: Keystore 加密凭据仓与通知零密文脱敏：访问令牌仅加密存于 Android Keystore AES256-GCM EncryptedSharedPreferences；URL 展示与前台 SSE 通知载荷强制脱敏，严禁泄露 Token/Bearer/API Key
+    def: Keystore 加密凭据仓与通知零密文脱敏：访问令牌仅加密存于 Android Keystore AES256-GCM EncryptedSharedPreferences，损坏自愈同步清理 prefs 与 AndroidKeyStore 主密钥别名且状态 RMW 经 stateLock 串行化；URL 展示与前台 SSE 通知载荷强制脱敏，严禁泄露 Token/Bearer/API Key（Q23/Q24）
     kind: invariant
     on: [ConsoleProfile.token]
     enforced_by:
@@ -346,7 +346,9 @@ quality:
     def: 零 GMS 强依赖（ZXing 本地离线扫码）与 GitHub Actions CI 自动执行 Kotlin 单元测试及 Debug APK 构建
     metric: JUnit 单元测试与 Debug APK 构建结果
     threshold: "gradle testDebugUnitTest 与 assembleDebug 100% 通过"
-    measured_by: [app/src/test/java/ai/agentstudio/android/StudioRpcClientTest.kt]
+    measured_by:
+      - app/src/test/java/ai/agentstudio/android/StudioRpcClientTest.kt
+      - app/src/test/java/ai/agentstudio/android/ConsoleStoreTest.kt
     source: human
 
 example:
@@ -363,9 +365,9 @@ example:
     verifies: [I23, I24]
     source: human
   E41:
-    given: RPC 请求遇到 401 会话过期或同一主机存在不同端口/协议的两个控制台
+    given: 并发 RPC 请求同时遇到 401 会话过期或冷启动未握手，或同一主机存在不同端口/协议的两个控制台
     when: inspectWorkspace
-    then: ScopedCookieJar 严格按 scheme+host+port 隔离 Cookie，401 自动重新握手并单次重试映射领域错误（I22）
+    then: ScopedCookieJar 严格按 scheme+host+port 隔离 Cookie，按 origin 单飞执行一次重握避免刷新风暴并单次重试映射领域错误（I22）
     verifies: [I22]
     source: human
   E42:
