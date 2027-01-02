@@ -1,10 +1,19 @@
-// v2.1 Line-Level Diff Review Comments, Prompt Formatters (Diff Review, :ro Verifier, Forge Issues),
-// and Inline Review UI Primitives. Inlined into workspaces-tab.mjs via assets.mjs (`cdr` / `CDR_` prefix).
+// v2.1 / Wave Z1-A: Multi-Line Range & File-Level Diff Review Comments, Prompt Formatters
+// (Diff Review, :ro Verifier, Forge Issues) and Inline Review UI Primitives.
+// Inlined into workspaces-tab.mjs via assets.mjs (`cdr` / `CDR_` prefix).
 
 const CDR_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 const CDR_META_RE = /^(?:diff --git |index |--- |\+\+\+ |\\ |new file|deleted file mode |old mode |new mode |rename (?:from|to) |copy (?:from|to) |(?:dis)?similarity index |Binary files )/;
 const CDR_PLUMBING_RE = /^(?:diff --git |index |--- |\+\+\+ |new file|deleted file mode |old mode |new mode |(?:dis)?similarity index )/;
 const CDR_STORAGE_PREFIX = 'as_diff_review:';
+
+export const CDR_REVIEW_TAGS = Object.freeze([
+  { id: 'bug', label: 'Bug', labelZh: '缺陷', tone: 'bad' },
+  { id: 'refactor', label: 'Refactor', labelZh: '重构', tone: 'accent' },
+  { id: 'test', label: 'Test', labelZh: '测试', tone: 'ok' },
+  { id: 'nit', label: 'Nit', labelZh: '细节', tone: '' },
+  { id: 'question', label: 'Question', labelZh: '疑问', tone: 'warn' },
+]);
 
 export function cdrIsDiffPlumbingHeader(raw) {
   return CDR_PLUMBING_RE.test(String(raw ?? ''));
@@ -73,7 +82,13 @@ export function cdrAnnotateUnifiedLines(lines) {
   return out;
 }
 
-/** Format collected line-level diff comments into a concise, actionable prompt for the coding agent. */
+export function cdrFormatLocBadge(item) {
+  if (!item?.line) return 'File';
+  const range = item.endLine && item.endLine > item.line ? `L${item.line}-L${item.endLine}` : `L${item.line}`;
+  return item.side === 'old' ? `${range}(-)` : range;
+}
+
+/** Format collected line/range/file diff comments into a concise, actionable prompt for the coding agent. */
 export function cdrFormatReviewPrompt(comments) {
   const list = Array.isArray(comments) ? comments.filter(c => c && c.path && String(c.body ?? '').trim()) : [];
   if (list.length === 0) return '';
@@ -87,10 +102,19 @@ export function cdrFormatReviewPrompt(comments) {
     lines.push('', `### \`${path}\``);
     for (const item of items) {
       const sideTag = item.side === 'old' ? ' (removed line)' : '';
-      const lineRef = item.line ? `L${item.line}${sideTag}` : 'file';
-      const snip = String(item.snippet ?? '').trim().slice(0, 140);
-      lines.push(`- **${lineRef}**: ${String(item.body).trim()}`);
-      if (snip) lines.push(`  Code: \`${snip.replace(/`/g, "'")}\``);
+      const lineRef = item.line
+        ? (item.endLine && item.endLine > item.line ? `L${item.line}-L${item.endLine}${sideTag}` : `L${item.line}${sideTag}`)
+        : 'File comment';
+      const tagPrefix = item.tag ? `[${String(item.tag).toUpperCase()}] ` : '';
+      lines.push(`- **${lineRef}** ${tagPrefix}${String(item.body).trim()}`);
+      const rawSnip = String(item.snippet ?? '').trim();
+      if (rawSnip) {
+        if (rawSnip.includes('\n')) {
+          lines.push('  ```', ...rawSnip.slice(0, 600).split('\n').map(l => `  ${l.replace(/```/g, "'''")}`), '  ```');
+        } else {
+          lines.push(`  Code: \`${rawSnip.slice(0, 140).replace(/`/g, "'")}\``);
+        }
+      }
     }
   }
   return lines.join('\n').slice(0, 8000);
@@ -127,12 +151,15 @@ export function cdrFormatIssuePrompt(issue) {
 }
 
 /** Deliver a formatted prompt into the active DSH session, falling back cleanly to clipboard copy when unavailable. */
-export async function cdrDeliverPrompt(sendPrompt, promptText, t, extraBlocks = null) {
+export async function cdrDeliverPrompt(sendPrompt, promptText, t, extraBlocks = null, mode = 'queue') {
   const clean = String(promptText ?? '').trim();
   if (!clean) return { ok: false, delivered: 'none' };
+  const safeMode = mode === 'steer' ? 'steer' : 'queue';
   if (typeof sendPrompt === 'function') {
     const hasExtra = Array.isArray(extraBlocks) && extraBlocks.length > 0;
-    const res = hasExtra ? await sendPrompt(clean, 'queue', extraBlocks) : await sendPrompt(clean);
+    const res = hasExtra
+      ? await sendPrompt(clean, safeMode, extraBlocks)
+      : (safeMode === 'steer' ? await sendPrompt(clean, 'steer') : await sendPrompt(clean));
     if (res?.ok !== false) {
       return { ok: true, delivered: 'session', message: t?.diffReviewSent ?? 'Sent directly to active Agent session.' };
     }
@@ -152,31 +179,48 @@ export function createInlineCommentBox({ React, Button }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function InlineCommentBox({ t, target, onSave, onCancel }) {
-    const [text, setText] = useState('');
+  return function InlineCommentBox({ t, target, initialBody = '', initialTag = '', isEditing = false, onSave, onCancel }) {
+    const zh = /[\u4e00-\u9fff]/.test(String(t?.cockpitChangesTab ?? ''));
+    const [text, setText] = useState(initialBody);
+    const [tag, setTag] = useState(initialTag);
     const inputRef = useRef(null);
-    useEffect(() => { inputRef.current?.focus?.(); }, [target?.path, target?.line, target?.side]);
+    useEffect(() => {
+      setText(initialBody);
+      setTag(initialTag);
+      inputRef.current?.focus?.();
+    }, [target?.path, target?.line, target?.endLine, target?.side, initialBody, initialTag]);
 
     const submit = ev => {
       ev?.preventDefault?.();
       const body = text.trim();
       if (!body) return;
-      onSave({ ...target, body });
+      onSave({ ...target, body, ...(tag ? { tag } : { tag: '' }) });
       setText('');
     };
+
+    const locText = target.line
+      ? `${target.path}:${cdrFormatLocBadge(target)}`
+      : `${target.path} (${zh ? '文件级批注' : 'File comment'})`;
 
     return h('form', {
       className: 'as-diff-comment-form', onSubmit: submit, onClick: e => e.stopPropagation(),
       'data-testid': 'diff-line-comment-form',
     },
-      h('div', { className: 'as-row', style: { justifyContent: 'space-between', fontSize: '11.5px' } },
-        h('span', { className: 'as-mono as-muted' }, `${target.path}:${target.line}${target.side === 'old' ? ' (-)' : ''}`),
+      h('div', { className: 'as-row', style: { justifyContent: 'space-between', fontSize: '11.5px', gap: '6px' } },
+        h('span', { className: 'as-mono as-muted' }, locText),
         h('span', { className: 'as-muted' }, '⌘/Ctrl+Enter')),
+      h('div', { className: 'as-row', style: { gap: '4px', flexWrap: 'wrap' } },
+        ...CDR_REVIEW_TAGS.map(tg => h('button', {
+          key: tg.id, type: 'button', className: 'as-diff-tag-chip',
+          'data-active': String(tag === tg.id), 'data-tone': tg.tone || undefined,
+          onClick: () => setTag(cur => (cur === tg.id ? '' : tg.id)),
+          'data-testid': `diff-comment-tag-${tg.id}`,
+        }, zh ? tg.labelZh : tg.label))),
       h('textarea', {
         ref: inputRef, className: 'as-input', rows: 2,
         style: { padding: '5px 8px', fontSize: '12px', resize: 'vertical' },
         value: text,
-        placeholder: t.diffReviewPlaceholder ?? 'Add review comment for this line…',
+        placeholder: t.diffReviewPlaceholder ?? 'Add review comment (Shift+click another line for range)…',
         onChange: e => setText(e.target.value),
         onKeyDown: e => {
           if (e.key === 'Escape') { e.preventDefault(); onCancel?.(); }
@@ -186,52 +230,81 @@ export function createInlineCommentBox({ React, Button }) {
       }),
       h('div', { className: 'as-actions' },
         h(Button, {
-          label: t.diffReviewAddBtn ?? 'Add Comment', small: true, variant: 'primary', submit: true,
+          label: isEditing ? (t.save ?? 'Save') : (t.diffReviewAddBtn ?? 'Add Comment'),
+          small: true, variant: 'primary', submit: true,
           disabled: !text.trim(), testId: 'diff-line-comment-save',
         }),
         h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: onCancel, testId: 'diff-line-comment-cancel' })));
   };
 }
 
-export function cdrRenderInlineComments(h, Button, list, onRemove, t) {
+export function cdrRenderInlineComments(h, Button, list, onRemove, t, onEdit = null) {
   if (!Array.isArray(list) || list.length === 0) return null;
   return h('div', { className: 'as-diff-comment-stack', onClick: e => e.stopPropagation() },
-    ...list.map(c => h('div', { key: c.id, className: 'as-diff-comment-card', 'data-testid': `diff-inline-comment-${c.line}` },
-      h('span', { className: 'as-chip as-mono', style: { fontSize: '10px', padding: '0 5px', flex: 'none' } }, `L${c.line}`),
-      h('span', { className: 'as-grow', style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, c.body),
-      h(Button, { label: '×', small: true, variant: 'ghost', title: t?.diffReviewRemoveBtn ?? 'Remove', onClick: () => onRemove?.(c.id), testId: `diff-inline-comment-del-${c.id}` }))));
+    ...list.map(c => {
+      const tagMeta = c.tag ? CDR_REVIEW_TAGS.find(x => x.id === c.tag) : null;
+      return h('div', { key: c.id, className: 'as-diff-comment-card', 'data-testid': `diff-inline-comment-${c.line ?? 'file'}` },
+        h('span', { className: 'as-chip as-mono', style: { fontSize: '10px', padding: '0 5px', flex: 'none' } }, cdrFormatLocBadge(c)),
+        tagMeta ? h('span', { className: 'as-chip', 'data-tone': tagMeta.tone || undefined, style: { fontSize: '10px', padding: '0 5px', flex: 'none' } }, tagMeta.label) : null,
+        h('span', { className: 'as-grow', style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, c.body),
+        onEdit ? h(Button, { label: '✎', small: true, variant: 'ghost', title: t?.edit ?? 'Edit', onClick: () => onEdit(c), testId: `diff-inline-comment-edit-${c.id}` }) : null,
+        h(Button, { label: '×', small: true, variant: 'ghost', title: t?.diffReviewRemoveBtn ?? 'Remove', onClick: () => onRemove?.(c.id), testId: `diff-inline-comment-del-${c.id}` }));
+    }));
 }
 
 export function createDiffReviewBar({ React, Button }) {
   const h = React.createElement;
   const { useState } = React;
 
-  return function DiffReviewBar({ t, comments, sending, onSend, onRemove, onClear, onJumpFile }) {
+  return function DiffReviewBar({ t, comments, sending, onSend, onRemove, onEdit, onClear, onJumpFile }) {
+    const zh = /[\u4e00-\u9fff]/.test(String(t?.cockpitChangesTab ?? ''));
     const [expanded, setExpanded] = useState(false);
+    const [showPreview, setShowPreview] = useState(false);
+    const [mode, setMode] = useState('queue');
+    const [copied, setCopied] = useState(false);
     const list = Array.isArray(comments) ? comments : [];
     if (list.length === 0) return null;
+    const fileCount = new Set(list.map(c => c.path)).size;
+
+    const copyMd = async () => {
+      const md = cdrFormatReviewPrompt(list);
+      if (!md || !globalThis.navigator?.clipboard?.writeText) return;
+      try {
+        await globalThis.navigator.clipboard.writeText(md);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1600);
+      } catch (err) { void err; }
+    };
 
     return h('div', { className: 'as-diff-review-bar', 'data-testid': 'diff-review-bar' },
-      h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px' } },
+      h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' } },
         h('button', {
           type: 'button', className: 'as-btn as-btn-small as-btn-ghost',
           onClick: () => setExpanded(v => !v), 'data-testid': 'diff-review-toggle',
-        }, `${t.diffReviewCount ? t.diffReviewCount(list.length) : `${list.length} review comment${list.length === 1 ? '' : 's'}`} ${expanded ? '▴' : '▾'}`),
-        h('div', { className: 'as-actions' },
+        }, `${t.diffReviewCount ? t.diffReviewCount(list.length) : `${list.length} review comment${list.length === 1 ? '' : 's'}`} · ${fileCount}f ${expanded ? '▴' : '▾'}`),
+        h('div', { className: 'as-actions', style: { gap: '4px', flexWrap: 'wrap' } },
+          h('div', { className: 'as-seg' },
+            h(Button, { label: zh ? '排队' : 'Queue', small: true, pressed: mode === 'queue', disabled: sending, onClick: () => setMode('queue'), testId: 'diff-review-mode-queue' }),
+            h(Button, { label: zh ? '插队' : 'Steer', small: true, pressed: mode === 'steer', disabled: sending, onClick: () => setMode('steer'), testId: 'diff-review-mode-steer' })),
+          h(Button, { label: showPreview ? (zh ? '隐藏预览' : 'Hide MD') : (zh ? '预览' : 'Preview'), small: true, variant: 'ghost', onClick: () => setShowPreview(v => !v), testId: 'diff-review-preview-toggle' }),
+          h(Button, { label: copied ? (zh ? '已复制' : 'Copied') : (zh ? '复制 MD' : 'Copy MD'), small: true, variant: 'ghost', onClick: () => void copyMd(), testId: 'diff-review-copy-md' }),
           h(Button, { label: t.diffReviewClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: sending, onClick: onClear, testId: 'diff-review-clear' }),
           h(Button, {
             label: sending
               ? (t.loading ?? 'Sending…')
               : `${t.diffReviewSendBtn ? t.diffReviewSendBtn(list.length) : `Send ${list.length} to Agent`}`,
-            small: true, variant: 'primary', disabled: sending, onClick: onSend, testId: 'diff-review-send',
+            small: true, variant: 'primary', disabled: sending, onClick: () => onSend?.(mode), testId: 'diff-review-send',
           }))),
-      expanded ? h('div', { className: 'as-scroll', style: { maxHeight: '140px', display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' } },
+      showPreview ? h('pre', { className: 'as-diff-view as-mono', style: { maxHeight: '140px', marginTop: '4px', fontSize: '11px', whiteSpace: 'pre-wrap' }, 'data-testid': 'diff-review-preview' }, cdrFormatReviewPrompt(list)) : null,
+      expanded ? h('div', { className: 'as-scroll', style: { maxHeight: '150px', display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' } },
         ...list.map(c => h('div', { key: c.id, className: 'as-list-row', style: { fontSize: '11.5px', minHeight: '26px' } },
           h('button', {
             type: 'button', className: 'as-cockpit-link as-mono', style: { flex: 'none' },
             onClick: () => onJumpFile?.(c.path),
-          }, `${c.path}:${c.line}`),
+          }, `${c.path}:${cdrFormatLocBadge(c)}`),
+          c.tag ? h('span', { className: 'as-chip', style: { fontSize: '9.5px', padding: '0 4px', flex: 'none' } }, c.tag) : null,
           h('span', { className: 'as-name', title: c.body }, c.body),
+          onEdit ? h(Button, { label: '✎', small: true, variant: 'ghost', onClick: () => { onJumpFile?.(c.path); onEdit(c); } }) : null,
           h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => onRemove?.(c.id) })))) : null);
   };
 }

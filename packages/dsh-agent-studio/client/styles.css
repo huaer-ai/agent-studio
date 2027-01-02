@@ -609,3 +609,14 @@ button.as-mc-artifact-row:hover,button.as-mc-log-row:hover{background:var(--as-h
 .as-rc-dl[data-k=hunk]{color:#79c0ff;font-weight:600}
 .as-rc-dl[data-k=meta]{color:#8b949e}
 .as-kb-qdisp{margin-top:6px;padding:7px;border-radius:8px;border:1px solid var(--as-border);background:var(--as-surface-card);display:flex;flex-direction:column;gap:5px}
+.as-diff-line[data-in-range="true"],.as-split-cell[data-in-range="true"]{background:color-mix(in srgb,var(--as-accent) 18%,transparent)!important;outline:1px solid color-mix(in srgb,var(--as-accent) 45%,transparent)}
+.as-diff-tag-chip{padding:1px 7px;border-radius:999px;border:1px solid var(--as-border);background:transparent;color:var(--as-muted);font-size:11px;cursor:pointer}
+.as-diff-tag-chip[data-active="true"]{border-color:var(--as-accent);background:color-mix(in srgb,var(--as-accent) 16%,transparent);color:var(--as-fg);font-weight:600}
+.as-diff-tag-chip[data-active="true"][data-tone="bad"]{border-color:var(--as-danger);background:color-mix(in srgb,var(--as-danger) 16%,transparent);color:var(--as-danger)}
+.as-diff-tag-chip[data-active="true"][data-tone="ok"]{border-color:var(--as-ok);background:color-mix(in srgb,var(--as-ok) 16%,transparent);color:var(--as-ok)}
+.as-diff-tag-chip[data-active="true"][data-tone="warn"]{border-color:var(--as-warn);background:color-mix(in srgb,var(--as-warn) 16%,transparent);color:var(--as-warn)}
+.as-bcast-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:6px;max-height:170px;overflow-y:auto}
+.as-bcast-ws-item{display:flex;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--as-border);border-radius:8px;cursor:pointer;font-size:12px;background:var(--as-surface-card);min-width:0}
+.as-bcast-ws-item[data-selected="true"]{border-color:var(--as-accent);background:color-mix(in srgb,var(--as-accent) 10%,var(--as-surface-card))}
+.as-bcast-progress{height:5px;border-radius:999px;background:var(--as-soft);overflow:hidden}
+.as-bcast-progress-fill{height:100%;background:var(--as-accent);transition:width .25s ease}

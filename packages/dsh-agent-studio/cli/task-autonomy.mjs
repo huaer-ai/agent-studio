@@ -26,6 +26,9 @@ export const TASK_AUTONOMY_RPC_METHODS = Object.freeze([
   'task.dispatch',
 ]);
 
+// P1-5: Guard against overlapping concurrent `task.dispatch` calls for the same task.
+const DISPATCH_IN_FLIGHT = new Set();
+
 /**
  * Reconcile an autonomously dispatched task once its bound run reaches a terminal state:
  * - When `auto_review_gate` is enabled: moves `in_progress` -> `waiting_human` and appends redacted review summary.
@@ -222,6 +225,10 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
     const extraPrompt = input.extra_prompt ? text(input.extra_prompt, 'extra_prompt', 4000).trim() : '';
     const autoReviewGate = input.auto_review_gate !== false;
 
+    const flightKey = `${principal}:${tid}`;
+    requireThat(!DISPATCH_IN_FLIGHT.has(flightKey), 'run-already-running', 'a dispatch is already in progress for this task');
+    DISPATCH_IN_FLIGHT.add(flightKey);
+    try {
     const existing = assistantTasks.get(principal, tid);
     // Validate task state transition & active-run overlap BEFORE dispatching any remote run (Q21).
     requireThat(existing.status !== 'cancelled', 'invalid-state', 'reopen a cancelled task to todo before dispatching an agent');
@@ -331,7 +338,7 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
     }
     runLineage?.recordDispatched?.(principal, run, meta);
 
-    const updatedTask = assistantTasks.update(principal, tid, {
+    let updatedTask = assistantTasks.update(principal, tid, {
       status: 'in_progress',
       environment_id: wsId,
       ...(projectId ? { project_id: projectId } : {}),
@@ -340,22 +347,40 @@ export async function dispatchTaskAutonomyRpc(method, input, signal, principal, 
       progress_note: scrubCollabText(`已指派给 ${label}（${ws.name}）执行中…`, 400),
     }, { actor: 'owner', triageMode: false });
 
-    collab.assignee = { workspace_id: wsId, workspace_name: ws.name, backend, model: effectiveModel || requestedModel || '', label };
-    collab.auto_review_gate = autoReviewGate;
-    collab.last_reconciled_run_id = null;
-    const comment = appendComment(collab, {
-      author_kind: 'system',
-      author_label: 'Autonomy',
-      run_id: runId,
-      body: `已将任务指派给 ${label}（工作区：${ws.name}）自动执行${autoReviewGate ? '，完成后将自动转入「待你审阅」' : ''}。`,
-    });
-    const savedCollab = saveTaskCollab(store, principal, tid, collab);
+    // P1-5: Reload fresh collab inside a transaction so concurrent subtasks/comments/PR updates are preserved.
+    const commitDispatchCollab = () => {
+      const freshCollab = loadTaskCollab(store, principal, tid);
+      freshCollab.assignee = { workspace_id: wsId, workspace_name: ws.name, backend, model: effectiveModel || requestedModel || '', label };
+      freshCollab.auto_review_gate = autoReviewGate;
+      if (freshCollab.last_reconciled_run_id !== runId) freshCollab.last_reconciled_run_id = null;
+      const comment = appendComment(freshCollab, {
+        author_kind: 'system',
+        author_label: 'Autonomy',
+        run_id: runId,
+        body: `已将任务指派给 ${label}（工作区：${ws.name}）自动执行${autoReviewGate ? '，完成后将自动转入「待你审阅」' : ''}。`,
+      });
+      return { comment, savedCollab: saveTaskCollab(store, principal, tid, freshCollab) };
+    };
+    const { comment, savedCollab: initialCollab } = typeof store?.transaction === 'function'
+      ? store.transaction(commitDispatchCollab)
+      : commitDispatchCollab();
+    let finalCollab = initialCollab;
+    if (runId) {
+      const fastRec = reconcileTaskAutonomy(principal, updatedTask, { store, assistantTasks, coordinator, runLineage });
+      if (fastRec.reconciled) {
+        updatedTask = fastRec.task;
+        finalCollab = fastRec.collab;
+      }
+    }
     store?.audit?.(principal, 'task.dispatch', tid, 'dispatched', { workspace_id: wsId, backend, model: effectiveModel, run_id: runId, auto_review_gate: autoReviewGate });
     const [enriched] = enrichTasksWithLiveState(principal, [updatedTask], enrichDeps);
     return {
       task: enriched, run_id: runId, session_id: sessionId,
-      assignee: savedCollab.assignee, comment, comments: savedCollab.comments, subtasks: savedCollab.subtasks,
+      assignee: finalCollab.assignee, comment, comments: finalCollab.comments, subtasks: finalCollab.subtasks,
     };
+    } finally {
+      DISPATCH_IN_FLIGHT.delete(flightKey);
+    }
   }
 
   throw new StudioError('unknown-method', `unknown task autonomy method: ${method}`);

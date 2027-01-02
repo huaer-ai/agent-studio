@@ -6,10 +6,10 @@
 export const DEFAULT_AUDIT_RETENTION_DAYS = 30;
 export const AUDIT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-export const READ_ONLY_RPC = /^(?:status|super_agent\.resume|state\.backup\.verify)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|image|images|ports|commits|show|suggest_commit|screenshot|wait|digest)$/;
+export const READ_ONLY_RPC = /^(?:status|super_agent\.resume|state\.backup\.verify)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|image|images|ports|commits|show|suggest_commit|screenshot|wait|digest|review_guide|available)$/;
 // External write audit (`rpc.external` on success) skips read-only calls and per-chunk upload data windows
 // (upload writes are audited at file.upload.begin / file.upload.commit), while failed chunks remain audited as rpc.failed (#200).
-export const SKIP_EXTERNAL_AUDIT_RPC = /^(?:status|super_agent\.resume|state\.backup\.verify)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|image|images|ports|commits|show|suggest_commit|screenshot|wait|digest)$/;
+export const SKIP_EXTERNAL_AUDIT_RPC = /^(?:status|super_agent\.resume|state\.backup\.verify)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|image|images|ports|commits|show|suggest_commit|screenshot|wait|digest|review_guide|available)$/;
 
 export const AUTH_DENIED_CODES = Object.freeze(new Set([
   'unauthorized',
@@ -111,7 +111,8 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['autopilot.cancel_run', 'autopilot'], ['verifier.run', 'autopilot'],
   ['notify.push.subscribe', 'notify'], ['notify.push.unsubscribe', 'notify'],
   ['notify.channel.create', 'notify'], ['notify.channel.update', 'notify'],
-  ['notify.channel.pause', 'notify'], ['notify.channel.resume', 'notify'], ['notify.channel.remove', 'notify'],
+  ['notify.channel.pause', 'notify'], ['notify.channel.resume', 'notify'], ['notify.channel.remove', 'notify'], ['mobile.channels.save', 'notify'],
+  ['fleet.broadcast.start', 'run'], ['fleet.broadcast.cancel', 'run'],
   ['skills.save', 'profile'], ['skills.remove', 'profile'], ['skills.sync_workspace', 'workspace'],
   ['usage.budget.set', 'profile'], ['state.backup.run', 'host'], ['state.backup.remove', 'host'], ['state.backup.schedule.set', 'host'],
   ['host.sandbox.prewarm', 'host'], ['host.sandbox.prewarm_policy', 'host'],

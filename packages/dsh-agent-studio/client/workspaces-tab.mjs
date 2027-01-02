@@ -5,6 +5,7 @@ import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createDirectoryPicker, createDockerImagePicker, createPickByTag, woDeriveRepoName, woValidateGitUrl } from './workspace-onboarding-helpers.mjs';
 import { createProjectsPanel } from './projects-panel.mjs';
+import { createFleetBroadcastPanel } from './fleet-broadcast-panel.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
 export { installAgentCardBadges, formatAgentCardBadge } from './sidebar-agent-badge.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
@@ -44,6 +45,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const { useState, useEffect, useRef } = React;
   const FallbackEmpty = Empty ?? (({ text }) => h('div', { className: 'as-empty' }, text));
   const ProjectsPanel = createProjectsPanel({ React, call, Badge, Button, Field, TextInput, Problem, Empty: FallbackEmpty, SectionHead });
+  const FleetBroadcastPanel = createFleetBroadcastPanel({ React, call, Badge, Button, Problem, Empty: FallbackEmpty });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreePruneBar = createWorktreePruneBar({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
@@ -376,10 +378,10 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     };
     const [hostFilter, setHostFilter] = useState('');
     const [query, setQuery] = useState('');
-    const [subView, setSubView] = useState(intent?.view === 'projects' ? 'projects' : 'workspaces');
+    const [subView, setSubView] = useState(intent?.view === 'projects' || intent?.view === 'broadcast' ? intent.view : 'workspaces');
     useEffect(() => {
       if (!intent) return;
-      if (intent.view === 'projects' || intent.view === 'workspaces') setSubView(intent.view);
+      if (intent.view === 'projects' || intent.view === 'workspaces' || intent.view === 'broadcast') setSubView(intent.view);
       if (intent.clearFilters) { setSubView('workspaces'); setHostFilter(''); setQuery(''); }
       if (intent.openDirectory) {
         setSubView('workspaces');
@@ -419,9 +421,13 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null;
     const subSwitch = h('div', { className: 'as-seg', style: { marginBottom: '4px' } },
       h(Button, { label: `${t.wsSubWorkspaces ?? t.workspaces}`, small: true, pressed: subView === 'workspaces', onClick: () => setSubView('workspaces'), testId: 'ws-sub-workspaces' }),
-      h(Button, { label: `${t.wsSubProjects ?? 'Projects & Budgets'}`, small: true, pressed: subView === 'projects', onClick: () => setSubView('projects'), testId: 'ws-sub-projects' }));
+      h(Button, { label: `${t.wsSubProjects ?? 'Projects & Budgets'}`, small: true, pressed: subView === 'projects', onClick: () => setSubView('projects'), testId: 'ws-sub-projects' }),
+      h(Button, { label: `${t.wsSubBroadcast ?? 'Fleet Broadcast'}`, small: true, pressed: subView === 'broadcast', onClick: () => setSubView('broadcast'), testId: 'ws-sub-broadcast' }));
     if (subView === 'projects') {
       return h('div', { className: 'as-section' }, subSwitch, h(ProjectsPanel, { t, workspaces: data.workspaces ?? [], run, busy, onDataMutated: load }));
+    }
+    if (subView === 'broadcast') {
+      return h('div', { className: 'as-section' }, subSwitch, h(FleetBroadcastPanel, { t, workspaces: data.workspaces ?? [], hostName, openSession }));
     }
     return h('div', { className: 'as-section' },
       subSwitch,

@@ -14,7 +14,7 @@ export const MAX_SUBTASK_CHARS = 240;
 export const TERMINAL_RUN_STATES = new Set(['completed', 'exited', 'failed', 'error', 'interrupted', 'cancelled']);
 
 const SECRET_SCRUB_RE = new RegExp([
-  '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----',
+  '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)',
   '(?:Bearer|Basic|Token)\\s+[A-Za-z0-9._~+/=-]{8,}',
   'eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}',
   '(?:sk|pk|rk)[-_][A-Za-z0-9_-]{10,}',
@@ -121,10 +121,17 @@ function mergeRunFields(base, incoming) {
   return out;
 }
 
-function extractLastTextFromEvents(principal, runId, runLineage) {
-  if (!runId || typeof runLineage?.journal?.readEvents !== 'function') return null;
+function extractLastTextFromEvents(principal, runId, runLineage, lastSeqHint = 0) {
+  const journal = runLineage?.journal;
+  if (!runId || !journal) return null;
+  const readFn = typeof journal.replayEvents === 'function'
+    ? journal.replayEvents.bind(journal)
+    : (typeof journal.readEvents === 'function' ? journal.readEvents.bind(journal) : null);
+  if (!readFn) return null;
   try {
-    const res = runLineage.journal.readEvents(principal, runId, { after_seq: 0, limit: 80 });
+    journal.flushEvents?.();
+    const afterSeq = Math.max(0, (Number(lastSeqHint) || 0) - 80);
+    const res = readFn(principal, runId, { after_seq: afterSeq, limit: 80 });
     const events = Array.isArray(res?.events) ? res.events : (Array.isArray(res) ? res : []);
     for (let i = events.length - 1; i >= 0; i--) {
       const ev = events[i];
@@ -132,20 +139,22 @@ function extractLastTextFromEvents(principal, runId, runLineage) {
       const txt = d?.text ?? d?.message ?? d?.summary ?? d?.output ?? null;
       if (typeof txt === 'string' && txt.trim()) return txt.trim();
     }
-  } catch { /* best-effort snippet lookup */ }
+  } catch (err) {
+    void err;
+  }
   return null;
 }
 
 export function lookupEnrichedRunRecord(principal, runId, { coordinator, runLineage } = {}) {
   if (!runId) return null;
   let hist = null;
-  try { hist = runLineage?.journal?.getRun?.(principal, runId) ?? null; } catch { /* ignore */ }
+  try { hist = runLineage?.journal?.getRun?.(principal, runId) ?? null; } catch (err) { void err; }
   const rawLive = coordinator?.list?.(principal)?.find(r => r?.run_id === runId) ?? null;
   const live = rawLive && typeof runLineage?.decorateRun === 'function' ? runLineage.decorateRun(rawLive) : rawLive;
   const merged = mergeRunFields(hist, live);
   if (!merged) return null;
   if (!merged.last_text) {
-    const tail = extractLastTextFromEvents(principal, runId, runLineage);
+    const tail = extractLastTextFromEvents(principal, runId, runLineage, merged.last_seq ?? hist?.last_seq ?? 0);
     if (tail) merged.last_text = tail;
   }
   return merged;
@@ -185,7 +194,7 @@ export function collectTaskRunsAndArtifacts(principal, task, { coordinator, runL
     .sort((a, b) => String(b.started_at || b.created_at || b.updated_at || '').localeCompare(String(a.started_at || a.created_at || a.updated_at || '')))
     .slice(0, 25);
   const runs = sorted.map((r, idx) => {
-    const tail = r.last_text || (idx < 3 ? extractLastTextFromEvents(principal, r.run_id, runLineage) : null);
+    const tail = r.last_text || (idx < 3 ? extractLastTextFromEvents(principal, r.run_id, runLineage, r.last_seq ?? 0) : null);
     return {
       run_id: r.run_id,
       session_id: r.session_id ?? null,
@@ -229,16 +238,20 @@ export function reconcilePrEventForTask(principal, prEvent, { store, assistantTa
   if (!bindingId) return 0;
   const evType = String(prEvent.type ?? '').toLowerCase();
   const prState = String(binding?.state ?? '').toLowerCase();
+  const prErrCode = String(binding?.error_code ?? '').toLowerCase();
   const ciState = String(binding?.ci_state ?? '').toLowerCase();
   const reviewState = String(binding?.review_state ?? '').toLowerCase();
-  const prLabel = binding?.pr_number ? `PR #${binding.pr_number}` : (binding?.pr_url || bindingId);
+  const headSha = String(binding?.last_head_sha ?? binding?.head_sha ?? '');
+  const prLabel = binding?.pr_number
+    ? `${binding?.repo ? `${binding.repo} ` : ''}PR #${binding.pr_number}`
+    : (binding?.pr_url || bindingId);
 
   let category = null;
   let body = '';
   let moveToReview = false;
-  if (evType === 'merged' || prState === 'merged') {
+  if (evType === 'merged' || prState === 'merged' || prErrCode === 'pr-merged') {
     category = 'merged';
-    body = `${prLabel} 已合并（head ${String(binding?.head_sha ?? '').slice(0, 7) || 'merged'}），请确认是否可将任务标为完成。`;
+    body = `${prLabel} 已合并（head ${headSha.slice(0, 7) || 'merged'}），请确认是否可将任务标为完成。`;
   } else if (evType === 'ci_failed' || evType === 'checks_failed' || ciState === 'failed' || ciState === 'failing') {
     category = 'ci_failed';
     const failedNames = Array.isArray(binding?.failed_checks) && binding.failed_checks.length > 0
@@ -256,7 +269,7 @@ export function reconcilePrEventForTask(principal, prEvent, { store, assistantTa
   }
   if (!category) return 0;
 
-  const sig = `${bindingId}:${category}:${String(binding?.head_sha ?? '').slice(0, 12)}`;
+  const sig = `${bindingId}:${category}:${headSha.slice(0, 12)}`;
   let touched = 0;
   try {
     const tasks = assistantTasks.list(principal, { include_closed: false, limit: 200 }) ?? [];

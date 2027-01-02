@@ -52,7 +52,7 @@ export function rcBuildJudgePrompt(race, candidates, isZh) {
     const dels = ds.deletions ?? 0;
     const files = ds.total_files ?? ds.changed_files ?? ds.files?.length ?? 0;
     const cost = Number(c.usage_summary?.cost_usd ?? 0);
-    const verdict = c.verifier?.verdict ? `verdict=${c.verifier.verdict}` : 'unverified';
+    const verdict = (c.verifier_result ?? c.verifier)?.verdict ? `verdict=${(c.verifier_result ?? c.verifier).verdict}` : 'unverified';
     return `- ${c.label} (${c.backend}): state=${c.state}, +${adds}/-${dels} across ${files} files, $${cost.toFixed(4)}, ${verdict}`;
   }).join('\n');
   return isZh
@@ -109,7 +109,7 @@ export function createRaceCompareArena({ React, Button, formatUsage, formatDurat
               const fCount = ds.total_files ?? ds.changed_files ?? ds.files?.length ?? parsedByCand.get(c.id)?.size ?? 0;
               const dur = formatDuration(c.started_at, c.finished_at, c.state, isZh) || '—';
               const usage = formatUsage(c.usage_summary) || '—';
-              const vState = c.verifier?.verdict || '—';
+              const vState = (c.verifier_result ?? c.verifier)?.verdict || '—';
               return h('tr', { key: `sc:${c.id}`, 'data-rec': rec ? 'true' : undefined },
                 h('td', null, h('strong', null, `${rec ? '★ ' : ''}${c.label}`)),
                 h('td', null, stateLabel(t, c.state, race.adopted_candidate_id === c.id)),

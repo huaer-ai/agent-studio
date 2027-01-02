@@ -182,6 +182,7 @@ export function createRpcDispatcher({
             transfers.forget(ws.anchor_path, ws.workspace_id);
             coordinator?.pruneWorkspace?.(ws.workspace_id);
             runLineage?.pruneWorkspace?.(ws.workspace_id);
+            deleteWorktreeCache(store, ws.workspace_id);
           }
         } else {
           requireThat(hostWorkspaces.length === 0, 'host-has-workspaces', 'remove or move its workspaces first');

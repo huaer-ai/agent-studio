@@ -36,6 +36,7 @@ export const OWNER_ONLY_GOVERNANCE_METHODS = Object.freeze(new Set([
   'pr.trigger_fix', 'pr.reset_budget', 'pr.resume', 'pr.unbind',
   'pr.thread.reply', 'pr.thread.resolve',
   'race.start', 'race.adopt', 'race.cancel', 'race.cleanup', 'race.verify', 'race.decision_card',
+  'fleet.broadcast.start', 'fleet.broadcast.cancel',
   'git.hunk.apply', 'git.checkpoint.restore',
   'state.backup.run', 'state.backup.verify', 'state.backup.remove', 'state.backup.schedule.set',
   'ops.backup', 'ops.restore',

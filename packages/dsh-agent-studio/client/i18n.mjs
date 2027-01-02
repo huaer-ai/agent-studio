@@ -11,12 +11,14 @@ import { INBOX_TEXT } from './inbox-text.mjs';
 export { INBOX_TEXT };
 import { THREE_LAYER_TEXT, THREE_LAYER_ERRORS } from './three-layer-text.mjs';
 import { WAVE_H_TEXT } from './wave-h-text.mjs';
+import { WAVE_Z_TEXT } from './wave-z-text.mjs';
 
 const refreshStatus = { en: 'Refresh status', zh: '刷新并恢复' };
 
 export const TEXT = {
   en: {
     ...ONBOARDING.en,
+    ...WAVE_Z_TEXT.en,
     panel: 'Studio', title: 'Agent Studio · Workspace', hosts: 'Hosts', workspaces: 'Workspaces',
     noHosts: 'No hosts yet. Register a Linux machine with a Bash command (no SSH required) or use SSH deployment.', noWorkspaces: 'No workspaces yet. Open a directory on a ready host.',
     registerHost: 'Register a host', name: 'Name', alias: 'SSH alias', tags: 'Tags (comma separated)', advanced: 'Advanced',
@@ -230,6 +232,7 @@ export const TEXT = {
   },
   zh: {
     ...ONBOARDING.zh,
+    ...WAVE_Z_TEXT.zh,
     panel: '工作台', title: 'Agent Studio · 工作台', hosts: '主机', workspaces: '工作区',
     noHosts: '还没有主机。可在 Linux 主机上运行 Bash 命令接入，无需 SSH；也可通过 SSH 部署。', noWorkspaces: '还没有工作区。把就绪主机上的一个目录打开为工作区。',
     registerHost: '注册主机', name: '名称', alias: 'SSH 别名', tags: '标签（逗号分隔）', advanced: '高级',

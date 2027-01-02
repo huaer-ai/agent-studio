@@ -22,7 +22,7 @@ export function createWorktreeCachePanel({ React, call, Button, Problem }) {
       if (!workspace?.workspace_id) return undefined;
       const seq = ++reqSeqRef.current;
       let cancelled = false;
-      setLoading(true); setError(null); setNotice(null);
+      setLoading(true); setSaving(false); setError(null); setNotice(null);
       call('workspace.cache.get', { workspace_id: workspace.workspace_id })
         .then(res => {
           if (cancelled || seq !== reqSeqRef.current) return;
