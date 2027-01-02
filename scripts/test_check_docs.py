@@ -25,6 +25,8 @@ class DocumentationChecks(unittest.TestCase):
         shutil.copytree(ROOT / 'scripts', self.root / 'scripts')
         shutil.copytree(ROOT / 'packages', self.root / 'packages')
         shutil.copytree(ROOT / 'archive', self.root / 'archive')
+        if (ROOT / 'apps').exists():
+            shutil.copytree(ROOT / 'apps', self.root / 'apps', ignore=shutil.ignore_patterns('.gradle', 'build'))
         for opt_dir in ('infra', 'profiles'):
             if (ROOT / opt_dir).exists():
                 shutil.copytree(ROOT / opt_dir, self.root / opt_dir)
