@@ -82,6 +82,7 @@ fun TaskDetailScreen(
     var statusMsg by remember(initialTask.taskId) { mutableStateOf<String?>(null) }
     var statusIsError by remember(initialTask.taskId) { mutableStateOf(false) }
     var reloadJob by remember(initialTask.taskId) { mutableStateOf<Job?>(null) }
+    var reloadSeq by remember(initialTask.taskId) { mutableStateOf(0) }
 
     fun setStatus(msg: String?, isErr: Boolean = false) {
         statusMsg = msg
@@ -90,29 +91,33 @@ fun TaskDetailScreen(
 
     fun reloadDetail(silent: Boolean = false) {
         reloadJob?.cancel()
+        val seq = ++reloadSeq
         if (!silent) {
             loadingDetail = true
             detailError = null
         }
         reloadJob = scope.launch {
-            runCatching {
-                coroutineScope {
-                    val dDef = async { runCatching { MobileTaskAutonomyOps.loadTaskDetail(repository.rpc, profile, task.taskId) } }
-                    val wDef = async { runCatching { repository.loadWorkspaces(profile).workspaces }.getOrDefault(emptyList()) }
-                    val dRes = dDef.await()
-                    val loadedWs = wDef.await()
-                    dRes.onSuccess { loaded ->
-                        detail = loaded
-                        detailError = null
-                        if (loaded.task.taskId.isNotBlank()) task = loaded.task
-                    }.onFailure { err ->
-                        if (err is CancellationException) throw err
-                        if (!silent) detailError = err.message ?: "加载任务详情失败"
+            try {
+                runCatching {
+                    coroutineScope {
+                        val dDef = async { runCatching { MobileTaskAutonomyOps.loadTaskDetail(repository.rpc, profile, task.taskId) } }
+                        val wDef = async { runCatching { repository.loadWorkspaces(profile).workspaces } }
+                        val dRes = dDef.await()
+                        val wRes = wDef.await()
+                        dRes.onSuccess { loaded ->
+                            detail = loaded
+                            detailError = null
+                            if (loaded.task.taskId.isNotBlank()) task = loaded.task
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            if (!silent) detailError = err.message ?: "加载任务详情失败"
+                        }
+                        wRes.onSuccess { workspaces = it }
                     }
-                    if (loadedWs.isNotEmpty()) workspaces = loadedWs
-                }
-            }.onFailure { if (it is CancellationException) throw it }
-            if (!silent) loadingDetail = false
+                }.onFailure { if (it is CancellationException) throw it }
+            } finally {
+                if (seq == reloadSeq) loadingDetail = false
+            }
         }
     }
 

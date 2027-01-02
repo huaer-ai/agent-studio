@@ -37,10 +37,12 @@ fun WorkspacesScreen(
     refreshSignal: Int,
     snapshotCache: LocalSnapshotCache? = null,
     onOpenDiff: (WorkspaceDto) -> Unit,
+    onOpenFiles: (WorkspaceDto) -> Unit = {},
     onOpenPr: (WorkspaceDto) -> Unit = {},
     onOpenRaceVerify: (WorkspaceDto) -> Unit = {},
     onOpenTerminal: (WorkspaceDto) -> Unit,
     onOpenPreview: (WorkspaceDto) -> Unit,
+    onOpenWorkflows: (initialWorkflowId: String?) -> Unit = {},
     onOpenChat: (sessionId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val haptic = LocalHapticFeedback.current
@@ -105,7 +107,10 @@ fun WorkspacesScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { onOpenWorkflows(null) }) { Text("编排") }
+                        TextButton(onClick = { reload() }, enabled = !loading) { Text("刷新") }
+                    }
                 }
                 noticeMsg?.let { Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall) }
                 errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
@@ -202,6 +207,7 @@ fun WorkspacesScreen(
                                     }
                                 },
                             ) { Text(if (creatingChatFor == ws.workspaceId) "创建中…" else "新建会话") }
+                            OutlinedButton(onClick = { onOpenFiles(ws) }, enabled = connected) { Text("文件") }
                             OutlinedButton(onClick = { onOpenDiff(ws) }, enabled = connected) { Text("Diff") }
                             OutlinedButton(onClick = { onOpenPr(ws) }, enabled = connected) { Text("PR·CI") }
                             OutlinedButton(onClick = { onOpenRaceVerify(ws) }, enabled = connected) { Text("竞速·校验") }
@@ -295,15 +301,22 @@ fun WorkspacesScreen(
 
             if (snapshot.workflows.isNotEmpty()) {
                 item {
-                    Text(
-                        "异步编排 Workflow (${snapshot.workflows.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "异步编排 Workflow (${snapshot.workflows.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        TextButton(onClick = { onOpenWorkflows(null) }) { Text("编排中心") }
+                    }
                 }
                 items(snapshot.workflows.take(10), key = { it.workflowRunId }) { wf ->
                     Card(
+                        onClick = { onOpenWorkflows(wf.workflowRunId) },
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                         modifier = Modifier.fillMaxWidth(),
                     ) {

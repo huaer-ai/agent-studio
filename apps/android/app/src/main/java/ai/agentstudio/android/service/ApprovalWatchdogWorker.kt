@@ -28,11 +28,17 @@ class ApprovalWatchdogWorker(
         val app = applicationContext as? StudioApp ?: return Result.success()
         val state = app.consoleStore.state.value
         val profile = state.activeProfile
-        if (!state.backgroundMonitorEnabled || profile == null) {
+        val forceRefresh = inputData.getBoolean(KEY_FORCE_REFRESH, false)
+        if (!forceRefresh && (!state.backgroundMonitorEnabled || profile == null)) {
+            return Result.success()
+        }
+        if (profile == null) {
+            WidgetStatusStore.clear(applicationContext)
+            StudioStatusWidgetProvider.requestUpdate(applicationContext)
             return Result.success()
         }
         // When live SSE foreground service is actively connected, skip redundant polling to preserve battery.
-        if (app.sseState.value == SseConnectionState.LIVE) {
+        if (!forceRefresh && app.sseState.value == SseConnectionState.LIVE) {
             return Result.success()
         }
 
@@ -49,8 +55,31 @@ class ApprovalWatchdogWorker(
         }
 
         val snap = inboxRes.getOrNull() ?: return Result.success()
-        val badgeCount = snap.pendingApprovalRuns.size + snap.checkpoints.size + snap.triageItems.count { it.priority == "urgent" }
+        val urgentCount = snap.triageItems.count { it.priority == "urgent" }
+        val badgeCount = snap.pendingApprovalRuns.size + snap.checkpoints.size + urgentCount
         app.updateLiveInboxBadge(badgeCount)
+
+        val widgetHeadline = snap.pendingApprovalRuns.firstOrNull()?.let { r ->
+            "待审批: ${r.pendingApproval?.tool?.ifBlank { null } ?: r.label?.ifBlank { null } ?: r.backend}"
+        } ?: snap.checkpoints.firstOrNull()?.let { cp ->
+            "检查点: ${cp.title}"
+        } ?: snap.triageItems.firstOrNull { it.priority == "urgent" }?.let { t ->
+            "紧急分诊: ${t.title}"
+        } ?: ""
+        WidgetStatusStore.save(
+            applicationContext,
+            WidgetStatusSnapshot(
+                consoleName = profile.name,
+                sseState = app.sseState.value.name,
+                pendingApprovals = snap.pendingApprovalRuns.size,
+                activeRuns = app.liveActiveRuns.value.size,
+                sleepingCheckpoints = snap.checkpoints.size,
+                urgentTriage = urgentCount,
+                headline = widgetHeadline,
+                updatedAtMs = System.currentTimeMillis(),
+            ),
+        )
+        StudioStatusWidgetProvider.requestUpdate(applicationContext)
 
         val activeIds = HashSet<String>()
         for (run in snap.pendingApprovalRuns) {
@@ -94,6 +123,7 @@ class ApprovalWatchdogWorker(
     }
 
     companion object {
+        const val KEY_FORCE_REFRESH = "force_refresh"
         private const val UNIQUE_WORK_NAME = "agent_studio_approval_watchdog_v1"
 
         fun schedule(context: Context) {

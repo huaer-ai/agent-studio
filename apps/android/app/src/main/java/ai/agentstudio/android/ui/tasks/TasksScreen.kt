@@ -96,13 +96,13 @@ fun TasksScreen(
                 coroutineScope {
                     val pDef = async { runCatching { repository.loadProjects(profile) }.getOrDefault(emptyList()) }
                     val tDef = async { repository.loadTasks(profile, includeClosed = true) }
-                    val wDef = async { runCatching { repository.loadWorkspaces(profile).workspaces }.getOrDefault(emptyList()) }
+                    val wDef = async { runCatching { repository.loadWorkspaces(profile).workspaces } }
                     val loadedProjects = pDef.await()
                     val loadedTasks = tDef.await()
-                    val loadedWs = wDef.await()
+                    val wRes = wDef.await()
                     projects = loadedProjects
                     tasks = loadedTasks
-                    if (loadedWs.isNotEmpty()) workspaces = loadedWs
+                    wRes.onSuccess { workspaces = it }
                     snapshotCache?.saveTasks(profile.id, loadedTasks, loadedProjects)
                     if (!autoPickedInitialCol && loadedTasks.isNotEmpty()) {
                         autoPickedInitialCol = true
@@ -369,7 +369,7 @@ private fun TaskCard(
                     if (task.commentCount > 0) Text("💬 ${task.commentCount}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (!task.workspaceName.isNullOrBlank()) Text(task.workspaceName, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (!task.livePrCi.isNullOrBlank()) {
-                        val ciColor = when (task.livePrCi) { "passed", "success" -> StudioColors.Ok; "failed", "failing" -> StudioColors.Danger; else -> StudioColors.Accent }
+                        val ciColor = when (task.livePrCi) { "passed", "passing", "success" -> StudioColors.Ok; "failed", "failing" -> StudioColors.Danger; else -> StudioColors.Accent }
                         Text("PR · ${task.livePrCi}", style = MaterialTheme.typography.labelSmall, color = ciColor)
                     }
                 }

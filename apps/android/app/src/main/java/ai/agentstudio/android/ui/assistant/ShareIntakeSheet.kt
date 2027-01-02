@@ -67,6 +67,7 @@ fun ShareIntakeSheet(
     var workspaces by remember { mutableStateOf<List<WorkspaceDto>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var createdTaskId by remember(payload) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(profile.id) {
         runCatching {
@@ -85,10 +86,14 @@ fun ShareIntakeSheet(
 
     suspend fun encodeSharedImages(): List<ChatImageUpload> {
         val out = ArrayList<ChatImageUpload>()
+        val failed = ArrayList<String>()
         for ((idx, rawUri) in payload.imageUris.take(4).withIndex()) {
             val uri = runCatching { Uri.parse(rawUri) }.getOrNull() ?: continue
-            ImageEncoder.encodeUri(context, uri, nameHint = "shared_${idx + 1}.jpg").onSuccess { out += it }
+            ImageEncoder.encodeUri(context, uri, nameHint = "shared_${idx + 1}.jpg")
+                .onSuccess { out += it }
+                .onFailure { failed += (it.message ?: "图片 ${idx + 1} 编码失败") }
         }
+        if (failed.isNotEmpty() && out.isEmpty()) error(failed.first())
         return out
     }
 
@@ -126,18 +131,18 @@ fun ShareIntakeSheet(
                                 append("（原分享含 ${payload.imageUris.size} 张截图，如需图文分析请发给 Muse 助手）")
                             }
                         }
-                        val createdId = MobileTaskAutonomyOps.createTaskReturningId(
+                        val tid = createdTaskId ?: MobileTaskAutonomyOps.createTaskReturningId(
                             rpc = repository.rpc,
                             profile = profile,
                             title = title,
                             status = "todo",
                             notes = notes.ifBlank { null },
-                        )
-                        if (autoDispatch && !createdId.isNullOrBlank() && selectedWsId.isNotBlank()) {
+                        ).also { if (!it.isNullOrBlank()) createdTaskId = it }
+                        if (autoDispatch && !tid.isNullOrBlank() && selectedWsId.isNotBlank()) {
                             MobileTaskAutonomyOps.dispatchTaskAgent(
                                 rpc = repository.rpc,
                                 profile = profile,
-                                taskId = createdId,
+                                taskId = tid,
                                 workspaceId = selectedWsId,
                                 backend = selectedBackend,
                                 autoReviewGate = true,

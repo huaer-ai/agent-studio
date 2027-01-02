@@ -39,9 +39,11 @@ fun QuickJumpSheet(
     liveActiveRuns: List<LiveRunSummary>,
     onOpenTask: (WorkTaskDto) -> Unit,
     onOpenSession: (sessionId: String, title: String) -> Unit,
+    onOpenWorkspaceFiles: (WorkspaceDto) -> Unit = {},
     onOpenWorkspaceDiff: (WorkspaceDto) -> Unit,
     onOpenWorkspaceTerminal: (WorkspaceDto) -> Unit,
     onOpenWorkspaceRace: (WorkspaceDto) -> Unit,
+    onOpenWorkflows: () -> Unit = {},
     onOpenMuseHome: () -> Unit,
     onCreateTask: () -> Unit,
     onOpenInbox: () -> Unit,
@@ -126,6 +128,7 @@ fun QuickJumpSheet(
                             AssistChip(onClick = { onDismiss(); onOpenMuseHome() }, label = { Text("问 Muse") })
                             AssistChip(onClick = { onDismiss(); onCreateTask() }, label = { Text("新建任务") })
                             AssistChip(onClick = { onDismiss(); onOpenInbox() }, label = { Text("审批箱") })
+                            AssistChip(onClick = { onDismiss(); onOpenWorkflows() }, label = { Text("编排中心") })
                             AssistChip(
                                 onClick = {
                                     scope.launch {
@@ -192,18 +195,27 @@ fun QuickJumpSheet(
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(ws.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(ws.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                     Text("${if (ws.kind == "sandbox") "沙箱" else "主机"} · ${if (online) "在线" else "离线"}", style = MaterialTheme.typography.labelSmall, color = if (online) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                TextButton(onClick = { onDismiss(); onOpenWorkspaceDiff(ws) }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("Diff") }
-                                TextButton(onClick = { onDismiss(); onOpenWorkspaceTerminal(ws) }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("终端") }
-                                TextButton(onClick = { onDismiss(); onOpenWorkspaceRace(ws) }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("竞速") }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    TextButton(onClick = { onDismiss(); onOpenWorkspaceFiles(ws) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) { Text("文件") }
+                                    TextButton(onClick = { onDismiss(); onOpenWorkspaceDiff(ws) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) { Text("Diff") }
+                                    TextButton(onClick = { onDismiss(); onOpenWorkspaceTerminal(ws) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) { Text("终端") }
+                                    TextButton(onClick = { onDismiss(); onOpenWorkspaceRace(ws) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) { Text("竞速") }
+                                }
                             }
                         }
                     }

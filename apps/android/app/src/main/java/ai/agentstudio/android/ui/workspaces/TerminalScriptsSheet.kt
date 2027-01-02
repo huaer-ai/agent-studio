@@ -110,9 +110,9 @@ fun TerminalScriptsSheet(
                                         },
                                     ) { Icon(Icons.Default.Stop, contentDescription = "停止脚本", tint = StudioColors.Danger) }
                                 }
-                                if (r.tail.isNotBlank()) {
+                                if (r.previewOutput.isNotBlank()) {
                                     Text(
-                                        MobileWireOps.redactSecrets(r.tail.takeLast(200), 200),
+                                        MobileWireOps.redactMultilineSecrets(r.previewOutput.takeLast(240), 240),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,

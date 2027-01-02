@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -34,6 +35,7 @@ import ai.agentstudio.android.util.StreamChatMessage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -198,7 +200,7 @@ fun SessionChatScreen(
                                 (echoed.isNotEmpty() && p.text == echoed) ||
                                     (echoed.isEmpty() && incoming.images.isNotEmpty() && p.text.isEmpty() && p.images.isNotEmpty())
                             }
-                            pendingMessages = pendingMessages.filterIndexed { i, p -> !p.sent && i != hitIdx }
+                            pendingMessages = pendingMessages.filterIndexed { i, _ -> i != hitIdx }
                         }
                         if (incoming.role == "assistant") {
                             pendingMessages = pendingMessages.filterNot { it.sent }
@@ -254,7 +256,8 @@ fun SessionChatScreen(
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
             val added = mutableListOf<ChatImageUpload>()
-            for ((idx, uri) in uris.take(4 - attachments.size).withIndex()) {
+            val remainingSlots = (4 - attachments.size).coerceAtLeast(0)
+            for ((idx, uri) in uris.take(remainingSlots).withIndex()) {
                 ImageEncoder.encodeUri(context, uri, "gallery_${System.currentTimeMillis()}_$idx.jpg")
                     .onSuccess { added += it }
                     .onFailure { errorMsg = it.message }
@@ -338,7 +341,7 @@ fun SessionChatScreen(
         val clean = promptText.trim()
         if (clean.isEmpty() && imgs.isEmpty()) return
         val entry = PendingChatMessage(
-            localId = "opt-${System.currentTimeMillis()}-${pendingMessages.size}",
+            localId = "opt-${UUID.randomUUID()}",
             text = clean,
             images = imgs,
             mode = sendMode,
@@ -421,9 +424,9 @@ fun SessionChatScreen(
                                 }
                             }
                         }
-                        items(messages, key = {
-                            if (it.seq > 0) "s_${it.seq}_${it.role}" else "t_${it.role}_${it.timestampMs}_${it.text.hashCode()}"
-                        }) { msg -> RichMessageBubble(msg, profile = profile, rpc = repository.rpc, sessionId = sessionId) }
+                        itemsIndexed(messages, key = { idx, it ->
+                            if (it.seq > 0) "s_${it.seq}_${it.role}" else "t_${idx}_${it.role}_${it.timestampMs}"
+                        }) { _, msg -> RichMessageBubble(msg, profile = profile, rpc = repository.rpc, sessionId = sessionId) }
                         items(pendingMessages, key = { it.localId }) { pending ->
                             OptimisticUserBubble(
                                 pending = pending, retrying = sending, onRetry = { submitPending(pending) },
