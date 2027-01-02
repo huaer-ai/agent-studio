@@ -7,7 +7,7 @@
     "@deepseek-ai/dsh-sandbox-ssh": "0.4.0-rc.1",
     "@deepseek-ai/dsh-session-data-persisted": "0.4.0-rc.1",
     "@deepseek-ai/dsh-session-projection": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-ssh": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-ssh": "0.4.0-rc.2",
     "@deepseek-ai/dsh-subprocess-ssh": "0.4.0-rc.1"
   }
 }
