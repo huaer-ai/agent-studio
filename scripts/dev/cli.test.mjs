@@ -207,10 +207,10 @@ test('MCP: the tools offered grow only with the flags, and the dangerous ones ar
   const all=await (await session({allowDestructive:true})).names();
   assert.deepEqual(read,TOOLS.filter(tool=>tool.mode==='read').map(tool=>tool.name));
   assert.ok(read.length>=10 && read.includes('host_list') && read.includes('git_status') && read.includes('host_select'));
-  assert.deepEqual(write.filter(name=>!read.includes(name)).sort(),['host_refresh','host_set_tags','workspace_create','workspace_reconnect']);
+  assert.deepEqual(write.filter(name=>!read.includes(name)).sort(),['host_refresh','workspace_create','workspace_reconnect']);
   assert.deepEqual(all.filter(name=>!write.includes(name)).sort(),['host_remove','workspace_remove'],'removing needs its own flag, which also allows the writes');
-  // Whatever the flags: no registering of hosts, nothing about credentials or profile contents, no transfers, no Git writes.
-  for(const name of all) assert.doesNotMatch(name,/register|credential|profile_(apply|create|update|remove)|upload|download|stage|commit|discard|switch/,name);
+  // Whatever the flags: no registering of hosts, no host tag mutation (allowed_host_tags boundary), nothing about credentials or profile contents, no transfers, no Git writes.
+  for(const name of all) assert.doesNotMatch(name,/register|host_set_tags|credential|profile_(apply|create|update|remove)|upload|download|stage|commit|discard|switch/,name);
   const listed=(await (await session({allowDestructive:true})).ask('tools/list')).result.tools;
   for(const tool of listed) {
     assert.equal(tool.inputSchema.type,'object');assert.equal(tool.inputSchema.additionalProperties,false,tool.name);

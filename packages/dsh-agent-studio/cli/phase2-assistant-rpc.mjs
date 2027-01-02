@@ -84,7 +84,7 @@ function resolveConsistentProjectId(principal, { project_id = null, environment_
 }
 
 export async function dispatchAssistantRpc(method, input, signal, principal, {
-  ctx, router, store, hosts, workspaces, profiles, daemons, git, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, workflowEngine, coordinator, runLineage, sessionDefaults, notify, prReactions, dshModelSync, ensureFreshSubscription, getTriageStatus, getSessionPersistence, via = null,
+  ctx, router, store, hosts, workspaces, profiles, daemons, git, projects, budgetLedger, assistantMemory, assistantTriage, assistantTasks, workflowEngine, coordinator, runLineage, sessionDefaults, notify, prReactions, dshModelSync, ensureFreshSubscription, getTriageStatus, semanticRunner, getSessionPersistence, via = null,
 } = {}) {
   const serverActor = (via === 'orchestrator' || via === 'mcp') ? 'assistant_action' : 'owner';
   const requireOwnerActor = opName => {
@@ -331,7 +331,7 @@ export async function dispatchAssistantRpc(method, input, signal, principal, {
     case 'pr.review_guide':
       return dispatchMobileChatRpc(method, input, signal, principal, {
         ctx, router, store, hosts, workspaces, profiles, git, projects, budgetLedger, assistantTasks,
-        coordinator, runLineage, sessionDefaults, dshModelSync, getSessionPersistence, via,
+        coordinator, runLineage, sessionDefaults, dshModelSync, semanticRunner, getSessionPersistence, via,
       });
     default:
       return undefined;

@@ -131,6 +131,7 @@ export function createThreeLayerRuntime({
     enableWorkflowReconciliation,
     createRemoteBudgetChecker,
     getTriageStatus: signal => triageBridge?.getStatus?.(signal) ?? null,
+    semanticRunner: opts => triageBridge?.runJsonPrompt?.(opts) ?? null,
     reconcilePendingWorkflows: opts => workflowEngine.reconcilePendingRuns(store.principal, opts),
     dispose() {
       workflowReconcileReady = false;
@@ -186,6 +187,7 @@ export async function dispatchThreeLayerRpc(method, input, signal, principal, de
       dshModelSync: deps.dshModelSync,
       ensureFreshSubscription: deps.ensureFreshSubscription,
       getTriageStatus: deps.getTriageStatus,
+      semanticRunner: deps.semanticRunner,
       getSessionPersistence: deps.getSessionPersistence,
       via: deps.via ?? null,
     });

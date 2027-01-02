@@ -1,7 +1,7 @@
 // Self-hosted authenticated Android APK release metadata & download endpoints (Wave T + Wave U1 hardened).
 // Uses async single-flight SHA-256 + O_NOFOLLOW pinned file descriptors (zero event-loop freeze, zero TOCTOU/symlink).
 import { createHash } from 'node:crypto';
-import { constants as fsConst, createReadStream, openSync, closeSync, readSync, statSync } from 'node:fs';
+import { constants as fsConst, createReadStream, fstatSync, openSync, closeSync, readSync } from 'node:fs';
 import { open as openAsync } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isTrustedOrigin } from './workspace-terminal.mjs';
@@ -94,7 +94,9 @@ async function computeSha256FromHandle(fh) {
   return hash.digest('hex');
 }
 
-function buildPublicMeta(apkPath, st, sha256, sidecar) {
+function buildPublicMeta(apkPath, st, sha256, rawSidecar) {
+  const sidecarSha = typeof rawSidecar?.sha256 === 'string' ? rawSidecar.sha256.trim().toLowerCase() : '';
+  const sidecar = sidecarSha && sidecarSha !== sha256 ? {} : (rawSidecar ?? {});
   const rawCode = Number(sidecar.version_code);
   const versionCode = Number.isInteger(rawCode) && rawCode > 0 ? rawCode : 1;
   const versionName = typeof sidecar.version_name === 'string' && sidecar.version_name.trim()
@@ -129,7 +131,7 @@ export function inspectStagedApk({ root = '', env = process.env, hashCache = new
   let fd = -1;
   try {
     fd = openSync(apkPath, NOFOLLOW_FLAGS);
-    const st = statSync(apkPath);
+    const st = fstatSync(fd);
     if (!st.isFile() || st.size <= 4 || st.size > MAX_APK_BYTES) return { available: false, download_path: ANDROID_APK_DOWNLOAD_PATH };
     const hdr = Buffer.alloc(4);
     const n = readSync(fd, hdr, 0, 4, 0);
@@ -258,34 +260,44 @@ export function installMobileApkRoutes({ webServer, admit, root = '', env = proc
         sendJson(res, 404, { ok: false, error: 'apk-not-staged', message: 'Android APK is not staged on this server' }, method === 'HEAD');
         return;
       }
-      res.writeHead(200, {
-        'content-type': 'application/vnd.android.package-archive',
-        'content-length': String(info.size_bytes),
-        'content-disposition': `attachment; filename="${info.filename}"`,
-        etag: `"${info.sha256}"`,
-        'x-content-sha256': info.sha256,
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff',
-      });
-      if (method === 'HEAD' || !info.fh) {
+      if (req?.destroyed || res?.destroyed || auth.peerSignal?.aborted) {
         await closeHandleSafe(info.fh);
-        res.end();
         return;
       }
-      // Stream directly from the verified O_NOFOLLOW file descriptor (start=0) to eliminate TOCTOU.
-      const stream = info.fh.createReadStream({ start: 0, autoClose: true });
+      let stream = null;
+      try {
+        res.writeHead(200, {
+          'content-type': 'application/vnd.android.package-archive',
+          'content-length': String(info.size_bytes),
+          'content-disposition': `attachment; filename="${info.filename}"`,
+          etag: `"${info.sha256}"`,
+          'x-content-sha256': info.sha256,
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+        if (method === 'HEAD' || !info.fh) {
+          await closeHandleSafe(info.fh);
+          res.end();
+          return;
+        }
+        // Stream directly from the verified O_NOFOLLOW file descriptor (start=0) to eliminate TOCTOU.
+        stream = info.fh.createReadStream({ start: 0, autoClose: true });
+      } catch (err) {
+        await closeHandleSafe(info.fh);
+        throw err;
+      }
       const abortDownload = () => {
-        try { stream.destroy(); } catch { /* ignore */ }
-        if (!res.writableEnded) { try { res.destroy(); } catch { /* ignore */ } }
+        try { stream.destroy(); } catch (err) { void err; }
+        if (!res.writableEnded) { try { res.destroy(); } catch (err) { void err; } }
       };
       auth.peerSignal?.addEventListener?.('abort', abortDownload, { once: true });
       stream.on('error', () => {
         auth.peerSignal?.removeEventListener?.('abort', abortDownload);
         if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'apk-read-failed' });
-        else { try { res.destroy(); } catch { /* ignore */ } }
+        else { try { res.destroy(); } catch (err) { void err; } }
       });
       stream.on('close', () => auth.peerSignal?.removeEventListener?.('abort', abortDownload));
-      req?.on?.('close', () => { try { stream.destroy(); } catch { /* ignore */ } });
+      res?.on?.('close', () => { if (!res.writableEnded) abortDownload(); });
       stream.pipe(res);
     },
   }));

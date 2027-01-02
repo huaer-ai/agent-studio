@@ -177,7 +177,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         }
       } catch (err) {
         if (!alive.current) return;
-        if (!allowDrift && (err?.code === 'checkpoint-head-drift' || err?.code === 'checkpoint-head-unverified')) {
+        if (!allowDrift && (err?.code === 'checkpoint-head-drift' || err?.code === 'checkpoint-head-unverified' || err?.code === 'checkpoint-branch-drift')) {
           setDriftByCp(prev => ({ ...prev, [cpId]: err }));
           return;
         }

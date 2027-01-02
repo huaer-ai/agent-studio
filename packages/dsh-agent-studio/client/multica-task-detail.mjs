@@ -12,6 +12,13 @@ const MD_STATUS_EN = Object.freeze({ todo: 'To-do', in_progress: 'In progress', 
 const MD_PRIO_ZH = Object.freeze({ high: '高优先', normal: '普通', low: '低优先' });
 const MD_PRIO_EN = Object.freeze({ high: 'High', normal: 'Normal', low: 'Low' });
 
+function mdStatusAllowed(curStatus, target) {
+  if (!curStatus || curStatus === target) return true;
+  if (curStatus === 'done') return target === 'todo' || target === 'in_progress';
+  if (curStatus === 'cancelled') return target === 'todo';
+  return true;
+}
+
 function mdIsZh(t) {
   return typeof t?.title === 'string' && /[\u4e00-\u9fff]/.test(t.title);
 }
@@ -367,7 +374,7 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
             h('span', { className: 'as-mc-prop-dotwrap' },
               h('span', { className: 'as-dot', 'data-tone': task.status === 'waiting_human' || task.status === 'blocked' ? 'warn' : (task.status === 'in_progress' ? 'accent' : (task.status === 'done' ? 'ok' : undefined)) }),
               h('select', { className: 'as-input as-mc-prop-val', value: task.status, disabled: isBusy, 'data-testid': 'mc-prop-status', onChange: e => runAction(() => onUpdate(task.task_id, { status: e.target.value })) },
-                ...MD_STATUSES.map(s => h('option', { key: s, value: s }, statusLabel(s)))))),
+                ...MD_STATUSES.map(s => h('option', { key: s, value: s, disabled: !mdStatusAllowed(task.status, s) }, statusLabel(s)))))),
           h('label', { className: 'as-mc-prop-row' },
             h('span', { className: 'as-mc-prop-key' }, t.whHubPropPriority ?? 'Priority'),
             h('select', { className: 'as-input as-mc-prop-val', value: task.priority, disabled: isBusy, 'data-testid': 'mc-prop-priority', onChange: e => runAction(() => onUpdate(task.task_id, { priority: e.target.value })) },

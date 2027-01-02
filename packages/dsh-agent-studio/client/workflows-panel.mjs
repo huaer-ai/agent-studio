@@ -2,7 +2,13 @@
 // Inlined into /agent-studio-assets/profiles-tab.mjs via autopilot-tab.mjs; top-level names use `wf` / `WF_` prefix.
 import { createPlaybookBuilder, pbbStripServerFields } from './playbook-builder.mjs';
 
-const WF_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified']);
+const WF_DRIFT_CODES = new Set(['checkpoint-head-drift', 'checkpoint-head-unverified', 'checkpoint-branch-drift']);
+
+function wfStageTasks(tasks) {
+  if (Array.isArray(tasks)) return tasks;
+  if (!tasks || typeof tasks !== 'object') return [];
+  return Object.entries(tasks).filter(([k, v]) => !k.startsWith('__') && v && typeof v === 'object').map(([k, v]) => ({ task_id: v.task_id || k, ...v }));
+}
 
 const WF_EXAMPLE_PLAYBOOK = Object.freeze({
   schema_version: 1,
@@ -23,11 +29,8 @@ const WF_EXAMPLE_PLAYBOOK = Object.freeze({
 
 function wfTriggerDownload(filename, obj) {
   if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return;
-  const blob = new Blob([JSON.stringify(obj, null, 2) + '\n'], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2) + '\n'], { type: 'application/json' }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: filename });
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -197,12 +200,18 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
       }
     };
 
-    const readyWorkspaces = workspaces.filter(w => w.state === 'ready');
-    const wsName = id => {
-      const hit = workspaces.find(w => w.workspace_id === id);
-      if (hit?.name) return hit.name;
-      return typeof id === 'string' && id.length > 16 ? `${id.slice(0, 11)}…` : id;
+    const renderStageTasks = st => {
+      const stageTasks = wfStageTasks(st.tasks);
+      if (stageTasks.length === 0) return null;
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', marginTop: '4px' } },
+        ...stageTasks.map(tk => h('div', { key: tk.task_id, className: 'as-row', style: { fontSize: '11.5px', gap: '6px' } },
+          h('code', { className: 'as-mono' }, tk.task_id),
+          h(Badge, { state: tk.status, label: t.wfStatuses?.[tk.status] ?? tk.status }),
+          tk.remote_run_id ? h('code', { className: 'as-mono as-muted' }, tk.remote_run_id.slice(0, 12)) : null,
+          (tk.error_message || tk.error) ? h('span', { className: 'as-mono', style: { color: 'var(--as-danger, #d6453d)' } }, String(tk.error_message || tk.error).slice(0, 140)) : null)));
     };
+    const readyWorkspaces = workspaces.filter(w => w.state === 'ready');
+    const wsName = id => workspaces.find(w => w.workspace_id === id)?.name || (typeof id === 'string' && id.length > 16 ? `${id.slice(0, 11)}…` : id);
     const pbBudget = pbId => playbooks.find(p => p.playbook_id === pbId)?.constraints?.max_budget_usd ?? 0;
     const selectedPb = playbooks.find(p => p.playbook_id === startForm.playbook_id);
     const needsEnv = !selectedPb || (selectedPb.stages ?? []).some(s => s.kind !== 'human_gate');
@@ -283,14 +292,8 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
           }),
         }),
         h(Button, {
-          label: t.wfRegisterBtn ?? 'Register / Import JSON', small: true, variant: 'ghost', disabled: busy !== null,
-          testId: 'wf-pb-register-toggle',
-          onClick: () => {
-            setRegisterOpen(v => {
-              if (!v && !specText.trim()) setSpecText(JSON.stringify(WF_EXAMPLE_PLAYBOOK, null, 2));
-              return !v;
-            });
-          },
+          label: t.wfRegisterBtn ?? 'Register / Import JSON', small: true, variant: 'ghost', disabled: busy !== null, testId: 'wf-pb-register-toggle',
+          onClick: () => setRegisterOpen(v => { if (!v && !specText.trim()) setSpecText(JSON.stringify(WF_EXAMPLE_PLAYBOOK, null, 2)); return !v; }),
         })),
       importState ? h(PlaybookImportPreview, {
         t, preview: importState.preview, overwrite: importState.overwrite, busy: busy !== null,
@@ -448,12 +451,7 @@ export function createWorkflowsPanel({ React, call, Badge, Button, Field, TextIn
                   h('span', { className: 'as-grow' }),
                   st.remote_run_id ? h(Button, { label: stageDetailKey === logKey ? (t.wfStageHideLogs ?? 'Hide') : `${t.wfStageReplayBtn ?? 'Logs'}`, small: true, variant: 'ghost', testId: `wf-stage-log-${wf.workflow_run_id}-${st.stage_id}`, onClick: () => void toggleStageDetail(logKey, st.remote_run_id, 'log') }) : null,
                   st.remote_run_id ? h(Button, { label: stageDetailKey === diffKey ? (t.wfStageHideLogs ?? 'Hide') : `± ${t.wfStageDiffBtn ?? 'Diff'}`, small: true, variant: 'ghost', testId: `wf-stage-diff-${wf.workflow_run_id}-${st.stage_id}`, onClick: () => void toggleStageDetail(diffKey, st.remote_run_id, 'diff') }) : null),
-                Array.isArray(st.tasks) && st.tasks.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', marginTop: '4px' } },
-                  ...st.tasks.map(tk => h('div', { key: tk.task_id, className: 'as-row', style: { fontSize: '11.5px', gap: '6px' } },
-                    h('code', { className: 'as-mono' }, tk.task_id),
-                    h(Badge, { state: tk.status, label: t.wfStatuses?.[tk.status] ?? tk.status }),
-                    tk.remote_run_id ? h('code', { className: 'as-mono as-muted' }, tk.remote_run_id.slice(0, 12)) : null,
-                    tk.error_message ? h('span', { className: 'as-mono', style: { color: 'var(--as-danger, #d6453d)' } }, tk.error_message.slice(0, 140)) : null))) : null,
+                renderStageTasks(st),
                 st.output_summary ? h('div', { className: 'as-muted', style: { marginTop: '4px', whiteSpace: 'pre-wrap' } }, st.output_summary.slice(0, 300)) : null,
                 st.error_message ? h('div', { className: 'as-mono', style: { marginTop: '4px', color: 'var(--as-danger, #d6453d)' } }, st.error_message) : null,
                 activeKey ? h('pre', { className: 'as-ri-tool-out as-mono', style: { maxHeight: '180px', marginTop: '6px', whiteSpace: 'pre-wrap' }, 'data-testid': `wf-stage-detail-${wf.workflow_run_id}-${st.stage_id}` },

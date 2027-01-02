@@ -68,23 +68,32 @@ export function twsConnectTerminal({ termId, getAfterSeq, call, onChunks, onExit
         try {
           const p = JSON.parse(ev.data);
           onChunks?.(p.chunks, p.terminal);
-          if (p.terminal?.state && p.terminal.state !== 'running') exited = true;
-        } catch (err) { void err; }
+          if (p.terminal?.state && p.terminal.state !== 'running') {
+            exited = true;
+            try { es?.close(); } catch (err) { console.debug?.('tws es close skipped:', err?.message ?? err); }
+            es = null;
+          }
+        } catch (err) { console.debug?.('tws sse init parse skipped:', err?.message ?? err); }
       });
       es.addEventListener('chunk', ev => {
         if (stopped) return;
         try {
           const p = JSON.parse(ev.data);
           onChunks?.([{ seq: p.seq, data: p.data }], p.detected_port ? { term_id: termId, detected_port: p.detected_port } : null);
-        } catch (err) { void err; }
+        } catch (err) { console.debug?.('tws sse chunk parse skipped:', err?.message ?? err); }
       });
       es.addEventListener('exit', ev => {
         if (stopped) return;
         exited = true;
-        try { onExit?.(JSON.parse(ev.data)); } catch (err) { void err; }
+        try { onExit?.(JSON.parse(ev.data)); } catch (err) { console.debug?.('tws sse exit parse skipped:', err?.message ?? err); }
+        try { es?.close(); } catch (err) { console.debug?.('tws es close skipped:', err?.message ?? err); }
+        es = null;
       });
       es.onerror = () => { if (!stopped && !exited && es?.readyState === 2) startPolling(); };
-    } catch { startPolling(); }
+    } catch (err) {
+      console.debug?.('tws sse open fallback:', err?.message ?? err);
+      startPolling();
+    }
   };
 
   const wsUrl = typeof globalThis.WebSocket === 'function' ? twsBuildWsUrl(termId, getAfterSeq()) : null;
@@ -95,7 +104,9 @@ export function twsConnectTerminal({ termId, getAfterSeq, call, onChunks, onExit
       const fallback = () => {
         if (stopped || exited || fellBack) return;
         fellBack = true;
+        const oldWs = ws;
         ws = null;
+        if (oldWs) { try { oldWs.close(); } catch (err) { console.debug?.('tws ws close skipped:', err?.message ?? err); } }
         startSse();
       };
       ws.addEventListener?.('open', () => { setTransport('ws'); });

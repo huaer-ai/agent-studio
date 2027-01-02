@@ -79,6 +79,8 @@ export function createMulticaKanban({ React }) {
       if (!tid || busy || !onMoveTask) return;
       const item = effectiveTasks.find(x => x.task_id === tid);
       if (!item || col.statuses.includes(item.status)) return;
+      // Q21 TaskStatus: done tasks can only reopen to todo or in_progress (never waiting_human).
+      if (item.status === 'done' && col.targetStatus === 'waiting_human') return;
       void moveCard(tid, col.targetStatus);
     };
 
@@ -133,7 +135,8 @@ export function createMulticaKanban({ React }) {
             visibleTasks.length === 0
               ? h('div', { className: 'as-kb-empty' }, search ? (zh ? '无匹配任务' : 'No matches') : (t.whBoardEmptyCol ?? 'No tasks'))
               : visibleTasks.map(task => {
-                  const prevCol = colIdx > 0 ? MK_COLUMNS[colIdx - 1] : null;
+                  // Q21 TaskStatus: done cannot transition to waiting_human, so stepping back reopens to in_progress.
+                  const prevCol = col.id === 'done' ? MK_COLUMNS[1] : (colIdx > 0 ? MK_COLUMNS[colIdx - 1] : null);
                   const nextCol = colIdx < MK_COLUMNS.length - 1 ? MK_COLUMNS[colIdx + 1] : null;
                   const sub = task.progress_note || task.next_step || '';
                   const due = mkShortDue(task.due_at);

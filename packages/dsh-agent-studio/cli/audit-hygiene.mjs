@@ -6,10 +6,10 @@
 export const DEFAULT_AUDIT_RETENTION_DAYS = 30;
 export const AUDIT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-export const READ_ONLY_RPC = /^(?:status|super_agent\.resume)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify|images|ports|commits|show|suggest_commit|screenshot|wait|digest)$/;
+export const READ_ONLY_RPC = /^(?:status|super_agent\.resume|state\.backup\.verify)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|images|ports|commits|show|suggest_commit|screenshot|wait|digest)$/;
 // External write audit (`rpc.external` on success) skips read-only calls and per-chunk upload data windows
 // (upload writes are audited at file.upload.begin / file.upload.commit), while failed chunks remain audited as rpc.failed (#200).
-export const SKIP_EXTERNAL_AUDIT_RPC = /^(?:status|super_agent\.resume)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|verify|images|ports|commits|show|suggest_commit|screenshot|wait|digest)$/;
+export const SKIP_EXTERNAL_AUDIT_RPC = /^(?:status|super_agent\.resume|state\.backup\.verify)$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|inspect_image|presets|history|replay|usage|diagnose|summary|analytics|catalog|telemetry|draft|ci_logs|threads|vapid_public_key|events|runs|search|read|images|ports|commits|show|suggest_commit|screenshot|wait|digest)$/;
 
 export const AUTH_DENIED_CODES = Object.freeze(new Set([
   'unauthorized',

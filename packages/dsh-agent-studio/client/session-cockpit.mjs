@@ -42,6 +42,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [snapshot, setSnapshot] = useState(null);
     const [cockpit, setCockpit] = useState(null);
     const [drawer, setDrawer] = useState(null);
+    const [pendingPort, setPendingPort] = useState(null);
     const [pickerOpenTick, setPickerOpenTick] = useState(0);
     const [acState, setAcState] = useState(null);
     const [acDismissedAt, setAcDismissedAt] = useState(null);
@@ -73,6 +74,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
 
     useEffect(() => {
       setDrawer(null);
+      setPendingPort(null);
       setCockpit(null);
       if (!sessionId) return;
       const ctrl = new AbortController();
@@ -436,10 +438,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       }) : null,
 
       drawer && ws ? h(WorkbenchSectionView, {
-        section: drawer, t, sessionId, ws, rich, sessionRuns,
+        section: drawer, t, sessionId, ws, rich, sessionRuns, initialPreviewPort: pendingPort,
         onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode, extra) => sendDshPrompt(sessionId, text, mode, extra) : undefined,
         onOpenPrTab: () => openSection('pr'),
-        onOpenPreviewPort: () => openSection('preview'),
+        onOpenPreviewPort: port => { setPendingPort(port ?? null); openSection('preview'); },
         onInspectRun: runId => openSection('runs', { runId }),
         onChanged: refreshDiff => refreshCockpitStatus(refreshDiff), onOpenRuns: openRunsPanel,
         onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null),

@@ -70,8 +70,8 @@ export function isPhaseBRpc(method) {
   return method.startsWith('pr.') || method.startsWith('preview.') || method.startsWith('autopilot.') || method === 'verifier.run' || method.startsWith('notify.');
 }
 
-export async function dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync, assistantTasks, projects, workspaces, via = null }) {
-  if (method.startsWith('pr.')) return dispatchPrRpc(method, input, signal, principal, { prReactions, assistantTasks, projects, workspaces, via });
+export async function dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync, assistantTasks, projects, workspaces, git, via = null }) {
+  if (method.startsWith('pr.')) return dispatchPrRpc(method, input, signal, principal, { prReactions, assistantTasks, projects, workspaces, git, via });
   if (method.startsWith('preview.')) return dispatchPreviewRpc(method, input, signal, principal, { previews });
   if (method.startsWith('notify.')) return dispatchNotifyRpc(method, input, signal, principal, { notify });
   return dispatchAutopilotRpc(method, input, signal, principal, { autopilot, dshModelSync });

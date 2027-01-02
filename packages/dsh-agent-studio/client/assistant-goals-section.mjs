@@ -21,7 +21,14 @@ function agIsZh(t) {
 }
 
 function agEmptyForm() {
-  return { task_id: null, title: '', priority: 'normal', status: 'todo', environment_id: '', next_step: '', progress_note: '' };
+  return { task_id: null, orig_status: null, title: '', priority: 'normal', status: 'todo', environment_id: '', next_step: '', progress_note: '' };
+}
+
+function agStatusAllowed(origStatus, target) {
+  if (!origStatus || origStatus === target) return true;
+  if (origStatus === 'done') return target === 'todo' || target === 'in_progress';
+  if (origStatus === 'cancelled') return target === 'todo';
+  return true;
 }
 
 function agStatusTone(status) {
@@ -70,6 +77,7 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
     const openEdit = task => {
       setForm({
         task_id: task.task_id,
+        orig_status: task.status || 'todo',
         title: task.title || '',
         priority: task.priority || 'normal',
         status: task.status || 'todo',
@@ -151,7 +159,7 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
               ...AG_PRIORITIES.map(p => h('option', { key: p, value: p }, prioLabel(p))))),
           h(Field, { label: tr('状态', 'Status') },
             h('select', { className: 'as-input', value: form.status, 'data-testid': 'ag-form-status', onChange: e => setForm(prev => ({ ...prev, status: e.target.value })) },
-              ...AG_ALL_STATUSES.map(s => h('option', { key: s, value: s }, statusLabel(s)))))),
+              ...AG_ALL_STATUSES.map(s => h('option', { key: s, value: s, disabled: form.task_id ? !agStatusAllowed(form.orig_status, s) : false }, statusLabel(s)))))),
         readyWorkspaces.length > 0 || form.environment_id ? h(Field, { label: tr('关联工作区（可选）', 'Linked workspace (optional)'), wide: true },
           h('select', { className: 'as-input', value: form.environment_id, 'data-testid': 'ag-form-workspace', onChange: e => setForm(prev => ({ ...prev, environment_id: e.target.value })) },
             h('option', { value: '' }, tr('— 不绑定特定工作区 —', '— None —')),
@@ -194,7 +202,7 @@ export function createAssistantGoalsSection({ React, call, Button, Field, TextIn
             !task.session_id && task.dsh_workspace_id && onOpenWorkspace ? h(Button, { label: tr('打开工作区', 'Workspace'), small: true, variant: 'ghost', onClick: () => onOpenWorkspace(task.dsh_workspace_id, task.environment_id), testId: `ag-task-ws-${task.task_id}` }) : null,
             h(Button, { label: t.edit ?? tr('编辑', 'Edit'), small: true, variant: 'ghost', disabled: busy !== null, onClick: () => openEdit(task), testId: `ag-task-edit-${task.task_id}` }),
             isClosed
-              ? h(Button, { label: tr('重开', 'Reopen'), small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setTaskStatus(task, 'in_progress'), testId: `ag-task-reopen-${task.task_id}` })
+              ? h(Button, { label: tr('重开', 'Reopen'), small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setTaskStatus(task, task.status === 'cancelled' ? 'todo' : 'in_progress'), testId: `ag-task-reopen-${task.task_id}` })
               : h(Button, { label: tr('✓ 完成', '✓ Done'), small: true, variant: 'primary', disabled: busy !== null, onClick: () => setTaskStatus(task, 'done'), testId: `ag-task-done-${task.task_id}` }),
             !confirming
               ? h(Button, { label: t.remove ?? tr('删除', 'Remove'), small: true, variant: 'danger-ghost', disabled: busy !== null, onClick: () => setConfirmRemoveId(task.task_id), testId: `ag-task-remove-${task.task_id}` })

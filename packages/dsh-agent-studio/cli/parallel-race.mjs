@@ -39,6 +39,19 @@ export function saveWorkspaceRaces(store, workspaceId, races) {
     .run(raceKvKey(workspaceId), JSON.stringify(races.slice(0, MAX_RACES_PER_WS)));
 }
 
+export function mutateWorkspaceRace(store, workspaceId, raceId, updater) {
+  const apply = () => {
+    const races = loadWorkspaceRaces(store, workspaceId);
+    const idx = races.findIndex(r => r.race_id === raceId);
+    requireThat(idx >= 0, 'race-not-found', `parallel race ${raceId} not found`);
+    const updated = updater(races[idx]) ?? races[idx];
+    races[idx] = updated;
+    saveWorkspaceRaces(store, workspaceId, races);
+    return updated;
+  };
+  return typeof store?.transaction === 'function' ? store.transaction(apply) : apply();
+}
+
 function findRace(store, workspaceId, raceId) {
   const races = loadWorkspaceRaces(store, workspaceId);
   const idx = races.findIndex(r => r.race_id === raceId);
@@ -182,19 +195,13 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
   }));
 
   const record = {
-    race_id: raceId,
-    principal_id: principal,
-    workspace_id: ws.workspace_id,
-    host_id: ws.host_id,
-    prompt,
-    created_at: new Date().toISOString(),
-    adopted_candidate_id: null,
-    backup_checkpoint_id: null,
-    cleaned_at: null,
-    candidates: spawned,
+    race_id: raceId, principal_id: principal, workspace_id: ws.workspace_id, host_id: ws.host_id,
+    prompt, created_at: new Date().toISOString(), adopted_candidate_id: null,
+    backup_checkpoint_id: null, cleaned_at: null, candidates: spawned,
   };
-  const next = [record, ...loadWorkspaceRaces(store, ws.workspace_id)];
-  saveWorkspaceRaces(store, ws.workspace_id, next);
+  const persistStart = () => saveWorkspaceRaces(store, ws.workspace_id, [record, ...loadWorkspaceRaces(store, ws.workspace_id)]);
+  if (typeof store?.transaction === 'function') store.transaction(persistStart);
+  else persistStart();
   store?.audit?.(principal, 'race.start', raceId, 'started', {
     workspace_id: ws.workspace_id, candidates: spawned.map(c => ({ id: c.id, backend: c.backend, run_id: c.run_id, err: c.spawn_error })),
   });
@@ -210,46 +217,59 @@ export async function listParallelRaces(principal, input, { workspaces, coordina
   const decoratedLive = runLineage?.decorateRuns ? runLineage.decorateRuns(rawLive) : rawLive;
   const liveRuns = new Map(decoratedLive.map(r => [r.run_id ?? r.id, r]));
 
-  const enriched = [];
-  for (const race of races) {
-    const cands = [];
-    for (const c of race.candidates ?? []) {
+  const probeQueue = [];
+  const enriched = races.map(race => {
+    const cands = (race.candidates ?? []).map(c => {
       let run = c.run_id ? (liveRuns.get(c.run_id) ?? null) : null;
       if (!run && c.run_id && runLineage?.journal?.hasTables?.() && typeof runLineage.journal.getRun === 'function') {
         try { run = runLineage.journal.getRun(principal, c.run_id); }
         catch (err) { console.warn('race history lookup skipped:', err?.message ?? err); }
       }
-      let diffSummary = run?.diff_summary ?? null;
+      const state = c.spawn_error ? 'failed' : (run?.state ?? (c.removed ? 'removed' : 'unknown'));
+      let diffSummary = run?.diff_summary ?? c.diff_summary ?? null;
       let wsExists = false;
+      const entry = {
+        ...c, state, ws_ready: false,
+        exit_code: run?.exit_code ?? null, error_code: run?.error_code ?? null,
+        pending_approval_id: run?.pending_approval_id ?? null, pending_approval: run?.pending_approval ?? null,
+        usage_summary: run?.usage_summary ?? null,
+        started_at: run?.started_at ?? race.created_at, finished_at: run?.finished_at ?? null,
+        diff_summary: diffSummary,
+      };
       if (c.workspace_id && !c.removed) {
         try {
           const cws = workspaces.get(principal, c.workspace_id);
           wsExists = cws.state === EnvironmentState.ready && cws.connection?.state === ChannelState.connected;
-          if (wsExists && git && (!diffSummary || run?.state === 'running' || run?.state === 'completed')) {
-            const gitSvc = git.for(cws.anchor_path);
-            diffSummary = await computeWorkspaceDiffSummary(gitSvc, { signal });
+          entry.ws_ready = wsExists;
+          const isTerminal = state === 'completed' || state === 'failed' || state === 'cancelled' || state === 'interrupted';
+          if (wsExists && git && (state === 'running' || !diffSummary) && (!race.adopted_candidate_id || !diffSummary)) {
+            probeQueue.push({ raceId: race.race_id, candId: c.id, entry, anchor: cws.anchor_path, cacheWhenDone: isTerminal });
           }
         } catch (err) {
           if (err?.code !== 'workspace-not-found') console.warn('race diff probe skipped:', err?.message ?? err);
         }
       }
-      const state = c.spawn_error ? 'failed' : (run?.state ?? (c.removed ? 'removed' : 'unknown'));
-      cands.push({
-        ...c,
-        state,
-        ws_ready: wsExists,
-        exit_code: run?.exit_code ?? null,
-        error_code: run?.error_code ?? null,
-        pending_approval_id: run?.pending_approval_id ?? null,
-        pending_approval: run?.pending_approval ?? null,
-        usage_summary: run?.usage_summary ?? null,
-        started_at: run?.started_at ?? race.created_at,
-        finished_at: run?.finished_at ?? null,
-        diff_summary: diffSummary,
-      });
-    }
+      return entry;
+    });
     const anyRunning = cands.some(c => c.state === 'running' || c.state === 'queued');
-    enriched.push({ ...race, status: race.adopted_candidate_id ? 'adopted' : (anyRunning ? 'running' : 'completed'), candidates: cands });
+    return { ...race, status: race.adopted_candidate_id ? 'adopted' : (anyRunning ? 'running' : 'completed'), candidates: cands };
+  });
+  for (let i = 0; i < probeQueue.length; i += 4) {
+    await Promise.all(probeQueue.slice(i, i + 4).map(async item => {
+      try {
+        const ds = await computeWorkspaceDiffSummary(git.for(item.anchor), { signal });
+        item.entry.diff_summary = ds;
+        if (item.cacheWhenDone && ds) {
+          try {
+            mutateWorkspaceRace(store, wsId, item.raceId, r => {
+              const hit = (r.candidates ?? []).find(x => x.id === item.candId);
+              if (hit) hit.diff_summary = ds;
+              return r;
+            });
+          } catch (err) { console.warn('race diff cache skipped:', err?.message ?? err); }
+        }
+      } catch (err) { console.warn('race diff probe skipped:', err?.message ?? err); }
+    }));
   }
   return { workspace_id: wsId, races: enriched };
 }
@@ -332,14 +352,28 @@ export async function getRaceCandidateDiff(principal, input, { workspaces, git, 
     const extra = await buildUntrackedDiffs(gitSvc, statusLines, Math.min(remaining, 24 * 1024), signal);
     if (extra) diff = diff ? `${diff.replace(/\n$/, '')}\n${extra}` : extra;
   }
-  return {
-    race_id: raceId,
-    candidate_id: candId,
-    branch: cand.branch,
-    diff,
-    truncated: diffRes.truncated === true,
-    status_lines: statusLines,
-  };
+  return { race_id: raceId, candidate_id: candId, branch: cand.branch, diff, truncated: diffRes.truncated === true, status_lines: statusLines };
+}
+
+async function removeCandidateWorktree(principal, c, raceId, opPrefix, { workspaces, git, transfers, coordinator, runLineage, srcWs, signal }) {
+  if (c.run_id && coordinator?.controlAgentRun) {
+    try { await coordinator.controlAgentRun(principal, { run_id: c.run_id, command: 'interrupt', op_id: `${opPrefix}:${raceId}:${c.id}` }); }
+    catch (err) { console.warn('race interrupt skipped:', err?.message ?? err); }
+  }
+  if (!c.workspace_id || c.removed) return false;
+  try {
+    const anchor = workspaces.anyLiveRow?.(principal, c.workspace_id)?.anchor_path ?? null;
+    await workspaces.remove(principal, c.workspace_id, { force: true });
+    if (anchor) { git?.forget?.(anchor); transfers?.forget?.(anchor, c.workspace_id); }
+    coordinator?.pruneWorkspace?.(c.workspace_id);
+    runLineage?.pruneWorkspace?.(c.workspace_id);
+    await pruneRaceBranch(git, srcWs, c.branch, signal);
+    c.removed = true;
+    return true;
+  } catch (err) {
+    console.warn('race cleanup skipped:', err?.message ?? err);
+    return false;
+  }
 }
 
 /** Adopt winning candidate's changes onto the source workspace (with automatic undoable Checkpoint + optional loser cleanup). */
@@ -352,7 +386,7 @@ export async function adoptRaceCandidate(principal, input, { workspaces, router,
 
   const srcWs = workspaces.get(principal, wsId);
   requireThat(srcWs.state === EnvironmentState.ready && srcWs.connection?.state === ChannelState.connected, 'environment-unavailable', 'source workspace must be connected');
-  const { races, idx, race } = findRace(store, wsId, raceId);
+  const { race } = findRace(store, wsId, raceId);
   const winner = (race.candidates ?? []).find(c => c.id === candId);
   requireThat(Boolean(winner && winner.workspace_id && !winner.removed), 'workspace-not-found', `winning candidate ${candId} worktree unavailable`);
   const winWs = workspaces.get(principal, winner.workspace_id);
@@ -375,42 +409,27 @@ export async function adoptRaceCandidate(principal, input, { workspaces, router,
 
   const cleanedLosers = [];
   if (cleanupLosers) {
+    const cleanDeps = { workspaces, git, transfers, coordinator, runLineage, srcWs, signal };
     for (const c of race.candidates ?? []) {
       if (c.id === candId || c.removed || !c.workspace_id) continue;
-      if (c.run_id && coordinator?.controlAgentRun) {
-        try { await coordinator.controlAgentRun(principal, { run_id: c.run_id, command: 'interrupt', op_id: `race-stop:${raceId}:${c.id}` }); }
-        catch (err) { console.warn('race loser interrupt skipped:', err?.message ?? err); }
-      }
-      try {
-        const anchor = workspaces.anyLiveRow?.(principal, c.workspace_id)?.anchor_path ?? null;
-        await workspaces.remove(principal, c.workspace_id, { force: true });
-        if (anchor) { git?.forget?.(anchor); transfers?.forget?.(anchor, c.workspace_id); }
-        coordinator?.pruneWorkspace?.(c.workspace_id);
-        runLineage?.pruneWorkspace?.(c.workspace_id);
-        await pruneRaceBranch(git, srcWs, c.branch, signal);
-        c.removed = true;
-        cleanedLosers.push(c.id);
-      } catch (err) {
-        console.warn('race loser cleanup skipped:', err?.message ?? err);
-      }
+      if (await removeCandidateWorktree(principal, c, raceId, 'race-stop', cleanDeps)) cleanedLosers.push(c.id);
     }
   }
 
-  race.adopted_candidate_id = candId;
-  race.backup_checkpoint_id = backup.id;
-  races[idx] = race;
-  saveWorkspaceRaces(store, wsId, races);
+  mutateWorkspaceRace(store, wsId, raceId, fresh => {
+    for (const cid of cleanedLosers) {
+      const hit = (fresh.candidates ?? []).find(x => x.id === cid);
+      if (hit) hit.removed = true;
+    }
+    fresh.adopted_candidate_id = candId;
+    fresh.backup_checkpoint_id = backup.id;
+    return fresh;
+  });
   store?.audit?.(principal, 'race.adopt', raceId, 'adopted', {
     workspace_id: wsId, candidate_id: candId, applied_files: applied.applied_files.length, backup_checkpoint_id: backup.id, cleaned_losers: cleanedLosers,
   });
 
-  return {
-    race_id: raceId,
-    adopted_candidate_id: candId,
-    backup_checkpoint: backup,
-    applied_files: applied.applied_files,
-    cleaned_losers: cleanedLosers,
-  };
+  return { race_id: raceId, adopted_candidate_id: candId, backup_checkpoint: backup, applied_files: applied.applied_files, cleaned_losers: cleanedLosers };
 }
 
 /** Stop any running race candidates and remove all temporary race worktrees for a race. */
@@ -421,33 +440,22 @@ export async function cleanupParallelRace(principal, input, { workspaces, git, t
   try { srcWs = workspaces.get(principal, wsId); } catch (err) {
     if (err?.code !== 'workspace-not-found') throw err;
   }
-  const { races, idx, race } = findRace(store, wsId, raceId);
+  const { race } = findRace(store, wsId, raceId);
   const raceOwner = race.principal_id ?? (store?.principal ?? 'owner');
   requireThat(Boolean(srcWs) || raceOwner === principal, 'workspace-not-found', `workspace ${wsId} not found`);
   const removed = [];
+  const cleanDeps = { workspaces, git, transfers, coordinator, runLineage, srcWs, signal };
   for (const c of race.candidates ?? []) {
-    if (c.run_id && coordinator?.controlAgentRun) {
-      try { await coordinator.controlAgentRun(principal, { run_id: c.run_id, command: 'interrupt', op_id: `race-clean:${raceId}:${c.id}` }); }
-      catch (err) { console.warn('race cleanup interrupt skipped:', err?.message ?? err); }
-    }
-    if (c.workspace_id && !c.removed) {
-      try {
-        const anchor = workspaces.anyLiveRow?.(principal, c.workspace_id)?.anchor_path ?? null;
-        await workspaces.remove(principal, c.workspace_id, { force: true });
-        if (anchor) { git?.forget?.(anchor); transfers?.forget?.(anchor, c.workspace_id); }
-        coordinator?.pruneWorkspace?.(c.workspace_id);
-        runLineage?.pruneWorkspace?.(c.workspace_id);
-        await pruneRaceBranch(git, srcWs, c.branch, signal);
-        c.removed = true;
-        removed.push(c.id);
-      } catch (err) {
-        console.warn('race cleanup skipped:', err?.message ?? err);
-      }
-    }
+    if (await removeCandidateWorktree(principal, c, raceId, 'race-clean', cleanDeps)) removed.push(c.id);
   }
-  race.cleaned_at = new Date().toISOString();
-  races[idx] = race;
-  saveWorkspaceRaces(store, wsId, races);
+  mutateWorkspaceRace(store, wsId, raceId, fresh => {
+    for (const cid of removed) {
+      const hit = (fresh.candidates ?? []).find(x => x.id === cid);
+      if (hit) hit.removed = true;
+    }
+    fresh.cleaned_at = new Date().toISOString();
+    return fresh;
+  });
   store?.audit?.(principal, 'race.cleanup', raceId, 'cleaned', { workspace_id: wsId, removed });
   return { race_id: raceId, removed };
 }
