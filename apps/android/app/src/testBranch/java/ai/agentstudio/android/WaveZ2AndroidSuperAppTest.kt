@@ -78,14 +78,14 @@ class WaveZ2AndroidSuperAppTest {
         val deniedControl = ApprovalAuditEventDto(
             action = "agent.control",
             outcome = "approve",
-            detail = buildJsonObject { put("decision", "deny") },
+            details = buildJsonObject { put("decision", "deny") },
         )
         assertEquals("已拒绝" to "denied", MobileTaskAutonomyOps.formatAuditBadge(deniedControl))
 
         val approvedControl = ApprovalAuditEventDto(
             action = "agent.control",
             outcome = "approve",
-            detail = buildJsonObject { put("decision", "allow") },
+            details = buildJsonObject { put("decision", "allow") },
         )
         assertEquals("已批准" to "ok", MobileTaskAutonomyOps.formatAuditBadge(approvedControl))
     }
