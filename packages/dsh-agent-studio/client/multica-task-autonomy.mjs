@@ -1,4 +1,4 @@
-// Wave X1-B: Multica-Grade Autonomous Agent Dispatch, Subtasks Checklist & Comments Panel.
+// Wave X1-B / Y1-1: Multica-Grade Autonomous Agent Dispatch, Subtasks Checklist, Comments & PR/CI Actions.
 // Inlined into hosts-tab.mjs via multica-task-detail.mjs; top-level identifiers use `ma` / `MA_` prefix.
 
 const MA_BACKENDS = Object.freeze([
@@ -8,17 +8,25 @@ const MA_BACKENDS = Object.freeze([
   { id: 'agy', label: 'Antigravity' },
 ]);
 
+function maFmtLocalTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(5, 16).replace('T', ' ');
+  return d.toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
 export function createMulticaTaskAutonomy({ React, call, Button }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
   return function MulticaTaskAutonomy({
-    task, workspaces = [], zh = true, onRefresh, onNotice, onOpenSession,
+    task, workspaces = [], zh = true, eventTick = '', onRefresh, onNotice, onOpenSession,
   }) {
     const connectedWs = workspaces.filter(w => w && w.state === 'ready' && w.connection?.state === 'connected');
+    const pickConnected = prefId => (connectedWs.some(w => w.workspace_id === prefId) ? prefId : (connectedWs[0]?.workspace_id || ''));
     const [detail, setDetail] = useState(null);
     const [dispatchOpen, setDispatchOpen] = useState(false);
-    const [wsPick, setWsPick] = useState(task.environment_id || connectedWs[0]?.workspace_id || '');
+    const [wsPick, setWsPick] = useState(() => pickConnected(task.environment_id));
     const [backendPick, setBackendPick] = useState('codex');
     const [extraPrompt, setExtraPrompt] = useState('');
     const [autoReviewGate, setAutoReviewGate] = useState(true);
@@ -26,61 +34,69 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
     const [cmtDraft, setCmtDraft] = useState('');
     const [busy, setBusy] = useState(false);
     const [err, setErr] = useState('');
-    const aliveRef = useRef(true);
+    const reqSeqRef = useRef(0);
 
     const loadDetail = async () => {
       if (!task?.task_id) return;
+      const seq = ++reqSeqRef.current;
       try {
         const res = await call('task.detail.get', { task_id: task.task_id });
-        if (!aliveRef.current) return;
+        if (seq !== reqSeqRef.current) return;
         setDetail(res);
-        if (res?.assignee?.workspace_id) setWsPick(res.assignee.workspace_id);
+        if (res?.assignee?.workspace_id) setWsPick(pickConnected(res.assignee.workspace_id));
         if (res?.assignee?.backend) setBackendPick(res.assignee.backend);
         if (typeof res?.auto_review_gate === 'boolean') setAutoReviewGate(res.auto_review_gate);
       } catch (e) {
-        if (aliveRef.current) setErr(e?.message || String(e));
+        if (seq === reqSeqRef.current) setErr(e?.message || String(e));
       }
     };
 
     useEffect(() => {
-      aliveRef.current = true;
-      setWsPick(task.environment_id || connectedWs[0]?.workspace_id || '');
+      setWsPick(pickConnected(task.environment_id));
       void loadDetail();
-      return () => { aliveRef.current = false; };
-    }, [task.task_id, task.status, task.run_id]);
+      return () => { reqSeqRef.current += 1; };
+    }, [task.task_id, task.status, task.run_id, eventTick]);
 
     const run = async fn => {
       if (busy) return;
+      const seq = reqSeqRef.current;
       setBusy(true); setErr('');
-      try {
-        await fn();
-      } catch (e) {
-        if (aliveRef.current) setErr(e?.message || String(e));
-      } finally {
-        if (aliveRef.current) setBusy(false);
-      }
+      try { await fn(); }
+      catch (e) { if (seq === reqSeqRef.current) setErr(e?.message || String(e)); }
+      finally { if (seq === reqSeqRef.current) setBusy(false); }
     };
 
     const submitDispatch = ev => {
       ev.preventDefault();
-      if (!wsPick) return;
+      const targetWs = pickConnected(wsPick);
+      if (!targetWs) return;
       void run(async () => {
         const res = await call('task.dispatch', {
           task_id: task.task_id,
-          workspace_id: wsPick,
+          workspace_id: targetWs,
           backend: backendPick,
           ...(extraPrompt.trim() ? { extra_prompt: extraPrompt.trim() } : {}),
           auto_review_gate: autoReviewGate,
         });
-        if (!aliveRef.current) return;
         setExtraPrompt('');
         setDispatchOpen(false);
         await loadDetail();
         await onRefresh?.();
+        const label = res?.assignee?.label || backendPick;
         onNotice?.(zh
-          ? `已指派 ${res?.assignee?.label || backendPick} 自动执行，完成后将自动转入「待你处理」。`
-          : `Dispatched to ${res?.assignee?.label || backendPick}; will auto-move to Needs You on completion.`);
+          ? (autoReviewGate ? `已指派 ${label} 自动执行，完成后将自动转入「待你处理」。` : `已指派 ${label} 自动执行。`)
+          : (autoReviewGate ? `Dispatched to ${label}; will auto-move to Needs You on completion.` : `Dispatched to ${label}.`));
         if (res?.session_id && onOpenSession) onOpenSession(res.session_id);
+      });
+    };
+
+    const triggerFixCi = () => {
+      if (!task.pr_binding_id) return;
+      void run(async () => {
+        await call('pr.trigger_fix', { binding_id: task.pr_binding_id, reason: `Task ${task.title}` });
+        await loadDetail();
+        await onRefresh?.();
+        onNotice?.(zh ? '已触发 PR CI 自动修复运行。' : 'Triggered PR CI fix run.');
       });
     };
 
@@ -89,7 +105,6 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
       if (!subDraft.trim()) return;
       void run(async () => {
         const res = await call('task.subtask.mutate', { task_id: task.task_id, action: 'add', title: subDraft.trim() });
-        if (!aliveRef.current) return;
         setSubDraft('');
         setDetail(cur => ({ ...(cur ?? {}), subtasks: res?.subtasks ?? [] }));
       });
@@ -97,12 +112,12 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
 
     const toggleSubtask = st => void run(async () => {
       const res = await call('task.subtask.mutate', { task_id: task.task_id, action: 'toggle', subtask_id: st.id, done: !st.done });
-      if (aliveRef.current) setDetail(cur => ({ ...(cur ?? {}), subtasks: res?.subtasks ?? [] }));
+      setDetail(cur => ({ ...(cur ?? {}), subtasks: res?.subtasks ?? [] }));
     });
 
     const removeSubtask = st => void run(async () => {
       const res = await call('task.subtask.mutate', { task_id: task.task_id, action: 'remove', subtask_id: st.id });
-      if (aliveRef.current) setDetail(cur => ({ ...(cur ?? {}), subtasks: res?.subtasks ?? [] }));
+      setDetail(cur => ({ ...(cur ?? {}), subtasks: res?.subtasks ?? [] }));
     });
 
     const addComment = ev => {
@@ -110,7 +125,6 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
       if (!cmtDraft.trim()) return;
       void run(async () => {
         const res = await call('task.comment.add', { task_id: task.task_id, body: cmtDraft.trim() });
-        if (!aliveRef.current) return;
         setCmtDraft('');
         setDetail(cur => ({ ...(cur ?? {}), comments: res?.comments ?? [] }));
       });
@@ -120,17 +134,26 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
     const comments = Array.isArray(detail?.comments) ? detail.comments : [];
     const doneSub = subtasks.filter(s => s.done).length;
     const assignee = detail?.assignee ?? null;
+    const ciFailed = task.live_pr_ci === 'failed' || task.live_pr_ci === 'failing';
 
     return h('div', { className: 'as-ma-wrap', 'data-testid': 'mc-autonomy-panel' },
       err ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert' }, err) : null,
 
-      // Autonomous Agent Dispatch Banner
+      // Autonomous Agent Dispatch & PR/CI Closed-Loop Banner
       h('div', { className: 'as-ma-bar' },
-        h('div', { className: 'as-row', style: { gap: '8px', alignItems: 'center' } },
+        h('div', { className: 'as-row', style: { gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
           h('strong', { style: { fontSize: '12.5px' } }, zh ? 'Agent 自治执行' : 'Autonomous Agent'),
           assignee ? h('span', { className: 'as-chip', 'data-tone': 'accent', style: { fontSize: '11px' } }, `${assignee.label}${assignee.workspace_name ? ` · ${assignee.workspace_name}` : ''}`) : null,
           detail?.auto_review_gate !== false ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10.5px' } }, zh ? '完结自动转待审' : 'Auto In-Review') : null,
           h('span', { className: 'as-grow' }),
+          ciFailed && task.pr_binding_id ? h(Button, {
+            label: zh ? '一键修 CI' : 'Fix CI', small: true, variant: 'danger', disabled: busy,
+            onClick: triggerFixCi, testId: 'ma-pr-fix-ci',
+          }) : null,
+          task.pr_url ? h('a', {
+            href: task.pr_url, target: '_blank', rel: 'noopener noreferrer',
+            className: 'as-btn as-btn-small as-btn-ghost', 'data-testid': 'ma-pr-link',
+          }, zh ? '打开 PR ↗' : 'Open PR ↗') : null,
           h(Button, {
             label: dispatchOpen ? (zh ? '收起' : 'Hide') : (zh ? '指派 Agent 自动跑' : 'Assign & Run Agent'),
             small: true, variant: 'primary', disabled: busy || connectedWs.length === 0,
@@ -140,7 +163,7 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
 
         dispatchOpen ? h('form', { className: 'as-ma-form', onSubmit: submitDispatch, 'data-testid': 'ma-dispatch-form' },
           h('div', { className: 'as-row', style: { gap: '6px' } },
-            h('select', { className: 'as-input as-grow', value: wsPick, onChange: e => setWsPick(e.target.value), 'data-testid': 'ma-ws-select' },
+            h('select', { className: 'as-input as-grow', value: pickConnected(wsPick), onChange: e => setWsPick(e.target.value), 'data-testid': 'ma-ws-select' },
               ...connectedWs.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.name}${w.kind === 'sandbox' ? ' [Sandbox]' : ''}`))),
             h('select', { className: 'as-input', style: { width: '140px', flex: 'none' }, value: backendPick, onChange: e => setBackendPick(e.target.value), 'data-testid': 'ma-backend-select' },
               ...MA_BACKENDS.map(b => h('option', { key: b.id, value: b.id }, b.label)))),
@@ -153,7 +176,7 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
             h('label', { className: 'as-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer' } },
               h('input', { type: 'checkbox', checked: autoReviewGate, onChange: e => setAutoReviewGate(e.target.checked), 'data-testid': 'ma-auto-review-check' }),
               zh ? '运行结束后自动切入「待你处理」并回写总结评论' : 'Auto-move to Needs You & post summary comment when finished'),
-            h(Button, { label: busy ? '…' : (zh ? '立即指派并执行' : 'Dispatch now'), small: true, variant: 'primary', submit: true, disabled: busy || !wsPick, testId: 'ma-dispatch-submit' }))) : null),
+            h(Button, { label: busy ? '…' : (zh ? '立即指派并执行' : 'Dispatch now'), small: true, variant: 'primary', submit: true, disabled: busy || !pickConnected(wsPick), testId: 'ma-dispatch-submit' }))) : null),
 
       // Subtasks Checklist
       h('div', { className: 'as-ma-section', 'data-testid': 'ma-subtasks-section' },
@@ -179,7 +202,7 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
           ...comments.map(c => h('div', { key: c.id, className: 'as-ma-comment', 'data-kind': c.author_kind, 'data-testid': `ma-comment-${c.id}` },
             h('div', { className: 'as-row', style: { justifyContent: 'space-between', fontSize: '11px' } },
               h('strong', null, c.author_label || c.author_kind),
-              h('span', { className: 'as-muted' }, String(c.created_at || '').slice(5, 16).replace('T', ' '))),
+              h('span', { className: 'as-muted' }, maFmtLocalTime(c.created_at))),
             h('div', { style: { whiteSpace: 'pre-wrap', fontSize: '12.5px', marginTop: '3px' } }, c.body)))) : null,
         h('form', { className: 'as-row', style: { gap: '6px', flexWrap: 'nowrap' }, onSubmit: addComment },
           h('input', {

@@ -272,7 +272,7 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
     const targetSeq = Number(input.seq);
     requireThat(Number.isInteger(targetSeq) && targetSeq > 0, 'invalid-input', 'seq must be a positive integer');
     const imgIdx = input.index === undefined ? 0 : Number(input.index);
-    requireThat(Number.isInteger(imgIdx) && imgIdx >= 0 && imgIdx < MAX_IMAGES, 'invalid-input', `index must be 0..${MAX_IMAGES - 1}`);
+    requireThat(Number.isInteger(imgIdx) && imgIdx >= 0 && imgIdx < 16, 'invalid-input', 'index must be 0..15');
     const controller = getSessionController(ctx);
     requireThat(Boolean(controller && typeof controller.events === 'function'), 'session-controller-unavailable', 'DSH sessionController.events is unavailable');
     const page = await controller.events({
@@ -309,6 +309,7 @@ export async function dispatchMobileChatRpc(method, input, signal, principal, de
       }
     }
     requireThat(Boolean(bytes && bytes.length > 0), 'image-unavailable', 'attached image bytes are not available');
+    if (mediaType === 'image/jpg') mediaType = 'image/jpeg';
     requireThat(ALLOWED_IMAGE_MIMES.has(mediaType), 'invalid-input', `unsupported image media_type: ${mediaType}`);
     const dataBase64 = bytes.toString('base64');
     requireThat(dataBase64.length <= MAX_IMAGE_B64_CHARS && matchesImageMagic(mediaType, dataBase64), 'invalid-input', 'stored image failed integrity check');

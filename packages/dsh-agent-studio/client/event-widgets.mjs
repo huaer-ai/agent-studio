@@ -306,6 +306,9 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
       }
     },
     openHost: () => openStudioTab?.('hosts'),
+    openTask: tk => openStudioTab?.('work', { taskId: tk?.task_id }),
+    openProject: pr => openStudioTab?.('work', { workProjectId: pr?.project_id }),
+    openPlaybook: () => openStudioTab?.('workflows'),
   };
 }
 

@@ -58,7 +58,7 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
   };
 
   return function WorkHubTab({
-    t, data, run, busy, go, view = 'all', projectId = null, eventTick = 0,
+    t, data, run, busy, go, view = 'all', projectId = null, eventTick = 0, intent = null, consumeIntent,
     projects = [], onProjectsChanged, onDataMutated, openSession, openRunSession, onOpenAssistant, onSendPrompt,
   }) {
     const [tasks, setTasks] = useState([]);
@@ -197,13 +197,17 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
     };
 
     const quickCreateInColumn = (status, title) => run(`mc-kb-add:${status}`, async () => {
-      await call('task.create', {
-        title, priority: 'normal', status,
-        ...(activeProject ? { project_id: activeProject.project_id } : {}),
-      });
-      await refresh();
-      notifyMutated();
+      await call('task.create', { title, priority: 'normal', status, ...(activeProject ? { project_id: activeProject.project_id } : {}) });
+      await refresh(); notifyMutated();
     });
+    const quickDispatchTask = (taskId, { workspace_id, backend }) => run(`mc-kb-disp:${taskId}`, async () => {
+      const res = await call('task.dispatch', { task_id: taskId, workspace_id, backend, auto_review_gate: true });
+      await refresh(); notifyMutated();
+      setNotice(zh ? `已指派 ${res?.assignee?.label || backend} 自动执行，完成后将自动转入「待你处理」。` : `Dispatched ${res?.assignee?.label || backend}; auto-review enabled.`);
+    });
+    useEffect(() => {
+      if (intent?.taskId) { setSelectedTaskId(intent.taskId); consumeIntent?.(); }
+    }, [intent?.taskId]);
 
     const resumeInboxCp = (cpId, allowDrift = false) => run(`cp:${cpId}`, async () => {
       try {
@@ -248,7 +252,7 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
         h(MulticaTaskDetail, {
           key: selectedTask.task_id,
           t, task: selectedTask, projects, workspaces, runs, workflows, playbooks,
-          busy: busy !== null,
+          busy: busy !== null, eventTick,
           onBack: () => setSelectedTaskId(null),
           onUpdate: updateTask,
           onRemove: removeTask,
@@ -408,10 +412,11 @@ export function createWorkHubTab({ React, call, Badge, Button, Field, TextInput,
             onChange: e => setSearch(e.target.value),
           })) : null,
         isBoard ? h(MulticaKanban, {
-          t, tasks: scopedTasks, showProject: view !== 'project', projName, busy: busy !== null, zh, search: needle,
+          t, tasks: scopedTasks, workspaces, showProject: view !== 'project', projName, busy: busy !== null, zh, search: needle,
           onSelectTask: setSelectedTaskId,
           onMoveTask: (taskId, status) => updateTask(taskId, { status }),
           onQuickCreate: quickCreateInColumn,
+          onQuickDispatch: quickDispatchTask,
           onOpenSession: openRunSession ? sid => openRunSession({ session_id: sid }) : null,
         })
           : loaded && scopedTasks.length === 0 && view !== 'running'

@@ -128,7 +128,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
     if (section === 'terminal') return h(CockpitTerminalDrawer, { t, workspace: ws, onSendPrompt, onOpenPreviewPort, onClose });
     if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, refreshTick, onSendPrompt, onOpenPreviewPort, onClose });
     if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, refreshTick, onSendPrompt, onClose });
-    if (section === 'race') return h(CockpitRaceDrawer, { t, workspace: ws, sessionId, rich, refreshTick, onChanged, onOpenRuns, onInspectRun, onOpenWorktree: onSpawnedSession, onClose });
+    if (section === 'race') return h(CockpitRaceDrawer, { t, workspace: ws, sessionId, rich, refreshTick, onSendPrompt, onChanged, onOpenRuns, onInspectRun, onOpenWorktree: onSpawnedSession, onClose });
     if (section === 'worktree') {
       return ws.worktree
         ? h(WorktreeSettleDrawer, { t, workspace: ws, refreshTick, onDone: () => onChanged?.(true), onClose })
@@ -444,13 +444,15 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
                 onInspectRun: inspectRunInWb, onInboxCounts: setInboxCounts, onChanged: handleChanged, onOpenRuns: openRunsPanel,
                 onOpenSession: openRunSessionById, onOpenAssistant, onOpenAssistantPanel, onSpawnedSession: openSpawnedSession, onClose: closeTab,
               });
-              const activeSplit = ws && splitPref.secondary && splitPref.secondary !== effectiveSection ? splitPref.secondary : null;
+              const validSec = splitPref.secondary && allTabs.some(tb => tb.id === splitPref.secondary) ? splitPref.secondary : null;
+              const activeSplit = ws && validSec && validSec !== effectiveSection ? validSec : null;
               const primary = h(WorkbenchSectionView, secProps(effectiveSection));
               if (!activeSplit) return primary;
               return h(WorkbenchSplitBody, {
                 primaryNode: primary, secondaryNode: h(WorkbenchSectionView, secProps(activeSplit)),
                 secondaryTitle: wbSectionTitle(t, activeSplit), ratio: splitPref.ratio,
-                onRatioChange: r => updateSplit(activeSplit, r), onCloseSecondary: () => updateSplit(null),
+                onRatioChange: r => setSplitPref(prev => ({ ...prev, ratio: r })),
+                onRatioCommit: r => updateSplit(activeSplit, r), onCloseSecondary: () => updateSplit(null),
               });
             })()));
   }

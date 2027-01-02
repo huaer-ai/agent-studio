@@ -1,6 +1,6 @@
-// Wave X1-C: Orca-Grade Dual-Split Pane Controller for Desktop Right Sidebar Workbench.
+// Wave X1-C / Y1: Orca-Grade Dual-Split Pane Controller for Desktop Right Sidebar Workbench.
 // Allows pinning a secondary live view (e.g. Git + Terminal, Git + Preview, PR + Terminal) with a draggable
-// ratio handle persisted in localStorage. Inlined into workspaces-tab.mjs via assets.mjs (`wbs` / `WBS_` prefix).
+// ratio handle persisted on drag commit in localStorage. Inlined into workspaces-tab.mjs (`wbs` / `WBS_` prefix).
 
 const WBS_STORAGE_KEY = 'as.wb.split.v1';
 
@@ -41,13 +41,19 @@ export function createWorkbenchSplitControls({ React, Button }) {
   return function WorkbenchSplitToolbar({ t, ws, primarySection, splitSection, onApplyPreset, onPickSecondary, onClearSplit }) {
     const zh = typeof t?.wbTabGit === 'string' && /[\u4e00-\u9fff]/.test(t.wbTabGit);
     const [open, setOpen] = useState(false);
+    const [align, setAlign] = useState('right');
     const wrapRef = useRef(null);
 
     useEffect(() => {
       if (!open) return undefined;
       const onDown = ev => { if (wrapRef.current && !wrapRef.current.contains(ev.target)) setOpen(false); };
-      globalThis.document?.addEventListener?.('mousedown', onDown);
-      return () => globalThis.document?.removeEventListener?.('mousedown', onDown);
+      const onKey = ev => { if (ev.key === 'Escape') setOpen(false); };
+      globalThis.document?.addEventListener?.('pointerdown', onDown);
+      globalThis.document?.addEventListener?.('keydown', onKey);
+      return () => {
+        globalThis.document?.removeEventListener?.('pointerdown', onDown);
+        globalThis.document?.removeEventListener?.('keydown', onKey);
+      };
     }, [open]);
 
     if (!ws) return null;
@@ -60,14 +66,22 @@ export function createWorkbenchSplitControls({ React, Button }) {
       { id: 'scripts', label: t.wbTabScripts ?? 'Scripts' },
     ].filter(c => c.id !== primarySection);
 
+    const toggleOpen = () => {
+      if (!open) {
+        const rect = wrapRef.current?.getBoundingClientRect?.();
+        setAlign(rect && rect.right < 200 ? 'left' : 'right');
+      }
+      setOpen(v => !v);
+    };
+
     return h('div', { ref: wrapRef, style: { position: 'relative', display: 'inline-flex' } },
       h(Button, {
         label: splitSection ? (zh ? '◫ 已分屏' : '◫ Split') : (zh ? '◫ 分屏' : '◫ Split'),
         small: true, variant: splitSection ? 'primary' : 'ghost',
         title: zh ? '并排/上下同时打开两个工作台视图（如 Git + 终端）' : 'Pin a second live workbench pane side-by-side',
-        onClick: () => setOpen(v => !v), testId: 'wb-split-toggle',
+        onClick: toggleOpen, testId: 'wb-split-toggle',
       }),
-      open ? h('div', { className: 'as-wb-more-menu', 'data-align': 'right', style: { minWidth: '175px' }, 'data-testid': 'wb-split-menu' },
+      open ? h('div', { className: 'as-wb-more-menu', 'data-align': align, style: { minWidth: '175px' }, 'data-testid': 'wb-split-menu' },
         h('div', { className: 'as-muted', style: { fontSize: '10.5px', padding: '4px 8px' } }, zh ? '快捷双栏组合' : 'Dual-pane presets'),
         ...WBS_SPLIT_PRESETS.map(p => h('button', {
           key: p.id, type: 'button', className: 'as-wb-more-item',
@@ -93,29 +107,46 @@ export function createWorkbenchSplitControls({ React, Button }) {
 
 export function createWorkbenchSplitBody({ React }) {
   const h = React.createElement;
-  const { useRef } = React;
+  const { useRef, useEffect } = React;
 
-  return function WorkbenchSplitBody({ primaryNode, secondaryNode, secondaryTitle, ratio, onRatioChange, onCloseSecondary }) {
+  return function WorkbenchSplitBody({ primaryNode, secondaryNode, secondaryTitle, ratio, onRatioChange, onRatioCommit, onCloseSecondary }) {
     const gridRef = useRef(null);
+    const dragCleanRef = useRef(null);
+    useEffect(() => () => { dragCleanRef.current?.(); dragCleanRef.current = null; }, []);
     if (!secondaryNode) return primaryNode;
 
     const startDrag = ev => {
       ev.preventDefault();
+      dragCleanRef.current?.();
+      const target = ev.currentTarget;
+      const pid = ev.pointerId;
+      try { if (pid !== undefined) target?.setPointerCapture?.(pid); } catch { /* ignore */ }
       const box = gridRef.current?.getBoundingClientRect?.();
       if (!box || box.height <= 40) return;
       const horizontal = box.width >= 720;
+      let latest = Math.max(0.25, Math.min(0.75, ratio));
       const onMove = moveEv => {
         const next = horizontal
           ? (moveEv.clientX - box.left) / box.width
           : (moveEv.clientY - box.top) / box.height;
-        onRatioChange(Math.max(0.25, Math.min(0.75, next)));
+        latest = Math.max(0.25, Math.min(0.75, next));
+        onRatioChange(latest);
       };
-      const onUp = () => {
+      const finish = () => {
+        cleanup();
+        (onRatioCommit ?? onRatioChange)?.(latest);
+      };
+      const cleanup = () => {
+        try { if (pid !== undefined) target?.releasePointerCapture?.(pid); } catch { /* ignore */ }
         globalThis.window?.removeEventListener?.('pointermove', onMove);
-        globalThis.window?.removeEventListener?.('pointerup', onUp);
+        globalThis.window?.removeEventListener?.('pointerup', finish);
+        globalThis.window?.removeEventListener?.('pointercancel', finish);
+        dragCleanRef.current = null;
       };
+      dragCleanRef.current = cleanup;
       globalThis.window?.addEventListener?.('pointermove', onMove);
-      globalThis.window?.addEventListener?.('pointerup', onUp);
+      globalThis.window?.addEventListener?.('pointerup', finish);
+      globalThis.window?.addEventListener?.('pointercancel', finish);
     };
 
     const pct = Math.round(Math.max(0.25, Math.min(0.75, ratio)) * 100);

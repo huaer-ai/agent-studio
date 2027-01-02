@@ -295,7 +295,7 @@ export function handleLinkWorkspaceIssue(principal, input, { workspaces, store }
 
 /** Spawn an isolated Worktree for an Issue, link it for auto `Closes #N`, inject Issue handoff context & run setup hooks. */
 export async function startIssueWorktree(principal, input, deps) {
-  const { workspaces, router, store, scriptRunner, signal } = deps;
+  const { workspaces, router, store, daemons = null, scriptRunner, signal } = deps;
   const wsId = text(input.workspace_id, 'workspace_id');
   const ws = workspaces.get(principal, wsId);
   requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'source workspace must be connected');
@@ -339,7 +339,7 @@ export async function startIssueWorktree(principal, input, deps) {
   const linkedIssue = linkWorkspaceIssue(store, created.workspace_id, issue);
   const digest = buildIssueHandoffDigest(issue, { repo: issue.repo, branch: created.worktree?.branch ?? branch, comments });
   saveWorkspaceHandoff(store, created.workspace_id, digest);
-  await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, signal });
+  await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, daemons, signal });
   const setupRuns = triggerWorktreeSetupHooks(principal, created, {
     store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
   });

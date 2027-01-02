@@ -26,14 +26,20 @@ function mkIsOverdue(iso, status) {
 }
 
 const MK_DONE_CAP = 12;
+const MK_BACKENDS = Object.freeze([
+  { id: 'codex', label: 'Codex' },
+  { id: 'claude-code', label: 'Claude Code' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'agy', label: 'Antigravity' },
+]);
 
 export function createMulticaKanban({ React }) {
   const h = React.createElement;
   const { useState, useEffect = () => {} } = React;
 
   return function MulticaKanban({
-    t, tasks = [], showProject = true, projName, busy = false, zh = false, search = '',
-    onSelectTask, onMoveTask, onQuickCreate, onOpenSession,
+    t, tasks = [], workspaces = [], showProject = true, projName, busy = false, zh = false, search = '',
+    onSelectTask, onMoveTask, onQuickCreate, onQuickDispatch, onOpenSession,
   }) {
     const [dragTaskId, setDragTaskId] = useState(null);
     const [dragOverCol, setDragOverCol] = useState(null);
@@ -41,6 +47,10 @@ export function createMulticaKanban({ React }) {
     const [draftTitle, setDraftTitle] = useState('');
     const [pendingMoves, setPendingMoves] = useState({});
     const [showAllDone, setShowAllDone] = useState(false);
+    const [dispatchTaskId, setDispatchTaskId] = useState(null);
+    const [dispatchWsId, setDispatchWsId] = useState('');
+    const [dispatchBackend, setDispatchBackend] = useState('codex');
+    const connectedWs = workspaces.filter(w => w && w.state === 'ready' && w.connection?.state === 'connected');
 
     useEffect(() => { setPendingMoves({}); }, [tasks]);
 
@@ -143,7 +153,8 @@ export function createMulticaKanban({ React }) {
                   const overdue = mkIsOverdue(task.due_at, task.status);
                   const prTone = task.live_pr_ci === 'failed' || task.live_pr_ci === 'failing' ? 'bad' : (task.live_pr_ci === 'passed' || task.live_pr_ci === 'passing' || task.live_pr_state === 'merged' ? 'ok' : undefined);
                   const wfTone = task.live_workflow_status === 'failed' ? 'bad' : (task.live_workflow_status === 'running' || task.live_workflow_status === 'sleeping_awaiting_human' ? 'warn' : (task.live_workflow_status === 'completed' ? 'ok' : undefined));
-                  const hasTags = Boolean((showProject && task.project_id && projName) || task.workspace_name || due || task.session_id);
+                  const hasTags = Boolean((showProject && task.project_id && projName) || task.workspace_name || task.assignee_label || task.subtask_total > 0 || task.comment_count > 0 || due || task.session_id);
+                  const canQuickDispatch = Boolean(onQuickDispatch && connectedWs.length > 0 && task.status !== 'done' && task.status !== 'cancelled' && task.live_run_state !== 'running');
                   return h('article', {
                     key: task.task_id, className: `as-kb-card${col.id === 'done' ? ' is-done' : ''}`,
                     draggable: !busy, tabIndex: 0, role: 'button',
@@ -173,6 +184,9 @@ export function createMulticaKanban({ React }) {
                     h('div', { className: `as-kb-card-foot${hasTags ? '' : ' is-empty'}` },
                       h('div', { className: 'as-kb-card-tags' },
                         showProject && task.project_id && projName ? h('span', { className: 'as-kb-tag' }, projName(task.project_id)) : null,
+                        task.assignee_label ? h('span', { className: 'as-kb-tag', 'data-testid': `kb-assignee-${task.task_id}` }, task.assignee_label) : null,
+                        task.subtask_total > 0 ? h('span', { className: 'as-kb-tag as-mono', 'data-testid': `kb-sub-${task.task_id}` }, `${task.subtask_done || 0}/${task.subtask_total}`) : null,
+                        task.comment_count > 0 ? h('span', { className: 'as-kb-tag as-mono' }, `${task.comment_count} cmt`) : null,
                         task.workspace_name ? h('span', { className: 'as-kb-tag' }, task.workspace_name) : null,
                         task.session_id ? (onOpenSession
                           ? h('button', {
@@ -184,6 +198,17 @@ export function createMulticaKanban({ React }) {
                           : h('span', { className: 'as-kb-tag', 'data-testid': `kb-sess-${task.task_id}` }, zh ? '已绑会话' : 'Session')) : null,
                         due ? h('span', { className: `as-kb-tag as-mono${overdue ? ' is-overdue' : ''}` }, due) : null),
                       h('div', { className: 'as-kb-card-move', onClick: ev => ev.stopPropagation(), onKeyDown: ev => ev.stopPropagation() },
+                        canQuickDispatch ? h('button', {
+                          type: 'button', className: 'as-kb-move-btn', disabled: busy,
+                          title: zh ? '一键指派 Agent 执行' : 'Quick-dispatch Agent',
+                          'aria-label': `${zh ? '指派 Agent' : 'Dispatch'} ${task.title}`,
+                          'data-testid': `kb-dispatch-btn-${task.task_id}`,
+                          onClick: () => {
+                            if (dispatchTaskId === task.task_id) { setDispatchTaskId(null); return; }
+                            const prefWs = connectedWs.some(w => w.workspace_id === task.environment_id) ? task.environment_id : connectedWs[0].workspace_id;
+                            setDispatchWsId(prefWs); setDispatchTaskId(task.task_id);
+                          },
+                        }, '▶') : null,
                         prevCol ? h('button', {
                           type: 'button', className: 'as-kb-move-btn', disabled: busy,
                           title: `${t.whBoardMovePrev ?? 'Move back'} · ${t[prevCol.titleKey] ?? prevCol.fallback}`,
@@ -197,7 +222,25 @@ export function createMulticaKanban({ React }) {
                           'aria-label': `${t.whBoardMoveNext ?? 'Advance'} ${task.title}`,
                           'data-testid': `kb-move-next-${task.task_id}`,
                           onClick: () => void moveCard(task.task_id, nextCol.targetStatus),
-                        }, '→') : null)));
+                        }, '→') : null)),
+                    dispatchTaskId === task.task_id ? h('form', {
+                      className: 'as-kb-qdisp', 'data-testid': `kb-dispatch-form-${task.task_id}`,
+                      onClick: ev => ev.stopPropagation(), onKeyDown: ev => { ev.stopPropagation(); if (ev.key === 'Escape') setDispatchTaskId(null); },
+                      onSubmit: async ev => {
+                        ev.preventDefault();
+                        const wsTarget = connectedWs.some(w => w.workspace_id === dispatchWsId) ? dispatchWsId : connectedWs[0]?.workspace_id;
+                        if (!wsTarget || busy) return;
+                        setDispatchTaskId(null);
+                        await onQuickDispatch(task.task_id, { workspace_id: wsTarget, backend: dispatchBackend });
+                      },
+                    },
+                      h('select', { className: 'as-input', style: { fontSize: '11.5px', padding: '3px 6px' }, value: dispatchWsId, onChange: e => setDispatchWsId(e.target.value), 'data-testid': `kb-dispatch-ws-${task.task_id}` },
+                        ...connectedWs.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, w.name))),
+                      h('div', { className: 'as-row', style: { gap: '4px' } },
+                        h('select', { className: 'as-input as-grow', style: { fontSize: '11.5px', padding: '3px 6px' }, value: dispatchBackend, onChange: e => setDispatchBackend(e.target.value), 'data-testid': `kb-dispatch-backend-${task.task_id}` },
+                          ...MK_BACKENDS.map(b => h('option', { key: b.id, value: b.id }, b.label))),
+                        h('button', { type: 'submit', className: 'as-btn as-btn-small as-btn-primary', disabled: busy, 'data-testid': `kb-dispatch-go-${task.task_id}` }, zh ? '派发' : 'Run'),
+                        h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: () => setDispatchTaskId(null) }, '×'))) : null);
                 }),
             col.id === 'done' && !showAllDone && totalInCol > MK_DONE_CAP
               ? h('button', { type: 'button', className: 'as-muse-see-all', 'data-testid': 'kb-done-show-all', onClick: () => setShowAllDone(true) },

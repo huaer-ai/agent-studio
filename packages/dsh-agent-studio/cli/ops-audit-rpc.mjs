@@ -66,7 +66,7 @@ function parseDetailsJson(raw) {
   try { return redactDetails(JSON.parse(raw || '{}')); } catch { return {}; }
 }
 
-const APPROVAL_CATEGORY_SQL = "(action IN ('im.callback.approved','im.callback.denied','im.callback.failed','autopilot.release','checkpoint.park','checkpoint.resume','checkpoint.cancel','workflow.resume','triage.promote') OR (action = 'agent.control' AND (outcome IN ('approved','denied') OR details_json LIKE '%\"command\":\"approve\"%')))";
+const APPROVAL_CATEGORY_SQL = "(action IN ('im.callback.approved','im.callback.denied','im.callback.failed','autopilot.release','checkpoint.park','checkpoint.resume','checkpoint.cancel','workflow.resume','triage.promote') OR (action = 'agent.control' AND (outcome IN ('approve','approved','denied') OR details_json LIKE '%\"approval_id\"%' OR details_json LIKE '%\"command\":\"approve\"%')))";
 
 export function listAuditEvents(principal, input, { store }) {
   fields(input ?? {}, ['action', 'outcome', 'query', 'category', 'limit', 'before_created_at'], []);

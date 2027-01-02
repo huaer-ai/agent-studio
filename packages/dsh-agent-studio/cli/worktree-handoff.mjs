@@ -298,7 +298,7 @@ function buildHandoffDigest({ sourceWs, sourceBranch, targetBranch, transferredF
 }
 
 /** Create an isolated Worktree/Sandbox Clone and hand off uncommitted changes + session context cleanly. */
-export async function handoffToWorktree(principal, input, { workspaces, router, git, store, runLineage, scriptRunner, signal }) {
+export async function handoffToWorktree(principal, input, { workspaces, router, git, store, daemons = null, runLineage, scriptRunner, signal }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const ws = workspaces.get(principal, wsId);
   requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'source workspace must be connected');
@@ -371,7 +371,7 @@ export async function handoffToWorktree(principal, input, { workspaces, router, 
     transferredFiles: appliedFiles, note: input.note ? text(input.note, 'note', 1000) : '', sessionRuns,
   });
   saveWorkspaceHandoff(store, created.workspace_id, digest);
-  await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, signal });
+  await hydrateWorktreeSharedCache(principal, created, { store, workspaces, router, daemons, signal });
   const setupRuns = triggerWorktreeSetupHooks(principal, created, {
     store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
   });

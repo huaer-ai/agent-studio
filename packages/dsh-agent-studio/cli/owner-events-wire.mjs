@@ -17,6 +17,7 @@ import { attachAssistantProactivePush, createNotifyCommandHost } from './notify-
 import { invalidateStoredPresetCache } from './super-agent-cockpit.mjs';
 import { MUTATING_RPC_TOPIC } from './audit-hygiene.mjs';
 import { buildStudioEventSnapshot, publishMutatingRpcEvent } from './owner-events-snapshot.mjs';
+import { reconcilePrEventForTask } from './task-autonomy.mjs';
 export { MUTATING_RPC_TOPIC, buildStudioEventSnapshot, publishMutatingRpcEvent };
 
 const makeAgentDispatcher = opts => (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
@@ -275,7 +276,7 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
 }
 
 /** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
-export function wireOwnerEvents({ ctx, principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, assistantTriage, projects, workflowEngine, notifyRuntime, hub, logger, isDisposed = () => false }) {
+export function wireOwnerEvents({ ctx, principal, store, router, hosts, workspaces, coordinator, runLineage, daemons, prReactions, previews, autopilot, assistantTriage, assistantTasks = null, projects, workflowEngine, notifyRuntime, hub, logger, isDisposed = () => false }) {
   const unsubs = [];
   if (typeof ctx?.on === 'function') {
     unsubs.push(ctx.on('agent-preset/selected', (sid, preset) => {
@@ -304,7 +305,11 @@ export function wireOwnerEvents({ ctx, principal, store, router, hosts, workspac
   }
   if (typeof prReactions?.onEvent === 'function') {
     unsubs.push(prReactions.onEvent(ev => {
-      if (!isDisposed()) hub.publish({ topic: 'pr', action: ev?.type ?? 'updated', resource_id: ev?.binding_id ?? null, detail: ev?.binding ?? ev });
+      if (isDisposed()) return;
+      hub.publish({ topic: 'pr', action: ev?.type ?? 'updated', resource_id: ev?.binding_id ?? null, detail: ev?.binding ?? ev });
+      if (assistantTasks && store?.db) {
+        reconcilePrEventForTask(principal, ev, { store, assistantTasks, getHub: () => hub });
+      }
     }));
     prReactions.start?.();
     unsubs.push(() => { prReactions.stop?.(); });

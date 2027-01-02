@@ -28,7 +28,7 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
 
   return function MulticaTaskDetail({
     t, task, projects = [], workspaces = [], runs = [], workflows = [], playbooks = [],
-    busy = false, onBack, onUpdate, onRemove, onOpenSession, onOpenWorkspace, onRefresh, onNotice, onSendPrompt,
+    busy = false, eventTick = '', onBack, onUpdate, onRemove, onOpenSession, onOpenWorkspace, onRefresh, onNotice, onSendPrompt,
   }) {
     const [actFilter, setActFilter] = useState('all'); // 'all' | 'notes' | 'runs'
     const [editingSpec, setEditingSpec] = useState(false);
@@ -302,7 +302,7 @@ export function createMulticaTaskDetail({ React, call, Badge, Button }) {
             h(Button, { label: t.whHubStartWorkflow ?? '+ Start workflow', small: true, variant: 'primary', submit: true, disabled: isBusy, testId: 'mc-wf-submit' }),
             h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setWfFormOpen(false) }))) : null,
 
-        h(MulticaTaskAutonomy, { task, workspaces, zh, onRefresh, onNotice, onOpenSession }),
+        h(MulticaTaskAutonomy, { task, workspaces, zh, eventTick, onRefresh, onNotice, onOpenSession }),
 
         // Activity Stream (Multica 动态)
         h('div', { className: 'as-mc-activity' },

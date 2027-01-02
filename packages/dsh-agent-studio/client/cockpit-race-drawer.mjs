@@ -4,6 +4,7 @@
 // source workspace with an automatic undoable Git Checkpoint + optional loser cleanup.
 // Inlined into workspaces-tab.mjs via assets.mjs (`prace` / `PRACE_` prefix).
 import { prvFormatDuration, prvFormatUsage, prvRenderCandidateVerifier, prvRenderRaceVerifyBar, prvStateLabel, prvStateTone } from './cockpit-race-verify.mjs';
+import { createRaceCompareArena } from './cockpit-race-compare.mjs';
 
 const PRACE_POLL_MS = 2500;
 const PRACE_MAX_CANDS = 4;
@@ -66,8 +67,11 @@ function praceBuildCandidatePool(rich, workspace = null) {
 export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
+  const RaceCompareArena = createRaceCompareArena({
+    React, Button, formatUsage: prvFormatUsage, formatDuration: prvFormatDuration, stateLabel: prvStateLabel,
+  });
 
-  return function CockpitRaceDrawer({ t, workspace, sessionId, rich, refreshTick = 0, onChanged, onOpenRuns, onInspectRun, onOpenWorktree, onClose }) {
+  return function CockpitRaceDrawer({ t, workspace, sessionId, rich, refreshTick = 0, onSendPrompt, onChanged, onOpenRuns, onInspectRun, onOpenWorktree, onClose }) {
     const isZhUi = /[\u4e00-\u9fff]/.test(String(t?.raceTitle ?? ''));
     const pool = praceBuildCandidatePool(rich, workspace);
     const poolSig = pool.map(c => `${c.key}:${c.disabledReason}`).join('|');
@@ -371,18 +375,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                         label: t.raceCleanupBtn ?? 'Cleanup', small: true, variant: 'ghost', danger: true, disabled: busy,
                         onClick: () => void cleanupRace(race.race_id), testId: `race-cleanup-${race.race_id}`,
                       })) : null),
-                compareRaceId === race.race_id ? h('div', {
-                  style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' },
-                  'data-testid': `race-compare-grid-${race.race_id}`,
-                }, ...(race.candidates ?? []).filter(c => c.workspace_id && !c.removed).map(c => {
-                  const st = diffByKey[`${race.race_id}:${c.id}`];
-                  return h('div', { key: `cmp:${c.id}`, className: 'as-card', style: { padding: '6px', gap: '4px' } },
-                    h('strong', { style: { fontSize: '12px' } }, `${c.label} (${prvStateLabel(t, c.state, false)})`),
-                    h('pre', { className: 'as-race-diff as-mono', style: { maxHeight: '220px', margin: 0, overflow: 'auto', fontSize: '11px' } },
-                      st?.loading ? (t.loading ?? 'Loading…')
-                        : st?.error ? st.error
-                          : (st?.diff?.trim() || (st?.status_lines?.join('\n') || (t.cockpitDiffEmpty ?? 'No diff yet.')))));
-                })) : null,
+                compareRaceId === race.race_id ? h(RaceCompareArena, { t, race, diffByKey, isZh: isZhUi, onSendPrompt }) : null,
                 h('div', { className: 'as-race-grid' },
                   ...(race.candidates ?? []).map(c => {
                     const isWinner = race.adopted_candidate_id === c.id;
