@@ -32,8 +32,11 @@ data class ScriptRunDto(
     @SerialName("preview_port") val previewPort: Int? = null,
     @SerialName("detected_port") val detectedPort: Int? = null,
     @SerialName("exit_code") val exitCode: Int? = null,
+    val output: String = "",
     val tail: String = "",
-)
+) {
+    val previewOutput: String get() = output.ifBlank { tail }
+}
 
 @Serializable
 data class WorkspaceScriptsResponse(
@@ -95,7 +98,7 @@ object MobileScriptsOps {
         workspace: WorkspaceDto,
         rawTerminalOutput: String,
     ): Pair<String, String> {
-        val redacted = MobileWireOps.redactSecrets(rawTerminalOutput.takeLast(2400).trim(), 2400)
+        val redacted = MobileWireOps.redactMultilineSecrets(rawTerminalOutput.takeLast(2400).trim(), 2400)
         require(redacted.isNotBlank()) { "终端暂无可发送的输出内容" }
 
         val sessions = runCatching {

@@ -9,6 +9,8 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.StudioRpcClient
 import ai.agentstudio.android.service.AppShortcutsHelper
 import ai.agentstudio.android.service.ApprovalWatchdogWorker
+import ai.agentstudio.android.service.StudioStatusWidgetProvider
+import ai.agentstudio.android.service.WidgetStatusStore
 import ai.agentstudio.android.util.ConsoleChannelStore
 import ai.agentstudio.android.util.LiveRunSummary
 import ai.agentstudio.android.util.LocalSnapshotCache
@@ -68,6 +70,7 @@ class StudioApp : Application() {
 
     fun updateSseState(next: SseConnectionState) {
         _sseState.value = next
+        syncWidgetSnapshot()
     }
 
     fun emitEventTick(topic: String) {
@@ -76,10 +79,46 @@ class StudioApp : Application() {
 
     fun updateLiveInboxBadge(count: Int) {
         _liveInboxBadge.value = count.coerceAtLeast(0)
+        syncWidgetSnapshot()
     }
 
     fun updateLiveActiveRuns(runs: List<LiveRunSummary>) {
         _liveActiveRuns.value = runs
+        syncWidgetSnapshot()
+    }
+
+    fun syncWidgetSnapshot() {
+        runCatching {
+            val active = if (::consoleStore.isInitialized) consoleStore.state.value.activeProfile else null
+            if (active == null) {
+                WidgetStatusStore.clear(this)
+            } else {
+                val runs = _liveActiveRuns.value
+                val pendingFromRuns = runs.count { !it.pendingApprovalId.isNullOrBlank() }
+                val headline = runs.firstOrNull { !it.pendingApprovalId.isNullOrBlank() }
+                    ?.let { "待审批: ${it.label.ifBlank { it.backend }}" }
+                    ?: runs.firstOrNull()?.let { "运行中: ${it.label.ifBlank { it.backend }}" }
+                    ?: ""
+                val clearedAll = _liveInboxBadge.value == 0 && runs.isEmpty()
+                WidgetStatusStore.update(this) { cur ->
+                    cur.copy(
+                        consoleName = active.name,
+                        sseState = _sseState.value.name,
+                        pendingApprovals = if (_liveInboxBadge.value == 0) 0 else maxOf(pendingFromRuns, cur.pendingApprovals),
+                        activeRuns = runs.size,
+                        sleepingCheckpoints = if (_liveInboxBadge.value == 0) 0 else cur.sleepingCheckpoints,
+                        urgentTriage = if (_liveInboxBadge.value == 0) 0 else cur.urgentTriage,
+                        headline = when {
+                            headline.isNotBlank() -> headline
+                            clearedAll -> ""
+                            else -> cur.headline
+                        },
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                }
+            }
+            StudioStatusWidgetProvider.requestUpdate(this)
+        }
     }
 
     private fun ensureNotificationChannels() {

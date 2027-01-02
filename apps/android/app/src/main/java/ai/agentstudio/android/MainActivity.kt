@@ -40,7 +40,9 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        consumeIntent(intent)
+        if (savedInstanceState == null) {
+            consumeIntent(intent)
+        }
 
         val app = application as StudioApp
         setContent {
@@ -82,26 +84,33 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         consumeIntent(intent)
     }
 
     private fun consumeIntent(intent: Intent?) {
+        var consumed = false
         val data = intent?.dataString
         if (!data.isNullOrBlank() && data.startsWith("agentstudio://", ignoreCase = true)) {
             pendingDeepLink.value = data
+            consumed = true
         }
         val tab = intent?.getStringExtra(StudioEventsService.EXTRA_TARGET_TAB)
         if (!tab.isNullOrBlank()) {
             pendingTargetTab.value = tab
+            consumed = true
         }
         val shortcut = intent?.getStringExtra(AppShortcutsHelper.EXTRA_SHORTCUT_ACTION)
         if (!shortcut.isNullOrBlank()) {
             pendingShortcutAction.value = shortcut
+            consumed = true
         }
         val shared = AppShortcutsHelper.extractSharedIntake(intent)
         if (shared != null) {
             pendingShare.value = shared
+            consumed = true
         }
+        if (consumed) setIntent(Intent())
     }
 
     private fun requestNotificationPermissionIfNeeded() {

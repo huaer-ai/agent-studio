@@ -41,11 +41,38 @@ object CodeSyntaxHighlighter {
     fun normalizeLang(language: String): String =
         language.trim().lowercase().substringBefore(' ').substringBefore(':').ifBlank { "text" }
 
+    fun langForFilename(fileName: String): String {
+        val base = fileName.substringAfterLast('/').lowercase()
+        if (base == "dockerfile" || base.startsWith("dockerfile.")) return "dockerfile"
+        if (base == "makefile") return "sh"
+        return when (base.substringAfterLast('.', "")) {
+            "kt", "kts" -> "kotlin"
+            "java" -> "java"
+            "ts", "tsx", "mts", "cts" -> "ts"
+            "js", "jsx", "mjs", "cjs" -> "js"
+            "py" -> "python"
+            "go" -> "go"
+            "rs" -> "rust"
+            "json" -> "json"
+            "jsonc" -> "jsonc"
+            "yml", "yaml" -> "yaml"
+            "toml" -> "toml"
+            "sh", "bash", "zsh" -> "sh"
+            "rb" -> "ruby"
+            "diff", "patch" -> "diff"
+            "xml", "html", "css", "scss", "sql", "c", "h", "cpp", "hpp", "swift", "dart" -> "code"
+            else -> "text"
+        }
+    }
+
     fun tokenize(code: String, language: String): List<SyntaxSpan> {
         if (code.isEmpty()) return emptyList()
         val lang = normalizeLang(language)
         if (lang in PLAINTEXT_LANGS) return emptyList()
-        val slice = if (code.length > MAX_HIGHLIGHT_CHARS) code.substring(0, MAX_HIGHLIGHT_CHARS) else code
+        val slice = if (code.length > MAX_HIGHLIGHT_CHARS) {
+            val endIdx = if (Character.isHighSurrogate(code[MAX_HIGHLIGHT_CHARS - 1])) MAX_HIGHLIGHT_CHARS - 1 else MAX_HIGHLIGHT_CHARS
+            code.substring(0, endIdx)
+        } else code
         return when (lang) {
             "diff", "patch" -> tokenizeDiff(slice)
             "json", "jsonc" -> tokenizeJson(slice)
@@ -91,17 +118,21 @@ object CodeSyntaxHighlighter {
     private fun scanQuoted(text: String, start: Int, quote: Char): Int {
         var i = start + 1
         val n = text.length
+        val allowMultiline = quote == '`'
         while (i < n) {
             val c = text[i]
             if (c == '\\') {
                 i += 2
             } else if (c == quote) {
                 return i + 1
+            } else if (!allowMultiline && c == '\n') {
+                // Single-line quotes (and Rust lifetimes like `'static` / `'a`) never bleed past newline.
+                return if (quote == '\'') start + 1 else i
             } else {
                 i += 1
             }
         }
-        return n
+        return if (quote == '\'') start + 1 else n
     }
 
     private fun scanLineComment(text: String, start: Int): Int {
@@ -208,7 +239,7 @@ object CodeSyntaxHighlighter {
                 }
                 c == '"' || c == '\'' || c == '`' -> {
                     val end = scanQuoted(text, i, c)
-                    out += SyntaxSpan(i, end, "string")
+                    if (end > i + 1) out += SyntaxSpan(i, end, "string")
                     i = end
                 }
                 c == '@' && i + 1 < n && isIdentStart(text[i + 1]) -> {

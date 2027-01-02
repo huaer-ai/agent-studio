@@ -23,10 +23,19 @@ object MobileWireOps {
             .build()
     }
 
+    private val PEM_BLOCK_RE = Regex(
+        "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val EXTRA_SECRET_PATTERNS = listOf(
-        Regex("((?:Basic|Token)\\s+)[A-Za-z0-9._\\-+/=]{8,}", RegexOption.IGNORE_CASE),
+        Regex("((?:Bearer|Basic|Token)\\s+)[A-Za-z0-9._\\-+/=]{8,}", RegexOption.IGNORE_CASE),
         Regex("\\b((?:OPENAI|ANTHROPIC|GEMINI|DEEPSEEK|GITHUB|GITLAB|AWS|SLACK|PRIVATE|ACCESS|AUTH)[A-Z0-9_]*=)[^\\s'\";]+"),
-        Regex("\\b(github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_\\-]{20,})\\b"),
+        Regex("\\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|password|passwd)\\s*[:=]\\s*)[^\\s'\";,]{6,}", RegexOption.IGNORE_CASE),
+        Regex("\\b(?:sk|pk|rk)[-_][A-Za-z0-9_\\-]{10,}\\b"),
+        Regex("\\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_\\-]{10,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\\-]{10,}|AIza[0-9A-Za-z_\\-]{20,})\\b"),
+        Regex("\\beyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\b"),
+        Regex("https?://[^/\\s:@]+:[^/\\s@]+@", RegexOption.IGNORE_CASE),
     )
 
     fun sha256Hex(input: String): String {
@@ -41,20 +50,33 @@ object MobileWireOps {
     /** Server `agent.control` strictly accepts `"allow"` or `"deny"`. */
     fun normalizeApprovalDecision(raw: String): String = StudioRepository.normalizeApprovalDecision(raw)
 
-    /** Applies kernel `ApprovalOpId.redactForNotification` plus defense-in-depth patterns (I23/Q23). */
-    fun redactSecrets(raw: String?, maxChars: Int = 240): String {
-        if (raw.isNullOrBlank() || maxChars <= 0) return ""
-        var text = ApprovalOpId.redactForNotification(raw, Int.MAX_VALUE)
+    private fun applyExtraRedaction(input: String): String {
+        var text = PEM_BLOCK_RE.replace(input, "[REDACTED]")
         for (pat in EXTRA_SECRET_PATTERNS) {
             text = pat.replace(text) { m ->
                 val prefix = m.groupValues.getOrNull(1).orEmpty()
-                if (prefix.isNotEmpty() && !m.value.startsWith("github_pat_") && !m.value.startsWith("AIza")) {
-                    "$prefix[REDACTED]"
-                } else {
-                    "[REDACTED]"
-                }
+                if (prefix.isNotEmpty() && m.value.startsWith(prefix)) "$prefix[REDACTED]" else "[REDACTED]"
             }
         }
+        return text
+    }
+
+    /** Single-line secret redactor for notifications, badges, and compact summaries (I23/Q23). */
+    fun redactSecrets(raw: String?, maxChars: Int = 240): String {
+        if (raw.isNullOrBlank() || maxChars <= 0) return ""
+        val text = applyExtraRedaction(ApprovalOpId.redactForNotification(raw, Int.MAX_VALUE))
+        return if (text.length > maxChars) {
+            if (maxChars == 1) "…" else "${text.take(maxChars - 1)}…"
+        } else {
+            text
+        }
+    }
+
+    /** Multiline-preserving secret redactor for terminal logs, stack traces, and code excerpts (I23). */
+    fun redactMultilineSecrets(raw: String?, maxChars: Int = 2400): String {
+        if (raw.isNullOrBlank() || maxChars <= 0) return ""
+        val normalized = raw.replace("\r\n", "\n").trim()
+        val text = applyExtraRedaction(normalized)
         return if (text.length > maxChars) {
             if (maxChars == 1) "…" else "${text.take(maxChars - 1)}…"
         } else {

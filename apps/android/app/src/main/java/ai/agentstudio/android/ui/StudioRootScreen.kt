@@ -23,11 +23,13 @@ import ai.agentstudio.android.ui.tasks.TasksScreen
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.ui.workspaces.BudgetAnalyticsDialog
 import ai.agentstudio.android.ui.workspaces.DiffViewerScreen
+import ai.agentstudio.android.ui.workspaces.FileExplorerScreen
 import ai.agentstudio.android.ui.workspaces.LiveFleetStrip
 import ai.agentstudio.android.ui.workspaces.PrCenterScreen
 import ai.agentstudio.android.ui.workspaces.PreviewWebScreen
 import ai.agentstudio.android.ui.workspaces.RaceAndVerifyScreen
 import ai.agentstudio.android.ui.workspaces.TerminalScreen
+import ai.agentstudio.android.ui.workspaces.WorkflowCenterScreen
 import ai.agentstudio.android.ui.workspaces.WorkspacesScreen
 import ai.agentstudio.android.util.ChatImageLoader
 import ai.agentstudio.android.util.SharedIntakePayload
@@ -54,10 +56,12 @@ private sealed interface OverlayRoute {
     data class TaskDetail(val task: WorkTaskDto) : OverlayRoute
     data class Chat(val sessionId: String, val title: String) : OverlayRoute
     data class Diff(val workspace: WorkspaceDto, val initialFilePath: String? = null) : OverlayRoute
+    data class FileExplorer(val workspace: WorkspaceDto) : OverlayRoute
     data class PrCenter(val workspace: WorkspaceDto) : OverlayRoute
     data class RaceVerify(val workspace: WorkspaceDto) : OverlayRoute
     data class Terminal(val workspace: WorkspaceDto) : OverlayRoute
     data class Preview(val workspace: WorkspaceDto, val initialPort: Int? = null) : OverlayRoute
+    data class WorkflowCenter(val initialWorkflowId: String? = null) : OverlayRoute
 
     fun transitionKey(): String = when (this) {
         None -> "none"
@@ -66,10 +70,12 @@ private sealed interface OverlayRoute {
         is TaskDetail -> "task:${task.taskId}"
         is Chat -> "chat:$sessionId"
         is Diff -> "diff:${workspace.workspaceId}:${initialFilePath.orEmpty()}"
+        is FileExplorer -> "files:${workspace.workspaceId}"
         is PrCenter -> "pr:${workspace.workspaceId}"
         is RaceVerify -> "race:${workspace.workspaceId}"
         is Terminal -> "term:${workspace.workspaceId}"
         is Preview -> "preview:${workspace.workspaceId}:${initialPort ?: 0}"
+        is WorkflowCenter -> "wf:${initialWorkflowId.orEmpty()}"
     }
 }
 
@@ -238,7 +244,9 @@ fun StudioRootScreen(
                         StudioEventsService.stop(context); ApprovalWatchdogWorker.cancel(context)
                     }
                 },
-                onConsoleRemoved = { removedId -> app.snapshotCache.clearConsole(removedId); ChatImageLoader.clearConsole(removedId) },
+                onConsoleRemoved = { removedId ->
+                    app.snapshotCache.clearConsole(removedId); ChatImageLoader.clearConsole(removedId); app.syncWidgetSnapshot()
+                },
             )
             is OverlayRoute.TaskDetail -> activeProfile?.let { profile ->
                 TaskDetailScreen(
@@ -261,6 +269,15 @@ fun StudioRootScreen(
                     onOpenPr = { pushOverlay(OverlayRoute.PrCenter(route.workspace)) },
                     onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) }, onBack = { popOverlay() },
                 )
+            }
+            is OverlayRoute.FileExplorer -> activeProfile?.let { profile ->
+                FileExplorerScreen(
+                    profile, app.repository, route.workspace,
+                    onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) }, onBack = { popOverlay() },
+                )
+            }
+            is OverlayRoute.WorkflowCenter -> activeProfile?.let { profile ->
+                WorkflowCenterScreen(profile, app.repository, initialWorkflowId = route.initialWorkflowId, onBack = { popOverlay() })
             }
             is OverlayRoute.PrCenter -> activeProfile?.let { profile ->
                 PrCenterScreen(profile, app.repository, route.workspace, onOpenDiff = { path -> pushOverlay(OverlayRoute.Diff(route.workspace, path)) }, onBack = { popOverlay() })
@@ -375,10 +392,12 @@ fun StudioRootScreen(
                                     MainTab.WORKSPACES -> WorkspacesScreen(
                                         profile = profile, repository = app.repository, refreshSignal = refreshSignal, snapshotCache = app.snapshotCache,
                                         onOpenDiff = { ws -> pushOverlay(OverlayRoute.Diff(ws)) },
+                                        onOpenFiles = { ws -> pushOverlay(OverlayRoute.FileExplorer(ws)) },
                                         onOpenPr = { ws -> pushOverlay(OverlayRoute.PrCenter(ws)) },
                                         onOpenRaceVerify = { ws -> pushOverlay(OverlayRoute.RaceVerify(ws)) },
                                         onOpenTerminal = { ws -> pushOverlay(OverlayRoute.Terminal(ws)) },
                                         onOpenPreview = { ws -> pushOverlay(OverlayRoute.Preview(ws)) },
+                                        onOpenWorkflows = { wfId -> pushOverlay(OverlayRoute.WorkflowCenter(wfId)) },
                                         onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                 }
@@ -406,9 +425,11 @@ fun StudioRootScreen(
             profile = activeProfile, repository = app.repository, snapshotCache = app.snapshotCache, liveActiveRuns = liveActiveRuns,
             onOpenTask = { t -> pushOverlay(OverlayRoute.TaskDetail(t)) },
             onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
+            onOpenWorkspaceFiles = { ws -> pushOverlay(OverlayRoute.FileExplorer(ws)) },
             onOpenWorkspaceDiff = { ws -> pushOverlay(OverlayRoute.Diff(ws)) },
             onOpenWorkspaceTerminal = { ws -> pushOverlay(OverlayRoute.Terminal(ws)) },
             onOpenWorkspaceRace = { ws -> pushOverlay(OverlayRoute.RaceVerify(ws)) },
+            onOpenWorkflows = { pushOverlay(OverlayRoute.WorkflowCenter()) },
             onOpenMuseHome = { openMuseHomeChat() },
             onCreateTask = { clearOverlays(); currentTab = MainTab.TASKS; autoCreateTask = true },
             onOpenInbox = { clearOverlays(); currentTab = MainTab.INBOX },

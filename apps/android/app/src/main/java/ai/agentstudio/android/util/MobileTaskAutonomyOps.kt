@@ -263,8 +263,8 @@ object MobileTaskAutonomyOps {
         val outcome = ev.outcome.lowercase()
         val decision = ev.details["decision"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
         return when {
-            action == "im.callback.approved" || outcome == "approved" || outcome == "approve" || decision == "allow" -> "已批准" to "ok"
             action == "im.callback.denied" || outcome == "denied" || decision == "deny" -> "已拒绝" to "denied"
+            action == "im.callback.approved" || outcome == "approved" || decision == "allow" || (outcome == "approve" && decision != "deny") -> "已批准" to "ok"
             action == "im.callback.failed" || outcome == "error" || outcome == "failed" -> "执行失败" to "failed"
             action == "checkpoint.resume" || action == "workflow.resume" -> "检查点已恢复" to "accent"
             action == "checkpoint.cancel" -> "检查点已取消" to "warn"

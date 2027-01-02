@@ -39,8 +39,7 @@ private fun splitUnifiedDiffByFile(raw: String): List<RaceDiffFileSection> {
     for (line in raw.replace("\r\n", "\n").split('\n')) {
         if (line.startsWith("diff --git ")) {
             if (currentLines.isNotEmpty()) sections += RaceDiffFileSection(currentPath, currentLines)
-            val parts = line.split(' ')
-            val bPath = parts.lastOrNull()?.removePrefix("b/").orEmpty()
+            val bPath = line.substringAfter(" b/", "").trim()
             currentPath = bPath.ifBlank { "变更文件" }
             currentLines = ArrayList()
             currentLines.add(line)
@@ -77,19 +76,25 @@ fun RaceCompareSheet(
     val diffCache = remember(race.raceId) { mutableStateMapOf<String, RaceDiffResultDto>() }
     var loadingDiff by remember(race.raceId) { mutableStateOf(false) }
     var diffError by remember(race.raceId) { mutableStateOf<String?>(null) }
+    var diffReloadNonce by remember(race.raceId) { mutableIntStateOf(0) }
     var selectedFilePath by remember(race.raceId, selectedCandId) { mutableStateOf<String?>(null) }
 
-    val activeCand = readyCandidates.firstOrNull { it.id == selectedCandId } ?: readyCandidates.firstOrNull()
+    val activeCand = race.candidates.firstOrNull { it.id == selectedCandId } ?: readyCandidates.firstOrNull()
 
-    LaunchedEffect(race.raceId, activeCand?.id) {
-        val cand = activeCand ?: return@LaunchedEffect
-        if (!cand.wsReady || cand.removed || diffCache.containsKey(cand.id)) return@LaunchedEffect
-        loadingDiff = true
-        diffError = null
-        runCatching { MobileMoatOps.loadCandidateDiff(rpc, profile, workspaceId, race.raceId, cand.id) }
-            .onSuccess { diffCache[cand.id] = it }
-            .onFailure { diffError = it.message ?: "加载候选 Diff 失败" }
+    LaunchedEffect(race.raceId, activeCand?.id, diffReloadNonce) {
         loadingDiff = false
+        diffError = null
+        val cand = activeCand ?: return@LaunchedEffect
+        if (!cand.wsReady || cand.removed) return@LaunchedEffect
+        if (diffCache.containsKey(cand.id) && diffReloadNonce == 0) return@LaunchedEffect
+        loadingDiff = true
+        try {
+            runCatching { MobileMoatOps.loadCandidateDiff(rpc, profile, workspaceId, race.raceId, cand.id) }
+                .onSuccess { diffCache[cand.id] = it }
+                .onFailure { diffError = it.message ?: "加载候选 Diff 失败" }
+        } finally {
+            loadingDiff = false
+        }
     }
 
     val activeDiff = activeCand?.let { diffCache[it.id] }
@@ -107,7 +112,12 @@ fun RaceCompareSheet(
                 .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("多模型竞速对比矩阵", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("多模型竞速对比矩阵", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                if (activeCand != null && activeCand.wsReady && !activeCand.removed) {
+                    TextButton(enabled = !loadingDiff, onClick = { diffCache.remove(activeCand.id); diffReloadNonce += 1 }) { Text("刷新 Diff") }
+                }
+            }
             Text(race.prompt.take(90), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
 
             // Compact Scorecard Matrix across all candidates
@@ -177,8 +187,15 @@ fun RaceCompareSheet(
                 modifier = Modifier.fillMaxWidth().weight(1f, fill = true).heightIn(min = 180.dp),
             ) {
                 if (!loadingDiff && visibleLines.isEmpty()) {
+                    val emptyMsg = when {
+                        activeCand == null -> "暂无候选方案。"
+                        activeCand.removed -> "该候选临时工作树已清理。"
+                        !activeCand.spawnError.isNullOrBlank() -> "启动失败：${activeCand.spawnError}"
+                        !activeCand.wsReady -> "候选仍在准备中（状态：${activeCand.state}）。"
+                        else -> "该候选工作树暂无 Diff 输出。"
+                    }
                     Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                        Text("该候选工作树暂无 Diff 输出。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(emptyMsg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else {
                     LazyColumn(modifier = Modifier.fillMaxSize().padding(vertical = 4.dp)) {

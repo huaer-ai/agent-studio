@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Agent Studio</string>
+    <string name="widget_studio_description">实时查看控制台连接状态、待审批与运行中 Agent，一键直达收件箱或 Muse 助手</string>
 </resources>
