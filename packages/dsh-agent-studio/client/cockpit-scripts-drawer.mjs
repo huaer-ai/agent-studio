@@ -178,7 +178,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
           h(Button, { label: `▶ ${t.wbTabScripts ?? 'Scripts'}`, small: true, pressed: subTab === 'scripts', onClick: () => setSubTab('scripts'), testId: 'scripts-subtab-scripts' }),
           h(Button, { label: `${t.acToggleBtn ?? 'Auto-Check'}`, small: true, pressed: subTab === 'autocheck', onClick: () => setSubTab('autocheck'), testId: 'scripts-subtab-autocheck' }),
           h(Button, { label: `${t.skillsSubTab ?? 'Skills & Templates'}`, small: true, pressed: subTab === 'skills', onClick: () => setSubTab('skills'), testId: 'scripts-subtab-skills' }),
-          h(Button, { label: typeof t?.wbTabScripts === 'string' && /[\u4e00-\u9fff]/.test(t.wbTabScripts) ? '⚡ 依赖缓存' : '⚡ Cache', small: true, pressed: subTab === 'cache', onClick: () => setSubTab('cache'), testId: 'scripts-subtab-cache' })),
+          h(Button, { label: typeof t?.wbTabScripts === 'string' && /[\u4e00-\u9fff]/.test(t.wbTabScripts) ? '依赖缓存' : 'Cache', small: true, pressed: subTab === 'cache', onClick: () => setSubTab('cache'), testId: 'scripts-subtab-cache' })),
         h('span', { className: 'as-grow' }),
         subTab === 'scripts' ? h(Button, { label: adding ? (t.cancel ?? 'Cancel') : `+ ${t.scriptsAddBtn ?? 'Save script'}`, small: true, variant: adding ? 'ghost' : undefined, onClick: () => setAdding(v => !v), testId: 'scripts-add-toggle' }) : null,
         subTab === 'scripts' ? h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadAll(false), testId: 'scripts-refresh' }) : null,

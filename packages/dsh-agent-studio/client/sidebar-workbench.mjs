@@ -445,13 +445,12 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
                 onOpenSession: openRunSessionById, onOpenAssistant, onOpenAssistantPanel, onSpawnedSession: openSpawnedSession, onClose: closeTab,
               });
               const activeSplit = ws && splitPref.secondary && splitPref.secondary !== effectiveSection ? splitPref.secondary : null;
+              const primary = h(WorkbenchSectionView, secProps(effectiveSection));
+              if (!activeSplit) return primary;
               return h(WorkbenchSplitBody, {
-                primaryNode: h(WorkbenchSectionView, secProps(effectiveSection)),
-                secondaryNode: activeSplit ? h(WorkbenchSectionView, secProps(activeSplit)) : null,
-                secondaryTitle: activeSplit ? wbSectionTitle(t, activeSplit) : '',
-                ratio: splitPref.ratio,
-                onRatioChange: r => updateSplit(activeSplit, r),
-                onCloseSecondary: () => updateSplit(null),
+                primaryNode: primary, secondaryNode: h(WorkbenchSectionView, secProps(activeSplit)),
+                secondaryTitle: wbSectionTitle(t, activeSplit), ratio: splitPref.ratio,
+                onRatioChange: r => updateSplit(activeSplit, r), onCloseSecondary: () => updateSplit(null),
               });
             })()));
   }

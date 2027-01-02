@@ -127,7 +127,7 @@ export function createMulticaTaskAutonomy({ React, call, Button }) {
       // Autonomous Agent Dispatch Banner
       h('div', { className: 'as-ma-bar' },
         h('div', { className: 'as-row', style: { gap: '8px', alignItems: 'center' } },
-          h('strong', { style: { fontSize: '12.5px' } }, zh ? '⚡ Agent 自治执行' : '⚡ Autonomous Agent'),
+          h('strong', { style: { fontSize: '12.5px' } }, zh ? 'Agent 自治执行' : 'Autonomous Agent'),
           assignee ? h('span', { className: 'as-chip', 'data-tone': 'accent', style: { fontSize: '11px' } }, `${assignee.label}${assignee.workspace_name ? ` · ${assignee.workspace_name}` : ''}`) : null,
           detail?.auto_review_gate !== false ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10.5px' } }, zh ? '完结自动转待审' : 'Auto In-Review') : null,
           h('span', { className: 'as-grow' }),
