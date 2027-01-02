@@ -7,6 +7,7 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.ui.theme.StudioColors
 import ai.agentstudio.android.util.LocalSnapshotCache
 import ai.agentstudio.android.util.MobileMoatOps
+import ai.agentstudio.android.util.VoiceTtsController
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -43,8 +45,10 @@ fun AssistantScreen(
     snapshotCache: LocalSnapshotCache? = null,
     onOpenChat: (sessionId: String, title: String) -> Unit,
 ) {
-    val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
+    val context = LocalContext.current; val haptic = LocalHapticFeedback.current; val scope = rememberCoroutineScope()
+    val tts = remember(context) { VoiceTtsController(context) }
+    val speakingKey by tts.speakingKey.collectAsState()
+    DisposableEffect(tts) { onDispose { tts.shutdown() } }
     val cachedPair = remember(profile.id, snapshotCache) { snapshotCache?.loadAssistant(profile.id) }
     var snapshot by remember(profile.id) { mutableStateOf(cachedPair?.first ?: AssistantSnapshot()) }
     var searchQuery by remember(profile.id) { mutableStateOf("") }
@@ -146,27 +150,23 @@ fun AssistantScreen(
                             Text("开始对话 · 语音/图片")
                         }
                         OutlinedButton(onClick = { refresh() }, enabled = !loading) { Text("刷新") }
+                        val speakingBrief = speakingKey == "assistant-briefing"
+                        FilledTonalButton(onClick = {
+                            val patrolTxt = if (snapshot.patrol?.enabled == true) "自动巡检已开启，每 ${snapshot.patrol?.intervalMinutes ?: 15} 分钟执行。" else "自动巡检当前未开启。"
+                            val sessCount = snapshot.recentSessions.size
+                            val schedCount = snapshot.schedules.count { it.enabled }
+                            val briefing = "$displayName 为你播报。$patrolTxt 当前共有 $sessCount 条最近会话，$schedCount 个已启用的定时任务，以及 ${notes.size} 条长期记忆。"
+                            tts.toggleSpeak("assistant-briefing", briefing)
+                        }) { Text(if (speakingBrief) "停止播报" else "语音播报") }
                     }
                 }
             }
 
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = pane == "sessions",
-                        onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "sessions" },
-                        label = { Text("会话") },
-                    )
-                    FilterChip(
-                        selected = pane == "schedules",
-                        onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "schedules" },
-                        label = { Text("定时 (${snapshot.schedules.size})") },
-                    )
-                    FilterChip(
-                        selected = pane == "vault",
-                        onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "vault" },
-                        label = { Text("SOUL & 记忆") },
-                    )
+                    FilterChip(selected = pane == "sessions", onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "sessions" }, label = { Text("会话") })
+                    FilterChip(selected = pane == "schedules", onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "schedules" }, label = { Text("定时 (${snapshot.schedules.size})") })
+                    FilterChip(selected = pane == "vault", onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); pane = "vault" }, label = { Text("SOUL & 记忆") })
                 }
                 noticeText?.let { Text(it, color = StudioColors.Ok, style = MaterialTheme.typography.bodySmall) }
                 errText?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }

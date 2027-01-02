@@ -2,12 +2,15 @@ package ai.agentstudio.android.util
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 
 sealed class MdBlock {
@@ -33,9 +36,9 @@ object MarkdownParser {
     private val HR_RE = Regex("^(?:---+|\\*\\*\\*+|___+)\\s*$")
     private val TABLE_SEP_RE = Regex("^\\|?(?:\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
     private val INLINE_TOKEN_RE = Regex(
-        "(`[^`\\n]+`|\\[[^\\]\\n]+]\\(https?://[^)\\s]+\\)|~~[^~\\n]+~~|\\*\\*[^*\\n]+\\*\\*|\\*[^*\\n]+\\*)",
+        "(`[^`\\n]+`|\\[[^\\]\\n]+]\\([^)\\s]+\\)|https?://[^\\s<>()]+|~~[^~\\n]+~~|\\*\\*[^*\\n]+\\*\\*|\\*[^*\\n]+\\*)",
     )
-    private val LINK_RE = Regex("^\\[([^\\]]+)]\\((https?://[^)\\s]+)\\)$")
+    private val LINK_RE = Regex("^\\[([^\\]]+)]\\(([^)\\s]+)\\)$")
 
     private fun parseTableCells(line: String): List<String> =
         line.trim().removePrefix("|").removeSuffix("|").split('|').map { it.trim() }
@@ -144,11 +147,30 @@ object MarkdownParser {
             }
             val token = match.value
             val linkMatch = LINK_RE.matchEntire(token)
+            val linkStyles = TextLinkStyles(style = SpanStyle(color = codeFg, textDecoration = TextDecoration.Underline))
             when {
                 linkMatch != null -> {
-                    withStyle(SpanStyle(color = codeFg, textDecoration = TextDecoration.Underline)) {
-                        append(linkMatch.groupValues[1])
+                    val label = linkMatch.groupValues[1]
+                    val rawUrl = linkMatch.groupValues[2]
+                    if (MobileWireOps.isSafeHttpUrl(rawUrl)) {
+                        withLink(LinkAnnotation.Url(url = rawUrl, styles = linkStyles)) {
+                            append(label)
+                        }
+                    } else {
+                        append(label)
                     }
+                }
+                token.startsWith("http://", ignoreCase = true) || token.startsWith("https://", ignoreCase = true) -> {
+                    val trimmedUrl = token.trimEnd('.', ',', ';', ':', '!', '?')
+                    val suffix = token.substring(trimmedUrl.length)
+                    if (MobileWireOps.isSafeHttpUrl(trimmedUrl)) {
+                        withLink(LinkAnnotation.Url(url = trimmedUrl, styles = linkStyles)) {
+                            append(trimmedUrl)
+                        }
+                    } else {
+                        append(trimmedUrl)
+                    }
+                    if (suffix.isNotEmpty()) append(suffix)
                 }
                 token.startsWith("`") && token.endsWith("`") && token.length >= 2 -> {
                     withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg, color = codeFg)) {

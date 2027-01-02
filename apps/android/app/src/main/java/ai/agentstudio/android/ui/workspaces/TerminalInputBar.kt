@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -39,21 +40,28 @@ private data class TermShortcutKey(
 private val TERM_SHORTCUTS = listOf(
     TermShortcutKey("Ctrl+C", "SIGINT", isSignal = true),
     TermShortcutKey("Ctrl+D", "\u0004"),
+    TermShortcutKey("Ctrl+Z", "\u001A"),
     TermShortcutKey("Ctrl+L", "\u000C"),
-    TermShortcutKey("Tab", "\t"),
     TermShortcutKey("Esc", "\u001B"),
+    TermShortcutKey("Tab", "\t"),
     TermShortcutKey("↑", "\u001B[A"),
     TermShortcutKey("↓", "\u001B[B"),
     TermShortcutKey("←", "\u001B[D"),
     TermShortcutKey("→", "\u001B[C"),
+    TermShortcutKey("y", "y\r"),
+    TermShortcutKey("q", "q"),
     TermShortcutKey("|", "|"),
     TermShortcutKey("/", "/"),
     TermShortcutKey("~", "~"),
 )
 
+private const val RAW_SENTINEL = "\u200B"
+
 @Composable
 fun TerminalInputBar(
     enabled: Boolean,
+    rawKeyMode: Boolean,
+    onToggleRawKeyMode: () -> Unit,
     commandInput: String,
     onCommandChange: (String) -> Unit,
     onSendLine: () -> Unit,
@@ -69,7 +77,23 @@ fun TerminalInputBar(
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            FilterChip(
+                selected = rawKeyMode,
+                enabled = enabled,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggleRawKeyMode()
+                },
+                label = {
+                    Text(
+                        if (rawKeyMode) "直发键 ON" else "直发键",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    )
+                },
+            )
             for (sk in TERM_SHORTCUTS) {
                 val isDanger = sk.isSignal
                 AssistChip(
@@ -84,7 +108,7 @@ fun TerminalInputBar(
                                 onClearOutput()
                                 onSendBytes(sk.bytes)
                             }
-                            sk.label in setOf("|", "/", "~") -> onCommandChange(commandInput + sk.bytes)
+                            !rawKeyMode && sk.label in setOf("|", "/", "~") -> onCommandChange(commandInput + sk.bytes)
                             else -> onSendBytes(sk.bytes)
                         }
                     },
@@ -107,25 +131,59 @@ fun TerminalInputBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedTextField(
-                value = commandInput,
-                onValueChange = onCommandChange,
-                placeholder = { Text("输入 Shell 命令…") },
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { onSendLine() }),
-                modifier = Modifier.weight(1f),
-            )
-            FilledIconButton(
-                onClick = onSendLine,
-                enabled = enabled,
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = StudioColors.Accent,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                ),
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "执行")
+            if (rawKeyMode) {
+                // Direct keystroke passthrough for vim / htop / fzf / git add -p / tmux (Wave AA2-A).
+                OutlinedTextField(
+                    value = RAW_SENTINEL,
+                    onValueChange = { next ->
+                        when {
+                            next.isEmpty() -> onSendBytes("\u007F") // Backspace
+                            next.length > RAW_SENTINEL.length -> {
+                                val added = next.removePrefix(RAW_SENTINEL)
+                                if (added.isNotEmpty()) {
+                                    onSendBytes(added.replace("\n", "\r"))
+                                }
+                            }
+                        }
+                    },
+                    placeholder = { Text("直发按键模式：键入即实时发送给 PTY（适合 vim / htop / fzf）…") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { onSendBytes("\r") }),
+                    modifier = Modifier.weight(1f),
+                )
+                FilledIconButton(
+                    onClick = { onSendBytes("\r") },
+                    enabled = enabled,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = StudioColors.Ok,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                ) {
+                    Text("↵", fontFamily = FontFamily.Monospace, fontSize = 16.sp)
+                }
+            } else {
+                OutlinedTextField(
+                    value = commandInput,
+                    onValueChange = onCommandChange,
+                    placeholder = { Text("输入 Shell 命令…") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { onSendLine() }),
+                    modifier = Modifier.weight(1f),
+                )
+                FilledIconButton(
+                    onClick = onSendLine,
+                    enabled = enabled,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = StudioColors.Accent,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "执行")
+                }
             }
         }
     }

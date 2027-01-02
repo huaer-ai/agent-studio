@@ -86,8 +86,8 @@ data class WorkflowStageDto(
     @SerialName("output_summary") val outputSummary: String = "",
     val verdict: String? = null,
     @SerialName("error_message") val errorMessage: String? = null,
-    @SerialName("started_at") val startedAt: Long? = null,
-    @SerialName("finished_at") val finishedAt: Long? = null,
+    @SerialName("started_at") val startedAt: String? = null,
+    @SerialName("finished_at") val finishedAt: String? = null,
 )
 
 @Serializable
@@ -106,9 +106,9 @@ data class WorkflowDetailDto(
     val artifacts: JsonObject = JsonObject(emptyMap()),
     val policy: WorkflowPolicyDto = WorkflowPolicyDto(),
     val stages: List<WorkflowStageDto> = emptyList(),
-    @SerialName("started_at") val startedAt: Long? = null,
-    @SerialName("finished_at") val finishedAt: Long? = null,
-    @SerialName("updated_at") val updatedAt: Long = 0L,
+    @SerialName("started_at") val startedAt: String? = null,
+    @SerialName("finished_at") val finishedAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
 ) {
     val spentUsd: Double
         get() = (artifacts["_spent_usd"] as? JsonPrimitive)?.doubleOrNull ?: 0.0

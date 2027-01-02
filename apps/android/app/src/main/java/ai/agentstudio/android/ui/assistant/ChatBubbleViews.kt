@@ -31,8 +31,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -61,6 +63,8 @@ fun RichMessageBubble(
     profile: ConsoleProfile? = null,
     rpc: StudioRpcClient? = null,
     sessionId: String = "",
+    speakingKey: String? = null,
+    onToggleSpeak: ((key: String, text: String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -134,29 +138,31 @@ fun RichMessageBubble(
                                 Spacer(Modifier.width(1.dp))
                             }
                             if (!isUser && msg.text.isNotBlank()) {
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            copyPlainText(context, "agent-reply", msg.text)
-                                            copiedReply = true
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (onToggleSpeak != null) {
+                                        val ttsKey = "msg_${sessionId}_${msg.seq}_${msg.timestampMs}"
+                                        val isSpeaking = speakingKey == ttsKey
+                                        Row(
+                                            modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                                                .clickable { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onToggleSpeak(ttsKey, msg.text) }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            Icon(if (isSpeaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "朗读回复", tint = if (isSpeaking) StudioColors.Accent else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(12.dp))
+                                            Text(if (isSpeaking) "停止" else "朗读", style = MaterialTheme.typography.labelSmall, color = if (isSpeaking) StudioColors.Accent else MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = if (copiedReply) Icons.Default.Check else Icons.Default.ContentCopy,
-                                        contentDescription = "复制回复",
-                                        tint = if (copiedReply) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                    Text(
-                                        text = if (copiedReply) "已复制" else "复制",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (copiedReply) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                    }
+                                    Row(
+                                        modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                                            .clickable { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); copyPlainText(context, "agent-reply", msg.text); copiedReply = true }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Icon(if (copiedReply) Icons.Default.Check else Icons.Default.ContentCopy, contentDescription = "复制回复", tint = if (copiedReply) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(12.dp))
+                                        Text(if (copiedReply) "已复制" else "复制", style = MaterialTheme.typography.labelSmall, color = if (copiedReply) StudioColors.Ok else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
                             }
                         }

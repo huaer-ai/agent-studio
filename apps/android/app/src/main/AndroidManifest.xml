@@ -64,6 +64,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".service.WidgetRefreshReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".service.StudioStatusWidgetProvider"
             android:exported="true">
             <intent-filter>

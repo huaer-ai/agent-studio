@@ -9,11 +9,13 @@ import ai.agentstudio.android.data.StudioRepository
 import ai.agentstudio.android.data.StudioRpcClient
 import ai.agentstudio.android.service.AppShortcutsHelper
 import ai.agentstudio.android.service.ApprovalWatchdogWorker
+import ai.agentstudio.android.service.OutboxFlushWorker
 import ai.agentstudio.android.service.StudioStatusWidgetProvider
 import ai.agentstudio.android.service.WidgetStatusStore
 import ai.agentstudio.android.util.ConsoleChannelStore
 import ai.agentstudio.android.util.LiveRunSummary
 import ai.agentstudio.android.util.LocalSnapshotCache
+import ai.agentstudio.android.util.OfflineOutboxStore
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -36,6 +38,8 @@ class StudioApp : Application() {
         private set
     lateinit var snapshotCache: LocalSnapshotCache
         private set
+    lateinit var outboxStore: OfflineOutboxStore
+        private set
     lateinit var rpcClient: StudioRpcClient
         private set
     lateinit var repository: StudioRepository
@@ -53,11 +57,19 @@ class StudioApp : Application() {
     private val _liveActiveRuns = MutableStateFlow<List<LiveRunSummary>>(emptyList())
     val liveActiveRuns: StateFlow<List<LiveRunSummary>> = _liveActiveRuns.asStateFlow()
 
+    @Volatile
+    private var livePendingApprovals: Int = 0
+    @Volatile
+    private var liveSleepingCheckpoints: Int = 0
+    @Volatile
+    private var liveUrgentTriage: Int = 0
+
     override fun onCreate() {
         super.onCreate()
         consoleStore = ConsoleStore(this)
         channelStore = ConsoleChannelStore(this)
         snapshotCache = LocalSnapshotCache(this)
+        outboxStore = OfflineOutboxStore(this)
         rpcClient = StudioRpcClient()
         repository = StudioRepository(rpcClient)
         ensureNotificationChannels()
@@ -66,11 +78,15 @@ class StudioApp : Application() {
         if (storeState.backgroundMonitorEnabled && storeState.activeProfile != null) {
             ApprovalWatchdogWorker.schedule(this)
         }
+        if (outboxStore.items.value.isNotEmpty()) {
+            OutboxFlushWorker.enqueueWhenConnected(this)
+        }
     }
 
     fun updateSseState(next: SseConnectionState) {
         _sseState.value = next
-        syncWidgetSnapshot()
+        // Only update state badge — never bump synced timestamp on disconnect/reconnect transitions (AA2-0 P1-6).
+        syncWidgetSnapshot(bumpTimestamp = false)
     }
 
     fun emitEventTick(topic: String) {
@@ -79,41 +95,72 @@ class StudioApp : Application() {
 
     fun updateLiveInboxBadge(count: Int) {
         _liveInboxBadge.value = count.coerceAtLeast(0)
-        syncWidgetSnapshot()
+        if (count <= 0) {
+            livePendingApprovals = 0
+            liveSleepingCheckpoints = 0
+            liveUrgentTriage = 0
+        }
+        syncWidgetSnapshot(bumpTimestamp = false)
+    }
+
+    fun updateLiveInboxBreakdown(
+        approvals: Int,
+        checkpoints: Int,
+        urgentTriage: Int,
+        activeRunsOverride: Int? = null,
+        headlineOverride: String? = null,
+    ) {
+        livePendingApprovals = approvals.coerceAtLeast(0)
+        liveSleepingCheckpoints = checkpoints.coerceAtLeast(0)
+        liveUrgentTriage = urgentTriage.coerceAtLeast(0)
+        _liveInboxBadge.value = livePendingApprovals + liveSleepingCheckpoints + liveUrgentTriage
+        syncWidgetSnapshot(
+            bumpTimestamp = true,
+            activeRunsOverride = activeRunsOverride,
+            headlineOverride = headlineOverride,
+        )
     }
 
     fun updateLiveActiveRuns(runs: List<LiveRunSummary>) {
         _liveActiveRuns.value = runs
-        syncWidgetSnapshot()
+        syncWidgetSnapshot(bumpTimestamp = true)
     }
 
-    fun syncWidgetSnapshot() {
+    fun syncWidgetSnapshot(
+        bumpTimestamp: Boolean = false,
+        activeRunsOverride: Int? = null,
+        headlineOverride: String? = null,
+    ) {
         runCatching {
             val active = if (::consoleStore.isInitialized) consoleStore.state.value.activeProfile else null
             if (active == null) {
                 WidgetStatusStore.clear(this)
             } else {
                 val runs = _liveActiveRuns.value
+                val runCount = activeRunsOverride ?: runs.size
                 val pendingFromRuns = runs.count { !it.pendingApprovalId.isNullOrBlank() }
-                val headline = runs.firstOrNull { !it.pendingApprovalId.isNullOrBlank() }
-                    ?.let { "待审批: ${it.label.ifBlank { it.backend }}" }
-                    ?: runs.firstOrNull()?.let { "运行中: ${it.label.ifBlank { it.backend }}" }
-                    ?: ""
-                val clearedAll = _liveInboxBadge.value == 0 && runs.isEmpty()
+                val effectiveApprovals = maxOf(livePendingApprovals, pendingFromRuns)
+                val computedHeadline = headlineOverride ?: (
+                    runs.firstOrNull { !it.pendingApprovalId.isNullOrBlank() }
+                        ?.let { "待审批: ${it.label.ifBlank { it.backend }}" }
+                        ?: runs.firstOrNull()?.let { "运行中: ${it.label.ifBlank { it.backend }}" }
+                        ?: ""
+                    )
+                val clearedAll = effectiveApprovals == 0 && liveSleepingCheckpoints == 0 && liveUrgentTriage == 0 && runCount == 0
                 WidgetStatusStore.update(this) { cur ->
                     cur.copy(
                         consoleName = active.name,
                         sseState = _sseState.value.name,
-                        pendingApprovals = if (_liveInboxBadge.value == 0) 0 else maxOf(pendingFromRuns, cur.pendingApprovals),
-                        activeRuns = runs.size,
-                        sleepingCheckpoints = if (_liveInboxBadge.value == 0) 0 else cur.sleepingCheckpoints,
-                        urgentTriage = if (_liveInboxBadge.value == 0) 0 else cur.urgentTriage,
+                        pendingApprovals = effectiveApprovals,
+                        activeRuns = runCount,
+                        sleepingCheckpoints = liveSleepingCheckpoints,
+                        urgentTriage = liveUrgentTriage,
                         headline = when {
-                            headline.isNotBlank() -> headline
+                            computedHeadline.isNotBlank() -> computedHeadline
                             clearedAll -> ""
                             else -> cur.headline
                         },
-                        updatedAtMs = System.currentTimeMillis(),
+                        updatedAtMs = if (bumpTimestamp) System.currentTimeMillis() else cur.updatedAtMs,
                     )
                 }
             }
@@ -143,12 +190,22 @@ class StudioApp : Application() {
             enableVibration(true)
         }
 
+        val updatesChannel = NotificationChannel(
+            CHANNEL_UPDATES,
+            "任务完成与紧急分诊",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "远端 Agent 运行完成/失败通知（支持通知栏快捷回复）与紧急分诊提醒"
+        }
+
         nm.createNotificationChannel(monitorChannel)
         nm.createNotificationChannel(approvalChannel)
+        nm.createNotificationChannel(updatesChannel)
     }
 
     companion object {
         const val CHANNEL_MONITOR = "studio_sse_monitor"
         const val CHANNEL_APPROVALS = "studio_approvals"
+        const val CHANNEL_UPDATES = "studio_updates"
     }
 }

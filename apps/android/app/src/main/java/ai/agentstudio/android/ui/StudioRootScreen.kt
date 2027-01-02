@@ -7,6 +7,7 @@ import ai.agentstudio.android.data.WorkTaskDto
 import ai.agentstudio.android.data.WorkspaceDto
 import ai.agentstudio.android.service.AppShortcutsHelper
 import ai.agentstudio.android.service.ApprovalWatchdogWorker
+import ai.agentstudio.android.service.OutboxFlushWorker
 import ai.agentstudio.android.service.StudioEventsService
 import ai.agentstudio.android.ui.assistant.AssistantScreen
 import ai.agentstudio.android.ui.assistant.QuickJumpSheet
@@ -245,21 +246,22 @@ fun StudioRootScreen(
                     }
                 },
                 onConsoleRemoved = { removedId ->
-                    app.snapshotCache.clearConsole(removedId); ChatImageLoader.clearConsole(removedId); app.syncWidgetSnapshot()
+                    app.snapshotCache.clearConsole(removedId); app.outboxStore.clearConsole(removedId); ChatImageLoader.clearConsole(removedId); app.syncWidgetSnapshot()
                 },
             )
             is OverlayRoute.TaskDetail -> activeProfile?.let { profile ->
                 TaskDetailScreen(
                     profile = profile, repository = app.repository, initialTask = route.task, refreshSignal = refreshSignal,
+                    outboxStore = app.outboxStore, onOutboxEnqueued = { OutboxFlushWorker.enqueueWhenConnected(context) },
                     onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
-                    onOpenDiff = { ws -> pushOverlay(OverlayRoute.Diff(ws)) },
-                    onOpenPr = { ws -> pushOverlay(OverlayRoute.PrCenter(ws)) },
+                    onOpenDiff = { ws -> pushOverlay(OverlayRoute.Diff(ws)) }, onOpenPr = { ws -> pushOverlay(OverlayRoute.PrCenter(ws)) },
                     onDeleted = { popOverlay() }, onBack = { popOverlay() },
                 )
             }
             is OverlayRoute.Chat -> activeProfile?.let { profile ->
                 SessionChatScreen(
                     profile, app.repository, route.sessionId, route.title, snapshotCache = app.snapshotCache,
+                    outboxStore = app.outboxStore, onOutboxEnqueued = { OutboxFlushWorker.enqueueWhenConnected(context) },
                     onBack = { popOverlay() }, onOpenSession = { nextSid, nextTitle -> pushOverlay(OverlayRoute.Chat(nextSid, nextTitle)) },
                 )
             }
@@ -376,14 +378,15 @@ fun StudioRootScreen(
                                 when (tab) {
                                     MainTab.INBOX -> InboxScreen(
                                         profile = profile, repository = app.repository, refreshSignal = refreshSignal, snapshotCache = app.snapshotCache,
-                                        onBadgeCountChanged = { inboxBadge = it; app.updateLiveInboxBadge(it) },
+                                        onBadgeCountChanged = { inboxBadge = it },
+                                        onBreakdownChanged = { a, c, u -> app.updateLiveInboxBreakdown(a, c, u) },
                                         onOpenChat = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.TASKS -> TasksScreen(
                                         profile = profile, repository = app.repository, refreshSignal = refreshSignal, snapshotCache = app.snapshotCache,
+                                        outboxStore = app.outboxStore, onOutboxEnqueued = { OutboxFlushWorker.enqueueWhenConnected(context) },
                                         autoOpenCreate = autoCreateTask, onAutoOpenCreateConsumed = { autoCreateTask = false },
-                                        onOpenTask = { task -> pushOverlay(OverlayRoute.TaskDetail(task)) },
-                                        onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
+                                        onOpenTask = { task -> pushOverlay(OverlayRoute.TaskDetail(task)) }, onOpenSession = { sid, title -> pushOverlay(OverlayRoute.Chat(sid, title)) },
                                     )
                                     MainTab.ASSISTANT -> AssistantScreen(
                                         profile = profile, repository = app.repository, refreshSignal = refreshSignal, snapshotCache = app.snapshotCache,

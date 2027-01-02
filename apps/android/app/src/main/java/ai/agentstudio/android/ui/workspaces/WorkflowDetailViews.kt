@@ -13,6 +13,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -202,7 +203,8 @@ internal fun StageTimelineCard(stage: WorkflowStageDto, onOpenRunLog: (String) -
             val meta = buildList {
                 if (stage.attempt > 0) add("尝试 #${stage.attempt}")
                 stage.verdict?.takeIf { it.isNotBlank() }?.let { add("结论: $it") }
-                stage.tasks?.takeIf { it.isNotEmpty() }?.let { add("子任务 ${it.size} 项") }
+                val taskCount = stage.tasks?.keys?.count { !it.startsWith("__") } ?: 0
+                if (taskCount > 0) add("子任务 $taskCount 项")
             }.joinToString(" · ")
             if (meta.isNotBlank()) {
                 Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -254,7 +256,7 @@ internal fun WorkflowRunReplayDialog(
                     Text("暂无可回放日志。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
                     LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(entries, key = { "${it.seq}-${it.kind}" }) { e ->
+                        itemsIndexed(entries, key = { idx, e -> "$idx-${e.seq}-${e.kind}" }) { _, e ->
                             Text("[${e.kind}] ${MobileWireOps.redactMultilineSecrets(e.text, 600)}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                         }
                     }

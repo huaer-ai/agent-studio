@@ -36,8 +36,9 @@ fun WorkflowLaunchDialog(
     val scope = rememberCoroutineScope()
     val requiresWorkspace = remember(playbook.stages) { playbook.stages.any { it.kind != "human_gate" } }
     val connectedWorkspaces = remember(workspaces) { workspaces.filter { it.connection?.state == "connected" } }
+    // AA2-0 P1-8: never pre-select an offline workspace; allow null when !requiresWorkspace.
     var selectedWsId by remember(playbook.playbookId, workspaces) {
-        mutableStateOf(connectedWorkspaces.firstOrNull()?.workspaceId ?: workspaces.firstOrNull()?.workspaceId)
+        mutableStateOf(connectedWorkspaces.firstOrNull()?.workspaceId)
     }
     var goal by remember(playbook.playbookId) { mutableStateOf("") }
     // Stable idempotency key per dialog launch attempt so retries do not duplicate runs.
@@ -130,6 +131,16 @@ fun WorkflowLaunchDialog(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        if (!requiresWorkspace) {
+                            FilterChip(
+                                selected = selectedWsId == null,
+                                onClick = {
+                                    selectedWsId = null
+                                    opId = "android:wfr:${UUID.randomUUID()}"
+                                },
+                                label = { Text("不绑定工作区") },
+                            )
+                        }
                         workspaces.forEach { ws ->
                             val online = ws.connection?.state == "connected"
                             FilterChip(
