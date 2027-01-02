@@ -392,7 +392,8 @@ class StudioRepository(val rpc: StudioRpcClient) {
         val out = ArrayList<GitStatusFileDto>()
         for (item in rawList) {
             val f = item as? JsonObject ?: continue
-            val path = f["path"]?.jsonPrimitive?.contentOrNull.orEmpty().ifBlank { continue }
+            val path = f["path"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (path.isBlank()) continue
             val kind = f["kind"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val untracked = (f["untracked"]?.jsonPrimitive?.booleanOrNull == true) || kind == "untracked"
             val staged = f["staged"]?.jsonPrimitive?.booleanOrNull == true
