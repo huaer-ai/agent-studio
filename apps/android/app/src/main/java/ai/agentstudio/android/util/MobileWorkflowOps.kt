@@ -187,7 +187,7 @@ object MobileWorkflowOps {
         rpc.call(
             profile = profile,
             method = "playbook.list",
-            input = buildJsonObject {},
+            payload = buildJsonObject {},
             deserializer = PlaybookListResponse.serializer(),
         ).playbooks
 
@@ -199,7 +199,7 @@ object MobileWorkflowOps {
     ): List<WorkflowDetailDto> = rpc.call(
         profile = profile,
         method = "workflow.list",
-        input = buildJsonObject {
+        payload = buildJsonObject {
             if (!status.isNullOrBlank() && status != "all") put("status", status)
             put("limit", limit.coerceIn(1, 100))
         },
@@ -213,7 +213,7 @@ object MobileWorkflowOps {
     ): WorkflowDetailDto = rpc.call(
         profile = profile,
         method = "workflow.get",
-        input = buildJsonObject { put("workflow_run_id", workflowRunId.trim()) },
+        payload = buildJsonObject { put("workflow_run_id", workflowRunId.trim()) },
         deserializer = WorkflowSingleResponse.serializer(),
     ).workflow
 
@@ -233,7 +233,7 @@ object MobileWorkflowOps {
         return rpc.call(
             profile = profile,
             method = "workflow.start",
-            input = buildJsonObject {
+            payload = buildJsonObject {
                 put("op_id", effectiveOpId)
                 put("playbook_id", playbookId.trim().ifBlank { "default-general" })
                 put("goal", cleanGoal.take(4000))
@@ -253,7 +253,7 @@ object MobileWorkflowOps {
     ): WorkflowDetailDto = rpc.call(
         profile = profile,
         method = "workflow.resume",
-        input = buildJsonObject {
+        payload = buildJsonObject {
             put("workflow_run_id", workflowRunId.trim())
             if (allowHeadDrift) put("allow_head_drift", true)
         },
@@ -267,7 +267,7 @@ object MobileWorkflowOps {
     ): WorkflowDetailDto = rpc.call(
         profile = profile,
         method = "workflow.cancel",
-        input = buildJsonObject { put("workflow_run_id", workflowRunId.trim()) },
+        payload = buildJsonObject { put("workflow_run_id", workflowRunId.trim()) },
         deserializer = WorkflowSingleResponse.serializer(),
     ).workflow
 }

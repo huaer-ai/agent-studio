@@ -57,7 +57,7 @@ class WaveZ2AndroidSuperAppTest {
                 val body = request.body.readUtf8()
                 val reqObj = json.parseToJsonElement(body).jsonObject
                 val method = reqObj["method"]?.jsonPrimitive?.content.orEmpty()
-                val inputJson = reqObj["input"]?.toString() ?: "{}"
+                val inputJson = reqObj["payload"]?.toString() ?: "{}"
                 val valueJson = handler(method, inputJson)
                 return MockResponse().setResponseCode(200)
                     .setBody("""{"result":{"ok":true,"value":$valueJson}}""")
